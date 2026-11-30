@@ -57,6 +57,9 @@ LOAD_SYSTEM_CONTEXT_STEP = "eap.load_system_context"
 EVENT_KEY = "system_context"
 EVENT_TYPE = "system_context_loaded"
 ALL_LAYERS = ("capability", "known_gaps", "tenant", "operational")
+# The layers are parsed here, never shown to the model (the rendered block has its own token budgets), so the answer
+# may be far larger than a model-facing tool result. The capability layer alone grows with the registry.
+MAX_CONTEXT_BYTES = 4 * 1024 * 1024
 
 
 def wants_system_context(spec: Any, builtin: bool) -> bool:
@@ -86,7 +89,9 @@ def _budgets(loaded: LoadedManifest | None) -> dict[str, int]:
 
 async def _layers(tenant_id: str, run_id: str) -> ContextLayers:
     """The API's layers for this run; the control plane being unreachable degrades every layer."""
-    answer = await control_bridge.call_control(tenant_id, run_id, "system.context", {})
+    answer = await control_bridge.call_control(
+        tenant_id, run_id, "system.context", {}, max_bytes=MAX_CONTEXT_BYTES
+    )
     if "error" in answer:
         log.warning("run %s: system context unavailable (%s)", run_id, answer["error"].get("code"))
     else:

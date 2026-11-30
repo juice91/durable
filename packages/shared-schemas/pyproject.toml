@@ -15,4 +15,6 @@ dependencies = [
     "jsonschema>=4.20",
     # The system manifest (eap_schemas.system_manifest) is a YAML file.
     "pyyaml>=6",
+    # Grapheme clusters (eap_schemas.bot counts an icon's).
+    "regex>=2026.11.9",
 ]

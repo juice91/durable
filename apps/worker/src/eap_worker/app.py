@@ -2,19 +2,35 @@
 
 from __future__ import annotations
 
+import logging
+
 from dbos import DBOS, DBOSConfig
-from eap_observability import dbos_otel_config, otlp_endpoint_from_env, setup_logging, setup_telemetry
+from eap_observability import (
+    dbos_otel_config,
+    install_log_url_redaction,
+    otlp_endpoint_from_env,
+    setup_logging,
+    setup_telemetry,
+)
 from eap_observability.agents import instrument_pydantic_ai
+from eap_run_store import ExecutorStore
+from eap_schemas import settings as platform_settings
+from eap_schemas.scorers import judge_budget_from_env
 
 from eap_worker.config import (
     KB_INGEST_QUEUE_NAME,
     LEGACY_KB_INGEST_QUEUE_NAME,
     MEMORY_OBSERVE_QUEUE_NAME,
-    QUEUE_NAME,
     WorkerSettings,
+    check_pool_settings,
+    dbos_sys_pool_size,
     kb_ingest_concurrency,
+    run_queue_limits,
 )
 from eap_worker.attachments import configure_blob_store
+from eap_worker import run_queue
+from eap_worker.executor_takeover import ExecutorLiveness, ExecutorTakeoverConfig, liveness_engine
+from eap_worker.restore_quiesce import refuse_while_quiesced
 from eap_worker.runtime import configure_runtime
 
 # Importing registers the generic agent, its DBOS steps, the queue and the workflow. This must
@@ -34,6 +50,10 @@ from eap_worker import eval_run as _eval_run  # noqa: F401  (eap.eval_run, its s
 from eap_worker import kb_source_sync as _kb_source_sync  # noqa: F401  (eap.kb_source_sync, its segment child and steps)
 
 APP_NAME = "eap-worker"
+log = logging.getLogger("eap_worker.app")
+
+# This process's heartbeat and takeover sweep (eap_worker.executor_takeover), while DBOS is launched.
+_liveness: ExecutorLiveness | None = None
 
 
 def dbos_config(settings: WorkerSettings) -> DBOSConfig:
@@ -44,9 +64,17 @@ def dbos_config(settings: WorkerSettings) -> DBOSConfig:
         # Pinned: DBOS only recovers/dequeues workflows whose version matches, and the API
         # enqueues with the same EAP_APP_VERSION.
         "application_version": settings.app_version,
-        # Fixed: a restarted worker with the same id recovers its own pending workflows.
+        # Fixed: a restarted worker with the same id recovers its own pending workflows. The workflows
+        # of an id that stays away are taken over by another worker (eap_worker.executor_takeover).
         "executor_id": settings.executor_id,
         "run_admin_server": False,
+        # DBOS's pool on the system database (always Postgres itself: it listens for notifications and sets session
+        # settings). Its overflow (0) and checkout timeout (30 s) are DBOS's own.
+        "sys_db_pool_size": dbos_sys_pool_size(),
+        # max_executor_threads stays unset (unbounded) on purpose: DBOS runs every workflow's
+        # asyncio.to_thread offloads, sync steps, sync workflows and recovery on this one pool, so
+        # under a cap a thread waiting for work that needs another thread can stall the worker. The
+        # run queue's caps bound the load instead (apps/worker/README.md).
     }
     # DBOS workflow/step spans and DBOS logs, through the providers setup_worker_telemetry installed.
     config.update(dbos_otel_config(otlp_endpoint_from_env()))  # type: ignore[typeddict-item]
@@ -65,17 +93,30 @@ def setup_worker_telemetry() -> bool:
 
 def launch(settings: WorkerSettings | None = None) -> WorkerSettings:
     """Configure resources (failing fast unless eap_app is at the latest migration), construct DBOS
-    and launch it (recovery runs here)."""
+    and launch it (recovery runs here). `shutdown` undoes it."""
+    install_log_url_redaction()  # first: no log line, any library's, carries a URL's query
     settings = settings or WorkerSettings.from_env()
     validate_startup(settings)
     configure_blob_store()  # EAP_BLOB_*: a bad setting fails the start, before DBOS launches
-    configure_runtime(settings)
+    judge_budget_from_env()  # EAP_SCORING_JUDGE_DAILY_*: likewise
+    runtime = configure_runtime(settings)
+    # After a restore nothing may be recovered, dequeued or scheduled until an operator releases the platform.
+    refuse_while_quiesced(runtime.engine)
     setup_worker_telemetry()
-    DBOS(config=dbos_config(settings))
+    run_queue.install(DBOS(config=dbos_config(settings)))
+    # The first heartbeat comes before DBOS can claim a workflow, so no workflow is ever owned by an
+    # executor without a row.
+    liveness = _start_heartbeat(settings)
     DBOS.launch()
+    if settings.is_current:
+        # New work with no version of its own (scheduled workflows) goes to the latest version. A first start registers
+        # this version as the latest; one that ran before (a deploy that failed back to it) is promoted again.
+        DBOS.set_latest_application_version(settings.app_version)
     # DBOS 3.5 queues are database-backed: declared with register_queue once the system DB is up
     # (Queue(...) can no longer be constructed directly). The DBOSClient enqueues by name.
-    DBOS.register_queue(QUEUE_NAME, polling_interval_sec=queue_polling_interval())
+    # Runs: capped per worker and per tenant, partitioned by tenant (eap_worker.run_queue), plus the
+    # previous version's unpartitioned queue so its backlog drains.
+    run_queue.register_run_queues(polling_interval_sec=queue_polling_interval())
     # eap.kb_ingest on its own queue, at most EAP_KB_INGEST_CONCURRENCY (2) running per worker, so a
     # bulk upload neither starves agent runs nor floods the embedding provider. Partitioned by tenant
     # and knowledge base (the API's queue_partition_key): any partition limit makes a DBOS queue
@@ -106,6 +147,20 @@ def launch(settings: WorkerSettings | None = None) -> WorkerSettings:
         partition_concurrency=1,
         polling_interval_sec=queue_polling_interval(),
     )
+    if settings.is_current:
+        _apply_schedules()
+    else:
+        # The schedules belong to the current release: an older worker that restarts must not put its own back.
+        log.info(
+            "application version %s is not the current one (%s): finishing its runs only",
+            settings.app_version, settings.current_app_version,
+        )
+    # Last: a takeover re-enqueues onto the queues registered above.
+    liveness.start_sweep()
+    return settings
+
+
+def _apply_schedules() -> None:
     # eap.memory_retention (RM.15): scheduled when EAP_MEMORY_RETENTION_* is set, removed on =off.
     _retention.apply_retention_schedule()
     # eap.attachment_retention: unsent uploads expire (EAP_ATTACHMENT_ORPHAN_HOURS, default 24 h); on by default.
@@ -116,7 +171,37 @@ def launch(settings: WorkerSettings | None = None) -> WorkerSettings:
     _mcp_catalog_mirror.apply_catalog_schedule()
     # eap.mcp_runtime_sweep: every minute, removed on EAP_MCP_RUNTIME_SWEEP_SCHEDULE=off.
     _mcp_runtime_sweep.apply_runtime_sweep_schedule()
-    return settings
+
+
+def _start_heartbeat(settings: WorkerSettings) -> ExecutorLiveness:
+    global _liveness
+    _stop_liveness()
+    config = ExecutorTakeoverConfig.from_env()
+    liveness = ExecutorLiveness(
+        ExecutorStore(liveness_engine(settings.app_database_url, config)),
+        scope=settings.dbos_system_schema,
+        app_version=settings.app_version,
+        executor_id=settings.executor_id,
+        config=config,
+    )
+    liveness.beat()  # a failure here fails the start
+    liveness.start_heartbeat()
+    _liveness = liveness
+    return liveness
+
+
+def _stop_liveness() -> None:
+    global _liveness
+    if _liveness is not None:
+        _liveness.stop()
+        _liveness.store.engine.dispose()
+        _liveness = None
+
+
+def shutdown() -> None:
+    """Stop DBOS, then the heartbeat (last: this process owns its workflows until DBOS is gone)."""
+    DBOS.destroy(destroy_registry=False)
+    _stop_liveness()
 
 
 def validate_startup(settings: WorkerSettings) -> None:
@@ -131,15 +216,20 @@ def validate_startup(settings: WorkerSettings) -> None:
     _observational.max_active_observation_tokens()
     check_exact_search_max_chunks()
     kb_ingest_concurrency()
+    run_queue_limits()
     _retention.RetentionConfig.from_env()
     _attachment_retention.AttachmentRetentionConfig.from_env()
     _audit_retention.AuditRetentionConfig.from_env()
     _mcp_catalog_mirror.CatalogMirrorConfig.from_env()
     _mcp_runtime_sweep.RuntimeSweepConfig.from_env()
     queue_polling_interval()
+    check_pool_settings()
+    ExecutorTakeoverConfig.from_env()
     problem = embedding_endpoint_problem(settings)
     if problem is not None:
         raise ValueError(problem)
+    # Last, so the checks above keep their own errors: every declared setting the worker reads (eap_schemas.settings).
+    platform_settings.validate("worker")
 
 
 def queue_polling_interval() -> float:

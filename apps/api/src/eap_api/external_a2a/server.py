@@ -221,8 +221,8 @@ class PublicCard(_Endpoint):
     async def answer(
         self, request: Request, settings: ExternalSettings, base: str, endpoint_id: str, skill: str | None
     ) -> Response:
-        wait = external_guard_of(self.app, settings.ip_rate).acquire_card_ip(
-            caller_address(request), settings.card_rate
+        wait = await run_in_threadpool(
+            external_guard_of(self.app, settings.ip_rate).acquire_card_ip, caller_address(request), settings.card_rate
         )
         if wait is not None:
             return rate_limited(wait)
@@ -273,7 +273,7 @@ class Rpc(_Endpoint):
             method = rpc.method  # only now: the log never carries a name off the wire
             task_id = _task_of_params(rpc.params)
             limiter = external_limiter_of(self.app, settings.concurrent, settings.key_concurrent)
-            lease = limiter.acquire(f"{found.principal.tenant_id}:{who}")
+            lease = await limiter.acquire_async(f"{found.principal.tenant_id}:{who}")
             if lease is None:
                 refused = TooManyRequests(
                     "too many concurrent calls for this key; retry shortly", code="rate_limited", retry_after=1

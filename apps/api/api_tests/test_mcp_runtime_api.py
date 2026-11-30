@@ -152,7 +152,7 @@ def test_test_route_uses_the_managed_endpoint_and_needs_a_running_pod(runtime_wo
     sid = install(client, app, h)
     seen: dict = {}
 
-    async def fake_list(url, headers, policy, timeout):
+    async def fake_list(url, headers, policy, timeout, secret_values=()):
         seen.update(url=url, headers=headers)
         # the policy is the managed one: only that endpoint passes
         policy.check_url(url)
@@ -348,7 +348,7 @@ def _stopped_world(runtime_world, monkeypatch, *, ready_on_start: bool, timeout:
 
         monkeypatch.setattr(fake, "start", start_ready)
 
-    async def fake_list(url, headers, policy, timeout):
+    async def fake_list(url, headers, policy, timeout, secret_values=()):
         return ProbeResult(status="ok", tools=[{"name": "t", "description": None, "input_schema": {}}])
 
     monkeypatch.setattr(mcp_connection, "list_server_tools", fake_list)

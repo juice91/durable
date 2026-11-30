@@ -38,12 +38,16 @@ Model ids are `"{spec.model.provider}:{spec.model.name}"`:
                  When an output tool is offered (structured output, AC.4), that final answer instead
                  calls the output tool with `schema_instance(schema, text=<answer>)`: every free
                  string field holds the answer, `[n]` markers included. So does `test:retrieve-multi`.
+- `test:vision` retrieves, looks at the first image source with `view_knowledge_image` when offered, and
+                 answers with the number of pictures it was shown (docs/knowledge/images.md).
 - `test:retrieve-multi` takes `{"rounds": [[q, ...], ...]}`: one response per round with one
                  `retrieve` call per query (several calls in one response, like a model's parallel
                  calls), then answers `Sources: [n] <title>: <url>; ...` with every numbered source
                  of every retrieve result of the turn, in order. Proves run-wide source numbers.
 - `test:supervisor` (agents as tools) takes `{"calls": [{"tool": <name>, "input": <text>}, ...]}`: one call per
                  model response, then `Supervisor: ` and every tool result (`ok: <result JSON>` or `error: <message>`).
+- `test:orchestrator` (agent messages) runs the tool calls its input lists and reports the agent messages it was
+                 given (see `_orchestrator_plan`).
 - `test:memory` (RM.12) parses `remember <key>=<value>` (any number, values without spaces; a value
                  that parses as JSON is used as such, e.g. `age=42`) and `forget <key>` from the input
                  and, when `update_working_memory` is offered and there is something to change,
@@ -88,6 +92,7 @@ Model ids are `"{spec.model.provider}:{spec.model.name}"`:
                  again); `No tool offered.` without tools.
 - `test:fail-503`, `test:fail-400` (AC.2) every request raises `ModelHTTPError(503 | 400)` (a
                  `ModelAPIError`, which FallbackModel falls back on) before any output.
+- `test:hang`    a provider that never answers: the request ends only by its time bound or a cancel.
 - `test:loop` (AC.2) calls the first offered tool with `{}` on every request and never answers (for
                  request and tool-call limits); give it a tool that accepts `{}`, such as
                  `clock.now`. `Loop: no tool offered.` without tools.
@@ -164,6 +169,7 @@ observer, the moderator and the judge build their resolvers without `fallback`: 
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import json
@@ -175,6 +181,7 @@ from typing import Any
 
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
+    BinaryContent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -186,9 +193,10 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.embeddings import EmbeddingModel as PaiEmbeddingModel, EmbeddingResult, EmbeddingSettings
 from pydantic_ai.embeddings.result import EmbedInputType
-from pydantic_ai.models import Model, ModelResolutionContext
+from pydantic_ai.models import Model, ModelResolutionContext, infer_model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.usage import RequestUsage
 
 from eap_schemas.knowledge import approx_tokens
@@ -202,7 +210,7 @@ from pydantic_ai.models.function import (
     FunctionStreamedResponse,
 )
 
-from eap_worker.config import WorkerSettings
+from eap_worker.config import DEFAULT_MODEL_TIMEOUT_S, WorkerSettings
 
 PLACEHOLDER_MODEL = "eap:unset"
 TICKET_TOOL = "tickets__create"
@@ -517,6 +525,44 @@ def scripted_retrieve_model() -> FunctionModel:
     return _planned_model(_retrieve_model_plan, "scripted-retrieve")
 
 
+_IMAGE_LINK = re.compile(r"/api/v1/knowledge-bases/[0-9a-f-]{36}/images/[0-9a-f]{64}")
+VIEW_IMAGE_TOOL = "view_knowledge_image"
+
+
+def _vision_plan(messages: list[ModelMessage], info: AgentInfo) -> tuple[str, Any]:
+    """`test:vision`: retrieve, look at the first image of the result with view_knowledge_image when
+    it is offered, then say how many pictures it was shown."""
+    offered = {t.name for t in info.function_tools}
+    seen = sum(
+        isinstance(item, BinaryContent)
+        for m in messages if isinstance(m, ModelRequest)
+        for p in m.parts if isinstance(p, UserPromptPart) and not isinstance(p.content, str)
+        for item in p.content
+    )
+    returns = _tool_returns(messages)
+    viewed = [r for r in returns if r.tool_name == VIEW_IMAGE_TOOL]
+    if viewed:
+        return "text", f"Saw {seen} image(s). {viewed[-1].content}"
+    found = [r for r in returns if r.tool_name == RETRIEVE_TOOL]
+    if found:
+        link = _IMAGE_LINK.search(str(found[-1].content))
+        if link is not None and VIEW_IMAGE_TOOL in offered:
+            return "tool", (VIEW_IMAGE_TOOL, {"image": link.group()})
+        return "text", f"Saw {seen} image(s). Link: {link.group() if link else 'none'}"
+    if RETRIEVE_TOOL in offered:
+        return "tool", (RETRIEVE_TOOL, _retrieve_args(_last_prompt(messages)))
+    return "text", f"Saw {seen} image(s)."
+
+
+def _vision_model_plan(messages: list[ModelMessage], info: AgentInfo) -> tuple[str, Any]:
+    kind, value = _vision_plan(messages, info)
+    return ("tool", value) if kind == "tool" else _as_output(kind, value, info)
+
+
+def scripted_vision_model() -> FunctionModel:
+    return _planned_model(_vision_model_plan, "vision")
+
+
 _SOURCE_LINE = re.compile(r"^\[(\d+)\] (.*) — (\S+)$", re.MULTILINE)
 
 
@@ -602,6 +648,66 @@ def _supervisor_model_plan(messages: list[ModelMessage], info: AgentInfo) -> tup
 
 def scripted_supervisor_model() -> FunctionModel:
     return _planned_model(_supervisor_model_plan, "scripted-supervisor")
+
+
+_MESSAGE_BLOCK = re.compile(r"<agent_message>\n(.*?)\n</agent_message>", re.DOTALL)
+
+
+def _orchestrator_plan(messages: list[ModelMessage], info: AgentInfo) -> tuple[str, Any]:
+    """`test:orchestrator` (agent messages): it first answers every question it is shown with `reply_to_child` (unless
+    the question says `silent`). The turn's first user prompt is JSON `{"steps": [{"tool", "args"}]}`, one
+    tool call per response; the string `$run_id` in an argument stands for the first `run_id` a tool result returned.
+    After the last step it answers `Saw: <body> | ...` (every agent message the turn was given, in order) and
+    `Results: [...]`. A prompt that is not such JSON answers `Saw: ...` and `Echo: <prompt>`."""
+    start = 0
+    for i, m in enumerate(messages):  # the turn starts at the last prompt that is not a delivered message
+        if isinstance(m, ModelRequest):
+            prompts = [p.content for p in m.parts if isinstance(p, UserPromptPart) and isinstance(p.content, str)]
+            if prompts and not _MESSAGE_BLOCK.search(prompts[0]):
+                start = i
+    turn = messages[start:]
+    texts = [
+        p.content
+        for m in turn
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, UserPromptPart) and isinstance(p.content, str)
+    ]
+    saw = [json.loads(block)["body"] for t in texts for block in _MESSAGE_BLOCK.findall(t)]
+    prompt = texts[0] if texts else ""
+    if any(t.name == "reply_to_child" for t in info.function_tools):  # answer every question it is shown, once
+        replied = {
+            p.args_as_dict().get("message_id")
+            for m in messages if isinstance(m, ModelResponse)
+            for p in m.parts if isinstance(p, ToolCallPart) and p.tool_name == "reply_to_child"
+        }
+        for block in (b for t in texts for b in _MESSAGE_BLOCK.findall(t)):
+            question = json.loads(block)
+            if question["kind"] == "question" and question["id"] not in replied and "silent" not in question["body"]:
+                answer = {"message_id": question["id"], "body": f"Answer: {question['body']}"}
+                return "tool", ("reply_to_child", answer)
+    try:
+        steps = json.loads(prompt)["steps"]
+    except (ValueError, KeyError, TypeError):
+        return "text", f"Saw: {' | '.join(saw)} Echo: {prompt}"
+    returns = _tool_returns(turn)
+    done = sum(
+        1 for m in turn if isinstance(m, ModelResponse)
+        and any(isinstance(p, ToolCallPart) and p.tool_name != "reply_to_child" for p in m.parts)
+    )
+    returns = [r for r in returns if r.tool_name != "reply_to_child" or not steps]
+    if done < len(steps):
+        run_id = next(
+            (r.content["run_id"] for r in returns if isinstance(r.content, dict) and "run_id" in r.content), ""
+        )
+        args = {k: run_id if v == "$run_id" else v for k, v in (steps[done].get("args") or {}).items()}
+        return "tool", (str(steps[done]["tool"]), args)
+    results = [r.content for r in returns]
+    return "text", f"Saw: {' | '.join(saw)} Results: {json.dumps(results, sort_keys=True, default=str)}"
+
+
+def scripted_orchestrator_model() -> FunctionModel:
+    return _planned_model(_orchestrator_plan, "scripted-orchestrator")
 
 
 WORKING_MEMORY_TOOL = "update_working_memory"
@@ -1102,6 +1208,21 @@ def scripted_failing_model(status_code: int) -> FunctionModel:
     return FunctionModel(respond, stream_function=stream, model_name=model_name)
 
 
+def scripted_hanging_model() -> FunctionModel:
+    """`test:hang`: the provider that never answers (for the model request timeout and run cancel)."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        await asyncio.sleep(HANG_SECONDS)
+        return ModelResponse(parts=[TextPart("late")])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        await asyncio.sleep(HANG_SECONDS)
+        yield "late"
+
+    return FunctionModel(respond, stream_function=stream, model_name="scripted-hang")
+
+
+HANG_SECONDS = 3600.0
 LOOP_NO_TOOL_ANSWER = "Loop: no tool offered."
 
 
@@ -1381,9 +1502,39 @@ class HashEmbeddingModel(PaiEmbeddingModel):
         )
 
 
+def scripted_image_embedding(name: str, data: bytes) -> tuple[list[float], int]:
+    """The `test:hash*` embedding of an image: of the text in a PNG's `tEXt` chunk `label` when it
+    has one (so a text query can find that image), else of its bytes' digest. Reports no tokens."""
+    if name not in HASH_EMBEDDING_MODELS:
+        raise ValueError(f"no scripted embedder named test:{name}")
+    marker = data.find(b"tEXtlabel\x00")
+    if marker >= 4:
+        length = int.from_bytes(data[marker - 4 : marker], "big")
+        text = data[marker + 10 : marker + 4 + length].decode("latin-1")
+    else:
+        text = hashlib.sha256(data).hexdigest()
+    return hash_embedding(text, HASH_EMBEDDING_MODELS[name][0]), 0
+
+
 def scripted_embedding_model(name: str) -> HashEmbeddingModel | None:
     """The scripted embedder for `test:<name>`, or None if there is none of that name."""
     return HashEmbeddingModel(name) if name in HASH_EMBEDDING_MODELS else None
+
+
+def bounded(model: Model, timeout_s: float) -> Model:
+    """`model` with the request bound as its default settings (EAP_MODEL_REQUEST_TIMEOUT_S), enforced by
+    Pydantic AI for every request made with it, one model of a fallback chain at a time:
+
+    - `first_event_timeout`: a streamed response must produce its first output, reasoning tokens included,
+      within the bound (a gateway that sends headers or keep-alives and nothing else is cut off);
+    - `timeout`: the provider client's wait for each chunk after that, or for a whole non-streamed answer.
+
+    A long answer that keeps arriving is never cut off. Running out raises `ModelRequestTimeout` (or the client's
+    own timeout error), which `eap_worker.errors.classify` records as `model_timeout`."""
+    defaults = ModelSettings(timeout=timeout_s, first_event_timeout=timeout_s)
+    # Model has no public setter; `settings` reads this attribute, and request settings still win over it.
+    model._settings = merge_model_settings(defaults, model.settings)  # noqa: SLF001
+    return model
 
 
 def fallback_chain(spec: Any, model_id: str) -> tuple[str, ...]:
@@ -1408,17 +1559,17 @@ def make_resolver(settings_getter: Any, *, fallback: bool = False):
         if fallback:
             chain = fallback_chain(getattr(ctx.deps, "spec", None), model_id)
             if len(chain) > 1:
-                members = [_member(ctx, member_id) for member_id in chain]
+                members = [resolve_one(ctx, member_id) for member_id in chain]
                 return FallbackModel(members[0], *members[1:])
         return resolve_one(ctx, model_id)
 
-    def _member(ctx: ModelResolutionContext[Any], model_id: str) -> Model | str:
-        # A provider this resolver leaves to infer_model is passed as its string (FallbackModel
-        # infers it), exactly as the bare resolver would.
-        model = resolve_one(ctx, model_id)
-        return model if model is not None else model_id
+    def resolve_one(ctx: ModelResolutionContext[Any], model_id: str) -> Model:
+        model = build_one(ctx, model_id)
+        if model is None:  # a provider Pydantic AI knows by name: built here, so it is bounded too
+            model = infer_model(model_id)
+        return bounded(model, getattr(settings_getter(), "model_timeout_s", DEFAULT_MODEL_TIMEOUT_S))
 
-    def resolve_one(ctx: ModelResolutionContext[Any], model_id: str) -> Model | None:
+    def build_one(ctx: ModelResolutionContext[Any], model_id: str) -> Model | None:
         if model_id == PLACEHOLDER_MODEL:
             raise RuntimeError("agent run started without a per-run model")
         provider, _, name = model_id.partition(":")
@@ -1446,10 +1597,14 @@ def make_resolver(settings_getter: Any, *, fallback: bool = False):
                 return scripted_think_tool_model()
             if name == "retrieve":
                 return scripted_retrieve_model()
+            if name == "vision":
+                return scripted_vision_model()
             if name == "retrieve-multi":
                 return scripted_retrieve_multi_model()
             if name == "supervisor":
                 return scripted_supervisor_model()
+            if name == "orchestrator":
+                return scripted_orchestrator_model()
             if name == "memory":
                 return scripted_memory_model()
             if name == "observer":
@@ -1468,6 +1623,8 @@ def make_resolver(settings_getter: Any, *, fallback: bool = False):
                 return scripted_failing_model(503)
             if name == "fail-400":
                 return scripted_failing_model(400)
+            if name == "hang":
+                return scripted_hanging_model()
             if name == "loop":
                 return scripted_loop_model()
             if name == "priced":

@@ -6,6 +6,7 @@ resources:
   - networkpolicy.yaml
   - configmap.yaml
   - postgres.yaml
+  - pgbouncer.yaml
   - backup.yaml
   - lgtm.yaml
   - rbac-mcp.yaml
@@ -23,6 +24,9 @@ images:
 generatorOptions:
   disableNameSuffixHash: true
 configMapGenerator:
+  - name: pgbouncer-script
+    files:
+      - pgbouncer-start.sh
   - name: postgres-backup-script
     files:
       - backup.sh=backup-job.sh

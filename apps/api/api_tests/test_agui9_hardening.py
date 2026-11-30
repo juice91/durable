@@ -238,12 +238,15 @@ HOOKS_PREFIX = "/api/v1/hooks/"
 # The built-in admin's setup and sign-in come before there is any credential: their password, refresh token or setup code
 # in the body is it, and no key, bearer or JWT is read (test_the_local_sign_in_routes_take_no_key sweeps them).
 LOCAL_AUTH_PATH = "/api/v1/auth/local"
+# An identity provider's redirect after a person's sign-in reads no credential: its single-use state is all it takes
+# (test_the_provider_redirect_takes_no_key sweeps it with every credential).
+OAUTH_CALLBACK_PATH = "/api/v1/oauth/callback"
 
 
 def _non_agui_api_routes(app) -> list[tuple[str, str]]:
     return [
         (m, p) for m, p in _api_routes(app)
-        if p not in PUBLIC and not is_agui_path(p) and not p.startswith((HOOKS_PREFIX, LOCAL_AUTH_PATH))
+        if p not in PUBLIC and not is_agui_path(p) and not p.startswith((HOOKS_PREFIX, LOCAL_AUTH_PATH, OAUTH_CALLBACK_PATH))
     ]
 
 
@@ -282,6 +285,19 @@ def test_the_hook_route_takes_no_key(client, tenant, monkeypatch):
         for headers in ({}, _bearer(key), get_auth_header(tenant, "alice")):
             r = client.post(hooks[0][1], content=b"{}", headers=headers)
             assert (r.status_code, r.json()) == (404, {"detail": "not found"}), (mode, headers)
+
+
+def test_the_provider_redirect_takes_no_key(client, tenant, monkeypatch):
+    """Whatever the credential, an unknown state gets the one refusal: nothing is read from a key or a bearer."""
+    key = _create_key(client, tenant)
+    assert [m for m, p in _api_routes(client.app) if p == OAUTH_CALLBACK_PATH] == ["GET"]
+    answers = set()
+    for mode in ("dev", "api_key"):
+        monkeypatch.setenv("EAP_AUTH_MODE", mode)
+        for headers in ({}, _bearer(key), get_auth_header(tenant, "alice")):
+            r = client.get(f"{OAUTH_CALLBACK_PATH}?state=unknown&code=x", headers=headers, follow_redirects=False)
+            answers.add((r.status_code, r.text, r.headers.get("location")))
+    assert len(answers) == 1 and next(iter(answers))[0] == 400
 
 
 def test_the_local_sign_in_routes_take_no_key(client, tenant, monkeypatch):

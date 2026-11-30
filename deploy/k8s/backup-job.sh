@@ -1,6 +1,9 @@
 #!/bin/sh
-# Nightly custom-format dumps for eap_app and eap_dbos, plus zitadel and openfga when their passwords are in the
-# job's environment (the identity services are optional).
+# The nightly backup:
+#   - custom-format dumps of eap_dbos and eap_app, plus zitadel and openfga when their passwords are in the job's
+#     environment (the identity services are optional): one snapshot per database, taken one after the other;
+#   - cluster-<stamp>.tar: a physical backup of the whole cluster with its WAL (pg_basebackup), every database at one
+#     point. This is the one to restore after a loss.
 # A new pod often sees "connection refused" because kube-router REJECTs it
 # until that pod's NetworkPolicy is programmed. Postgres can also still be
 # starting. Wait before creating a file, and publish only after pg_restore --list.
@@ -13,11 +16,13 @@ run_id=${BACKUP_RUN_ID:-$(hostname)-$$}
 
 # This run's partials, and those a killed run left behind (not written to for a day).
 cleanup() {
-  for path in "$backup_dir"/*.dump."$run_id".partial; do
-    [ -f "$path" ] || continue
-    rm -f -- "$path"
+  for path in "$backup_dir"/*.dump."$run_id".partial "$backup_dir"/cluster-*.tar."$run_id".partial \
+    "$backup_dir"/cluster-*.tar."$run_id".partial.d; do
+    [ -e "$path" ] || continue
+    rm -rf -- "$path"
   done
   find "$backup_dir" -maxdepth 1 -type f -name '*.partial' -mmin +1440 -exec rm -f -- {} +
+  find "$backup_dir" -maxdepth 1 -type d -name 'cluster-*.partial.d' -mmin +1440 -exec rm -rf -- {} +
 }
 
 # up.sh mounts the ConfigMap deploy-in-progress here while it deploys. A dump holds ACCESS SHARE on every table, which
@@ -95,12 +100,13 @@ lock_backups() {
 publish_dump() {
   db=$1
   user=$2
-  app_password=$3
+  # sh has no local variables: a name main() also holds (app_password) would change what the next dump logs in with.
+  dump_password=$3
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   final="${backup_dir}/${db}-${stamp}.dump"
   partial="${final}.${run_id}.partial"
   rc=0
-  PGPASSWORD="$app_password" pg_dump --format=custom --host=postgres --username="$user" --dbname="$db" --file="$partial" || rc=$?
+  PGPASSWORD="$dump_password" pg_dump --format=custom --host=postgres --username="$user" --dbname="$db" --file="$partial" || rc=$?
   if [ "$rc" -ne 0 ]; then
     printf 'pg_dump of %s failed (exit %s); its own message is above. Exit 137 means the container was killed (memory).\n' "$db" "$rc" >&2
     return "$rc"
@@ -112,24 +118,81 @@ publish_dump() {
   mv -- "$partial" "$final"
 }
 
+# A physical copy of the whole cluster at one point in time: pg_basebackup streams the WAL written while it copies
+# (a temporary replication slot keeps it), so restoring the archive recovers every database to the same instant. The
+# archive is published only when each part reads back. It connects as the cluster's superuser over the replication
+# protocol (up.sh adds that line to pg_hba.conf).
+publish_cluster() {
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  final="${backup_dir}/cluster-${stamp}.tar"
+  partial="${final}.${run_id}.partial"
+  work="${partial}.d"
+  rc=0
+  PGPASSWORD="$POSTGRES_PASSWORD" pg_basebackup --host=postgres --username="${BACKUP_PG_USER:-eap_admin}" \
+    --pgdata="$work" --format=tar --wal-method=stream --compress=client-gzip:1 --checkpoint=fast --no-password || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'pg_basebackup failed (exit %s); its own message is above. "no pg_hba.conf entry" means up.sh has not run since this backup was added.\n' "$rc" >&2
+    rm -rf -- "$work"
+    return "$rc"
+  fi
+  for part in "$work"/*; do
+    case "${part##*/}" in
+      base.tar.gz|pg_wal.tar.gz)
+        gzip -t "$part" || {
+          printf '%s of the cluster backup does not read back; not publishing it.\n' "${part##*/}" >&2
+          rm -rf -- "$work"
+          return 1
+        }
+        ;;
+      backup_manifest) ;;
+      *)
+        printf 'pg_basebackup wrote %s: a tablespace, which the restore does not handle; not publishing the backup.\n' "${part##*/}" >&2
+        rm -rf -- "$work"
+        return 1
+        ;;
+    esac
+  done
+  # tar fails on a missing part, so a published archive always has all three.
+  if ! tar -cf "$partial" -C "$work" base.tar.gz pg_wal.tar.gz backup_manifest || ! listable_cluster "$partial"; then
+    printf 'Could not assemble the cluster backup; not publishing it.\n' >&2
+    rm -rf -- "$work" "$partial"
+    return 1
+  fi
+  rm -rf -- "$work"
+  mv -- "$partial" "$final"
+}
+
+listable_cluster() {
+  members=$(tar -tf "$1" 2>/dev/null) || return 1
+  for member in base.tar.gz pg_wal.tar.gz backup_manifest; do
+    printf '%s\n' "$members" | grep -qx "$member" || return 1
+  done
+}
+
 # Lexical order matches the UTC stamp in the file name. The last success is newest.
 newest_valid() {
   db=$1
   newest=
-  for file in "$backup_dir"/"$db"-*.dump; do
+  for file in "$backup_dir"/"$db"-*."$(suffix_of "$db")"; do
     [ -f "$file" ] || continue
     [ -s "$file" ] || continue
     case "$file" in
       *.partial) continue ;;
     esac
-    if pg_restore --list "$file" >/dev/null 2>&1; then
+    if [ "$db" = cluster ]; then
+      if listable_cluster "$file"; then newest=$file; fi
+    elif pg_restore --list "$file" >/dev/null 2>&1; then
       newest=$file
     fi
   done
   printf '%s\n' "$newest"
 }
 
-# Drop dumps older than BACKUP_RETENTION_DAYS (default 30; backup.yaml sets it). Never delete the
+suffix_of() {
+  if [ "$1" = cluster ]; then printf 'tar\n'; else printf 'dump\n'; fi
+}
+
+# Drop dumps and cluster archives older than BACKUP_RETENTION_DAYS (default 30; backup.yaml sets it). Never delete the
 # newest dump that pg_restore can list. Partials are not backups.
 retain() {
   days=${BACKUP_RETENTION_DAYS:-30}
@@ -145,9 +208,9 @@ retain() {
   cutoff=$((days * 1440 - 120))
   [ "$cutoff" -ge 0 ] || cutoff=0
   cleanup
-  for db in eap_app eap_dbos zitadel openfga; do
+  for db in eap_app eap_dbos zitadel openfga cluster; do
     keep=$(newest_valid "$db")
-    find "$backup_dir" -maxdepth 1 -type f -name "${db}-*.dump" -mmin "+${cutoff}" | while IFS= read -r old; do
+    find "$backup_dir" -maxdepth 1 -type f -name "${db}-*.$(suffix_of "$db")" -mmin "+${cutoff}" | while IFS= read -r old; do
       [ -n "$old" ] || continue
       if [ -n "$keep" ] && [ "$old" = "$keep" ]; then
         continue
@@ -170,8 +233,10 @@ main() {
   wait_for_deploy
   lock_backups
   wait_for_postgres
-  publish_dump eap_app eap_app "$app_password"
+  # eap_dbos first: the side-effect ledger (eap_app) is then at least as new as the DBOS checkpoints, which is the order
+  # a crash leaves behind. Only the cluster archive below is one point in time.
   publish_dump eap_dbos eap_dbos "$dbos_password"
+  publish_dump eap_app eap_app "$app_password"
   # Optional: present only when the deploy Secret carries the identity services' database passwords.
   if [ -n "${ZITADEL_DB_PASSWORD-}" ]; then
     publish_dump zitadel zitadel "$ZITADEL_DB_PASSWORD"
@@ -179,6 +244,7 @@ main() {
   if [ -n "${OPENFGA_DB_PASSWORD-}" ]; then
     publish_dump openfga openfga "$OPENFGA_DB_PASSWORD"
   fi
+  publish_cluster
   retain
 }
 

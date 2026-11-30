@@ -119,6 +119,7 @@ from eap_schemas.memory import (
 )
 from eap_schemas.processors import PiiRedactConfig
 from eap_schemas.tools import UPDATE_WORKING_MEMORY_TOOL_NAME
+from eap_worker.db_retry import DB_STEP_RETRY
 from eap_worker.crash import crash_point
 from eap_worker.platform_tools import PlatformTool
 from eap_worker.runtime import WorkerDeps, get_runtime
@@ -277,7 +278,7 @@ def snapshot_output(snapshot: MemorySnapshot, history: list[dict[str, Any]], kep
     }
 
 
-@DBOS.step(name=LOAD_MEMORY_STEP)
+@DBOS.step(name=LOAD_MEMORY_STEP, **DB_STEP_RETRY)
 async def load_memory_step(
     run_id: str, tenant_id: str, agent_id: str, conversation_id: str, turn: int, memory_json: dict[str, Any]
 ) -> dict[str, Any]:

@@ -18,7 +18,7 @@ from eap_api.deps import eval_store_of, scorer_store_of
 from eap_api.mcp_control.helpers import (
     DEFAULT_PAGE, guard_json, not_found, page, require_agent, require_unrestricted, require_workflow, uid,
 )
-from eap_api.mcp_control.routing import McpToolError, call_service, translate
+from eap_api.mcp_control.routing import McpToolError, call_service, call_service_async, translate
 from eap_api.mcp_control.server import current_ctx
 from eap_api.service_deps.architect import ArchitectSuggesterPorts
 from eap_api.views import (
@@ -90,7 +90,9 @@ def register_tools(tool: Any) -> None:
     async def scorer_create(name: str, evaluator: dict[str, Any], description: str | None = None) -> dict[str, Any]:
         """Create a reusable scorer. `evaluator` is one of: {kind: contains, value, case_sensitive?},
         {kind: regex, pattern, negate?, field?} (RE2), {kind: schema_valid, json_schema?}, {kind: field_equals,
-        path, value}, {kind: max_cost, usd}. Attach it to an agent with scorer.attach."""
+        path, value}, {kind: max_cost, usd}, {kind: llm_judge, rubric, model: {provider, name}, include_input?,
+        pass_threshold?, max_tokens?} (a model grades each sampled run: it costs money, within a daily limit).
+        Attach it to an agent with scorer.attach."""
         from eap_api.bodies import ScorerCreate
 
         ctx = current_ctx()
@@ -142,7 +144,7 @@ def register_tools(tool: Any) -> None:
             ports = ArchitectSuggesterPorts(architect, ctx.tenant_id)
             return ScorerSuggestionService(db, ctx.stores[0]), ports
 
-        return await call_service(
+        return await call_service_async(
             ctx, build,
             lambda built: built[0].suggest(
                 ctx.tenant_id, ctx.actor.user_id, kind, target, max=body.max, include_runs=body.include_runs,

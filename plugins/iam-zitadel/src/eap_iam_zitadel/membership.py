@@ -2,7 +2,11 @@
 
 The change is made in ZITADEL, the single source of truth: no member table here. A tenant is one ZITADEL organisation
 (`EAP_ZITADEL_ORG_TENANT_MAP`); a member is a user of that org holding at least one grant on the project, and the
-grant's role keys are the roles. On the operator organisation the machine user may write grants but not create users
+grant's role keys are the roles. Roles count only from an ACTIVE grant of an ACTIVE user of that organisation: an
+inactive grant, a deactivated, locked, suspended, deleted or not yet initialised user, a user of another organisation
+and any state this code does not know carry none. Such a member is still listed (without roles), so that an admin can
+remove it. The grant search says nothing about users, so their states are read with a user search; when that fails,
+nothing is answered. On the operator organisation the machine user may write grants but not create users
 (`can_create_users`). Writes need the machine user (`EAP_ZITADEL_MACHINE_KEY`); without it the source is
 not `configured` and the capabilities answer does not offer it. The last admin can never be demoted or removed."""
 
@@ -24,7 +28,10 @@ log = logging.getLogger(__name__)
 
 EMAIL_PATTERN = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,63}$")
 MAX_GRANTS = 1000
+USER_SEARCH_BATCH = 500
 GRANT_ACTIVE = "USER_GRANT_STATE_ACTIVE"
+USER_ACTIVE = "USER_STATE_ACTIVE"
+USER_INITIAL = "USER_STATE_INITIAL"  # created, not yet initialised: listed as invited
 NOT_CONFIGURED = "ZITADEL membership is not configured (the machine user's key is missing)"
 # The machine user's own permissions in an organisation say whether it may create users there. On the operator
 # organisation it may not (`platform-members` holds ORG_USER_PERMISSION_EDITOR: see platform_setup).
@@ -45,20 +52,37 @@ def _wrap(exc: ZitadelApiError) -> MembershipError:
     return MembershipError("unavailable", "ZITADEL could not be reached or refused the platform's machine user")
 
 
-def _member(grants: list[dict[str, Any]], *, invited: bool = False) -> Member:
-    first = grants[0]
+def _roles(grants: list[dict[str, Any]], user_state: str | None) -> tuple[str, ...]:
+    """The roles a user's grants carry now: those of the active ones, and none unless the user is active."""
+    if user_state != USER_ACTIVE:
+        return ()
     roles: list[str] = []
     for grant in grants:
-        roles.extend(str(r) for r in grant.get("roleKeys", []) if str(r) not in roles)
-    ordered = tuple(r for r in MEMBER_ROLES if r in roles) + tuple(r for r in roles if r not in MEMBER_ROLES)
+        if grant.get("state") == GRANT_ACTIVE:
+            roles.extend(str(r) for r in grant.get("roleKeys", []) if str(r) not in roles)
+    return tuple(r for r in MEMBER_ROLES if r in roles) + tuple(r for r in roles if r not in MEMBER_ROLES)
+
+
+def _status(grants: list[dict[str, Any]], user_state: str | None) -> str:
+    if not any(g.get("state") == GRANT_ACTIVE for g in grants):
+        return "inactive"
+    return {USER_ACTIVE: "active", USER_INITIAL: "invited"}.get(user_state or "", "inactive")
+
+
+def _email(grant: dict[str, Any]) -> str | None:
+    return str(grant["email"]).lower() if grant.get("email") else None
+
+
+def _member(grants: list[dict[str, Any]], user_state: str | None) -> Member:
+    """One member from its grants and its user's state (None: not a user of this organisation)."""
+    first = grants[0]
     name = first.get("displayName") or " ".join(p for p in (first.get("firstName"), first.get("lastName")) if p) or None
-    active = any(g.get("state", GRANT_ACTIVE) == GRANT_ACTIVE for g in grants)
     return Member(
         id=str(first["userId"]),
-        email=(str(first["email"]).lower() if first.get("email") else None),
+        email=_email(first),
         display_name=name,
-        roles=ordered,
-        status="invited" if invited else ("active" if active else "inactive"),
+        roles=_roles(grants, user_state),
+        status=_status(grants, user_state),
     )
 
 
@@ -71,7 +95,9 @@ class ZitadelMembership:
     ) -> None:
         self._settings = settings
         self._client = client
-        self._write_lock = asyncio.Lock()  # one writer at a time: the last-admin check is read-then-write
+        # One writer at a time in this process: the last-admin check is read-then-write. Replicas are serialised by
+        # the platform, which holds a per-tenant database lock around every write (`MembershipSource`).
+        self._write_lock = asyncio.Lock()
         self._clock = clock
         self._can_create: dict[str, tuple[float, bool]] = {}
 
@@ -128,18 +154,50 @@ class ZitadelMembership:
             by_user.setdefault(str(grant["userId"]), []).append(grant)
         return by_user
 
+    async def _user_states(self, tenant_id: str, user_ids: list[str]) -> dict[str, str]:
+        """The state of each of these users that belongs to the tenant's organisation. A user the search does not
+        return has none."""
+        _, client, org = self._need(tenant_id)
+        states: dict[str, str] = {}
+        for start in range(0, len(user_ids), USER_SEARCH_BATCH):
+            batch = user_ids[start : start + USER_SEARCH_BATCH]
+            try:
+                answer = await client.request(
+                    "POST", "/management/v1/users/_search", org_id=org,
+                    json={"query": {"limit": len(batch)}, "queries": [{"inUserIdsQuery": {"userIds": batch}}]},
+                )
+            except ZitadelApiError as exc:
+                log.warning("ZITADEL users could not be read: %s", exc)
+                raise MembershipError(
+                    "unavailable", "ZITADEL could not be reached or refused the platform's machine user"
+                ) from None
+            for user in answer.get("result", []):
+                if isinstance(user, dict) and user.get("id"):
+                    states[str(user["id"])] = str(user.get("state") or "")
+        return states
+
     async def roles_of(self, tenant_id: str, subject: str) -> frozenset[str]:
-        """The roles of a member by user id (or `zitadel:<id>`) or e-mail; empty for a stranger."""
+        """The roles a member carries now, by user id (or `zitadel:<id>`) or e-mail; empty for a stranger and for a
+        member whose grants or user are not active."""
         wanted = subject.lower()
         subject = subject.removeprefix("zitadel:")  # a principal subject is zitadel:<user id>
-        for user_id, grants in self._group(await self._grants(tenant_id)).items():
-            member = _member(grants)
-            if user_id == subject or member.email == wanted:
-                return frozenset(member.roles)
+        found = {
+            user_id: grants
+            for user_id, grants in self._group(await self._grants(tenant_id)).items()
+            if user_id == subject or _email(grants[0]) == wanted
+        }
+        if not found:
+            return frozenset()
+        states = await self._user_states(tenant_id, list(found))
+        for user_id, grants in found.items():  # an e-mail may name a deactivated account beside an active one
+            if roles := _roles(grants, states.get(user_id)):
+                return frozenset(roles)
         return frozenset()
 
     async def list_members(self, tenant_id: str) -> list[Member]:
-        members = [_member(g) for g in self._group(await self._grants(tenant_id)).values()]
+        by_user = self._group(await self._grants(tenant_id))
+        states = await self._user_states(tenant_id, list(by_user))
+        members = [_member(grants, states.get(user_id)) for user_id, grants in by_user.items()]
         return sorted(members, key=lambda m: ((m.email or m.display_name or m.id).lower(), m.id))
 
     @staticmethod
@@ -148,12 +206,8 @@ class ZitadelMembership:
             raise MembershipError("invalid", f"role must be one of {', '.join(MEMBER_ROLES)}")
 
     @staticmethod
-    def _admins(by_user: dict[str, list[dict[str, Any]]]) -> set[str]:
-        return {
-            uid
-            for uid, grants in by_user.items()
-            if any(ROLE_ADMIN in g.get("roleKeys", []) and g.get("state", GRANT_ACTIVE) == GRANT_ACTIVE for g in grants)
-        }
+    def _admins(by_user: dict[str, list[dict[str, Any]]], states: dict[str, str]) -> set[str]:
+        return {uid for uid, grants in by_user.items() if ROLE_ADMIN in _roles(grants, states.get(uid))}
 
     async def invite(self, tenant_id: str, email: str, role: str) -> Member:
         email = email.strip().lower()
@@ -171,8 +225,10 @@ class ZitadelMembership:
                 )
                 users = [u for u in found.get("result", []) if isinstance(u, dict) and u.get("id")]
                 created = False
+                state = USER_ACTIVE
                 if users:
                     user_id = str(users[0]["id"])
+                    state = str(users[0].get("state") or "")
                 else:
                     if not await self.can_create_users(tenant_id):
                         raise MembershipError("no_user_creation", NO_USER_CREATION)
@@ -206,20 +262,25 @@ class ZitadelMembership:
                 )
             except ZitadelApiError as exc:
                 raise _wrap(exc) from None
-        return Member(id=user_id, email=email, roles=(role,), status="invited" if created else "active")
+        if created:
+            return Member(id=user_id, email=email, roles=(role,), status="invited")
+        grant = {"state": GRANT_ACTIVE, "roleKeys": [role]}
+        return Member(id=user_id, email=email, roles=_roles([grant], state), status=_status([grant], state))
 
-    async def _target(self, tenant_id: str, member_id: str) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    async def _target(self, tenant_id: str, member_id: str) -> tuple[list[dict[str, Any]], set[str], str | None]:
+        """The member's grants, who is an admin now, and the member's user state."""
         by_user = self._group(await self._grants(tenant_id))
         if member_id not in by_user:
             raise MembershipError("not_found", "no such member")
-        return by_user[member_id], by_user
+        states = await self._user_states(tenant_id, list(by_user))
+        return by_user[member_id], self._admins(by_user, states), states.get(member_id)
 
     async def set_role(self, tenant_id: str, member_id: str, role: str) -> Member:
         self._check_role(role)
         _, client, org = self._need(tenant_id)
         async with self._write_lock:
-            grants, by_user = await self._target(tenant_id, member_id)
-            if role != ROLE_ADMIN and self._admins(by_user) == {member_id}:
+            grants, admins, state = await self._target(tenant_id, member_id)
+            if role != ROLE_ADMIN and admins == {member_id}:
                 raise MembershipError("last_admin", "the last admin cannot be demoted; promote someone else first")
             try:
                 # One grant per user and project is what ZITADEL allows; the first carries the roles.
@@ -229,13 +290,13 @@ class ZitadelMembership:
                 )
             except ZitadelApiError as exc:
                 raise _wrap(exc) from None
-        return _member([{**grants[0], "roleKeys": [role]}])
+        return _member([{**grants[0], "roleKeys": [role]}], state)  # a role change reactivates nothing
 
     async def remove(self, tenant_id: str, member_id: str) -> None:
         _, client, org = self._need(tenant_id)
         async with self._write_lock:
-            grants, by_user = await self._target(tenant_id, member_id)
-            if self._admins(by_user) == {member_id}:
+            grants, admins, _ = await self._target(tenant_id, member_id)
+            if admins == {member_id}:
                 raise MembershipError("last_admin", "the last admin cannot be removed; promote someone else first")
             try:
                 for grant in grants:

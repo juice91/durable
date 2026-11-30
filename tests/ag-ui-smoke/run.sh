@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AG-UI smoke test (AGUI.14): @ag-ui/client 1.0.3 against a real API and worker.
+# AG-UI smoke test (AGUI.14): @ag-ui/client 1.0.5 against a real API and worker.
 #
 # Default: brings up a THROWAWAY stack and removes it afterwards, never touching the dev stack:
 #   - Postgres (pgvector image, the repo's init scripts) in container $SMOKE_PG_CONTAINER on

@@ -15,13 +15,15 @@ All functions are blocking (SQL); call them from a thread.
 from __future__ import annotations
 
 import json
-import re
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from eap_schemas import RUN_KINDS, STEP_EVENT_STATUS
+from eap_secrets.redaction import mask_stored_value
+from eap_secrets.sensitive import is_sensitive_key
 from eap_run_store.kb_source_launch import source_view
 from eap_run_store.kb_sources import SourceStore, Sync, SyncStore
 from eap_run_store.knowledge import KnowledgeStore
@@ -29,8 +31,7 @@ from eap_run_store.knowledge import KnowledgeStore
 MAX_LIMIT = 50
 DEFAULT_LIMIT = 20
 MAX_TEXT = 300
-RUN_KINDS = ("agent", "workflow", "tool", "kb_source_sync", "kb_ingest")
-_SECRETISH = re.compile(r"(secret|token|password|passwd|api[_-]?key|credential|authorization|private[_-]?key|bearer)", re.I)
+_MASK = "<REDACTED>"
 
 
 def clamp_limit(limit: Any, default: int = DEFAULT_LIMIT) -> int:
@@ -57,7 +58,7 @@ def safe_config(value: Any, depth: int = 0) -> Any:
     if isinstance(value, dict):
         if depth >= 4:
             return "…"
-        return {str(k): safe_config(v, depth + 1) for k, v in list(value.items())[:40] if not _SECRETISH.search(str(k))}
+        return {str(k): safe_config(v, depth + 1) for k, v in list(value.items())[:40] if not is_sensitive_key(str(k))}
     if isinstance(value, (list, tuple)):
         return [safe_config(v, depth + 1) for v in list(value)[:20]]
     if isinstance(value, str):
@@ -417,6 +418,11 @@ def _step_does(step: dict[str, Any]) -> dict[str, Any] | None:
             does["default"] = clip_text(str(default), 80)
         return does
 
+    if kind == "workflow":
+        version = step.get("version")
+        return {"workflow": clip_text(str(step.get("workflow_id") or ""), 80),
+                "version": version if isinstance(version, int) else "latest"}
+
     if kind == "loop":
         max_iter = step.get("max_iterations")
         if max_iter is not None:
@@ -444,6 +450,12 @@ def _step_does(step: dict[str, Any]) -> dict[str, Any] | None:
             keys = list(props)[:10]
             if keys:
                 return {"fields": keys}
+        return None
+
+    if kind == "sleep":
+        for field in ("duration", "until"):
+            if step.get(field) is not None:
+                return {field: clip_text(str(step[field]), 200)}
         return None
 
     if kind == "evaluate":
@@ -608,39 +620,20 @@ def _s(value: Any) -> str | None:
     return None if value is None else str(value)
 
 
-# Mask helper - copy of what's in workflow_eval.py for run input/output
-# Extend to mask any sensitive key at any depth
-def _sensitive_field(key: str) -> bool:
-    lowered = key.lower()
-    return lowered in SENSITIVE_FIELDS or "api" in lowered and "key" in lowered or "jwt" in lowered
-
-
-SENSITIVE_FIELDS = frozenset({
-    "authorization", "cookie", "proxy-authorization", "x-api-key",
-    "token", "secret", "password", "passwd", "access_key", "private_key",
-})
-
-
-def _mask_run_data(value: Any) -> Any:
-    """Mask sensitive fields in run input/output at any depth, bounded to 4 KiB."""
+def _bounded_run_data(value: Any) -> Any:
+    """Every string in an (already masked) run value cut to 4 KiB."""
     if isinstance(value, str):
         return clip_text(value, 4096)
     if isinstance(value, dict):
-        return {k: _mask_sensitive_value(k, v) for k, v in value.items()}
+        return {k: _bounded_run_data(v) for k, v in value.items()}
     if isinstance(value, list):
-        return [_mask_run_data(v) for v in value]
+        return [_bounded_run_data(v) for v in value]
     return value
 
 
-def _mask_sensitive_value(key: str, value: Any) -> Any:
-    """Mask a value if its key matches a sensitive pattern, otherwise recurse."""
-    if _sensitive_field(str(key)):
-        return "<REDACTED>"
-    if isinstance(value, dict):
-        return {k: _mask_sensitive_value(k, v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_mask_run_data(v) for v in value]
-    return value
+def _shown_run_data(value: Any) -> Any:
+    """A stored run value as these reads return it: masked first (a cut JSON text no longer parses), then bounded."""
+    return _bounded_run_data(mask_stored_value(value, _MASK))
 
 
 def _render_run_input_output(value: Any) -> str:
@@ -664,11 +657,39 @@ def _render_run_input_output(value: Any) -> str:
     return json.dumps(value)[:400]
 
 
+def _step_summaries(events: list[Any]) -> list[dict[str, Any]]:
+    """One summary per step id, in the order the steps started: status, and a preview of the last completed output.
+    A loop body step runs once per iteration: it is open while any iteration is, else failed if any failed."""
+    statuses: dict[str, dict[str, str]] = {}  # step id -> iteration scope -> latest status
+    outputs: dict[str, Any] = {}
+    for ordered in events:
+        event = ordered.event
+        data = event.data or {}
+        status = STEP_EVENT_STATUS.get(event.type)
+        step_id = data.get("step_id")
+        if status is None or not step_id:
+            continue
+        statuses.setdefault(step_id, {})[json.dumps(data.get("scope"), sort_keys=True)] = status
+        if status == "completed" and data.get("output") is not None:
+            outputs[step_id] = data["output"]
+
+    steps: list[dict[str, Any]] = []
+    for step_id, by_scope in statuses.items():
+        seen = set(by_scope.values())
+        status = next(s for s in ("waiting", "running", "failed", "completed") if s in seen)
+        summary: dict[str, Any] = {"id": clip_text(step_id, 80), "status": status}
+        if step_id in outputs:
+            # Mask sensitive fields in the output data before rendering
+            summary["output_preview"] = clip_text(json.dumps(_shown_run_data(outputs[step_id]))[:200], 200)
+        steps.append(summary)
+    return steps
+
+
 def get_run(engine: Engine, tenant_id: str, run_id: str) -> dict[str, Any] | None:
     """One run by ID: status, display_status, input (bounded 4 KiB, secrets masked), output (bounded 4 KiB),
     error, and the step list with status and a 200-grapheme output preview per step.
     None when it is not this tenant's."""
-    from eap_run_store import RunStore
+    from eap_run_store import EventLog, RunStore
 
     rs = RunStore(engine)
     run = rs.get_run(tenant_id, _uuid(run_id))
@@ -676,65 +697,21 @@ def get_run(engine: Engine, tenant_id: str, run_id: str) -> dict[str, Any] | Non
         return None
 
     # Bounded and masked input/output
-    input_val = run.get("input")
-    output_val = run.get("output")
+    input_val = _shown_run_data(run.get("input"))
+    output_val = _shown_run_data(run.get("output"))
     input_preview = _render_run_input_output(input_val) if input_val is not None else None
     output_preview = _render_run_input_output(output_val) if output_val is not None else None
 
-    # Step list from events
-    steps: list[dict[str, Any]] = []
-    try:
-        events = rs.list_root_events(tenant_id, _uuid(run_id))
-        # Group events by step id
-        step_events: dict[str, list[Any]] = {}
-        for ord_ev in events:
-            ev = ord_ev.event
-            data = ev.data or {}
-            step_id = data.get("step_id")
-            if step_id:
-                if step_id not in step_events:
-                    step_events[step_id] = []
-                step_events[step_id].append(ev)
-
-        # Build step summaries
-        for step_id, evts in step_events.items():
-            step_summary: dict[str, Any] = {"id": clip_text(step_id, 80)}
-            # Look for step status events
-            for ev in evts:
-                if ev.type == "step_start":
-                    step_summary["status"] = "running"
-                elif ev.type == "step_end":
-                    step_summary["status"] = "completed"
-                elif ev.type == "step_error":
-                    step_summary["status"] = "failed"
-                elif ev.type == "step_skip":
-                    step_summary["status"] = "skipped"
-
-            # Output preview from the step's output event
-            for ev in evts:
-                if ev.type == "step_end" and ev.data:
-                    output_data = ev.data.get("output")
-                    if output_data is not None:
-                        # Mask sensitive fields in the output data before rendering
-                        masked_data = _mask_run_data(output_data)
-                        preview = json.dumps(masked_data)[:200]
-                        step_summary["output_preview"] = clip_text(preview, 200)
-                        break
-
-            # Add to steps list if we have meaningful info
-            steps.append(step_summary)
-    except Exception:
-        # If we can't get events, return an empty steps list
-        steps = []
+    steps = _step_summaries(EventLog(engine).list_root_events(tenant_id, _uuid(run_id)))
 
     return {
         "run_id": run.get("id"),
         "kind": run.get("kind"),
         "status": run.get("status"),
         "display_status": run.get("display_status"),
-        "input": _mask_run_data(input_val),
+        "input": input_val,
         "input_preview": input_preview,
-        "output": _mask_run_data(output_val),
+        "output": output_val,
         "output_preview": output_preview,
         "error": clip_text(run.get("error"), 500),
         "steps": steps,
@@ -769,7 +746,7 @@ def list_runs_with_previews(
         stored = rs.get_run(tenant_id, _uuid(run_id))
         output = stored.get("output") if stored else None
         if output is not None:
-            output_preview = clip_text(_render_run_input_output(_mask_run_data(output)), 120)
+            output_preview = clip_text(_render_run_input_output(_shown_run_data(output)), 120)
 
         items.append({
             "run_id": run_id, "kind": r["kind"], "status": r["status"],

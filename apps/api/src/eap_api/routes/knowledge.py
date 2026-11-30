@@ -81,6 +81,7 @@ from eap_api.services.knowledge import (  # noqa: F401  (re-exported: app.py, th
     safe_errors,
     upload_guard_bytes,
 )
+from eap_schemas.run_ids import ClientRunId
 
 PrincipalDep = Annotated[Principal, Depends(current_principal)]
 
@@ -190,8 +191,11 @@ def get_knowledge_base(kb_id: str, principal: PrincipalDep, service: KnowledgeSe
 def update_knowledge_base(
     kb_id: str, body: KnowledgeBaseUpdate, principal: PrincipalDep, service: KnowledgeServiceDep
 ) -> dict[str, Any]:
-    """Rename and/or set the description (null clears it). 409 name already used."""
+    """Rename and/or set the description (null clears it), or set `pdf_images`. 409 name already
+    used; 422 `image_model_required` when images are turned on and the embedding model takes none."""
     fields: dict[str, Any] = {}
+    if "pdf_images" in body.model_fields_set:
+        fields["pdf_images"] = body.pdf_images
     if "name" in body.model_fields_set:
         fields["name"] = body.name
     if "description" in body.model_fields_set:
@@ -204,7 +208,7 @@ def update_knowledge_base(
     status_code=status.HTTP_204_NO_CONTENT,
     responses={409: {"model": KnowledgeBaseInUse}},
 )
-def delete_knowledge_base(
+async def delete_knowledge_base(
     kb_id: str,
     principal: PrincipalDep,
     service: KnowledgeServiceDep,
@@ -215,8 +219,42 @@ def delete_knowledge_base(
     published version or current draft attaches it (`draft` true and `version` null when only the
     draft does), unless `force=true` (runs of such versions and drafts then get a tool error). An
     in-flight ingest run ends failed (`ingest_cancelled`) when it finds the knowledge base gone."""
-    service.delete_knowledge_base(principal.tenant_id, kb_id, force)
+    images = await asyncio.to_thread(service.delete_knowledge_base, principal.tenant_id, kb_id, force)
+    await service.purge_blobs(images)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ------------------------------------------------------------------------------------ images
+
+
+@_kb.get(
+    "/{kb_id}/images/{sha256}",
+    response_class=Response,
+    responses={
+        200: {"content": {"image/png": {}, "image/jpeg": {}}, "description": "The image"},
+        404: {"model": ErrorDetail},
+        410: {"model": ErrorDetail},
+        503: {"model": ErrorDetail},
+    },
+)
+async def get_knowledge_base_image(
+    kb_id: str, sha256: str, principal: PrincipalDep, service: KnowledgeServiceDep
+) -> Response:
+    """An image of the knowledge base (a `retrieve` image source's link), to someone who may read the
+    knowledge base. 404 unless an active chunk of it references the image (another tenant's too);
+    410 `image_gone` when its file is missing."""
+    record = await asyncio.to_thread(service.image_record, principal.tenant_id, kb_id, sha256)
+    data = await service.image_bytes(record)
+    return Response(
+        content=data,
+        media_type=record["media_type"],
+        headers={
+            "Content-Disposition": "inline",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=300",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+        },
+    )
 
 
 # ------------------------------------------------------------------------------------ documents
@@ -475,7 +513,7 @@ class KnowledgeSearchRequest(BaseModel):
     top_k: int = 8
     min_score: float | None = None
     filter: dict[str, Any] | None = None
-    run_id: uuid.UUID | None = None
+    run_id: ClientRunId | None = None
 
 
 async def _search_body(request: Request) -> KnowledgeSearchRequest:

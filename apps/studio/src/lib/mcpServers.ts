@@ -51,10 +51,22 @@ export interface McpRuntimeLogs {
   tail: number;
 }
 
+/** The boolean hints of a tool's MCP annotations, as the server stated them. A missing hint was not stated. */
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  openWorldHint?: boolean;
+  idempotentHint?: boolean;
+}
+
 export interface McpDiscoveredTool {
   name: string;
   description: string | null;
+  /** The first sentence of the description, at most 120 characters; absent from an older API. */
+  summary?: string;
   input_schema: Record<string, unknown>;
+  /** Absent for a tool without annotations. */
+  annotations?: McpToolAnnotations;
 }
 
 /** What the Test button did to a managed server's runtime (absent for external servers). */

@@ -6,6 +6,8 @@ import json
 import uuid
 from typing import Any
 
+from eap_schemas.run_queue import run_queue_target
+
 
 def tool_input_json(args: dict[str, Any]) -> str:
     """The canonical JSON text the API stores as runs.input and enqueues."""
@@ -30,7 +32,7 @@ def enqueue_tool_run(
         run_store.create_tool_run(tenant_id, tool_id, input_json, run_id)
     client.enqueue(
         {
-            "queue_name": "eap-agent-runs",
+            **run_queue_target(tenant_id),
             "workflow_name": "eap.tool_run",
             "workflow_id": str(run_id),
             "app_version": app_version,

@@ -12,11 +12,18 @@ engine once what its subject (the agent, or for a workflow run the workflow) may
 A refusal is a tool error to the model with the stable code `permission_denied` and the readable message "agent X is not
 authorized to use MCP server Y", plus a `permission_denied` run event; it never fails the run by itself.
 
-A child run (an agent used as a tool) takes the intersection with its parent agent run's set. A workflow's agent step is its
-own agent run: it uses the agent's grants, not the workflow's. The engine is not on the tool-call path: a run in flight keeps
+A child run takes the intersection with its parent's set when both are the same kind of subject: an agent used as a tool with
+its parent agent run's, a sub-workflow (a `workflow` step) with its parent workflow run's. A workflow's agent step is its own
+agent run: it uses the agent's grants, not the workflow's. The engine is not on the tool-call path: a run in flight keeps
 the set it started with, and when the engine cannot answer at start the run gets an empty set marked `unavailable` (fail
-closed: nothing gated is allowed). Nothing is stored, and nothing is gated, while enforcement is off (`EAP_AGENT_GRANTS_ENFORCE`
-unset, or the selected engine keeps no grants): every run behaves as it did before."""
+closed: nothing gated is allowed).
+
+Under enforcement a run with NO stored set (a direct tool run, any other kind, a run started before enforcement was on, a
+call that names no run) may use nothing gated either: only a stored set allows. The API stores one on a direct tool run
+for the secrets its starter may grant (`eap_api.services.tools`).
+
+Nothing is stored, and nothing is gated, while enforcement is off (`EAP_AGENT_GRANTS_ENFORCE` unset, or the selected engine
+keeps no grants): every run behaves as it did before."""
 
 from __future__ import annotations
 
@@ -28,8 +35,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from eap_iam import ResourceRef, enforcement_requested, load_policy, supports_grants
-from eap_schemas.secrets import is_secret_ref
+from eap_iam import ResourceRef, enforcement_requested, grant_set_document, load_policy, supports_grants
 
 log = logging.getLogger("eap_worker.grants")
 
@@ -98,42 +104,36 @@ class RunGrants:
         return None
 
 
-def secret_names_in(value: Any) -> list[str]:
-    """Every `secret:<name>` string in a tool argument (nested dicts and lists), sorted, each once."""
-    found: set[str] = set()
-
-    def walk(node: Any) -> None:
-        if isinstance(node, str):
-            name = is_secret_ref(node)
-            if name is not None:
-                found.add(name)
-        elif isinstance(node, dict):
-            for v in node.values():
-                walk(v)
-        elif isinstance(node, (list, tuple)):
-            for v in node:
-                walk(v)
-
-    walk(value)
-    return sorted(found)
-
-
 # -- reading the stored set ---------------------------------------------------------------------------------------------
 
-_cache: OrderedDict[tuple[str, str], RunGrants | None] = OrderedDict()
+_cache: OrderedDict[tuple[str, str], RunGrants] = OrderedDict()
 
 
 def run_grants(tenant_id: str, run_id: str | UUID | None) -> RunGrants | None:
-    """The run's start-time set, or None when nothing is enforced for it (blocking: one read per run per process)."""
-    if run_id is None or not enforcement_requested():
+    """What the run may use, or None only when enforcement is off (the switch is unset, or the engine keeps no grants).
+    Under enforcement a run with no stored set gets an empty one (blocking: one read per run per process)."""
+    if not enforcement_requested():
         return None
     key = (tenant_id, str(run_id))
     if key in _cache:
         return _cache[key]
     from eap_worker.runtime import get_runtime
 
-    data = get_runtime().run_store.get_grant_set(tenant_id, UUID(str(run_id)))
-    found = RunGrants.from_json(data) if isinstance(data, dict) and data.get("enforced") else None
+    data = None if run_id is None else get_runtime().run_store.get_grant_set(tenant_id, UUID(str(run_id)))
+    if isinstance(data, dict) and data.get("enforced"):
+        found = RunGrants.from_json(data)
+    else:
+        try:
+            if not supports_grants(policy_engine()):
+                return None  # an engine with no grants (`openaccess`): nothing to enforce
+            unavailable = False
+        except Exception as exc:  # noqa: BLE001 - fail closed; the type is logged, never the detail
+            log.error("policy engine not available run=%s error_type=%s", run_id, type(exc).__name__)
+            unavailable = True
+        empty = RunGrants("run", str(run_id), str(run_id), frozenset(), frozenset(), unavailable)
+        if unavailable:
+            return empty  # not cached: the next call asks again
+        found = empty
     _cache[key] = found
     while len(_cache) > _CACHE_SIZE:
         _cache.popitem(last=False)
@@ -206,27 +206,25 @@ async def ensure_grant_set(
         unavailable = True
         servers, secrets = set(), set()
         log.error("grant set unavailable run=%s error_type=%s", run_id, type(exc).__name__)
-    parent = await asyncio.to_thread(_parent_set, rt, tenant_id, run_uuid) if subject_kind == "agent" else None
-    if parent is not None:  # a child of an agent run: what both may use
+    parent = await asyncio.to_thread(_parent_set, rt, tenant_id, run_uuid, subject_kind)
+    if parent is not None:  # a child of a run of the same kind (agent as a tool, sub-workflow): what both may use
         servers &= set(parent.get("mcp_servers") or ())
         secrets &= set(parent.get("secrets") or ())
         unavailable = unavailable or bool(parent.get("unavailable"))
-    document = {
-        "enforced": True, "subject": {"kind": subject_kind, "id": subject_id, "name": subject_name or subject_id},
-        "mcp_servers": sorted(servers), "secrets": sorted(secrets), "unavailable": unavailable,
-    }
+    document = grant_set_document(subject_kind, subject_id, subject_name or subject_id, servers, secrets, unavailable)
     stored = await asyncio.to_thread(rt.run_store.claim_grant_set, tenant_id, run_uuid, document)
     _cache.pop((tenant_id, str(run_id)), None)
     return stored
 
 
-def _parent_set(rt: Any, tenant_id: str, run_id: UUID) -> dict[str, Any] | None:
+def _parent_set(rt: Any, tenant_id: str, run_id: UUID, kind: str) -> dict[str, Any] | None:
     run = rt.run_store.get_run(tenant_id, run_id) or {}
     parent_id = run.get("parent_run_id")
     if parent_id is None:
         return None
     parent = rt.run_store.get_run(tenant_id, UUID(str(parent_id))) or {}
-    if parent.get("kind") != "agent":
+    # A workflow an agent called as a tool is bounded by that agent run's set too (workflows as tools).
+    if parent.get("kind") != kind and not (kind == "workflow" and parent.get("kind") == "agent"):
         return None  # a workflow's agent step uses the agent's own grants; evals and tools carry none
     data = rt.run_store.get_grant_set(tenant_id, UUID(str(parent_id)))
     return data if isinstance(data, dict) and data.get("enforced") else None

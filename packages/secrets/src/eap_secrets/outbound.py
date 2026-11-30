@@ -8,6 +8,7 @@ One module, used by the API (registration and connection test) and the worker (t
   loopback, link-local (including cloud metadata 169.254.169.254), multicast, CGNAT (100.64.0.0/10),
   unspecified, reserved and any other non-global range, for IPv4 and IPv6, including IPv4 wrapped in
   IPv6 (IPv4-mapped ::ffff:a.b.c.d, 6to4 2002::/16, NAT64 64:ff9b::/96).
+- `OutboundPolicy(only_hosts=...)` narrows a policy to those hosts: nothing else is reachable.
 - `OutboundPolicy.http_client()` for the connection itself: an `httpx2.AsyncClient` whose transport
   re-checks the URL on every request and whose network backend resolves the host again at connect
   time, refuses blocked addresses and connects to the checked address itself (TLS still verifies the
@@ -133,7 +134,10 @@ class OutboundPolicy:
         dev_allow_hosts: Iterable[str] = (),
         resolver: Resolver | None = None,
         max_url_length: int = MAX_URL_LENGTH,
+        only_hosts: Iterable[str] | None = None,
     ) -> None:
+        # When set, no other host is reachable (a provider definition's own hosts); every other rule still holds.
+        self.only_hosts = None if only_hosts is None else frozenset(_normalise_host(h) for h in only_hosts)
         self.dev_allow_hosts = frozenset(h.strip().lower().rstrip(".") for h in dev_allow_hosts if h.strip())
         self._resolver = resolver or system_resolver
         self.max_url_length = max_url_length
@@ -187,6 +191,8 @@ class OutboundPolicy:
         host = _normalise_host(parts.hostname)
         if not host:
             raise OutboundBlocked("url_host_missing")
+        if self.only_hosts is not None and host not in self.only_hosts:
+            raise OutboundBlocked("url_host_not_allowed")
         if self._managed is not None:
             allowed = self._managed[1]
             target = Target(scheme=scheme, host=host, port=port or _DEFAULT_PORTS[scheme])

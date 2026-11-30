@@ -13,12 +13,12 @@ The payload rules (`resume_decisions`, all 422 before the stream):
   payload is not read;
 - `status: "resolved"`: the payload must be an object (Pydantic AI's `{approved, reason?}`);
   `editedArgs` is 422 `edited_args_unsupported` (Q8: no override path in v1); `approved` must
-  be a JSON boolean; `reason`, when present, a string of at most 500 characters, stored as the
+  be a JSON boolean; `reason`, when present, a string within the decision comment limit, stored as the
   decision's comment. Other keys are ignored (the schema does not forbid them).
 
-`apply_decisions` records each decision through the shared helper `eap_api.approvals.decide`
-(the decision event, then the wake-up). A decision recorded earlier (the inbox, REST, the timeout,
-a re-POST) answers `exists`: the resume is still accepted and the recorded decision wins; the
+`apply_decisions` records the decisions through the approval service (`eap_api.services.approvals`),
+with the preconditions every entry point has; all are checked before the first is recorded. A
+decision recorded earlier (the inbox, REST, the timeout, a re-POST) answers `exists`: the resume is still accepted and the recorded decision wins; the
 stream shows it (`CUSTOM pydanticos.approval_decided`).
 
 Which interrupts a thread has (`thread_interrupts`) comes from the pending_approvals projection:
@@ -49,11 +49,11 @@ from fastapi import status
 from eap_api.ag_ui.input import AgUiInputError, ResumeEntry
 from eap_api.ag_ui.translate import OpenApproval
 from eap_api.approvals import ApprovalKind, DecisionResult
+from eap_api.services.approvals import MAX_DECISION_COMMENT_CHARS, PendingDecision
 from eap_schemas import RunEvent
 
 log = logging.getLogger("eap_api")
 
-MAX_REASON_CHARS = 500
 CANCELLED_COMMENT = "Cancelled by user."
 TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "needs_attention", "skipped"})
 
@@ -138,28 +138,27 @@ def resume_decisions(entries: Sequence[ResumeEntry]) -> list[ResumeDecision]:
         if not isinstance(approved, bool):
             raise _invalid(RESUME_PAYLOAD_INVALID, i, "approved", "approved must be a boolean")
         reason = payload.get("reason")
-        if reason is not None and (not isinstance(reason, str) or len(reason) > MAX_REASON_CHARS):
+        if reason is not None and (not isinstance(reason, str) or len(reason) > MAX_DECISION_COMMENT_CHARS):
             raise _invalid(
-                RESUME_PAYLOAD_INVALID, i, "reason", f"reason must be a string of at most {MAX_REASON_CHARS} characters"
+                RESUME_PAYLOAD_INVALID, i, "reason", f"reason must be a string of at most {MAX_DECISION_COMMENT_CHARS} characters"
             )
         out.append(ResumeDecision(ref, approved, reason or None))
     return out
 
 
-def apply_decisions(service: Any, tenant_id: str, decisions: Iterable[ResumeDecision], decided_by: str) -> list[DecisionResult]:
-    """Record every decision through the service's `decide_approval` (eap_api.approvals.decide: idempotent,
-    an earlier decision answers `exists`). An outcome other than `created`/`exists` (`not_waiting`: the run
-    ended; `run_not_found`) records nothing; it is logged, and the stream shows the run's end."""
-    results = []
-    for d in decisions:
-        result = service.decide_approval(
-            tenant_id, run_id=d.ref.run_id, kind=d.ref.kind, key=d.ref.key,
-            decision=d.decision(), decided_by=decided_by, comment=d.comment,
-        )
+def apply_decisions(approvals: Any, tenant_id: str, decisions: Iterable[ResumeDecision], decided_by: str) -> list[DecisionResult]:
+    """Record every decision through the approval service (`decide_batch`: idempotent, an earlier decision answers
+    `exists`; a decision this caller may not make refuses the whole resume). An outcome other than `created`/`exists`
+    (`not_waiting`: the run ended; `run_not_found`) records nothing; it is logged, and the stream shows the run's end."""
+    wanted = list(decisions)
+    results = approvals.decide_batch(
+        tenant_id, decided_by,
+        [PendingDecision(d.ref.run_id, d.ref.kind, d.ref.key, d.decision(), d.comment) for d in wanted],
+    )
+    for d, result in zip(wanted, results, strict=True):
         if result.outcome not in ("created", "exists"):
             log.info("ag-ui resume entry for run %s %s approval %s not recorded: %s",
                      d.ref.run_id, d.ref.kind, d.ref.key, result.outcome)
-        results.append(result)
     return results
 
 
@@ -222,7 +221,6 @@ __all__ = [
     "CANCELLED_COMMENT",
     "EDITED_ARGS_UNSUPPORTED",
     "InterruptRef",
-    "MAX_REASON_CHARS",
     "RESUME_PAYLOAD_INVALID",
     "RESUME_UNKNOWN_INTERRUPT",
     "RESUME_WITH_INPUT",

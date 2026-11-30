@@ -26,6 +26,7 @@ import urllib.request
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
+from starlette.concurrency import run_in_threadpool
 
 from eap_api.deps import get_otlp_limiter
 from eap_api.auth import AgUiPrincipal, otlp_principal
@@ -85,7 +86,7 @@ async def ingest_traces(
 ) -> Response:
     """Store the spans of an OTLP export request for the key's tenant and answer the OTLP response."""
     caller = principal.key_id or f"dev:{principal.tenant_id}"
-    retry_after = get_otlp_limiter(request).acquire(caller)
+    retry_after = await run_in_threadpool(get_otlp_limiter(request).acquire, caller)
     if retry_after is not None:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="OTLP rate limit exceeded; retry later",
@@ -116,8 +117,6 @@ async def ingest_traces(
     except OtlpDecodeError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
     prepared = prepare_spans(raw, time.time_ns())
-    from starlette.concurrency import run_in_threadpool
-
     # Always through the service (it stores nothing for an empty export): the policy check is made for every request.
     await run_in_threadpool(service.store_spans, principal.tenant_id, principal.key_id, prepared.spans)
     endpoint = os.environ.get("EAP_OTLP_FORWARD_ENDPOINT", "").strip()

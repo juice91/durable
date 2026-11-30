@@ -189,7 +189,9 @@ async def run_mcp_server_test(
 ) -> JSONResponse:
     """Connect over Streamable HTTP, initialize and list tools, within a bounded time
     (EAP_MCP_TEST_TIMEOUT_SECONDS, default 10, at most 30). Answers 200 with
-    {status: "ok", tools: [{name, description, input_schema}]} or
+    {status: "ok", tools: [{name, description, summary, input_schema, annotations?}]} (`summary`: the first sentence of
+    the description, at most 120 characters; `annotations`, only for a tool that has them: the boolean hints the server
+    stated among readOnlyHint, destructiveHint, openWorldHint and idempotentHint) or
     {status: "error", error_code, tools: []}; the outcome is stored as last_status/last_error_code.
 
     A managed server whose runtime is stopped (the idle sweep) is started first and waited for, up to

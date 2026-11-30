@@ -173,6 +173,46 @@ def test_the_access_app_is_made_only_on_request_and_a_later_run_keeps_it(platfor
     assert "cloudflare" not in idp.cli(*admin).lower() and names() == {"Durable Studio", "Cloudflare Access"}
 
 
+def test_the_bot_app_is_accepted_and_a_second_run_changes_nothing(platform, tmp_path):
+    idp = platform.idp
+    admin = ("--admin-user", "zitadel-admin" if idp.kind == "real" else "admin")
+    # A short instance lifetime first, so that raising it is exercised too.
+    short = {"accessTokenLifetime": "43200s", "idTokenLifetime": "43200s",
+             "refreshTokenIdleExpiration": "86400s", "refreshTokenExpiration": "172800s"}
+    idp.call("PUT", "/admin/v1/settings/oidc", short)
+
+    def settings() -> dict[str, str]:
+        return idp.call("GET", "/admin/v1/settings/oidc")["settings"]
+
+    def until(check) -> None:
+        for _ in range(100):  # ZITADEL's read models are eventually consistent
+            if check():
+                return
+            time.sleep(0.2)
+        raise AssertionError("never became true")
+
+    until(lambda: settings()["refreshTokenIdleExpiration"] == "86400s")
+    secret = tmp_path / "bot-secret"
+    made = idp.cli(*admin, "--bot-app", "--bot-secret-file", str(secret))
+    assert "created application Durable Bot API" in made and secret.read_text()
+    assert secret.read_text() not in made
+    until(lambda: settings()["refreshTokenIdleExpiration"] == "2592000s")
+    assert settings()["refreshTokenExpiration"] == "2592000s"
+    until(lambda: "would change nothing" in idp.cli(*admin, "--bot-app", "--dry-run"))
+    again = tmp_path / "again"
+    assert "nothing to change" in idp.cli(*admin, "--bot-app", "--bot-secret-file", str(again)) and not again.exists()
+    found = idp.call(
+        "POST", f"/management/v1/projects/{platform.project}/apps/_search",
+        {"queries": [{"nameQuery": {"name": "Durable Bot API", "method": EQUALS}}]}, org=platform.org,
+    )
+    config = found["result"][0]["oidcConfig"]
+    assert config["accessTokenType"] == "OIDC_TOKEN_TYPE_JWT" and config["accessTokenRoleAssertion"]
+    assert "OIDC_GRANT_TYPE_REFRESH_TOKEN" in config["grantTypes"]
+    rotated = tmp_path / "rotated"
+    idp.cli(*admin, "--bot-app", "--bot-secret-file", str(rotated), "--rotate-bot-secret")
+    assert rotated.read_text() and rotated.read_text() != secret.read_text()
+
+
 def test_the_platform_users_dry_run_creates_nothing(platform):
     assert "DRY RUN" in platform.dry_run and platform.users_after_dry_run == []
     assert "create the machine user platform-members" in platform.dry_run
@@ -214,16 +254,31 @@ def test_the_instance_policy_dry_run_then_apply_then_nothing(platform):
     assert "nothing to change" in idp.cli("--instance-policy")
 
 
+async def _project_grants(client: ManagementClient, user: str, org: str) -> None:
+    """Make ZITADEL bring its user-grant read model up to date, and wait for that.
+
+    Its projections run when an event arrives, but v4.20.5 drops that signal while another run of the same projection is
+    in progress; the event then waits for the scheduled run (`Projections.RequeueEvery`, 60 s), and searching only reads
+    the table. Reading one grant by id runs the projection first and waits for a running one; the id need not exist."""
+    try:
+        await client.request("GET", f"/management/v1/users/{user}/grants/0", org_id=org)
+    except ZitadelApiError as exc:
+        if exc.status not in (404, 0):  # 404: no such grant, as meant; 0: no answer in time, the caller asks again
+            raise
+
+
 def test_the_members_key_runs_the_members_page_on_the_operator_organisation(platform):
     idp = platform.idp
     if idp.fake:  # the fake does not derive permissions from the caller's roles
         idp.fake.permissions[platform.org] = ["org.read", "user.read", "user.grant.read", "user.grant.write"]
         idp.fake.users["u-nia"] = {"id": "u-nia", "userName": "nia@example.test", "human": {"email": {"email": "nia@example.test"}}}
     else:  # the operator creates the person in the console (here: with the instance owner's key)
-        idp.call("POST", "/v2/users/human", {
+        nia = idp.call("POST", "/v2/users/human", {
             "organization": {"orgId": platform.org}, "username": "nia@example.test",
             "profile": {"givenName": "Nia", "familyName": "Nia"}, "email": {"email": "nia@example.test", "returnCode": {}},
-        })
+        })["userId"]
+        # The invitation finds her by searching the users read model; reading her by id brings that up to date first.
+        idp.call("GET", f"/management/v1/users/{nia}", org=platform.org)
     env = {
         "EAP_ZITADEL_ISSUER": idp.url, "EAP_ZITADEL_PROJECT_ID": platform.project,
         "EAP_ZITADEL_ORG_TENANT_MAP": f"{platform.org}=studio",
@@ -232,8 +287,12 @@ def test_the_members_key_runs_the_members_page_on_the_operator_organisation(plat
     }
     source = create_membership(PluginContext(env=env), http=idp.fake.client if idp.fake else None)
 
-    async def until(check):
-        for _ in range(100):  # ZITADEL's read models are eventually consistent
+    operator = None if idp.fake else idp.client(idp.root_key)
+
+    async def until(user, check):
+        for _ in range(100):
+            if operator:  # the member list is a search: it shows only what the projection has already applied
+                await _project_grants(operator, user, platform.org)
             if check(members := await source.list_members("studio")):
                 return members
             await asyncio.sleep(0.2)
@@ -245,16 +304,94 @@ def test_the_members_key_runs_the_members_page_on_the_operator_organisation(plat
             await source.invite("studio", "stranger@example.test", "viewer")
         assert err.value.code == "no_user_creation"
         added = await source.invite("studio", "nia@example.test", "viewer")
-        await until(lambda ms: any(m.id == added.id and m.roles == ("viewer",) for m in ms))
+        await until(added.id, lambda ms: any(m.id == added.id and m.roles == ("viewer",) for m in ms))
         await source.set_role("studio", added.id, "editor")
-        await until(lambda ms: any(m.id == added.id and m.roles == ("editor",) for m in ms))
+        await until(added.id, lambda ms: any(m.id == added.id and m.roles == ("editor",) for m in ms))
         await source.remove("studio", added.id)
-        await until(lambda ms: all(m.id != added.id for m in ms))
+        await until(added.id, lambda ms: all(m.id != added.id for m in ms))
+        if operator:
+            await operator.aclose()
 
     idp.run(go())
 
 
+def test_a_deactivated_grant_or_user_carries_no_roles(platform):
+    idp = platform.idp
+    email = "ina@example.test"
+    if idp.fake:  # the fake's operator organisation may no longer create users (the test above)
+        user = "u-ina"
+        idp.fake.users[user] = {"id": user, "userName": email, "org": platform.org, "human": {"email": {"email": email}}}
+    else:
+        user = idp.call("POST", "/v2/users/human", {
+            "organization": {"orgId": platform.org}, "username": email,
+            "profile": {"givenName": "Ina", "familyName": "Ina"}, "email": {"email": email, "returnCode": {}},
+        })["userId"]
+    idp.call("POST", f"/management/v1/users/{user}/grants", {"projectId": platform.project, "roleKeys": ["editor"]},
+             org=platform.org)
+    env = {
+        "EAP_ZITADEL_ISSUER": idp.url, "EAP_ZITADEL_PROJECT_ID": platform.project,
+        "EAP_ZITADEL_ORG_TENANT_MAP": f"{platform.org}=studio",
+        "EAP_ZITADEL_MACHINE_KEY": idp.root_key if idp.fake else platform.members_key,
+    }
+    source = create_membership(PluginContext(env=env), http=idp.fake.client if idp.fake else None)
+    operator = None if idp.fake else idp.client(idp.root_key)
+
+    async def becomes(roles: frozenset[str], status: str):
+        for _ in range(150):  # the member list and the user search are read models
+            if operator:
+                await _project_grants(operator, user, platform.org)
+            found = [m for m in await source.list_members("studio") if m.id == user]
+            if found and found[0].status == status and frozenset(found[0].roles) == roles:
+                assert await source.roles_of("studio", f"zitadel:{user}") == roles
+                return
+            await asyncio.sleep(0.2)
+        raise AssertionError(f"never became {status} with {sorted(roles)}: {found}")
+
+    idp.run(becomes(frozenset({"editor"}), "active"))
+    search = {"queries": [{"userIdQuery": {"userId": user}}]}
+    (grant,) = idp.call("POST", "/management/v1/users/grants/_search", search, org=platform.org)["result"]
+    for suffix, roles, status in (("_deactivate", frozenset(), "inactive"), ("_reactivate", frozenset({"editor"}), "active")):
+        idp.call("POST", f"/management/v1/users/{user}/grants/{grant['id']}/{suffix}", {}, org=platform.org)
+        idp.run(becomes(roles, status))
+    idp.call("POST", f"/management/v1/users/{user}/_deactivate", {}, org=platform.org)
+    idp.run(becomes(frozenset(), "inactive"))
+    idp.run(source.remove("studio", user))
+    if operator:
+        idp.run(operator.aclose())
+
+
 # ---- real only -------------------------------------------------------------------------------------------------------
+
+
+def test_a_new_token_carries_no_role_of_a_deactivated_grant_and_a_deactivated_user_gets_none(real):
+    """What the capabilities answer and every request read: the token's role claim."""
+    idp = real.idp
+    user, key = _machine(idp, "svc-inactive", real.org)
+    idp.call("POST", f"/management/v1/users/{user}/grants", {"projectId": real.project, "roleKeys": ["editor"]},
+             org=real.org)
+    claim_name = f"urn:zitadel:iam:org:project:{real.project}:roles"
+
+    def claim_becomes(wanted: set[str]) -> None:
+        for _ in range(150):
+            claim = _claims(_token(idp, key, real.project)).get(claim_name, {})
+            if set(claim) == wanted:
+                return
+            time.sleep(0.2)
+        raise AssertionError(f"the role claim never became {wanted}: {claim}")
+
+    claim_becomes({"editor"})
+    search = {"queries": [{"userIdQuery": {"userId": user}}]}
+    (grant,) = idp.call("POST", "/management/v1/users/grants/_search", search, org=real.org)["result"]
+    idp.call("POST", f"/management/v1/users/{user}/grants/{grant['id']}/_deactivate", {}, org=real.org)
+    claim_becomes(set())
+    idp.call("POST", f"/management/v1/users/{user}/_deactivate", {}, org=real.org)
+    for _ in range(150):
+        try:
+            _token(idp, key, real.project)
+        except AssertionError:
+            return
+        time.sleep(0.2)
+    raise AssertionError("a deactivated user still got a token")
 
 
 @dataclass

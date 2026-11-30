@@ -210,7 +210,8 @@ def validate_suggestion(raw: Any, *, judge_model: ModelRef | None) -> Suggestion
     try:
         canon = canonical_evaluator(spec)
         scope = raw.get("scope")
-        if spec["kind"] in SCORER_KINDS and scope in ("scorer", "both"):
+        # A judge costs money on every sampled run: it is suggested for a suite only.
+        if spec["kind"] in SCORER_KINDS and spec["kind"] != "llm_judge" and scope in ("scorer", "both"):
             validate_scorer_evaluator(canon)  # contains needs a value, etc.
         else:
             scope = "evaluator"

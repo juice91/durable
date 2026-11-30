@@ -49,6 +49,29 @@ In development, `scripts/dev-up.sh` gives Studio `Bearer dev:acme:alice` for its
 (`EAP_STUDIO_LOOPBACK_DEV_BEARER`) when `EAP_AUTH_MODE` is `dev`, `EAP_STUDIO_AUTH` is not set and `EAP_IAM_IDENTITY`
 (if set) lists `devloopback`. Set the variable to another bearer, or to nothing to turn this off.
 
+### Run options that need `edit`
+
+Running a published version needs `run`. These need `edit` on the agent or workflow as well, on every entry point (the
+native run, turn, conversation and eval run routes, AG-UI and the MCP control tools), through one check
+(`eap_api/services/run_authoring.py`):
+
+| Option | Native REST | AG-UI | Refusal code |
+|---|---|---|---|
+| the draft | `version: "draft"` (runs, turns, eval runs) | `version: "draft"` | `draft_not_allowed` |
+| a model override | `model` | `model` | `model_override_not_allowed` |
+| model settings | `model_settings` | `modelSettings` | `model_settings_override_not_allowed` |
+| another resource than the caller's own | `resource_id` of a new conversation | `resourceId` | `resource_not_allowed` |
+
+The answer is 403 with `{"detail": [{"loc", "msg", "type": <code>}]}`.
+
+- **The caller's own resource** is their user id; for a personal API key, the owner's id or the key's own default
+  (`apikey:<key_id>`). A personal key follows the same rule as its owner, within its scopes. A tenant key may name any
+  resource: its server speaks for its end users.
+- **API keys on AG-UI** never run the draft or override the model, whatever their rights ([ag-ui.md](ag-ui.md)).
+- **The dev bearer** needs no `edit`: only its provider marks its users with `extra[EXTRA_DEV_BEARER]` (`eap_iam`). A
+  user of any other provider is a signed-in user; a new identity provider is one unless it sets the marker.
+- Studio offers the draft, model, model settings and "Act as user" controls only to someone who may edit the agent.
+
 ## The Cloudflare Access JWT (`cfaccess`): single-tenant only
 
 A supported option for a single-tenant installation, with Studio in the `access` mode
@@ -81,7 +104,20 @@ machine user is `kind="service"`. **Only roles granted by the user's own organis
 `{role: {granting organisation id: domain}}`, and ZITADEL lets one organisation grant a role to another's user, so a
 role whose map does not name the token's resource-owner organisation is ignored (one WARNING per subject). The same plug-in is the membership source (`EAP_IAM_MEMBERSHIP=zitadel`):
 `GET/POST /api/v1/iam/members`, `PATCH/DELETE /api/v1/iam/members/{id}` list, invite, change a role and remove, admin
-only, with the change made in ZITADEL; the last admin can never be demoted or removed. Where the platform's machine
+only, with the change made in ZITADEL; the last admin can never be demoted or removed. That check reads and then
+writes in the identity provider, so the API makes one member change per tenant at a time across all its replicas
+(`eap_api.services.member_lock`, a Postgres advisory lock): a change waits up to 30 seconds for the one before it
+(then 503 `members_busy`), may take up to 60 seconds (then 503 `members_write_timeout`: reload the list before trying
+again), and is not made at all when the lock cannot be taken (503 `members_lock_unavailable`). A change made in the
+identity provider's own console is outside this lock.
+
+The identity provider's member list can lag behind its writes (ZITADEL's grant search: measured up to about a minute),
+so serialising is not enough. Before a demotion or removal the API records the member (`member_admin_removals`), and
+the change is allowed only when the list shows another admin who has not been recorded in the last 10 minutes; else 409
+`last_admin`. Making someone an admin again through the platform forgets the record at once. So, for up to 10 minutes,
+an admin restored in the provider's console does not count, and a newly promoted admin counts only once the list shows
+them. Without the record nothing is taken away (503 `members_state_unavailable`). A lag beyond 10 minutes is not
+covered. Where the platform's machine
 user may grant roles but not create users (the operator organisation), the list answers `can_create_users: false`, an
 invitation of an address with no account is 409
 `no_user_creation`, and Studio says to create the person in the ZITADEL console first. The capabilities answer lists the
@@ -89,6 +125,63 @@ membership source only when it is configured (the machine user's key), and Studi
 Studio signs in with OIDC code + PKCE when `EAP_STUDIO_AUTH=zitadel` (the three modes: [admin-account.md](admin-account.md); tokens in memory only, one silent
 renew on a 401, then the login). Roles are recorded but not enforced until a policy engine replaces `openaccess`.
 Setup is in `plugins/iam-zitadel/README.md`.
+
+**Which grants and users carry roles.** The membership source answers a role only from an **active** grant of an
+**active** user of the tenant's organisation. An inactive grant, a user who is deactivated, locked, suspended, deleted
+or not yet initialised, a user of another organisation and a state the plug-in does not know carry none, everywhere
+the source is asked: personal API keys (within their 60 second cache), the Architect's runs,
+[run subscriptions](agents/run-subscriptions.md#permissions) and the member list. Such a member stays listed with no
+role and status `inactive` (`invited` for a user not yet initialised) so that an admin can remove it, and does not
+count for the last-admin check. Changing its role does not reactivate it: do that in ZITADEL. A locked account (too
+many wrong passwords, if the lockout policy is on) carries no role until it is unlocked, which, for instance, disables
+the run subscriptions it created at their next delivery. The states come from a user search beside the grant search (the
+machine user needs to read the organisation's users); when either fails, nothing is answered.
+
+A request signed with a ZITADEL **access token** takes its roles from the token's claim, which the plug-in verifies
+without asking ZITADEL (the capabilities answer shows these). ZITADEL leaves an inactive grant out of new tokens and
+issues none to a deactivated user; a token issued before stays valid until it expires.
+
+### The Bot API server
+
+A separate server application (the "Bot API server") signs people in through ZITADEL and calls the platform API with
+each user's own access token. Nothing in token verification changes: the project id is already the required audience,
+and the roles and the organisation come from the same claims as for Studio.
+
+**The application (`--bot-app`, only on request).**
+
+```sh
+python -m eap_iam_zitadel.bootstrap --bot-app --bot-url https://<bot host> --key-file <machine-key.json> --dry-run
+python -m eap_iam_zitadel.bootstrap --bot-app --bot-url https://<bot host> --key-file <machine-key.json> \
+  --bot-secret-file <a new file outside the checkout>
+```
+
+It creates, or repairs to match, the application `Durable Bot API` in the project `durable`: a **web** application,
+authorization code with a client secret (`client_secret_basic`), JWT access tokens with the role assertion, and the
+refresh token grant. The server must also send PKCE (`S256`): ZITADEL verifies it when the authorization request carries
+a challenge, but does not require one from a client that has a secret.
+
+| Setting | Value |
+|---|---|
+| Redirect URIs | `<bot url>/auth/callback` and `http://127.0.0.1:13100/auth/callback` (development; `--bot-loopback-url`) |
+| Post-logout URIs | `<bot url>/` and `http://127.0.0.1:13100/` |
+| Dev mode | on, as for Studio: ZITADEL accepts the `http://` loopback redirect of a web application only then. In dev mode ZITADEL also reads `*` in a redirect URI as a wildcard, so the bootstrap refuses one |
+| Scopes the server asks for | `openid email profile offline_access urn:zitadel:iam:org:project:id:<project id>:aud urn:zitadel:iam:org:projects:roles urn:zitadel:iam:user:resourceowner` (the bootstrap prints them with the id filled in) |
+
+**The client secret** is never printed or logged. ZITADEL issues it when the application is created (or with
+`--rotate-bot-secret`), and the bootstrap writes it to the file `--bot-secret-file` names: a new file, mode 0600; an
+existing one is refused before anything is called, and no file is left when no secret was issued. The operator stores it
+in the secret store the Bot API server's deployment reads, then deletes the file. This repository's deploy neither stores
+nor syncs it. If it is lost, rotate.
+
+**Refresh tokens.** ZITADEL rotates them itself: each use answers a new one and the old one stops working, so the server
+stores the new token before it relies on the answer. Their lifetimes are a setting of the ZITADEL **instance**, shared by
+every application. `--bot-app` makes the idle lifetime (and the absolute lifetime, which bounds it) at least 30 days: it
+raises a shorter value and never lowers one. ZITADEL's defaults are 30 days idle and 90 days absolute, so on an
+unchanged instance nothing is written and a user signs in again after 90 days. Reading and writing the setting needs a
+key with instance rights (`IAM_OWNER`).
+
+A run without `--bot-app` neither reads nor writes the application or the instance setting; an existing application is
+kept.
 
 ### Subjects in recorded data (legacy mapping)
 
@@ -120,8 +213,10 @@ Architect's drafter runs); the HTTP, MCP and AG-UI entry points always pass one.
 | archive, unarchive | `archive` |
 | `POST /agents/{id}/runs`, conversations and turns, AG-UI run | `run` on the agent |
 | `POST /workflows/{id}/runs` (also rerun), AG-UI run | `run` on the workflow |
+| a run, turn, new conversation or eval run with the draft, a model or model settings override, or another resource | also `edit` on the agent or workflow ([Run options that need `edit`](#run-options-that-need-edit)) |
+| publish, restore, publish approval or draft run of an agent with [workflow tools](agents/workflow-tools.md) | `run` on each referenced workflow |
 | `GET /runs`, a run, its events, stream | `read` on the run's agent or workflow (list: two filters) |
-| `POST /runs/{id}/cancel` | `run` on the workflow |
+| `POST /runs/{id}/cancel` | `run` on the run's workflow or agent (a tool run: `run` on the tenant; an Architect viewer: their own conversations) |
 | approve / reject / resume a step, approve / deny a tool call | `approve` on the run's workflow, else its agent |
 | `GET /approvals`, one approval | `read` on the approval's workflow, else its agent |
 | `POST /workflows/{id}/schedules` | `run` on the workflow, `create` schedule; registered |
@@ -155,10 +250,10 @@ log through the run it belongs to, so no tuple is written for them.
 | Metrics, logs | one agent's or one run's; tenant-wide | `read` on the agent or run; tenant `read_telemetry` (admin, new) |
 | Tenant API keys | create; list; revoke | `create` (admin, registered); `read` list filter (owner or admin); `revoke` |
 | Personal API keys | create, list, revoke | the caller must be a member (tenant `read`), else 403 `not_a_member`; they stay person-only and own-keys-only |
-| OTLP ingest | `POST /otlp/v1/traces` | an API key's `otlp` scope (the engine abstains, as for every key); a person (the dev bearer) needs tenant `otlp` (admin, new) |
+| OTLP ingest | `POST /otlp/v1/traces` | an API key's `otlp` scope; a person (the dev bearer, or the owner of a personal key) needs tenant `otlp` (admin, new) |
 | Workflow explanations | read, generate | `read` on the workflow (the matrix has no separate right; generation costs one model call) |
 | Architect | state, options; draft; save; seed; set the model | tenant `read`; `create` agent / workflow; `create` (new, registered) or `edit` (existing) and `publish` when publishing; `create` agent; tenant `manage_settings` |
-| AG-UI | resume decisions (approve / reject) | `approve` on the agent or workflow, on top of `run`; attachments: tenant `write` / `read` |
+| AG-UI | resume decisions (approve / reject) | the rules of every approval ([Approvals](#approvals)), on top of `run`; attachments: tenant `write` / `read` |
 
 **The Architect acts for a person.** The run token carries no claim; the API reads who started the Architect's run from the
 run itself (`principal`, `on_behalf_of`, recorded when the turn started), so the token cannot be made to name someone else,
@@ -208,6 +303,16 @@ there with its reason (the list is eight lines long).
 
 Left for later: the capability registry's dynamic entries (`EntryPolicy`), a per-run actor check for tool and
 knowledge-base runs in lists, and the access check for the personal keys' scopes (still the owner's roles).
+
+### Agents that manage workflows
+
+A run of an agent with the `workflows.manage` tool calls `/api/v1/agent-workflows` with a run token
+([Supervision](agents/supervision.md#who-the-tools-act-as)). The identity plug-in answers it for that route only (action
+`agent.workflows`); the MCP control endpoint keeps accepting run tokens of the built-in Architect alone. A run a key
+started acts with that key's rights ([API keys in the policy path](#api-keys-in-the-policy-path)); any other acts for
+the person who started the run at the top of its chain, with their current roles. Every operation is then decided by the
+same rules as a call of that key or person. A run nobody started may only read, and an eval changes nothing. The
+approvals these tools ask for are decided like every other ([Approvals](#approvals)).
 
 ## The Access tab and explain
 
@@ -273,8 +378,8 @@ filtered by the tenant prefix as a second line of defence. A secret is identifie
 
 **Who is asked.** Tenant roles (`admin`, `editor`, `viewer`) travel with every request as contextual tuples
 (`user:<encoded subject> editor tenant:<T>`), so a role change needs no sync and nothing about a role is stored. The OpenFGA user is
-the principal's `subject` (`zitadel:<sub>`). An API key abstains (its scopes and allowlists, `eap_iam.permits`, decide, as
-with `openaccess`); a `run` principal is checked as the principal it acts `on_behalf_of`. The action is the verb (`publish`
+the principal's `subject` (`zitadel:<sub>`). An API key, and a run a key started, are decided by
+[the key rules](#api-keys-in-the-policy-path); any other `run` principal is checked as the principal it acts `on_behalf_of`. The action is the verb (`publish`
 or `agent.publish`) and answers the model relation `can_<verb>`; an action or kind the model does not have is **denied
 without a call**, as is a resource of another tenant. A collection (`id` None) answers only `create`, against the tenant.
 
@@ -423,6 +528,7 @@ In `deploy/k8s/configmap.yaml` set `EAP_OPENFGA_STORE_ID` and `EAP_OPENFGA_MODEL
 
 ```sh
 K -n pydanticos exec deploy/api -- printenv EAP_OPENFGA_STORE_ID EAP_OPENFGA_MODEL_ID EAP_IAM_POLICY
+# After an incompatible release the current StatefulSet is worker-<sha> (deploy/scripts/workers.sh status).
 K -n pydanticos exec statefulset/worker -- printenv EAP_OPENFGA_STORE_ID EAP_IAM_POLICY
 ```
 
@@ -548,12 +654,13 @@ stores the answer on the run (`runs.grant_set`, migration 0040) and every gate r
 | Gate | Refused when |
 |---|---|
 | an MCP tool call, and listing a server's tools (no connection is made, no credential is sent) | the server is not in the set |
-| a `secret:<name>` in a built-in or MCP tool argument | the name is not in the set |
-| `http.request` | any `secret:` name is not in the set, checked before any value is read |
+| a `secret:<name>` a tool call would resolve (built-in or MCP tool, agent run, workflow step or tool run) | any such name is not in the set, checked before any value is read |
 
-The refusal is a tool error to the model, `permission_denied: agent X is not authorized to use MCP server Y` (or `secret Y`,
-`workflow X ...`), plus a `permission_denied` run event (`not_granted` or `authz_unavailable`), and never fails the run by itself.
-Names are checked before values are read, so a refusal says nothing about whether a secret exists. A call to `http.request` that
+The refusal is the tool's result, with the code `permission_denied` and the message
+`agent X is not authorized to use MCP server Y` (or `secret Y`, `workflow X ...`), as for every other caller
+([How a tool call is guarded](tools/guarded-tool-calls.md)). It also writes a `permission_denied` run event
+(`not_granted` or `authz_unavailable`) and never fails the run by itself.
+Names are checked before values are read, so a refusal says nothing about whether a secret exists. A call that
 names an ungranted secret asks no approval: no grant, no approval card. A workflow's `http` and `tool` steps use the workflow's
 grants; its agent steps are agent runs and use the agent's own grants (wrapping an unauthorized agent in an authorized workflow
 does not authorize it). A child run (an agent used as a tool) takes the intersection with its parent agent run's set. A revoke
@@ -561,6 +668,41 @@ reaches the next run; a run in flight keeps its start-time set. When the engine 
 marked `unavailable` and nothing gated is allowed (the run itself still runs); the next run asks again. Limitations of this first
 version: an API key's scopes are not intersected into the set; the refusal event names the resource (never a value) whoever reads
 the run.
+
+### Runs without a grant set
+
+While grants are enforced, only a stored set allows anything gated. A run that has none (a direct tool run, any other run
+kind, an agent or workflow run that started before enforcement was switched on) is refused every `secret:` reference and
+every MCP server with `permission_denied` (`run <id> is not authorized to use secret Y`).
+
+- **Direct tool runs** (`POST /api/v1/tools/{tool_id}/runs`): when the input of `http.request` names secrets, the API asks
+  at start which of them the caller holds `grant_use` on (admins) and stores exactly those on the run. The others are
+  refused when the tool runs. A retry with the same `run_id` that would start a run holding a secret the retrying caller
+  may not grant answers 409. The API needs `EAP_AGENT_GRANTS_ENFORCE` too: without it no set is stored and the worker
+  refuses every reference.
+- **Switching enforcement on** while agent or workflow runs are in flight refuses their later gated calls, and a run
+  waiting for approval of such a call may fail on resume: let runs finish first (a deploy drains them).
+
+### Sub-workflows
+
+A [`workflow` step](workflows/sub-workflows.md) runs another workflow of the same tenant.
+
+- **Publish** (and restore, the Architect's publish card and the control tool `workflow.publish`) of the parent needs
+  `run` on every workflow the spec calls: a role that gives it, or a `runner` grant on that workflow. An unreadable
+  child answers 404, a readable one the caller may not run 403. Drafts are not checked.
+- **Run time.** The child run acts as `run:<parent>` for the person (and roles) the parent acts for. Its start-time set
+  is what the **child workflow** is granted **intersected with the parent run's set**, at every level, so calling a
+  workflow never gives the parent's runs more than the parent has, nor the child more than it has on its own. An
+  `unavailable` parent set stays unavailable below. A child's agent steps are agent runs and use their agents' grants.
+- **Publish is the grant** for the children too: the parent's publish card lists the MCP servers and secrets the
+  called workflows (and theirs) use that the parent is not yet granted. A child that starts using something new in a
+  later version is refused in the parent's runs (`permission_denied`) until the parent is granted it.
+- Run access (reading, approving, cancelling a child run) is that of the child workflow.
+
+An agent's [workflow tools](agents/workflow-tools.md) follow the same rules with the agent as the parent: publishing it
+(also a restore, a publish approval and a draft test run) needs `run` on each workflow, its publish card lists what those
+workflows use and grants it to the agent, and the child run's set is the workflow's grants intersected with the calling
+agent run's.
 
 ### Turning it on (operator steps)
 
@@ -584,13 +726,74 @@ in the ConfigMap):
 3. **Apply**: `... backfill_agent_grants.py --tenant studio --apply --operator <you>` writes the grants (audit actor
    `backfill:<you>`), re-reads them and diffs (exit 1 when one is missing); running it twice writes nothing the second time. This
    needs `EAP_IAM_POLICY=openfga` for the process. Archived definitions are skipped.
-4. **Enable**: set `EAP_AGENT_GRANTS_ENFORCE=1` on the **worker** (the gates) and restart it; set it on the API too so Studio says
-   the grants are enforced. Runs that start after the restart use their start-time sets.
+4. **Enable**: set `EAP_AGENT_GRANTS_ENFORCE=1` on the **worker** (the gates) and the **API** (Studio says the grants are
+   enforced; direct tool runs get their starter's set), with no run in flight, and restart both. Runs that start after the
+   restart use their start-time sets.
 5. **Verify**: run one news workflow; its run's `grant_set` (and a `permission_denied` event, if anything is missing) says what it
    may use. To revert: unset `EAP_AGENT_GRANTS_ENFORCE` and restart the worker (nothing is lost; the grants stay).
 
 The old `legacy_usable_by` tuples are inert after the model change; delete them with the OpenFGA CLI when convenient. Grants are
 tuples, so they live in OpenFGA's database (backed up with it).
+
+## API keys in the policy path
+
+An API key is decided like every caller, in the policy engine (`openfga`), after its allowlists and the scope the route
+needs (`eap_iam.permits`). The rules are data in core (`eap_iam.keys`), so every engine shares them.
+
+**A tenant key** (owner none) does exactly the actions its scopes list, and everything else is denied
+(`deny:key_scope`). No role is involved, its creator's included.
+
+| Scope | Actions |
+|---|---|
+| `mcp` | `read` on the tenant, agents, workflows, schedules, knowledge bases, MCP servers and runs |
+| `agui:run` | `read` and `run` on agents and workflows; attachment upload (tenant `write`) |
+| `manage` | the `mcp` reads; `create` and `edit` agents, workflows, knowledge bases and schedules; `run` them; tenant `run` and `write` |
+| `publish` | `publish` (restore included) and `archive` agents and workflows |
+| `approvals:own` | `approve`, for runs the same key started only ([Approvals](#approvals)) |
+| `otlp` | OTLP ingest |
+| `run` | `run.external` on the key's workflows ([External access](#external-access-run-keys)) |
+
+So no tenant key can grant a server or a secret to an agent, create secrets, MCP servers or API keys, manage
+connections, members or settings, read the audit log or tenant-wide telemetry; and `manage` alone does not publish or
+archive. `publish` and `approvals:own` are never defaults and nothing implies them. To publish over MCP a key needs
+`manage` (the tool changes things) and `publish`.
+
+**A personal key** is its owner, with the owner's **current** roles and grants, narrowed by its scopes: `manage` covers
+whatever the owner may do, `mcp` every read, `agui:run`, `publish` and `otlp` the actions above, each only as far as the
+owner may. Deciding an approval always needs `approvals:own`. An editor's key therefore has no admin-only action,
+whatever its scopes.
+
+**A run a key started** (its AG-UI or API turn, the runs those start, a run subscription the key made) records the key
+(`runs.started_by_key`; children copy it) and acts with that key's rights as they are now, never with the rights of
+whoever created the key: the Architect's control calls and the
+[workflow management tools](#agents-that-manage-workflows) are evaluated as the key (same scopes and allowlists; to
+change anything through either the key needs `manage`), a revoked or expired key leaves them no access, and the
+Architect is [read-only](#viewers-and-the-architect) unless the key may create agents.
+
+**`openaccess`** asks no per-resource question: every principal the constraints let through is allowed, keys included.
+The approval rule below holds under every engine.
+
+## Approvals
+
+Every decision (a gated tool call, a workflow approval or input step), from REST, the MCP tool `approvals.decide` or an
+AG-UI `resume[]`, goes through one service (`eap_api/services/approvals.py`; a test refuses any other caller), which
+checks, before anything is written:
+
+1. **A person decides.** An API key decides only with the `approvals:own` scope, and only for a run that same key
+   started (itself or through a run it started). A run never decides. Anything else is 403 `approval_needs_person`.
+2. **`approve`** on the workflow or agent the run belongs to.
+3. **For an approval of a gated call that changes a definition**, that right on the target: `publish` for publish and
+   restore cards, `archive` for archive cards, `run` on the workflow for a schedule or `run_now` card (a target that
+   cannot be told takes an admin). The cards of the Architect, the control tools and the
+   [workflow management tools](#agents-that-manage-workflows) are all covered. A publish also needs `run` on every workflow the definition runs, and an admin when it newly uses a
+   server or a secret (403 `grant_approval_required`); the admin's approval writes the grant. A denial needs only 1 and 2.
+
+Each recorded decision writes an `approval_decision` audit row in the same transaction as the decision event, and a
+refused one a `denied` row: who (a personal key's owner, with `via_api_key`), the run, the approval and the decision,
+never the comment or submitted data. A comment is at most 2000 characters through every entry point.
+
+An AG-UI `resume[]` entry whose approval is already decided (or whose run has ended) decides nothing and needs none of
+the above. All open entries of a resume are checked before the first is recorded.
 
 ## Personal API keys
 
@@ -605,7 +808,7 @@ A signed-in person can make API keys of their own (Studio's Profile page, `POST 
   the secret), `DELETE /{id}` (revoke, idempotent; another person's key, a tenant key and an unknown id are one 404).
   At most 20 active personal keys per person, still inside the tenant's 100.
 - **Scope cap.** A key may carry only scopes the owner's roles allow (`eap_iam.ROLE_SCOPES`): viewer `mcp` (read);
-  editor `agui:run`, `mcp`, `manage`; admin also `otlp`. A person who is not a member of the tenant gets 403. With no
+  editor `agui:run`, `mcp`, `manage`, `publish`, `approvals:own`; admin also `otlp`. A person who is not a member of the tenant gets 403. With no
   membership source configured nothing records a person's roles; the owner counts as admin, as every user does under the
   transitional `openaccess` engine, and the stored scopes stand at use time.
 - **Expiry.** Always set: default 90 days, at most 365 days from now.
@@ -645,8 +848,8 @@ and "The identity of a webhook run".
 An external agent authenticates with a tenant API key whose only scope is `run`: it belongs to an external client, has a
 non-empty workflow allowlist, allows no agent and expires. The action `run.external` needs that scope
 (`eap_iam.constraints.ACTION_SCOPES`), so such a key is refused by every other route and every other key is refused by
-`run.external`; no role lets a person hold a personal `run` key. The `openfga` engine abstains for keys: the constraints
-decide, asked through `services/authz.py`. Managing external clients, keys and exports is
+`run.external`; no role lets a person hold a personal `run` key. Such a key is asked about through
+`services/authz.py`; `openfga` allows it exactly that action ([the key rules](#api-keys-in-the-policy-path)). Managing external clients, keys and exports is
 `tenant.manage_external_access` (admin); reading them is `tenant.read_external_access` (editor). See
 `docs/external-access.md`. The external routes are the MCP run surface (`/api/v1/external/mcp`) and the A2A server
 (`/api/v1/external/a2a/{endpoint_id}`); both take a `run` key only, apart from the A2A public Agent Card, which anyone

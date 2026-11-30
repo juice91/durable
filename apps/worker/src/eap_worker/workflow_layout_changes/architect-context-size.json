@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "the size bound only decides what the live call returns; a recorded step output is reused as it is"
+}

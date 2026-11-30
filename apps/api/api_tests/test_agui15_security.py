@@ -41,6 +41,7 @@ from .test_agui8_acceptance import (  # noqa: F401  (fixtures: worker, api, tena
 
 ROUTES = {
     ("POST", "/api/v1/ag-ui/agents/{agent_id}"),
+    ("GET", "/api/v1/ag-ui/agents/{agent_id}"),
     ("GET", "/api/v1/ag-ui/agents/{agent_id}/threads/{thread_id}"),
     ("GET", "/api/v1/ag-ui/agents/{agent_id}/threads/{thread_id}/runs/{run_id}/stream"),
     ("POST", "/api/v1/ag-ui/workflows/{workflow_id}"),
@@ -373,7 +374,7 @@ def test_forged_interrupt_ids_are_refused_and_decide_nothing(api, tenant):
     # Status and payload forgeries on the real id.
     for entry in ({"interruptId": mine, "status": "resolved", "payload": {"approved": "yes"}},
                   {"interruptId": mine, "status": "resolved", "payload": {"approved": True, "editedArgs": {}}},
-                  {"interruptId": mine, "status": "resolved", "payload": {"approved": True, "reason": "r" * 501}},
+                  {"interruptId": mine, "status": "resolved", "payload": {"approved": True, "reason": "r" * 2001}},
                   {"interruptId": mine, "status": "approved"},
                   {"interruptId": mine, "status": "resolved", "payload": ["approved"]}):
         s, d, _ = post(client, wf_url(wf), body("th", "w2", resume=[entry]), h)
@@ -585,7 +586,7 @@ def test_no_values_reach_spans_or_logs(api, tenant, traced, caplog):
     caplog.set_level(logging.DEBUG)
     client, app = api
     h = get_auth_header(tenant, "alice")
-    key_id, key = make_key(client, tenant)
+    key_id, key = make_key(client, tenant, scopes=["agui:run", "approvals:own"])
     kh = bearer(key)
     front = publish_agent(client, h, FRONTEND)
     secret_tool = {**WEATHER, "description": SECRET, "parameters": {

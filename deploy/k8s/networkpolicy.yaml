@@ -79,6 +79,9 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: postgres-backup
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pgbouncer
       ports:
         - {protocol: TCP, port: 5432}
 ---
@@ -91,7 +94,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/name
         operator: In
-        values: [api, worker, migrate, postgres-backup]
+        values: [api, worker, migrate, postgres-backup, pgbouncer]
   policyTypes:
     - Egress
   egress:
@@ -101,6 +104,49 @@ spec:
               app.kubernetes.io/name: postgres
       ports:
         - {protocol: TCP, port: 5432}
+---
+# PgBouncer (pgbouncer.yaml): the API and the worker reach it for ordinary queries; it reaches Postgres
+# (postgres-clients-egress above). Both keep their direct path to Postgres for what needs a server session.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pgbouncer-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pgbouncer
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: api
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: worker
+      ports:
+        - {protocol: TCP, port: 6432}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pgbouncer-clients-egress
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [api, worker]
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pgbouncer
+      ports:
+        - {protocol: TCP, port: 6432}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

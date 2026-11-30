@@ -19,6 +19,8 @@ import { canReadAudit, hasMembers } from "@/lib/iam";
 import { useCapabilities } from "@/lib/useIam";
 import { SecretsSection } from "./SecretsSection";
 import { ConnectionsSection } from "./ConnectionsSection";
+import { ConnectedAccountsSection } from "./ConnectedAccountsSection";
+import { AppsSection } from "./AppsSection";
 import { ProvidersSettings } from "./ProvidersSettings";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/Tabs";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
@@ -232,6 +234,8 @@ const TAB_LABELS: Record<SettingsTab, string> = {
   providers: "Providers",
   secrets: "Secrets",
   connections: "Connections",
+  "connected-accounts": "Connected accounts",
+  apps: "Apps",
   "api-keys": "API keys",
   members: "Members",
   audit: "Audit",
@@ -255,6 +259,8 @@ const TAB_CONTENT: Record<SettingsTab, () => React.ReactNode> = {
   providers: () => <ProvidersSection />,
   secrets: () => <SecretsSection />,
   connections: () => <ConnectionsSection />,
+  "connected-accounts": () => <ConnectedAccountsSection />,
+  apps: () => <AppsSection />,
   "api-keys": () => <ApiKeysSection />,
   members: () => <MembersSection />,
   audit: () => <AuditSection />,

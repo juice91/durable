@@ -28,7 +28,7 @@ def test_tool_run_is_recorded_and_enqueued(pg, tenant_of, fake_dbos):
     assert r.json()["kind"] == "tool" and r.json()["tool_id"] == "tickets.create"
 
     (options, args), = fake_dbos.calls
-    assert options["queue_name"] == "eap-agent-runs"
+    assert options["queue_name"] == "eap-agent-runs-fair"
     assert options["workflow_name"] == "eap.tool_run"
     assert options["workflow_id"] == run_id
     assert args == (run_id, tenant, "tickets.create", '{"body":"on fire","title":"Printer"}')

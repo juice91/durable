@@ -16,16 +16,18 @@ export type KnowledgeBaseStatus = "ready" | "reindexing" | "reindex_failed";
 /** Heading detection for PDFs (`ExtractConfig.pdf_headings`). */
 export type PdfHeadings = "outline" | "font" | "pages";
 export type MarkdownFlavor = "plain" | "doxygen";
+/** Which images of a PDF are indexed (docs/knowledge/images.md). */
+export type PdfImages = "off" | "embedded" | "pages";
 
 /**
  * A knowledge base's extraction options (`chunking.extract`, eap_schemas.knowledge.ExtractConfig):
- * every field is left out while unset. `pdf_images` is part 2 and not offered here yet.
+ * every field is left out while unset. `pdf_images` is set on the knowledge base's Settings tab.
  */
 export interface ExtractConfig {
   rst_config?: Record<string, MetadataValue>;
   rst_tags?: string[];
   pdf_headings?: PdfHeadings;
-  pdf_images?: "off" | "embedded" | "pages";
+  pdf_images?: PdfImages;
   markdown_flavor?: MarkdownFlavor;
 }
 
@@ -71,6 +73,8 @@ export interface KnowledgeBase {
 /** GET /knowledge-bases/{id}: plus what its kb_ingest runs spent. `ingest_cost_usd` is a decimal
  * string, null when any of those requests had no price. */
 export interface KnowledgeBaseDetail extends KnowledgeBase {
+  /** The embedding model (and a reindex's pending one) takes images, so `pdf_images` can be turned on. */
+  image_capable?: boolean;
   ingest_tokens: number;
   ingest_cost_usd: string | null;
   ingest_requests: number;
@@ -273,6 +277,20 @@ export interface SearchHit {
   metadata?: Record<string, MetadataValue> | null;
   content?: string | null;
   content_truncated?: boolean;
+  /** "image" for an image of a PDF (then `content` is its caption and `image` says where it is). */
+  kind?: "image";
+  page?: number;
+  image?: SearchImage | null;
+}
+
+export interface SearchImage {
+  sha256: string;
+  /** The authorised API path of the bytes. */
+  url: string;
+  media_type: string;
+  width: number;
+  height: number;
+  caption?: string | null;
 }
 
 export interface SearchResult {
@@ -308,6 +326,17 @@ export class KnowledgeBaseInUseError extends Error {
 // Requests
 
 const V1 = "/api/v1";
+
+/** The only paths an image is fetched from: the bearer is never sent anywhere else. */
+const IMAGE_PATH = /^\/api\/v1\/knowledge-bases\/[A-Za-z0-9-]{1,64}\/images\/[0-9a-f]{64}$/;
+
+/** A knowledge base image's bytes (the route needs the bearer, so an <img src> cannot fetch it). */
+export async function fetchKnowledgeImage(path: string, signal?: AbortSignal): Promise<Blob> {
+  if (!IMAGE_PATH.test(path)) throw new Error("Not a knowledge base image");
+  const response = await fetch(`${BASE_URL}${path}`, { headers: apiHeaders(), signal });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.blob();
+}
 
 function seg(value: string): string {
   return encodeURIComponent(value);
@@ -346,7 +375,7 @@ export function createKnowledgeBase(body: KnowledgeBaseCreate): Promise<Knowledg
   return request<KnowledgeBase>("/knowledge-bases", { method: "POST", body: JSON.stringify(body) });
 }
 
-export function updateKnowledgeBase(id: string, body: { name?: string; description?: string | null }): Promise<KnowledgeBase> {
+export function updateKnowledgeBase(id: string, body: { name?: string; description?: string | null; pdf_images?: PdfImages }): Promise<KnowledgeBase> {
   return request<KnowledgeBase>(kbPath(id), { method: "PATCH", body: JSON.stringify(body) });
 }
 
@@ -1094,6 +1123,11 @@ export function imageOnlyPagesText(pages: readonly number[] | null | undefined):
 export function pageListText(pages: readonly number[], max = 12): string {
   const shown = pages.slice(0, max).join(", ");
   return `${pages.length === 1 ? "p." : "pp."} ${shown}${pages.length > max ? ", …" : ""}`;
+}
+
+/** The knowledge base's stored image setting (`off` while unset). */
+export function pdfImagesOf(kb: Pick<KnowledgeBase, "chunking">): PdfImages {
+  return (kb.chunking as Partial<ChunkingConfig>).extract?.pdf_images ?? "off";
 }
 
 /** The knowledge base's chunker version (`chunking.chunker_version`; 1 when it is not recorded). */

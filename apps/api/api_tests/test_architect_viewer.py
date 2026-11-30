@@ -11,6 +11,7 @@ import time
 import uuid
 
 import pytest
+from eap_api.services import run_cancel
 from eap_run_store import EventLog, RunStore
 from sqlalchemy import text
 
@@ -166,6 +167,27 @@ def test_a_viewer_continues_only_their_own_conversations(world: World):
     run = turn(world, "vic", mine).json()["run_id"]
     finish(world, run)
     assert turn(world, "eve", mine).status_code == 201
+
+
+def test_a_viewer_stops_their_own_architect_turn_and_no_one_elses(world: World, monkeypatch):
+    monkeypatch.setattr(run_cancel, "_cascade", lambda launcher, run_id: None)  # no DBOS behind this world
+    architect = make_agent(world, "Architect", slug="architect")
+    runs = {}
+    for user in ("vic", "eve"):
+        conversation = converse(world, user, architect).json()["id"]
+        runs[user] = turn(world, user, conversation).json()["run_id"]
+    refused = world.client.post(f"{API}/runs/{runs['eve']}/cancel", headers=world.h("vic"))
+    assert refused.status_code == 403 and "that you started" in refused.json()["detail"], refused.text
+    mine = world.client.post(f"{API}/runs/{runs['vic']}/cancel", headers=world.h("vic"))
+    assert mine.status_code == 202, mine.text
+    assert world.client.post(f"{API}/runs/{runs['vic']}/cancel", headers=world.h("zed")).status_code == 404
+
+
+def test_a_viewer_may_not_stop_another_agents_run(world: World):
+    plain = make_agent(world, "Plain")
+    conversation = converse(world, "eve", plain).json()["id"]
+    run = turn(world, "eve", conversation).json()["run_id"]
+    assert world.client.post(f"{API}/runs/{run}/cancel", headers=world.h("vic")).status_code == 403
 
 
 def test_editors_and_admins_are_unchanged_and_a_non_member_is_still_refused(world: World):

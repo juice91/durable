@@ -14,7 +14,9 @@ from types import SimpleNamespace
 import pytest
 from eap_iam.testing import FakeGrantEngine
 
-from eap_worker import grants
+from eap_schemas.secrets import secret_names
+from eap_schemas.tools import TOOL_DECLARATIONS
+from eap_worker import grants, guarded_call
 from worker_tests.conftest import APP_VERSION, enqueue_run, event_rows, wait_terminal
 from worker_tests.mcp_helpers import mcp_spec, register_mcp_server
 from worker_tests.workflow_run_helpers import cleanup_definitions, publish_agent
@@ -77,7 +79,9 @@ def test_an_ungranted_server_is_refused_with_a_readable_error_and_nothing_is_sen
     assert "is not authorized to use MCP server orders" in data["message"] and data["message"].startswith("agent ")
     assert worker.run_store.get_grant_set(tenant, run_id)["mcp_servers"] == []
     results = [d for _s, _k, t, d in event_rows(worker.engine, run_id) if t == "tool_result"]
-    assert "permission_denied: agent " in json.dumps(results)
+    (refused,) = results  # the guard's one refusal shape, the same as for a built-in tool
+    assert refused["content"]["error"]["code"] == "permission_denied"
+    assert refused["content"]["error"]["message"].startswith("agent ")
 
 
 def test_a_granted_server_works_and_a_revoke_reaches_the_next_run_only(
@@ -250,17 +254,23 @@ def test_workflow_steps_use_the_workflows_grants_in_http_request(worker, tenant,
     run = _workflow_row(worker, tenant)
     asyncio.run(grants.ensure_grant_set(_rt(worker), tenant, str(run), "workflow", "wf", "Flow"))
     sent = []
-    monkeypatch.setattr(http_tool, "secret_lookup", lambda ctx: {"crm_token": "FAKE-token-1"}.get)
+    monkeypatch.setattr(guarded_call, "secret_lookup", lambda engine, tenant_id: {"crm_token": "FAKE-token-1"}.get)
     import httpx2
 
     monkeypatch.setattr(http_tool, "new_client", lambda policy, t: httpx2.AsyncClient(transport=httpx2.MockTransport(lambda r: (sent.append(r), httpx2.Response(200, json={}))[1])))
     ctx = SimpleNamespace(deps=SimpleNamespace(tenant_id=tenant, run_id=run))
-    ok = asyncio.run(http_tool.http_request(ctx, method="POST", url="https://hooks.example.com/x", headers={"Authorization": "Bearer secret:crm_token"}))
+    policy = guarded_call.ToolPolicy(secrets=TOOL_DECLARATIONS["http.request"].secret_args)
+
+    def post(reference):
+        args = {"method": "POST", "url": "https://hooks.example.com/x", "headers": {"Authorization": f"Bearer {reference}"}}
+        return asyncio.run(guarded_call.guarded_agent_call(ctx, policy, args, lambda a: http_tool.http_request(ctx, **a)))
+
+    ok = post("secret:crm_token")
     assert "error" not in ok and len(sent) == 1
-    refused = asyncio.run(http_tool.http_request(ctx, method="POST", url="https://hooks.example.com/x", headers={"Authorization": "Bearer secret:other"}))
+    refused = post("secret:other")
     assert refused["error"]["code"] == "permission_denied" and refused["error"]["message"] == "workflow Flow is not authorized to use secret other"
     assert len(sent) == 1  # the refused call sent nothing and read no value (not even to say it does not exist)
 
 
 def test_the_names_in_a_tool_argument_are_found_at_any_depth():
-    assert grants.secret_names_in({"a": "secret:x", "b": [{"c": "secret:y"}, "plain", "my secret:z here"], "d": 3}) == ["x", "y"]
+    assert secret_names({"a": "secret:x", "b": [{"c": "secret:y"}, "plain", "my secret:z here"], "d": 3}) == ["x", "y"]

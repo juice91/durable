@@ -12,7 +12,10 @@ a JSON Schema; the submitted object becomes the step's output.
 { "id": "review", "type": "approval", "prompt": "Publish this note?", "timeout_hours": 72, "next": "publish" }
 ```
 
-`timeout_hours` is from 1 to 168. A rejected or expired approval ends the run as failed.
+A step waits until its `timeout` (up to 90 days), its absolute `deadline` or its `timeout_hours` (1 to 168). By default
+a rejected or expired approval ends the run as failed; `on_timeout` can instead continue at another step, approve,
+reject or submit default data, and `remind_before` flags the wait in the inbox before it ends. See
+[Deadlines and timeouts](../workflows/deadlines.md).
 
 ## On an agent's tools
 
@@ -35,3 +38,10 @@ Some actions always need a person, for example publishing something the Architec
   `POST /api/v1/runs/{run_id}/tool-approvals/{tool_call_id}/approve` or `/deny` for a tool call.
 - **MCP:** a client of the [control endpoint](../mcp-control.md) can list and decide approvals with a key that allows
   changes.
+
+## Questions from child runs
+
+A run an agent started in the background can ask a question ([talking to child runs](../agents/communication.md)). When
+its parent cannot answer, the question is a card named `ask_parent`: approve it with your answer as the comment, or deny
+it. The card says who asks, with what task, which agent started it and why a person is asked. The same approval rule
+applies.

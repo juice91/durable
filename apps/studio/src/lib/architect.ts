@@ -1,7 +1,8 @@
 // Architect client (/api/v1/architect/*) and the pure form helpers the Architect page uses.
 // Errors from these routes are flat `{detail, code, ...}`; ArchitectError keeps `code` and the rest.
 import { refusedMessage } from "./access";
-import { apiHeaders, ApiError, BASE_URL } from "./api";
+import { apiHeaders, ApiError, BASE_URL, type BotSection } from "./api";
+import type { SupervisionValue } from "@/components/agents/supervision";
 
 export interface CreatedItem {
   /** The slug. */
@@ -33,7 +34,16 @@ export interface ArchitectOptions {
   knowledge_bases: { id: string; name: string }[];
   models: { id: string; provider: string; capabilities: { image: boolean; pdf: boolean; source: string } }[];
   agents: { id: string; name: string }[];
+  /** Published workflows the caller may run: what `workflow_tools` can name (`id`: the slug, else the uuid). */
+  workflows?: { id: string; name: string; published_version: number }[];
   default_model: string | null;
+}
+
+export interface ArchitectWorkflowTool {
+  workflow: string;
+  name?: string | null;
+  description?: string | null;
+  mode?: "wait" | "background";
 }
 
 export interface ArchitectAgentSpec {
@@ -45,8 +55,15 @@ export interface ArchitectAgentSpec {
   tools?: string[];
   mcp_tools?: { server: string; tool: string }[];
   knowledge_bases?: string[];
+  workflow_tools?: ArchitectWorkflowTool[];
   memory?: boolean;
   model_settings?: { temperature?: number; max_tokens?: number };
+  /** The form has no fields for these three: it carries them, so a draft or a save keeps them. null: not stated. */
+  output_schema?: Record<string, unknown> | null;
+  /** The Bot mark; null keeps what the stored draft has. */
+  bot?: BotSection | null;
+  /** `spec.supervision`; null keeps what the stored draft has. */
+  supervision?: SupervisionValue | null;
 }
 
 export interface DraftResult {
@@ -135,9 +152,11 @@ export interface AgentFormValues {
   tools: string[];
   mcp_tools: { server: string; tool: string }[];
   knowledge_bases: string[];
+  workflow_tools: ArchitectWorkflowTool[];
   memory: boolean;
   temperature: string;
   max_tokens: string;
+  carried: Pick<ArchitectAgentSpec, "output_schema" | "bot" | "supervision">;
 }
 
 export const EMPTY_FORM: AgentFormValues = {
@@ -149,10 +168,17 @@ export const EMPTY_FORM: AgentFormValues = {
   tools: [],
   mcp_tools: [],
   knowledge_bases: [],
+  workflow_tools: [],
   memory: false,
   temperature: "",
   max_tokens: "",
+  carried: {},
 };
+
+/** The carried keys of a spec that states them. */
+function carriedOf({ output_schema, bot, supervision }: Pick<ArchitectAgentSpec, "output_schema" | "bot" | "supervision">): AgentFormValues["carried"] {
+  return { ...(output_schema ? { output_schema } : {}), ...(bot ? { bot } : {}), ...(supervision ? { supervision } : {}) };
+}
 
 export function specToForm(spec: ArchitectAgentSpec): AgentFormValues {
   return {
@@ -164,9 +190,11 @@ export function specToForm(spec: ArchitectAgentSpec): AgentFormValues {
     tools: [...(spec.tools ?? [])],
     mcp_tools: (spec.mcp_tools ?? []).map((ref) => ({ ...ref })),
     knowledge_bases: [...(spec.knowledge_bases ?? [])],
+    workflow_tools: (spec.workflow_tools ?? []).map((ref) => ({ ...ref })),
     memory: spec.memory === true,
     temperature: spec.model_settings?.temperature == null ? "" : String(spec.model_settings.temperature),
     max_tokens: spec.model_settings?.max_tokens == null ? "" : String(spec.model_settings.max_tokens),
+    carried: carriedOf(spec),
   };
 }
 
@@ -185,13 +213,20 @@ export function formToSpec(form: AgentFormValues): ArchitectAgentSpec {
     tools: form.tools,
     mcp_tools: form.mcp_tools,
     knowledge_bases: form.knowledge_bases,
+    ...(form.workflow_tools.length > 0 ? { workflow_tools: form.workflow_tools } : {}),
     memory: form.memory,
     ...(Object.keys(settings).length > 0 ? { model_settings: settings } : {}),
+    ...form.carried,
   };
 }
 
 /** A stored agent spec (provider/name model object, memory config) as a form's spec. */
-export function storedSpecToArchitect(stored: Record<string, unknown>, slug: string): ArchitectAgentSpec {
+/** `workflowIds`: row id → allow-list id (the Architect's own workflows have a slug), for `workflow_tools`. */
+export function storedSpecToArchitect(
+  stored: Record<string, unknown>,
+  slug: string,
+  workflowIds: ReadonlyMap<string, string> = new Map(),
+): ArchitectAgentSpec {
   const model = stored.model as { provider?: string; name?: string } | undefined;
   const settings = stored.model_settings as { temperature?: number | null; max_tokens?: number | null } | undefined;
   return {
@@ -202,7 +237,22 @@ export function storedSpecToArchitect(stored: Record<string, unknown>, slug: str
     ...(model?.provider && model?.name ? { model: `${model.provider}:${model.name}` } : {}),
     tools: Array.isArray(stored.tools) ? (stored.tools as string[]) : [],
     mcp_tools: Array.isArray(stored.mcp_tools) ? (stored.mcp_tools as { server: string; tool: string }[]) : [],
-    knowledge_bases: Array.isArray(stored.knowledge_bases) ? (stored.knowledge_bases as string[]) : [],
+    // Stored as `{id, ...}`; the restricted format names the id (the API keeps the rest).
+    knowledge_bases: Array.isArray(stored.knowledge_bases)
+      ? (stored.knowledge_bases as (string | { id: string })[]).map((ref) => (typeof ref === "string" ? ref : ref.id))
+      : [],
+    ...carriedOf({
+      output_schema: (stored.output as { json_schema?: Record<string, unknown> } | undefined)?.json_schema,
+      bot: stored.bot as BotSection | undefined,
+      supervision: stored.supervision as SupervisionValue | undefined,
+    }),
+    ...(Array.isArray(stored.workflow_tools) && stored.workflow_tools.length > 0
+      ? {
+          workflow_tools: (stored.workflow_tools as { workflow_id: string; name?: string; description?: string; mode?: "wait" | "background" }[]).map(
+            ({ workflow_id, name, description, mode }) => ({ workflow: workflowIds.get(workflow_id) ?? workflow_id, ...(name ? { name } : {}), ...(description ? { description } : {}), ...(mode ? { mode } : {}) }),
+          ),
+        }
+      : {}),
     memory: stored.memory != null && stored.memory !== false,
     ...(settings && (settings.temperature != null || settings.max_tokens != null)
       ? { model_settings: { ...(settings.temperature != null ? { temperature: settings.temperature } : {}), ...(settings.max_tokens != null ? { max_tokens: settings.max_tokens } : {}) } }

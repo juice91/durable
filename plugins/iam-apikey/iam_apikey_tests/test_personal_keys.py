@@ -100,7 +100,7 @@ def test_without_a_membership_source_the_stored_scopes_stand_and_a_tenant_key_is
 
 
 def run_principal(provider, requested_by="zitadel:u1"):
-    provider._architect_run = lambda credential: ("t1", "00000000-0000-0000-0000-000000000001", requested_by)
+    provider._architect_run = lambda credential: ("t1", "00000000-0000-0000-0000-000000000001", requested_by, None)
     return asyncio.run(provider._run_token("run-token"))
 
 

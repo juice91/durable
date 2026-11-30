@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { JudgeBudgetNotice } from "@/components/shared/JudgeBudgetNotice";
 import { Button } from "@/components/ui/Button";
 import { routes } from "@/lib/routes";
 import {
@@ -46,6 +47,8 @@ export function AttachedScorers({ agentId, mayEdit = true }: { agentId: string; 
     return () => controller.abort();
   }, [load]);
 
+  // The daily cap matters once a judge is attached or about to be.
+  const judges = (attached ?? []).some((s) => s.evaluator.kind === "llm_judge") || available.some((s) => s.id === choice && s.evaluator.kind === "llm_judge");
   const attachedIds = new Set((attached ?? []).map((s) => s.id));
   const options = available.filter((s) => !attachedIds.has(s.id));
 
@@ -110,6 +113,7 @@ export function AttachedScorers({ agentId, mayEdit = true }: { agentId: string; 
           Create scorers on the <Link href={routes.scorers()} className="underline underline-offset-4">Scorers page</Link>.
         </p>
       ) : null}
+      {judges ? <JudgeBudgetNotice /> : null}
       {error ? <p role="alert" className="text-caption text-destructive-text">{error}</p> : null}
     </div>
   );

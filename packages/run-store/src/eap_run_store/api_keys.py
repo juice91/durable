@@ -53,7 +53,7 @@ API_KEY_PREFIX = "pos_"
 # endpoint (/api/v1/mcp); `manage` implies `mcp` and also changes it. A key without either is refused there.
 # `run` is an external agent's key (docs/external-access.md): it belongs to an external client and carries nothing else.
 RUN_SCOPE = "run"
-API_KEY_SCOPES = ("agui:run", "mcp", "manage", "otlp", RUN_SCOPE)
+API_KEY_SCOPES = ("agui:run", "mcp", "manage", "otlp", RUN_SCOPE, "publish", "approvals:own")
 RUN_KEY_DEFAULT_EXPIRY_DAYS = 90
 RUN_KEY_MAX_EXPIRY_DAYS = 365
 DEFAULT_API_KEY_SCOPES = ("agui:run",)

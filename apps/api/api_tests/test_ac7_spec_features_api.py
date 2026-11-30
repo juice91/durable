@@ -60,6 +60,8 @@ def pinned_prices(tmp_path, monkeypatch):
     path = tmp_path / "pinned-prices.json"
     path.write_text(json.dumps({"models": {"test:*": PERIOD, "litellm:*": PERIOD}}), encoding="utf-8")
     monkeypatch.setenv("EAP_MODEL_PRICES_FILE", str(path))
+    # The specs here use tools; whether their models call them is test_tool_calling_api's subject.
+    monkeypatch.setenv("EAP_TOOL_CALLING_MODELS", "openai:*,litellm:*")
 
 
 def _h(tenant: str) -> dict[str, str]:

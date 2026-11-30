@@ -85,12 +85,19 @@ from pydantic_ai.output import NativeOutput, PromptedOutput, StructuredDict, Too
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
 from pydantic_core import to_jsonable_python
 
+from eap_run_store import AgentSupervisionStore
 from eap_run_store.approvals import decision_event_key, tool_approval_topic
+from eap_schemas import settings as platform_settings
 from eap_schemas import AgentSpec, approval_required_tool_names
 from eap_schemas.approvals import DEFAULT_APPROVAL_TIMEOUT_HOURS, EVAL_DENIED_MESSAGE, TIMED_OUT_MESSAGE, denial_message
 from eap_schemas.architect import CONTROL_TOOL_PREFIX
 from eap_schemas.http_request import http_request_secret_names
+from eap_schemas.supervision import WORKFLOW_MANAGEMENT_TOOL_PREFIX
+from eap_worker.db_retry import DB_STEP_RETRY
+from eap_worker import run_queue
 from eap_worker.grants import denial_for_secrets
+from eap_worker.guarded_call import secrets_needing_approval
+from eap_worker.workflow_management import assess_step, gated_action
 from eap_schemas.tools import HTTP_REQUEST_TOOL_ID, builtin_tool_name
 from eap_schemas.output import MAX_OUTPUT_ERROR_BYTES, MAX_OUTPUT_ERRORS, OUTPUT_TOOL_NAME
 from eap_worker.crash import crash_point
@@ -319,22 +326,13 @@ def approvable_tool_call_id(tool_call_id: Any) -> bool:
     )
 
 
-def _env_seconds(name: str, default: float) -> float:
-    import os
-
-    try:
-        return max(0.1, float(os.environ.get(name, str(default))))
-    except ValueError:
-        return default
-
-
 def read_approval_timing() -> dict[str, float]:
     """The approval knobs, read ONCE inside eap.start_run and recorded with it: seconds per
     `timeout_hours` hour (EAP_WORKFLOW_HOUR_SECONDS, default 3600, as for workflow approval steps)
     and the longest single wait for a wake-up (EAP_APPROVAL_POLL_SECONDS, default 3600)."""
     return {
-        "hour_seconds": _env_seconds("EAP_WORKFLOW_HOUR_SECONDS", 3600.0),
-        "poll_seconds": _env_seconds("EAP_APPROVAL_POLL_SECONDS", 3600.0),
+        "hour_seconds": max(0.1, platform_settings.get("EAP_WORKFLOW_HOUR_SECONDS")),
+        "poll_seconds": max(0.1, platform_settings.get("EAP_APPROVAL_POLL_SECONDS")),
     }
 
 
@@ -396,12 +394,14 @@ def _call_args(call: ToolCallPart) -> Any:
 HTTP_REQUEST_TOOL_NAME = builtin_tool_name(HTTP_REQUEST_TOOL_ID)
 
 
-def _names_secret(args: Any) -> bool:
-    return bool(http_request_secret_names(args))
+def _secrets_to_approve(deps: Any, tool_name: str, args: Any) -> list[str]:
+    """The secret names of a call that wait for a person (eap_worker.guarded_call.secrets_needing_approval). A
+    run from before that rule asks for `http.request` only, as it recorded."""
+    if not getattr(deps, "guarded_calls", False):
+        return http_request_secret_names(args) if tool_name == HTTP_REQUEST_TOOL_NAME else []
+    from eap_worker.runtime import get_runtime
 
-
-def _http_call_with_secret(call: ToolCallPart) -> bool:
-    return call.tool_name == HTTP_REQUEST_TOOL_NAME and _names_secret(_call_args(call))
+    return secrets_needing_approval(get_runtime().registry, tool_name, args)
 
 
 def _approval_summary(call: ToolCallPart) -> str | None:
@@ -423,7 +423,7 @@ def _approval_summary(call: ToolCallPart) -> str | None:
         return None
 
 
-def _enriched_summary(tenant_id: str, data: dict[str, Any]) -> str | None:
+def _enriched_summary(tenant_id: str, data: dict[str, Any], run_id: str | None = None) -> str | None:
     """The Architect's gated tools word their approval card with facts read from the database (publish
     warnings, versions, referencing workflows, schedules). The registry summariser is pure and has no
     tenant, so those facts are read here, inside the begin step: its recorded result keeps the wording
@@ -432,6 +432,12 @@ def _enriched_summary(tenant_id: str, data: dict[str, Any]) -> str | None:
     from eap_worker.runtime import get_runtime
 
     rt = get_runtime()
+    if run_id is not None and str(data.get("tool_name", "")).startswith(WORKFLOW_MANAGEMENT_TOOL_PREFIX):
+        try:  # a workflow publish or activation: the words the API recorded when it decided approval was needed
+            shown = AgentSupervisionStore(rt.engine).assessment(tenant_id, run_id, str(data.get("tool_call_id")))
+            return None if shown is None else shown.summary
+        except Exception:  # noqa: BLE001 - a summary is a courtesy, never a reason to fail the run
+            return None
     tool_id = rt.registry.tool_id_for_name(str(data.get("tool_name", "")))
     if tool_id == "kb.source.sync":  # the source's name, for "Start a <mode> sync of source '<name>'"
         try:
@@ -452,7 +458,7 @@ def _enriched_summary(tenant_id: str, data: dict[str, Any]) -> str | None:
         return None
 
 
-@DBOS.step(name="eap.tool_approval_begin")
+@DBOS.step(name="eap.tool_approval_begin", **DB_STEP_RETRY)
 async def tool_approval_begin_step(
     run_id: str,
     tenant_id: str,
@@ -485,7 +491,7 @@ async def tool_approval_begin_step(
                 return {"deadline": None, "duplicate": True}
         deadline = batch_deadline if batch_deadline is not None else time.time() + timeout_seconds
         payload = {**data, "deadline": datetime.fromtimestamp(deadline, tz=timezone.utc).isoformat()}
-        if (facts := _enriched_summary(tenant_id, data)) is not None:
+        if (facts := _enriched_summary(tenant_id, data, run_id)) is not None:
             payload["summary"] = facts
         event, _created = rt.event_log.append_approval_waiting(tenant_id, run_id, "tool", tool_call_id, payload)
         crash_point("after_event_write", event_key=key)
@@ -497,7 +503,7 @@ async def tool_approval_begin_step(
     return await asyncio.to_thread(work)
 
 
-@DBOS.step(name="eap.tool_approval_decisions")
+@DBOS.step(name="eap.tool_approval_decisions", **DB_STEP_RETRY)
 async def tool_approval_decisions_step(
     run_id: str, tenant_id: str, tool_call_ids: list[str], timed_out: bool
 ) -> dict[str, dict[str, Any]]:
@@ -524,7 +530,7 @@ async def tool_approval_decisions_step(
     return await asyncio.to_thread(work)
 
 
-@DBOS.step(name="eap.tool_approval_deny")
+@DBOS.step(name="eap.tool_approval_deny", **DB_STEP_RETRY)
 async def tool_approval_deny_step(
     run_id: str, tenant_id: str, tool_call_id: str, data: dict[str, Any], event_key: str | None = None
 ) -> None:
@@ -641,16 +647,17 @@ async def wait_for_tool_approvals(
     if waiting and batch:
         assert deadline is not None
         topic = tool_approval_topic(run_id)
-        while True:
-            found = await tool_approval_decisions_step(run_id, tenant_id, batch, False)
-            if len(found) == len(batch):
-                break
-            remaining = deadline - await clock_step()
-            if remaining <= 0:
-                found = await tool_approval_decisions_step(run_id, tenant_id, batch, True)
-                break
-            # Only a nudge: the next round reads the decision events, whatever the message says.
-            await DBOS.recv_async(topic, timeout_seconds=min(remaining, settings.poll_seconds))
+        with run_queue.parked(run_id):  # a person may take hours: no queue slot for the wait
+            while True:
+                found = await tool_approval_decisions_step(run_id, tenant_id, batch, False)
+                if len(found) == len(batch):
+                    break
+                remaining = deadline - await clock_step()
+                if remaining <= 0:
+                    found = await tool_approval_decisions_step(run_id, tenant_id, batch, True)
+                    break
+                # Only a nudge: the next round reads the decision events, whatever the message says.
+                await DBOS.recv_async(topic, timeout_seconds=min(remaining, settings.poll_seconds))
         decisions.update(found)
 
     return DeferredToolResults(approvals={c.tool_call_id: _result_for(decisions.get(c.tool_call_id)) for c in calls})
@@ -676,16 +683,24 @@ class SpecCapability(AbstractCapability[Any]):
     async def after_tool_validate(
         self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any
     ) -> Any:
-        """`http.request` is gated per call: one whose arguments name a secret (`secret:<name>`) needs a
-        person's approval, whatever the spec's `approvals`; one without runs as any tool. Pure (the
-        approved re-run passes)."""
-        if tool_def.name == HTTP_REQUEST_TOOL_NAME and not ctx.tool_call_approved and _names_secret(args):
+        """A call is gated by what the model put in it: one whose arguments name a secret (`secret:<name>`)
+        that the tool would resolve needs a person's approval, whatever the spec's `approvals`; one without
+        runs as any tool. Pure (the approved re-run passes)."""
+        names = [] if ctx.tool_call_approved else _secrets_to_approve(ctx.deps, tool_def.name, args)
+        if names:
             # Agent-bound grants come first: a secret the run was not granted asks no one (the call is refused with
             # `permission_denied` when it runs), so there is no approval card for it.
             denial = await asyncio.to_thread(
-                denial_for_secrets, ctx.deps.tenant_id, getattr(ctx.deps, "run_id", None), http_request_secret_names(args)
+                denial_for_secrets, ctx.deps.tenant_id, getattr(ctx.deps, "run_id", None), names
             )
             if denial is None:
+                raise ApprovalRequired()
+        if not ctx.tool_call_approved and (action := gated_action(getattr(ctx.deps, "spec", None), tool_def.name)):
+            # The API decides whether this publish or activation waits for a person (eap_worker.workflow_management); it
+            # checks again when the call runs. A call id the card could not address is left for it to refuse.
+            if approvable_tool_call_id(call.tool_call_id) and await assess_step(
+                ctx.deps.tenant_id, str(ctx.deps.run_id), action, args, call.tool_call_id
+            ):
                 raise ApprovalRequired()
         return args
 
@@ -698,7 +713,9 @@ class SpecCapability(AbstractCapability[Any]):
         gated = approval_required_tool_names(spec) if getattr(spec, "approvals", None) is not None else set()
         # `control__*` manage tools are declared unapproved by the bridge itself (read ones never defer)
         calls = [c for c in requests.approvals
-                 if c.tool_name in gated or c.tool_name.startswith(CONTROL_TOOL_PREFIX) or _http_call_with_secret(c)]
+                 if c.tool_name in gated or c.tool_name.startswith(CONTROL_TOOL_PREFIX)
+                 or _secrets_to_approve(ctx.deps, c.tool_name, _call_args(c))
+                 or gated_action(spec, c.tool_name)]  # deferred by after_tool_validate on the API's answer
         if not calls:
             return None
         approvals = getattr(spec, "approvals", None)

@@ -135,14 +135,16 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 PLUGIN_DEPENDENT_MODULES = frozenset({
     "test_ac18_cross_tenant", "test_agui15_security", "test_agui6_agent_endpoints",
     "test_agui6_agent_endpoints_acceptance", "test_agui8_acceptance", "test_agui9_hardening",
-    "test_agui9_hardening_acceptance", "test_agui_attachments_api", "test_api_keys_api",
+    "test_agui9_hardening_acceptance", "test_agui_attachments_api", "test_agui_signed_in_users",
+    "test_api_keys_api",
     "test_api_keys_api_acceptance", "test_architect_control_seam", "test_iam_p0a", "test_iam_p0b", "test_mcp_control_evals",
     "test_mcp_control_manage", "test_mcp_control_read", "test_mcp_control_revisions", "test_otlp_ingest",
-    "test_webhooks_p1", "test_webhooks_mcp",
+    "test_webhooks_p1", "test_webhooks_mcp", "test_run_options_authoring",
 })
 # Single tests: they set EAP_AUTH_MODE=production with no plug-in lists (the fakes select their own), or send a key.
 PLUGIN_DEPENDENT_TESTS = frozenset({
     "test_app_refuses_to_start_without_explicit_dev_auth", "test_api_key_may_not_override_settings",
+    "test_agent_info_follows_the_run_routes_access_rules",
 })
 
 

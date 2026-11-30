@@ -3,10 +3,15 @@
 import os
 from typing import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session
 
 from eap_api.deps import get_session  # noqa: F401  (re-exported; the provider lives in eap_api.deps)
+from eap_run_store.pools import PoolSettings, app_engine
+
+POOL_ENV_PREFIX = "EAP_API_DB"
+# Of one API process (docs/configuration.md, "Database connections").
+DEFAULT_POOL = PoolSettings(pool_size=5, max_overflow=10, pool_timeout=30.0)
 
 
 def database_url_from_env() -> str:
@@ -21,16 +26,23 @@ def database_url_from_env() -> str:
 
 
 def get_engine(database_url: str | None = None):
-    """Get the database engine (Postgres only: JSONB columns, runs and LISTEN/NOTIFY need it)."""
+    """The engine of the API's requests (Postgres only: JSONB columns, runs and LISTEN/NOTIFY need it): a pool of
+    `EAP_API_DB_*`, through `EAP_DATABASE_POOLER` when set (`eap_run_store.pools`). What needs a session of its own
+    (LISTEN, the limiter's pool) takes `database_url`, not this engine's URL."""
     url = database_url if database_url is not None else database_url_from_env()
-    engine = create_engine(url)
-    if engine.dialect.name != "postgresql":
-        engine.dispose()
-        raise RuntimeError(f"EAP_DATABASE_URL must point at Postgres, got a {engine.dialect.name!r} URL")
-    return engine
+    dialect = make_url(url).get_backend_name()
+    if dialect != "postgresql":
+        raise RuntimeError(f"EAP_DATABASE_URL must point at Postgres, got a {dialect!r} URL")
+    return app_engine(url, POOL_ENV_PREFIX, DEFAULT_POOL)
 
 
-def get_db(engine: create_engine) -> Generator[Session, None, None]:
+def listen_conninfo(database_url: str) -> str:
+    """The libpq connection string of the LISTEN connection, which needs a server session of its own: the database URL
+    itself, never the pooler."""
+    return make_url(database_url).set(drivername="postgresql").render_as_string(hide_password=False)
+
+
+def get_db(engine: Engine) -> Generator[Session, None, None]:
     """Dependency for FastAPI routes to get a database session."""
     session = Session(engine)
     try:

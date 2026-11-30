@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import ApiKeyStore, EventLog, RunStore
 from eap_run_store.definitions import publish_workflow
 from eap_run_store.external_access import (
@@ -97,9 +98,11 @@ def world(engine):
     yield World()
     with engine.begin() as conn:
         for t in tenants:
-            for table in ("external_runs", "external_endpoints", "api_keys", "workflow_exports", "external_clients",
-                          "pending_approvals", "execution_events"):
-                conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": t})
+            delete_tenant_rows(
+                conn, t,
+                "external_runs", "external_endpoints", "api_keys", "workflow_exports", "external_clients",
+                "pending_approvals", "execution_events",
+            )
             conn.execute(text("DELETE FROM runs WHERE tenant_id = :t"), {"t": t})
             conn.execute(text("DELETE FROM workflow_versions WHERE tenant_id = :t"), {"t": t})
             conn.execute(text("DELETE FROM workflows WHERE tenant_id = :t"), {"t": t})
@@ -165,11 +168,16 @@ def test_a_run_key_cannot_name_another_tenants_client(world, engine):
 def test_the_database_refuses_an_unrestricted_or_mixed_run_key(world, engine):
     t = world.tenant()
     made = run_key(world, t, world.client(t))
-    for change in ("workflow_ids = NULL", "expires_at = NULL", "external_client_id = NULL",
-                   "scopes = '[\"run\",\"manage\"]'::jsonb", "agent_ids = '[]'::jsonb"):
+    for statement in (
+        "UPDATE api_keys SET workflow_ids = NULL WHERE id = :i",
+        "UPDATE api_keys SET expires_at = NULL WHERE id = :i",
+        "UPDATE api_keys SET external_client_id = NULL WHERE id = :i",
+        "UPDATE api_keys SET scopes = '[\"run\",\"manage\"]'::jsonb WHERE id = :i",
+        "UPDATE api_keys SET agent_ids = '[]'::jsonb WHERE id = :i",
+    ):
         with pytest.raises(IntegrityError):
             with engine.begin() as conn:
-                conn.execute(text(f"UPDATE api_keys SET {change} WHERE id = :i"), {"i": made.record.id})
+                conn.execute(text(statement), {"i": made.record.id})
 
 
 # ------------------------------------------------------------------------------------------------ exports, contract

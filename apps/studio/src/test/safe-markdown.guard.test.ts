@@ -35,7 +35,7 @@ export function markdownViolations(file: string, source: string): string[] {
   if (file === SAFE) return problems;
   const imports = source.match(/import\s+[^;]*?from\s+["']react-markdown["']/g) ?? [];
   for (const imp of imports) {
-    const typeOnly = /^import\s+type\s/.test(imp) || /^import\s*\{\s*(type\s+\w+\s*,?\s*)+\}\s*from/.test(imp);
+    const typeOnly = /^import\s+type\s/.test(imp) || /^import\s*\{\s*type\s+\w+(?:\s*,\s*type\s+\w+)*\s*(?:,\s*)?\}\s*from/.test(imp);
     if (!typeOnly) problems.push(`${rel}: imports react-markdown at runtime; use SafeMarkdown`);
   }
   // A bare side-effect import, `import("react-markdown")` (next/dynamic included), `require(...)`.
@@ -76,6 +76,10 @@ describe("safe Markdown guard", () => {
     expect(markdownViolations(f, 'import ReactMarkdown from "react-markdown";\nconst x = <ReactMarkdown skipHtml>{t}</ReactMarkdown>;')).toHaveLength(2);
     expect(markdownViolations(f, 'import { type Components } from "react-markdown";')).toEqual([]);
     expect(markdownViolations(f, 'import type { Components } from "react-markdown";')).toEqual([]);
+    expect(markdownViolations(f, 'import {\n  type Components,\n  type Options,\n} from "react-markdown";')).toEqual([]);
+    expect(markdownViolations(f, 'import { type Components, defaultUrlTransform } from "react-markdown";')).toHaveLength(1);
+    // An unfinished list of many type names is read in one pass.
+    expect(markdownViolations(f, `import {${" type a".repeat(5000)} x } from "react-markdown";`)).toHaveLength(1);
     expect(markdownViolations(f, 'import rehypeRaw from "rehype-raw";')).toHaveLength(1);
     expect(markdownViolations(f, 'const M = dynamic(() => import("react-markdown"));')).toHaveLength(1);
     expect(markdownViolations(f, "const M = await import('react-markdown');")).toHaveLength(1);

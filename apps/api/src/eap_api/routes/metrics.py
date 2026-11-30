@@ -9,7 +9,8 @@ Common query parameters: `from`, `to` (ISO 8601; a value without an offset is UT
 7 days ending now), `agent_id`, `model` (our id `provider:name`), `provider`, `kind`
 (`agent` | `tool` | `workflow` | `kb_ingest` | `eval`; AC.17 adds `eval`), `operation` (RM.19: `chat` |
 `moderation` | `observer` | `reflector` | `embedding` | `judge` (AC.17: an eval run's LLM-judge
-requests, `judge:` keys), a partition of the model requests, or `memory` = observer, reflector and
+requests, `judge:` keys) | `scoring` (live LLM-judge scorers, `score:judge:` keys: the cost of scoring,
+in no run's own totals), a partition of the model requests, or `memory` = observer, reflector and
 the semantic recall and index embeddings). Bounds: `from < to`, a range of at most 90 days, at most 400 time
 buckets, at most 50 breakdown groups; all 422 with a fixed message. A query that exceeds the 5 s
 statement timeout answers 503. `cost_usd` is a decimal string (same form as the run API); latency
@@ -32,6 +33,7 @@ from eap_api.request_guard import GuardedJsonRoute
 from eap_api.schemas import ErrorDetail
 from eap_api.service_deps.runs import MetricsServiceDep
 from eap_api.services.metrics import MetricName, MetricsQuery, MetricsService
+from eap_schemas import RunKind
 
 PrincipalDep = Annotated[Principal, Depends(current_principal)]
 
@@ -51,8 +53,10 @@ def metrics_query(
     agent_id: uuid.UUID | None = None,
     model: Annotated[str | None, Query(min_length=1, max_length=256)] = None,
     provider: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
-    kind: Literal["agent", "tool", "workflow", "kb_ingest", "eval", "kb_source_sync"] | None = None,
-    operation: Literal["chat", "moderation", "observer", "reflector", "embedding", "judge", "memory"] | None = None,
+    kind: RunKind | None = None,
+    operation: Literal[
+        "chat", "moderation", "observer", "reflector", "embedding", "judge", "scoring", "memory"
+    ] | None = None,
 ) -> MetricsQuery:
     return service.build_query(
         principal.tenant_id, from_, to, agent_id=str(agent_id) if agent_id is not None else None, model=model,

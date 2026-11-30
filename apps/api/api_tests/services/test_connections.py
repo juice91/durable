@@ -59,7 +59,7 @@ class FakeStore:
 
 @pytest.fixture
 def svc():
-    service = ConnectionService(None, lambda engine: None)
+    service = ConnectionService(None, lambda engine: None, reserved_secrets=lambda tenant, names: set(names) & {"kept"})
     service._store = FakeStore()
     return service
 
@@ -67,6 +67,14 @@ def svc():
 def body(**over):
     return {"name": "gh", "kind": "api_token", "config": {"provider": "github"},
             "credential_refs": {"token": "secret:gh"}, **over}
+
+
+def test_a_reference_to_a_reserved_secret_is_refused(svc):
+    for call in (lambda b: svc.create(TENANT, b), lambda b: svc.update(TENANT, CID, {"credential_refs": b["credential_refs"]}, None)):
+        with pytest.raises(InvalidInput) as raised:
+            call(body(credential_refs={"token": "secret:kept"}))
+        assert raised.value.code == "secret_reserved"
+    assert svc._store.calls == []
 
 
 def test_create_returns_the_view_with_references_only(svc):

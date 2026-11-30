@@ -23,6 +23,14 @@ ACTION_MCP_MANAGE = "mcp.manage"
 ACTION_INGEST_WEBHOOK = "ingest.webhook"
 # An external agent starting, following or cancelling an exported workflow (the `run` API-key scope; docs/external-access.md).
 ACTION_RUN_EXTERNAL = "run.external"
+# A live agent run with the workflow management capability calling `/api/v1/agent-workflows` (docs/agents/supervision.md):
+# the only action for which the run-token identity answers for a run of an agent other than the built-in Architect.
+ACTION_AGENT_WORKFLOWS = "agent.workflows"
+
+
+# `Principal.extra` key a development identity provider sets (True) on the users it makes: the loopback dev bearer and
+# the test fake. Entry points that offer developer-only run options to it check this; every other user is a signed-in one.
+EXTRA_DEV_BEARER = "dev_bearer"
 
 
 class Principal(BaseModel):

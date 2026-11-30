@@ -9,9 +9,11 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from dbos import DBOS
 from sqlalchemy import text
 
 # Imported at collection, so the workflow is registered before the session worker launches DBOS.
+from eap_schemas.run_queue import RUN_QUEUE_NAME
 from eap_worker.schedule_tick import (
     SCHEDULE_TICK_SCHEDULE_NAME,
     ScheduleTickConfigError,
@@ -71,15 +73,13 @@ def make_schedule(worker, tenant):
         return schedule, workflow_id
 
     yield make
-    # Let the started runs finish before the tenant fixture deletes their rows.
+    # Let the started runs finish before the tenant fixture deletes their rows. Asked of DBOS, not of the run
+    # rows: several tests leave a run `queued` that never had a workflow.
     with worker.engine.connect() as conn:
-        ids = [r[0] for r in conn.execute(text("SELECT id FROM runs WHERE tenant_id = :t"), {"t": tenant})]
-    for run_id in ids:
-        try:
-            wait_for(lambda: (worker.run_store.get_run(tenant, uuid.UUID(run_id)) or {}).get("status")
-                     in ("succeeded", "failed", "cancelled"), timeout=30, what="scheduled run end")
-        except AssertionError:
-            pass
+        ids = [str(r[0]) for r in conn.execute(text("SELECT id FROM runs WHERE tenant_id = :t"), {"t": tenant})]
+    if ids:
+        wait_for(lambda: not DBOS.list_workflows(workflow_ids=ids, status=["PENDING", "ENQUEUED"]),
+                 timeout=30, what="the started runs' workflows to end")
     with worker.engine.begin() as conn:
         conn.execute(text("DELETE FROM workflow_schedules WHERE tenant_id = :t"), {"t": tenant})
     cleanup_definitions(worker.engine, tenant)
@@ -89,7 +89,7 @@ def _past(**kw) -> datetime:
     return datetime.now(timezone.utc) - timedelta(**kw)
 
 
-def test_tick_creates_one_run_per_due_schedule_and_advances_next_fire(worker, tenant, make_schedule):
+def test_tick_creates_one_run_per_due_schedule_and_advances_next_fire(worker, client, tenant, make_schedule):
     due, workflow_id = make_schedule(next_fire_at=_past(minutes=1))
     future, _ = make_schedule(next_fire_at=datetime.now(timezone.utc) + timedelta(hours=1))
     run_tick()
@@ -105,6 +105,9 @@ def test_tick_creates_one_run_per_due_schedule_and_advances_next_fire(worker, te
     wait_for(lambda: (worker.run_store.get_run(tenant, uuid.UUID(runs[0]["id"])) or {}).get("status") == "completed",
              timeout=30, what="the scheduled run to complete")
     assert worker.run_store.get_run(tenant, uuid.UUID(runs[0]["id"]))["schedule_id"] == due["id"]
+    # Queued under the run queue's caps in the tenant's partition, not started by the tick's own worker.
+    (queued,) = client.list_workflows(workflow_ids=[runs[0]["id"]])
+    assert (queued.queue_name, queued.queue_partition_key) == (RUN_QUEUE_NAME, tenant)
 
 
 def test_tick_is_idempotent_for_the_same_fire_time(worker, tenant, make_schedule):
@@ -421,7 +424,7 @@ def _queued_run(worker, tenant, schedule, workflow_id, *, scheduled: bool, start
     workflow_status row), as for a legitimate backlog."""
     import json
 
-    from dbos import DBOS, SetWorkflowID
+    from dbos import SetWorkflowID
 
     from eap_worker.workflow_run import workflow_run
 
@@ -503,3 +506,41 @@ def test_scheduled_run_that_returns_skipped_ends_skipped(worker, tenant, make_sc
     assert ended["status"] == "skipped" and "outside_slot" in ended["output"]
     last = _schedules(worker).last_runs(tenant, [schedule["id"]])[schedule["id"]]
     assert last["status"] == "skipped" and last["detail"] == "outside_slot"
+
+
+def test_a_fire_does_not_adopt_a_run_the_schedule_did_not_create(worker, tenant, make_schedule):
+    from eap_worker.schedule_tick import run_id_for
+
+    fire_at = _past(minutes=1).replace(microsecond=0)
+    schedule, _ = make_schedule(next_fire_at=fire_at)
+    taken = run_id_for(schedule["id"], fire_at)
+    worker.run_store.create_run(tenant, uuid.uuid4(), 1, "something else", taken)
+
+    counts = run_tick()
+
+    assert (counts["fired"], counts["failed"]) == (0, 1)
+    row = _schedules(worker).get(tenant, schedule["id"])
+    assert row["active"] is True and row["last_error"] == "derived_run_mismatch"
+    assert row["next_fire_at"] > datetime.now(timezone.utc) and row["last_fired_at"] is None
+    assert _runs(worker, schedule["id"]) == []
+    assert DBOS.list_workflows(workflow_ids=[str(taken)]) == []
+
+
+def test_a_repeated_fire_starts_what_the_first_one_recorded(worker, tenant, make_schedule):
+    """The tick died after the run row was committed and before the claim was: the same row is adopted, with its
+    own version and input."""
+    from eap_run_store import RunActor
+    from eap_worker.schedule_tick import run_id_for
+
+    fire_at = _past(minutes=1).replace(microsecond=0)
+    schedule, workflow_id = make_schedule(next_fire_at=fire_at)
+    run_id = run_id_for(schedule["id"], fire_at)
+    worker.run_store.create_workflow_run(
+        tenant, workflow_id, 1, '{"q":"recorded"}', run_id, schedule_id=schedule["id"],
+        actor=RunActor(kind="service", subject=schedule["id"]),
+    )
+
+    assert run_tick()["fired"] == 1
+
+    wait_for(lambda: worker.run_store.get_run(tenant, run_id)["status"] == "completed", what="the adopted run")
+    assert worker.run_store.get_run(tenant, run_id)["input"] == '{"q":"recorded"}'

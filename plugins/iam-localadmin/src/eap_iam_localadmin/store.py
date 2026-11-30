@@ -155,18 +155,21 @@ class AdminStore:
 
     # --- first-run setup ---------------------------------------------------------------------------------------------
 
-    def save_setup_code(self, code_hash: str) -> bool:
-        """Replace the tenant's setup code; False (nothing saved) when the account exists."""
+    def save_setup_code(self, code_hash: str, *, unless_issued_since: datetime | None = None) -> bool:
+        """Replace the tenant's setup code; False (nothing saved) when the account exists, or when a code issued at or
+        after `unless_issued_since` is there (of concurrent callers with the same moment exactly one saves)."""
         with self.engine.begin() as c:
             if self._account(c) is not None:
                 return False
-            c.execute(
+            older = None if unless_issued_since is None else setup_codes.c.created_at < unless_issued_since
+            statement = (
                 insert(setup_codes)
                 .values(tenant_id=self.tenant_id, code_hash=code_hash, created_at=self._clock())
                 .on_conflict_do_update(index_elements=["tenant_id"],
-                                       set_={"code_hash": code_hash, "created_at": self._clock()})
+                                       set_={"code_hash": code_hash, "created_at": self._clock()}, where=older)
+                .returning(setup_codes.c.tenant_id)
             )
-        return True
+            return c.execute(statement).first() is not None
 
     def setup_code_hash(self) -> str | None:
         with self.engine.connect() as c:

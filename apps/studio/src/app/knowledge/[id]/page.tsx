@@ -15,6 +15,7 @@ import { KnowledgeDeleteFlow } from "@/components/knowledge/KnowledgeDeleteFlow"
 import { ingestCostLabel, KnowledgeBaseStatusBadge, knowledgeTabs } from "@/components/knowledge/knowledgeUi";
 import { ReindexDialog } from "@/components/knowledge/ReindexDialog";
 import { SearchTab } from "@/components/knowledge/SearchTab";
+import { SettingsTab } from "@/components/knowledge/SettingsTab";
 import { SourcesTab } from "@/components/knowledge/SourcesTab";
 import { UploadSheet } from "@/components/knowledge/UploadSheet";
 import { useIngestProgress } from "@/components/knowledge/useIngestProgress";
@@ -340,6 +341,18 @@ function KnowledgeBaseDetailView() {
             {tab === "search" ? <SearchTab kbId={kb.id} /> : null}
             {tab === "sources" ? <SourcesTab kbId={kb.id} kbName={kb.name} /> : null}
             {tab === "runs" ? <IngestRunsTab kbId={kb.id} documents={docs.documents} refreshKey={runsRefresh} /> : null}
+            {tab === "settings" ? (
+              <SettingsTab
+                key={kb.id}
+                kb={kb}
+                mayEdit={mayEdit}
+                onSaved={() => void loadKb()}
+                onReextracted={() => {
+                  setRunsRefresh((n) => n + 1);
+                  void loadKb();
+                }}
+              />
+            ) : null}
             {tab === "access" ? <ResourceAccessPanel kind="knowledge_base" id={kb.id} /> : null}
           </>
         ) : null}
@@ -405,7 +418,7 @@ function KnowledgeBaseDetailView() {
 /**
  * `/knowledge/:id` (RM.16): the knowledge base header (switcher; Upload, Reindex, Delete), its
  * totals and ingest cost, and the tabs Documents (default), Search (`?tab=search`) and Ingest runs
- * (`?tab=runs`) and Sources (`?tab=sources`). `?doc=<key>` opens a document's Sheet; the page hosts the trace Sheet, whose tab
+ * (`?tab=runs`), Sources (`?tab=sources`) and Settings (`?tab=settings`). `?doc=<key>` opens a document's Sheet; the page hosts the trace Sheet, whose tab
  * parameter is `traceTab` (`tab` is the page's own).
  */
 export default function KnowledgeBasePage() {

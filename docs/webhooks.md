@@ -129,7 +129,9 @@ Every lifecycle step is a `webhook_trigger_events` row (`created`, `updated`, `e
 mutating call. Every authenticated delivery is a `webhook_deliveries` row (outcome, reason, size, timestamp skew, secret
 slot, the run it started); a stale delivery with a valid signature is a row too (it proves the sender). Failures without
 a valid signature are **counters in memory, not rows** (an attacker must not write to the database at the rate of their
-bandwidth); Studio shows them since the last API restart. No body, signature, secret or header value is stored or logged.
+bandwidth); Studio shows them since the last API restart. With `EAP_RATE_LIMIT_BACKEND=shared` the one thing such a
+request can write is its address's rate bucket (a digest, dropped after ten idle minutes), at most the limit per minute
+and API process ([Expose Studio and the API](expose.md)). No body, signature, secret or header value is stored or logged.
 The run's `run_started` event carries `source: {kind: "webhook", trigger_id, trigger_name, delivery_id}`.
 
 ## API

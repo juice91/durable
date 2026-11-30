@@ -39,6 +39,11 @@ A **source** binds a connection to a knowledge base and is synced by a workflow 
 adapter is built in ([GitHub source](../providers/github.md)); other providers are plug-ins
 ([provider packages](../providers/index.md)).
 
+## Images in PDFs
+
+A knowledge base can also index the figures of its PDFs (off by default), so a text query finds a diagram or a plot:
+see [Images in knowledge bases](../knowledge/images.md).
+
 ## Change the embedding model
 
 **Reindex** re-embeds the whole knowledge base. Run the dry run first: it estimates tokens and cost.

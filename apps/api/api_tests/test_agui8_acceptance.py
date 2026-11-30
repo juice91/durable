@@ -422,7 +422,7 @@ def test_payload_rules_are_422_before_anything_is_recorded(api, tenant):
         "editedArgs": ("edited_args_unsupported", approve([one], editedArgs={"x": 1})),
         "non-bool": ("resume_payload_invalid", approve([one], True)[:0] + [{"interruptId": one, "status": "resolved", "payload": {"approved": "yes"}}]),
         "no payload": ("resume_payload_invalid", [{"interruptId": one, "status": "resolved"}]),
-        "long reason": ("resume_payload_invalid", approve([one], reason="x" * 501)),
+        "long reason": ("resume_payload_invalid", approve([one], reason="x" * 2001)),
     }
     for name, (code, entry) in bads.items():
         s, d, _ = post(client, wf_url(wf), body("th", "r3", resume=entry + good), h)
@@ -589,7 +589,7 @@ def test_keys_workflow_scoped_works_agent_only_and_cross_tenant_get_404(api, ten
     h = get_auth_header(tenant, "alice")
     wf = step_workflow(client, h)
     agent = publish_agent(client, h, ECHO)
-    key_id, key = make_key(client, tenant, workflow_ids=[wf])
+    key_id, key = make_key(client, tenant, workflow_ids=[wf], scopes=["agui:run", "approvals:own"])
     _, agent_only = make_key(client, tenant, agent_ids=[agent])
     other = f"o{uuid.uuid4().hex[:8]}"
     app.state.test_tenants.append(other)

@@ -327,6 +327,25 @@ const DENIAL_REASONS: Record<string, string> = {
   authz_unavailable: "authorization unavailable",
 };
 
+/** A run subscription's decision about this finished run, with the turn it started. */
+function SubscriptionDeliveryLine({ data }: { data: Record<string, unknown> }) {
+  const turn = typeof data.turn_run_id === "string" ? data.turn_run_id : null;
+  return (
+    <div className="text-sm" data-testid="event-subscription-delivery">
+      {turn ? (
+        <>
+          <span className="font-semibold text-muted-foreground">Woke a subscribed agent</span>
+          <TraceLink runId={turn} data-testid="event-subscription-turn-link" className="ml-2 text-xs text-primary underline-offset-4 hover:underline">
+            Open the turn
+          </TraceLink>
+        </>
+      ) : (
+        <span className="text-muted-foreground">Subscription skipped this run: {String(data.reason ?? "unknown").replaceAll("_", " ")}</span>
+      )}
+    </div>
+  );
+}
+
 /** `permission_denied`: the run asked for an MCP server or a secret its agent (or workflow) was not authorised to use. The
  * message is the readable refusal the model got ("agent X is not authorized to use MCP server Y"). */
 function PermissionDeniedLine({ data }: { data: Record<string, unknown> }) {
@@ -341,10 +360,56 @@ function PermissionDeniedLine({ data }: { data: Record<string, unknown> }) {
   );
 }
 
+// ------------------------------------------------------------- messages between runs
+
+const MESSAGE_KINDS: Record<string, string> = { send: "Message", question: "Question", reply: "Reply", notice: "Notice" };
+
+/** `agent_message_sent` / `_received` / `_undelivered`: what one run told another (docs/agents/communication.md). The
+ * body is shown as plain text, with a link to the other run. */
+function AgentMessageLine({ event }: { event: RunEvent }) {
+  const data = event.data as unknown as Record<string, unknown>;
+  const reason = typeof data.reason === "string" ? data.reason.replace(/^agent_message_/, "").replaceAll("_", " ") : "unknown";
+  if (event.type === "agent_question_escalated") {
+    return (
+      <div className="text-sm" data-testid="event-agent-message">
+        <span className="font-semibold text-warning-text">Question sent to a person: {reason}</span>
+      </div>
+    );
+  }
+  if (event.type === "agent_message_undelivered") {
+    return (
+      <div className="text-sm" data-testid="event-agent-message">
+        <span className="font-semibold text-warning-text">Message not delivered: {reason}</span>
+      </div>
+    );
+  }
+  const sent = event.type === "agent_message_sent";
+  const kind = MESSAGE_KINDS[String(data.kind)] ?? "Message";
+  const other = data.direction === "to_child" ? (sent ? "child" : "parent") : sent ? "parent" : "child";
+  const peer = typeof data.peer_run_id === "string" ? data.peer_run_id : null;
+  const body = typeof data.body === "string" ? data.body : null;
+  return (
+    <div className="text-sm" data-testid="event-agent-message">
+      <span className="font-semibold text-muted-foreground">
+        {kind} {sent ? "to" : "from"} the {other} run
+      </span>
+      {peer ? (
+        <TraceLink runId={peer} data-testid="event-agent-message-peer" className="ml-2 text-xs text-primary underline-offset-4 hover:underline">
+          Open the {other} run
+        </TraceLink>
+      ) : null}
+      {body !== null ? <p className="mt-1 whitespace-pre-wrap break-words text-foreground">{body}</p> : null}
+      {data.blocked === true ? <p className="mt-1 text-xs text-warning-text">Blocked by the input processors; the model did not read it.</p> : null}
+      {data.in_input === true ? <p className="mt-1 text-xs text-muted-foreground">Carried by this turn&apos;s input.</p> : null}
+    </div>
+  );
+}
+
 // ------------------------------------------------------------- agents as tools
 
 const AGENT_TOOL_STATUS_TITLES: Record<string, string> = {
   completed: "Agent call completed",
+  started: "Agent started in the background",
   refused: "Agent call refused",
   timeout: "Agent call timed out",
   failed: "Agent call failed",
@@ -363,18 +428,66 @@ function AgentToolLine({ event }: { event: RunEvent }) {
           ["tool", factText(data.tool_name)],
           ["version", factNumber(data.version)],
           ["depth", factNumber(data.depth)],
-          ["timeout", data.timeout_seconds !== undefined ? `${factNumber(data.timeout_seconds)} s` : null],
+          ["mode", factText(data.mode)],
+          // A background child has no time limit.
+          ["timeout", data.mode !== "background" && data.timeout_seconds !== undefined ? `${factNumber(data.timeout_seconds)} s` : null],
         ]}
       />
     );
   }
   const status = factText(data.status);
-  const ok = status === "completed";
+  const ok = status === "completed" || status === "started";
   return (
     <Facts
       testId="event-agent-tool-completed"
       title={(status && AGENT_TOOL_STATUS_TITLES[status]) || "Agent call ended"}
       tone={ok ? "normal" : "error"}
+      facts={[
+        ["tool", factText(data.tool_name)],
+        ["error", factText(data.error_code)],
+        ["output truncated", data.truncated === true ? "yes" : null],
+      ]}
+    />
+  );
+}
+
+// ------------------------------------------------------------- workflows as tools
+
+const WORKFLOW_TOOL_STATUS_TITLES: Record<string, string> = {
+  completed: "Workflow call completed",
+  skipped: "Workflow call completed (skipped)",
+  started: "Workflow started in the background",
+  refused: "Workflow call refused",
+  timeout: "Workflow call timed out",
+  failed: "Workflow call failed",
+  cancelled: "Workflow call cancelled",
+};
+
+/** `workflow_tool_started` / `workflow_tool_completed`: ids, version, depth and outcome, never values. The child run's
+ * trace opens from the generic "Open child run trace" link. */
+function WorkflowToolLine({ event }: { event: RunEvent }) {
+  const data = event.data;
+  if (event.type === "workflow_tool_started") {
+    return (
+      <Facts
+        testId="event-workflow-tool-started"
+        title={data.mode === "background" ? "Workflow call started" : "Waiting on workflow"}
+        facts={[
+          ["workflow", factText(data.workflow_name)],
+          ["tool", factText(data.tool_name)],
+          ["version", factNumber(data.version)],
+          ["depth", factNumber(data.depth)],
+          ["timeout", data.mode !== "background" && data.timeout_seconds !== undefined ? `${factNumber(data.timeout_seconds)} s` : null],
+        ]}
+      />
+    );
+  }
+  const status = factText(data.status);
+  return (
+    <Facts
+      testId="event-workflow-tool-completed"
+      title={(status && WORKFLOW_TOOL_STATUS_TITLES[status]) || "Workflow call ended"}
+      tone={status === "completed" || status === "started" || status === "skipped" ? "normal" : "error"}
       facts={[
         ["tool", factText(data.tool_name)],
         ["error", factText(data.error_code)],
@@ -596,9 +709,19 @@ function EventItem({ event }: EventItemProps) {
         return <ToolDecisionLine event={event} />;
       case "permission_denied":
         return <PermissionDeniedLine data={event.data} />;
+      case "subscription_delivery":
+        return <SubscriptionDeliveryLine data={event.data as unknown as Record<string, unknown>} />;
+      case "agent_message_sent":
+      case "agent_message_received":
+      case "agent_message_undelivered":
+      case "agent_question_escalated":
+        return <AgentMessageLine event={event} />;
       case "agent_tool_started":
       case "agent_tool_completed":
         return <AgentToolLine event={event} />;
+      case "workflow_tool_started":
+      case "workflow_tool_completed":
+        return <WorkflowToolLine event={event} />;
       case "processor_result":
         return <ProcessorLine data={event.data} />;
       case "embedding":

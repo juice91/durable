@@ -19,6 +19,7 @@ import pytest
 from sqlalchemy import text
 
 from eap_run_store import KnowledgeStore
+from eap_schemas.run_queue import run_queue_target
 from eap_worker import platform_tools
 from worker_tests.conftest import APP_VERSION, event_rows, wait_terminal
 from worker_tests.test_retrieve import ingest, kb_tenant, make_kb  # noqa: F401 - fixture
@@ -33,7 +34,7 @@ def _enqueue(worker, client, tenant: str, kb_id: str) -> uuid.UUID:
     input_json = json.dumps(args, sort_keys=True, separators=(",", ":"))
     worker.run_store.create_tool_run(tenant, "knowledge.search", input_json, run_id, knowledge_base_id=kb_id)
     client.enqueue(
-        {"queue_name": "eap-agent-runs", "workflow_name": "eap.tool_run", "workflow_id": str(run_id),
+        {**run_queue_target(tenant), "workflow_name": "eap.tool_run", "workflow_id": str(run_id),
          "app_version": APP_VERSION},
         str(run_id), tenant, "knowledge.search", input_json,
     )

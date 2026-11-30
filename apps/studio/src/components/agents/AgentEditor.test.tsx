@@ -134,7 +134,7 @@ describe("AgentEditor", () => {
     it("keeps existing mcp_tools when saving", async () => {
       mockSubmit.mockResolvedValue(undefined);
       render(<AgentEditor initialData={{ ...spec, mcp_tools: [{ server: "docs", tool: "search" }] }} onSubmit={mockSubmit} submitLabel="Save" />);
-      expect(screen.getByText("docs/search")).toBeInTheDocument();
+      expect(screen.getByRole("checkbox", { name: "docs/search" })).toBeChecked();
       fireEvent.click(screen.getByText("Save"));
       await waitFor(() => expect(mockSubmit).toHaveBeenCalled());
       expect(mockSubmit.mock.calls[0][0].mcp_tools).toEqual([{ server: "docs", tool: "search" }]);

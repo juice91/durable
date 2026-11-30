@@ -14,6 +14,8 @@ const statusStyles: Record<RunStatus, string> = {
   recovering: "bg-warning/10 text-warning-text",
   // AC.14: a running turn that waits for a person to approve a tool call.
   waiting_approval: "bg-warning/15 text-warning-text ring-1 ring-inset ring-warning",
+  // A workflow asleep in a `sleep` step: it goes on by itself.
+  sleeping: "bg-info/10 text-info-text",
   completed: "bg-success/10 text-success-text",
   // A "nothing to do" exit (workflow.return outcome "skipped"): a success, shown quietly in grey.
   skipped: "bg-muted text-muted-foreground",

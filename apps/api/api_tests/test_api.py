@@ -121,7 +121,7 @@ class TestAgents:
         data = response.json()
         assert data["name"] == "Test Agent"
         # Response follows contract: {id, name, draft_spec, latest_version}
-        assert set(data.keys()) == {"id", "name", "draft_spec", "latest_version", "latest_spec_summary", "draft_dirty", "archived", "builtin", "builtin_role", "revision"}
+        assert set(data.keys()) == {"id", "name", "draft_spec", "latest_version", "latest_spec_summary", "draft_dirty", "archived", "builtin", "builtin_role", "revision", "bot"}
         assert data["draft_spec"] is not None
         assert data["latest_version"] is None
         assert data["latest_spec_summary"] is None
@@ -205,4 +205,4 @@ class TestAgents:
         agent = response.json()[0]
         assert agent["name"] == "Agent 1"
         # Response follows contract: {id, name, draft_spec, latest_version}
-        assert set(agent.keys()) == {"id", "name", "draft_spec", "latest_version", "latest_spec_summary", "draft_dirty", "archived", "builtin", "builtin_role", "revision"}
+        assert set(agent.keys()) == {"id", "name", "draft_spec", "latest_version", "latest_spec_summary", "draft_dirty", "archived", "builtin", "builtin_role", "revision", "bot"}

@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "http.request still runs inside one step with the same result shape; only which redirects are allowed or stripped, which values are redacted and what log records say differ"
+}

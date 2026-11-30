@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Adds eap.agent_ask, eap.agent_ask_poll and eap.agent_ask_person, which run only for the new ask_parent tool; offered only when eap.start_run recorded the new ask_parent flag. reply_to_child sends a nudge only from specs with a background agent tool. The tick's recorded output gains an optional wake list that an older tick result lacks and is read with a default. No recorded operation of an older run changes."
+}

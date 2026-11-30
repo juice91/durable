@@ -34,9 +34,15 @@ from typing import Any
 from pydantic import ValidationError
 from sqlalchemy import text, update
 from sqlalchemy.engine import Connection, Row
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
-from eap_run_store.agent_checks import check_publishable, draft_hash, publish_warnings, validate_stored_draft
+from eap_run_store.agent_checks import (
+    ToolCallingReport,
+    check_publishable,
+    draft_hash,
+    publish_warnings,
+    validate_stored_draft,
+)
 from eap_run_store.external_access import on_workflow_published
 from eap_run_store.external_access import on_workflow_published
 from eap_run_store.definition_errors import (
@@ -165,12 +171,13 @@ def _insert_agent_version(
 
 def publish_agent(
     conn: Connection, tenant_id: str, agent_id: str, *, created_by: str, created_via: str | None = None,
-    after_lock: Callable[[], None] | None = None,
+    after_lock: Callable[[], None] | None = None, tool_calling: ToolCallingReport | None = None,
 ) -> Published:
     """Publish the agent's draft as the next version (the checks and warnings of
     agent_checks.check_publishable and publish_warnings). 404 unknown, 409 archived, 400 no draft,
     422 a draft that no longer validates or the platform refuses, 409 when the draft equals the
-    latest version or a concurrent publish won the number."""
+    latest version or a concurrent publish won the number. `tool_calling` is what the providers report
+    about their models, for the warnings; the caller fetches it before this takes its lock."""
     # Lock the agent row before reading the draft and the latest version, like restore does: a
     # publish and a restore (which may discard the draft) then run one after the other, so a draft a
     # restore discarded can never be published, and "no changes since latest" is judged on the state
@@ -187,7 +194,7 @@ def publish_agent(
 
     spec = validate_stored_draft(agent.draft_spec)
     check_publishable(conn, tenant_id, spec, agent_id=agent_id)
-    warnings = publish_warnings(spec)
+    warnings = publish_warnings(spec, tool_calling)
     new_hash = canonical_spec_hash(spec)
     if latest_version is not None and latest_version.spec_hash == new_hash:
         raise DefinitionConflict(f"no changes since version {latest}")
@@ -202,6 +209,7 @@ def publish_agent(
 def restore_agent_version(
     conn: Connection, tenant_id: str, agent_id: str, version_num: int, *, created_by: str,
     created_via: str | None = None, discard_draft: bool = False, after_lock: Callable[[], None] | None = None,
+    tool_calling: ToolCallingReport | None = None,
 ) -> Published:
     """Roll back by publishing version `latest + 1` whose spec equals version `version_num`.
 
@@ -258,7 +266,7 @@ def restore_agent_version(
         ),
         {"spec": _dump(dict(source.spec)), "name": spec.name, "now": _now(), "id": str(agent_id), "t": tenant_id},
     ).scalar_one()
-    return Published(restored, publish_warnings(spec), int(revision))
+    return Published(restored, publish_warnings(spec, tool_calling), int(revision))
 
 
 def referencing_workflows(conn: Connection, tenant_id: str, agent_id: uuid.UUID | str) -> list[dict[str, Any]]:
@@ -371,12 +379,21 @@ def _insert_workflow_version(
     return dict(row)
 
 
+_DEADLOCK = "40P01"
+
+
 def _workflow_problems_and_warnings(
-    conn: Connection, tenant_id: str, spec: WorkflowSpec
+    conn: Connection, tenant_id: str, workflow_id: str, spec: WorkflowSpec
 ) -> list[dict[str, str]]:
     """The publish checks (422 naming every problem) and the publish warnings of a workflow spec.
-    Locks the agents the spec runs FOR SHARE in id order (see reference_problems)."""
-    problems = reference_problems(conn, spec, tenant_id, lock=True)
+    Locks the workflows and agents the spec runs FOR SHARE in id order (see reference_problems)."""
+    try:
+        problems = reference_problems(conn, spec, tenant_id, lock=True, workflow_id=str(workflow_id))
+    except OperationalError as exc:
+        if getattr(exc.orig, "sqlstate", None) != _DEADLOCK:
+            raise
+        # Two publishes that reference each other: one of them is refused, so no cycle can be committed.
+        raise DefinitionConflict("concurrent publish, retry") from None
     ref_problems, warnings = output_ref_checks(conn, spec, tenant_id)
     problems += ref_problems
     warnings += loop_agent_approval_warnings(conn, spec, tenant_id)
@@ -413,7 +430,7 @@ def publish_workflow(
     except ValidationError as exc:
         messages = "; ".join(err["msg"].removeprefix("Value error, ") for err in exc.errors())
         raise DefinitionInvalid(f"draft spec is invalid: {messages}") from None
-    warnings = _workflow_problems_and_warnings(conn, tenant_id, spec)
+    warnings = _workflow_problems_and_warnings(conn, tenant_id, workflow_id, spec)
 
     spec_hash = canonical_workflow_hash(spec)
     latest = latest_workflow_version(conn, tenant_id, workflow_id)
@@ -480,7 +497,7 @@ def restore_workflow_version(
     except ValidationError as exc:
         messages = "; ".join(err["msg"].removeprefix("Value error, ") for err in exc.errors())
         raise DefinitionInvalid(f"version {version_num} is no longer a valid workflow spec: {messages}") from None
-    warnings = _workflow_problems_and_warnings(conn, tenant_id, spec)
+    warnings = _workflow_problems_and_warnings(conn, tenant_id, workflow_id, spec)
 
     restored = _insert_workflow_version(
         conn, tenant_id, workflow_id, latest.version + 1, dict(source.spec), source.spec_hash, created_by,

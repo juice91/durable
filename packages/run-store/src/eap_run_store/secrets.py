@@ -7,10 +7,13 @@ fails to decrypt. Nothing here logs, formats or raises with a value."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import CheckConstraint, DateTime, LargeBinary, PrimaryKeyConstraint, String, delete, func, select, text
+from sqlalchemy import (
+    CheckConstraint, DateTime, LargeBinary, PrimaryKeyConstraint, String, bindparam, delete, func, select, text
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Mapped, mapped_column, sessionmaker
 
@@ -88,8 +91,31 @@ class SecretStore:
             )
         return result.rowcount > 0
 
+    def reserved(self, tenant_id: str, names: Iterable[str]) -> set[str]:
+        """Which of `names` the platform keeps for itself: the client secret of a registered OAuth client
+        (connected accounts). Nothing but the token broker reads those (`resolve_reserved`)."""
+        wanted = sorted(set(names))
+        if not wanted:
+            return set()
+        with self.Session() as db:
+            found = db.execute(
+                text(
+                    "SELECT client_secret_ref FROM integration_oauth_clients"
+                    " WHERE tenant_id = :t AND client_secret_ref IN :refs"
+                ).bindparams(bindparam("refs", expanding=True)),
+                {"t": tenant_id, "refs": [f"secret:{n}" for n in wanted]},
+            ).scalars().all()
+        return {ref.removeprefix("secret:") for ref in found}
+
     def resolve(self, tenant_id: str, name: str) -> str | None:
-        """The decrypted value, or None when this tenant has no such secret."""
+        """The decrypted value, or None when this tenant has no such secret or the platform reserves it
+        (`reserved`): a header, a tool argument or an agent can never read a reserved one."""
+        if self.reserved(tenant_id, [name]):
+            return None
+        return self.resolve_reserved(tenant_id, name)
+
+    def resolve_reserved(self, tenant_id: str, name: str) -> str | None:
+        """The decrypted value whatever reserves it: for the platform component the name is reserved for."""
         with self.Session() as db:
             row = db.execute(
                 select(TenantSecretModel.ciphertext, TenantSecretModel.key_id)

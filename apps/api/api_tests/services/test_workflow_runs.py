@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from eap_api.services.approvals import ApprovalService
 from eap_api.services.workflow_runs import WorkflowRunService, canonical_json, resume_data_errors
 from eap_run_store.definition_errors import DefinitionError
 
@@ -34,15 +35,15 @@ class _Runs:
 
 def test_decide_step_refuses_an_unknown_or_non_workflow_run():
     for run in (None, {"kind": "agent"}):
-        service = WorkflowRunService(SimpleNamespace(), _Runs(run), SimpleNamespace(), SimpleNamespace())
+        service = ApprovalService(SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), run_store=_Runs(run))
         with pytest.raises(DefinitionError) as refused:
             service.decide_step("t", "alice", uuid.uuid4(), "ask", "approved", None)
         assert refused.value.status_code == 404 and refused.value.body == {"detail": "Run not found"}
 
 
 def test_cancel_refuses_a_run_that_is_not_a_workflow_run_with_its_code():
-    service = WorkflowRunService(SimpleNamespace(), _Runs({"kind": "agent"}), SimpleNamespace(), SimpleNamespace())
+    service = WorkflowRunService(SimpleNamespace(), _Runs({"kind": "kb_ingest"}), SimpleNamespace(), SimpleNamespace())
     with pytest.raises(DefinitionError) as refused:
         service.cancel("t", "alice", uuid.uuid4())
     assert refused.value.status_code == 409
-    assert refused.value.body == {"detail": "only workflow runs can be cancelled", "code": "cancel_not_supported"}
+    assert refused.value.body == {"detail": "this run cannot be cancelled", "code": "cancel_not_supported"}

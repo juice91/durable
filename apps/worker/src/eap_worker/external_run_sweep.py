@@ -9,7 +9,7 @@
                                        one transaction; a run that somebody else asked to cancel keeps their reason
       DBOS.cancelWorkflow              (cancel_children=True), then eap.cancel_reconcile.finish (guarded terminal
                                        write), then the same for the knowledge-base syncs the run started
-    start (workflow body)              DBOS.start_workflow_async(workflow_run, ...) per lost run (workflow id = run id)
+    start (workflow body)              run_queue.start_run(workflow_run, ...) per lost run (workflow id = run id)
     eap.external_run_sweep.tidy        close the claims of ended runs; delete claims that never got a run after their
                                        deadline
 
@@ -31,10 +31,11 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from dbos import DBOS, SetWorkflowID
+from dbos import DBOS
 
 from eap_run_store import CANCEL_EVENT_KEY
 from eap_run_store.external_access import DEADLINE_CANCELLER, ExternalAccessStore
+from eap_worker import run_queue
 from eap_worker.cancel_reconcile import finish_cancel_step, valid_cron
 from eap_worker.runtime import get_runtime
 from eap_worker.schedule_tick import _with_workflow_status
@@ -158,10 +159,10 @@ async def external_run_sweep(scheduled_at: datetime, context: Any) -> dict[str, 
         counts["cancelled"] += 1
         log.info("external sweep: run %s passed its deadline and was cancelled", item["run_id"])
     for item in found["unstarted"]:
-        with SetWorkflowID(item["run_id"]):
-            await DBOS.start_workflow_async(
-                workflow_run, item["run_id"], item["tenant_id"], item["version_id"], item["input_json"]
-            )
+        await run_queue.start_run(
+            workflow_run, item["run_id"], item["tenant_id"],
+            item["run_id"], item["tenant_id"], item["version_id"], item["input_json"],
+        )
         counts["started"] += 1
     counts.update(await asyncio.to_thread(tidy_step, limit))
     if counts["overdue"] or counts["started"]:

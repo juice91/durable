@@ -5,7 +5,8 @@
 # runs the previous process owned. Production uses systemd / Kubernetes instead.
 #
 # Env: EAP_DATABASE_URL, EAP_DBOS_URL, EAP_APP_VERSION (m1), EAP_EXECUTOR_ID (worker-1),
-#      EAP_LITELLM_BASE_URL / EAP_LITELLM_API_KEY, EAP_WORKER_BACKOFF (seconds, default 2).
+#      EAP_API_INTERNAL_URL (http://127.0.0.1:8000), EAP_LITELLM_BASE_URL / EAP_LITELLM_API_KEY,
+#      EAP_WORKER_BACKOFF (seconds, default 2).
 # Stop with Ctrl-C (SIGINT/SIGTERM stop the worker and the loop).
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -19,6 +20,8 @@ fi
 export EAP_DBOS_URL="${EAP_DBOS_URL:-${DBOS_SYSTEM_DATABASE_URL:-postgresql://eap_dbos:eap_dbos_password@localhost:54329/eap_dbos}}"
 export EAP_EXECUTOR_ID="${EAP_EXECUTOR_ID:-worker-1}"
 export EAP_APP_VERSION="${EAP_APP_VERSION:-m1}"
+# The worker asks the API before it delivers a run subscription, and for the Architect's control tools.
+export EAP_API_INTERNAL_URL="${EAP_API_INTERNAL_URL:-http://127.0.0.1:8000}"
 backoff="${EAP_WORKER_BACKOFF:-2}"
 
 child=""

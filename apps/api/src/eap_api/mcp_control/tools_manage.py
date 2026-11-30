@@ -21,6 +21,7 @@ from eap_api.mcp_control.server import current_ctx
 from eap_api.ports import TERMINAL_RUN_STATUSES
 
 CHAT_DEFAULT_WAIT_SECONDS = 120
+REEXTRACT_DOCUMENT_LIMIT = 100  # documents named in a kb.reextract result (the counts cover all of them)
 MAX_CHAT_MESSAGE_BYTES = 32 * 1024
 
 
@@ -156,8 +157,9 @@ def register_tools(tool: Any) -> None:
                 lambda s: s.list(ctx.tenant_id, status="pending", kind=None, agent_id=str(aid), cursor=None, limit=100))
             for item in listed["items"]:
                 if str(item["run_id"]) == str(run_id):
-                    pending.append({k: item[k] for k in ("kind", "approval_key", "tool_name", "prompt", "args", "deadline")}
-                                   | {"run_id": run_id})
+                    fields = ("kind", "approval_key", "tool_name", "prompt", "args", "deadline", "on_timeout",
+                              "timeout_next", "deadline_reason", "reminded_at")
+                    pending.append({k: item[k] for k in fields} | {"run_id": run_id})
         return {
             "text": text, "text_truncated": truncated, "run_id": run_id, "conversation_id": conversation_id,
             "status": run["status"], "display_status": run["display_status"], "done": terminal,
@@ -305,6 +307,50 @@ def register_tools(tool: Any) -> None:
                 ctx.tenant_id, name=body.name, description=body.description,
                 embedding_model=body.embedding_model, chunking=body.chunking_config()))
 
+    @tool("kb.update", manage=True)
+    async def kb_update(kb_id: str, name: str | None = None, description: str | None = None,
+                        pdf_images: str | None = None) -> dict[str, Any]:
+        """Change a knowledge base; a field left out stays as it is, an empty `description` clears it.
+        `pdf_images` (`off`, `embedded` or `pages`) says which images of its PDFs are indexed from now on and
+        needs an image-capable embedding model (kb.get `image_capable`); documents already there change with
+        kb.reextract. Image embedding costs money: estimate it first (docs/knowledge/images.md)."""
+        from eap_api.schemas import KnowledgeBaseUpdate
+        from eap_api.service_deps.knowledge import knowledge_service_of
+
+        ctx = current_ctx()
+        given = {k: v for k, v in (("name", name), ("description", description), ("pdf_images", pdf_images))
+                 if v is not None}
+        guard_json(given, "changes", max_bytes=64 * 1024)
+        if given.get("description") == "":
+            given["description"] = None
+        fields = _model(KnowledgeBaseUpdate, **given).model_dump(exclude_unset=True)
+        kid = str(uid(kb_id, "kb_id"))
+        return await call_service(
+            ctx, lambda _db: knowledge_service_of(ctx.app, ctx.launcher),
+            lambda s: s.update_knowledge_base(ctx.tenant_id, kid, fields))
+
+    @tool("kb.reextract", manage=True)
+    async def kb_reextract(kb_id: str, only_outdated: bool = True) -> dict[str, Any]:
+        """Re-extract a knowledge base's documents, each in its own ingest run (embeddings of unchanged
+        sections are reused). By default only the outdated ones, including PDFs whose images were not
+        extracted with the current `pdf_images` setting; `only_outdated` false re-extracts every document.
+        Returns the counts `selected`, `started`, `failed` and at most 100 documents, failed ones first."""
+        from eap_api.schemas import ReextractCreate
+        from eap_api.service_deps.knowledge import knowledge_service_of
+
+        ctx = current_ctx()
+        body = _model(ReextractCreate, only_outdated=only_outdated)
+        kid = str(uid(kb_id, "kb_id"))
+        out = await call_service(
+            ctx, lambda _db: knowledge_service_of(ctx.app, ctx.launcher),
+            lambda s: s.reextract_knowledge_base(
+                ctx.tenant_id, kid, formats=body.formats, only_outdated=body.only_outdated,
+                chunker_version=body.chunker_version, dry_run=body.dry_run))
+        documents = sorted(out.pop("documents"), key=lambda d: d.get("status") != "failed")
+        out.pop("knowledge_base", None)
+        return {**out, "documents": documents[:REEXTRACT_DOCUMENT_LIMIT],
+                "documents_truncated": len(documents) > REEXTRACT_DOCUMENT_LIMIT}
+
     @tool("kb.source.create", manage=True)
     async def kb_source_create(kb_id: str, connection_id: str, name: str, provider: str,
                                config: dict[str, Any] | None = None, kind: str | None = None,
@@ -440,11 +486,11 @@ def register_tools(tool: Any) -> None:
             guard_json(resume_data, "resume_data", max_bytes=32 * 1024)
             answer = _model(ResumeSubmission, data=resume_data, comment=comment)
             return await call_service(
-                ctx, workflow_runs(ctx),
+                ctx, approvals(ctx),
                 lambda s: s.resume_step(ctx.tenant_id, ctx.actor.user_id, rid, key, answer.data, answer.comment))
         answer = _model(ApprovalDecision, comment=comment)
         return await call_service(
-            ctx, workflow_runs(ctx), lambda s: s.decide_step(
+            ctx, approvals(ctx), lambda s: s.decide_step(
                 ctx.tenant_id, ctx.actor.user_id, rid, key, "approved" if decision == "approve" else "rejected",
                 answer.comment))
 

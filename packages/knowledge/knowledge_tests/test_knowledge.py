@@ -841,6 +841,8 @@ def test_package_imports_only_stdlib_eap_schemas_and_markdown_it() -> None:
             for name in names:
                 top = name.split(".")[0]
                 ok = top in allowed or top in sys.stdlib_module_names or (worker_side and top in WORKER_PARSERS)
+                # The sandbox child alone loads PDFium, after restricting itself (docs/knowledge/images.md).
+                ok = ok or (path.name == "sandbox.py" and top == "pypdfium2")
                 assert ok, f"{path.name} imports {name}"
                 # sandbox.py's probe test hooks import socket, subprocess and importlib (a fresh load
                 # of _posixsubprocess) only to prove that its audit hook refuses them (P1.A3);

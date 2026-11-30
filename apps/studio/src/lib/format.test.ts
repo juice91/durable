@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { formatCost, formatScore, formatTokens, formatUsd, parseCost } from "./format";
 
@@ -72,9 +72,10 @@ describe("formatScore has one definition", () => {
     const root = join(__dirname, "..");
     const found: string[] = [];
     const walk = (dir: string) => {
-      for (const name of readdirSync(dir)) {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const name = entry.name;
         const path = join(dir, name);
-        if (statSync(path).isDirectory()) walk(path);
+        if (entry.isDirectory()) walk(path);
         else if (/\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name) && /function formatScore\b|const formatScore\b/.test(readFileSync(path, "utf8"))) found.push(path.slice(root.length + 1));
       }
     };

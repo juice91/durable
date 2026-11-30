@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import { isoToLocalInput, localInputToIso } from "@/lib/datetimeLocal";
-import { RUN_KIND_LABELS, type RunKind } from "@/lib/runs";
+import { RUN_KIND_LABELS, RUN_KINDS } from "@/lib/runs";
 import { TRACE_SOURCES, TRACE_SOURCE_LABELS, hasActiveFilters, type TraceFilters, type TraceSource } from "@/lib/traces";
 import { Button } from "@/components/ui/Button";
 import { Select } from "@/components/ui/Select";
@@ -115,7 +115,7 @@ export function TraceFilterBar<F extends TraceFilters>({ filters, setFilters, on
           className={inputClass}
         >
           <option value="all">All</option>
-          {(Object.keys(RUN_KIND_LABELS) as RunKind[]).map((kind) => (
+          {RUN_KINDS.map((kind) => (
             <option key={kind} value={kind}>{RUN_KIND_LABELS[kind]}</option>
           ))}
         </Select>

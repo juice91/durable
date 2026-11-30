@@ -8,7 +8,7 @@ POST /tools/{tool_id}/runs, with compact 422s that never echo the input.
 `POST /workflows/runs/{run_id}/steps/{step_id}/approve|reject` records the decision of a waiting
 approval step as the run's `step:{step_id}:decision` event (atomically: only a step that is waiting
 gets 200, everything else 409; the inbox row in pending_approvals is closed in the same
-transaction), through the shared helper eap_api.approvals.decide, then wakes the waiting workflow with DBOS send. The decision is
+transaction), through the shared helper the approval service (eap_api.services.approvals), then wakes the waiting workflow with DBOS send. The decision is
 durable before the wake-up is sent; if the send fails the answer is still 200 with
 `"notified": false`, and the worker picks the decision up at its next poll
 (EAP_APPROVAL_POLL_SECONDS, default one hour).
@@ -21,22 +21,9 @@ is when) through the same `decide` helper, so the audit (who, when, what) is the
 with the run, and a second answer is 409. `approve` on an input step is 422 `resume_data_required`.
 
 `POST /runs/{run_id}/cancel` (loops D12, LP.8; `cancel_router`, mounted without the /workflows
-prefix) cancels a workflow run and its whole tree in three steps, none of them holding a lock
-across another:
-1. the durable request: `cancel_requested` (key `cancel`, `{requested_by}`) in its own short
-   transaction; an existing `cancel` is reused, and a run that already has its `end` (and no
-   `cancel`) is 409;
-2. the cascade: `RunLauncher.cancel_workflow_tree` (DBOSClient.cancel_workflow(...,
-   cancel_children=True)), with no eap_app transaction open, because a worker's event append
-   takes the run-row lock (m7);
-3. the guarded terminal write: `RunStore.cancel_run_tree` (an `end` run_failed `run_cancelled`
-   for every run of the tree that has none, the status from `end`, the open approvals closed).
-A workflow run that started knowledge-base source syncs (`kb.source.sync`; `kb_source_syncs.parent_run_id` is the
-run) cancels them too, each the same three steps (`cancel_requested` on the sync run, the DBOS cascade of its
-workflow tree, the guarded terminal write), after the run's own cascade: the sync is a separate DBOS workflow, not
-a child of the run's, and `workflow.run.wait` sees the run's `cancel` event meanwhile.
-A failure after step 1 answers 503 and leaves the durable request: the scheduled
-`eap.cancel_reconcile` (worker) re-runs steps 2 and 3 for it, and a retried POST does so at once.
+prefix) cancels a run (workflow, agent turn, tool, eval or knowledge base source sync) and its whole
+tree: the durable request, the DBOS cascade and the guarded terminal write, in
+`eap_api.services.run_cancel`.
 """
 
 from __future__ import annotations
@@ -54,6 +41,7 @@ from eap_api.auth import Principal, current_principal
 from eap_api.request_guard import guarded_json_route
 from eap_api.routes.workflows import reference_problems  # noqa: F401 - re-exported
 from eap_api.schemas import CancelNotSupportedDetail, ErrorDetail, RunCancelResponse
+from eap_api.service_deps.approvals import ApprovalServiceDep
 from eap_api.service_deps.workflow_runs import WorkflowRunServiceDep
 from eap_api.services.workflow_inputs import input_schema_errors, non_finite_errors  # noqa: F401 - re-exported
 from eap_api.services.workflow_runs import (  # noqa: F401 - re-exported: the API's users and tests import them from here
@@ -185,7 +173,7 @@ def resume_step(
     step_id: StepIdPath,
     principal: PrincipalDep,  # before the body: 401 wins over 422
     body: Annotated[ResumeSubmission, Depends(_resume_body)],
-    service: WorkflowRunServiceDep,
+    service: ApprovalServiceDep,
 ) -> JSONResponse:
     """Answer a waiting input step with `data`: 200 {run_id, step_id, decision: "approved",
     decided_by, decided_at, comment, notified}. 404 unknown, another tenant's or non-workflow run;
@@ -202,7 +190,7 @@ def approve_step(
     step_id: StepIdPath,
     principal: PrincipalDep,
     body: Annotated[ApprovalDecision, Depends(_decision_body)],
-    service: WorkflowRunServiceDep,
+    service: ApprovalServiceDep,
 ) -> JSONResponse:
     """Approve a waiting approval step: 200 {run_id, step_id, decision, decided_by, comment,
     notified}; 409 when the step is not waiting (never reached, already decided, timed out, run
@@ -217,7 +205,7 @@ def reject_step(
     step_id: StepIdPath,
     principal: PrincipalDep,
     body: Annotated[ApprovalDecision, Depends(_decision_body)],
-    service: WorkflowRunServiceDep,
+    service: ApprovalServiceDep,
 ) -> JSONResponse:
     """Reject a waiting approval step (the run then fails with `approval_rejected`); same answers
     as approve."""
@@ -242,16 +230,16 @@ cancel_router = APIRouter(tags=["workflow runs"], route_class=WorkflowRunRoute)
     },
 )
 def cancel_run(run_id: uuid.UUID, principal: PrincipalDep, service: WorkflowRunServiceDep) -> JSONResponse:
-    """Cancel a workflow run and its whole tree (branch and iteration workflows, child agent runs).
+    """Cancel a run (workflow, agent turn, tool, eval or knowledge base source sync) and its whole tree.
 
     202 RunCancelResponse: the run ended `failed` (or `needs_attention` when a side effect was
     still reserved) with `run_cancelled`; idempotent, so a retry answers 202 again with the same
     status (a run that ended by itself between the request and the terminal write keeps its own
     outcome, `cancelled` False). 404 unknown run or another tenant's. 409 `{detail, code:
-    "cancel_not_supported"}` for a run that is not a workflow run (agent, tool, ingest, eval; a
-    workflow's child agent run is cancelled with its workflow); 409 `{detail}` when the run had
-    already ended before any cancel was requested. 503 when the request is recorded but the
-    cascade or the terminal write failed: the reconciler finishes it, a retry finishes it at once.
+    "cancel_not_supported"}` for a knowledge base ingest run, or a child agent, tool or eval run
+    (cancelled with its parent); 409 `{detail}` when the run had already ended before any cancel
+    was requested. 503 when the request is recorded but the cascade or the terminal write failed:
+    the reconciler finishes it, a retry finishes it at once.
     """
     answer = service.cancel(principal.tenant_id, principal.user_id, run_id)
     return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=RunCancelResponse(**answer).model_dump())

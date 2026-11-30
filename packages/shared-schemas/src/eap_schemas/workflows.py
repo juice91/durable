@@ -1,6 +1,6 @@
 """Declarative workflow definitions (milestone 3, task 3.7).
 
-A workflow is DATA: a JSON graph of typed steps (agent, tool, branch, parallel, approval). Inputs
+A workflow is DATA: a JSON graph of typed steps (agent, tool, workflow, branch, parallel, approval, sleep). Inputs
 are template mappings whose values are JSON literals, ``{"$ref": "<path>"}`` or ``{"$template": <json>}``
 (a literal whose strings may hold ``{{ <ref path> }}`` placeholders: a header ``"Bearer {{ steps.s.output.token }}"``
 or a nested body built from step outputs); branch conditions
@@ -22,13 +22,18 @@ workflow input or steps that have run before the current step on every path.
 - A branch root starts when its parallel step forks, so it can read what was readable at the
   parallel step itself, never anything produced inside the parallel block.
 
+A ``workflow`` step runs another published workflow of the tenant as a child run: ``workflow_id``,
+``version`` (null: the latest version published when the TOP run started) and ``input`` (a template
+mapping, the child's input object); its output is the child's output. What it points at (published,
+not archived, no cycle, the input) is checked at publish (``eap_run_store.workflow_checks``).
+
 Loops (workflow loops milestone, LP.1; plan D1-D3, D8, D9):
 
 - ``foreach`` and ``loop`` (while/until) are BLOCK steps with a nested ``body: {start, steps}``,
   validated like a top-level graph (targets inside the body, acyclic, reachable). A body step with
   no ``next`` ends the iteration. Step ids are unique across the whole spec, ``MAX_STEPS`` counts
   every step at every depth and loops nest at most ``MAX_LOOP_DEPTH`` (2) deep. A body may hold
-  ``agent``, ``tool``, ``branch``, ``evaluate`` and nested loops; never ``approval`` or
+  ``agent``, ``tool``, ``workflow``, ``branch``, ``evaluate``, ``sleep`` and nested loops; never ``approval`` or
   ``parallel`` (``loop_body_step_not_allowed``). No loop step sits in a parallel branch
   (``loop_in_parallel_not_allowed``).
 - ``loop.<L>.index`` (0-based), ``loop.<L>.item`` (foreach only) and ``loop.<L>.state[.seg]``
@@ -75,6 +80,13 @@ from eap_schemas.limits import (
     MIN_COST_USD,
     normalise_usd,
 )
+from eap_schemas.workflow_deadlines import (
+    WaitValueError,
+    parse_deadline,
+    parse_run_duration,
+    parse_timeout,
+)
+from eap_schemas.workflow_sleep import SleepValueError, parse_sleep_duration, parse_sleep_until
 
 __all__ = (
     "MAX_CONDITION_DEPTH",
@@ -88,6 +100,7 @@ __all__ = (
     "MAX_SPEC_DEPTH",
     "MAX_STEPS",
     "MAX_TEMPLATE_PLACEHOLDERS",
+    "MAX_WORKFLOW_INPUT_BYTES",
     "PAUSE_STEP_SUFFIX",
     "TEMPLATE_KEY",
     "AgentStep",
@@ -105,7 +118,9 @@ __all__ = (
     "LoopStep",
     "NotCondition",
     "ParallelStep",
+    "SleepStep",
     "Step",
+    "SubWorkflowStep",
     "ToolStep",
     "WorkflowLimits",
     "WorkflowSpec",
@@ -118,11 +133,13 @@ __all__ = (
     "run_concurrency",
     "static_execution_bound",
     "step_targets",
+    "sub_workflow_refs",
     "walk_steps",
 )
 
 MAX_STEPS = 50
 MAX_SPEC_BYTES = 64 * 1024
+MAX_WORKFLOW_INPUT_BYTES = 32 * 1024  # a run's input as canonical JSON (the API, and a `workflow` step's child)
 DEFAULT_MAX_STEP_OUTPUT_BYTES = 32 * 1024  # a step's JSON output; the worker's EAP_WORKFLOW_MAX_STEP_OUTPUT_BYTES defaults to it
 MAX_LITERAL_DEPTH = 32  # nesting levels of one template value or condition literal
 MAX_SPEC_DEPTH = 64  # nesting levels of the whole spec document
@@ -149,7 +166,7 @@ MAX_CONDITION_OPERANDS = 8  # per all/any
 MAX_CONDITION_DEPTH = 4  # nesting levels of all/any/not
 MAX_EVALUATE_EVALUATORS = 8
 LOOP_KINDS = ("foreach", "loop")
-BODY_STEP_KINDS = ("agent", "tool", "branch", "evaluate", "foreach", "loop")
+BODY_STEP_KINDS = ("agent", "tool", "workflow", "branch", "evaluate", "sleep", "foreach", "loop")
 
 
 def _ref_path(value: Any) -> str | None:
@@ -474,7 +491,9 @@ def _check_step_id(value: str, what: str = "step id") -> str:
     return value
 
 
-_STEP_TAGS = frozenset({"agent", "tool", "branch", "parallel", "approval", "input", "foreach", "loop", "evaluate"})
+_STEP_TAGS = frozenset(
+    {"agent", "tool", "workflow", "branch", "parallel", "approval", "input", "foreach", "loop", "evaluate", "sleep"}
+)
 
 
 def _json_loc(loc: tuple[Any, ...]) -> list[Any]:
@@ -508,8 +527,8 @@ class _StepBase(BaseModel):
     @classmethod
     def _on_error_only_on_tool_steps(cls, data: Any) -> Any:
         kind = cls.model_fields["type"].default if "type" in cls.model_fields else None
-        if isinstance(data, dict) and "on_error" in data and kind != "tool":
-            raise ValueError(f"on_error is only allowed on tool steps, not on a step of type {kind}")
+        if isinstance(data, dict) and "on_error" in data and kind not in ("tool", "workflow"):
+            raise ValueError(f"on_error is only allowed on tool steps and workflow steps, not on a step of type {kind}")
         return data
 
     @model_validator(mode="wrap")
@@ -558,12 +577,10 @@ class AgentStep(_WithInput):
     version: int | None = Field(default=None, ge=1)
 
 
-class ToolStep(_WithInput):
-    """Call a platform tool from ``eap_schemas.tools``."""
+class _OnError(_WithInput):
+    """A step whose failure can be kept as its output (``on_error``)."""
 
-    type: Literal["tool"] = "tool"
-    tool_id: str
-    # "continue": an `{error: {code, ...}}` result is kept as the step's output and the run goes on
+    # "continue": the failure is kept as the step's output, `{error: {code, ...}}`, and the run goes on
     # (best-effort steps); "fail" (default) fails the run with the error's code.
     on_error: Literal["fail", "continue"] = "fail"
 
@@ -575,6 +592,13 @@ class ToolStep(_WithInput):
             del data["on_error"]
         return data
 
+
+class ToolStep(_OnError):
+    """Call a platform tool from ``eap_schemas.tools``."""
+
+    type: Literal["tool"] = "tool"
+    tool_id: str
+
     @field_validator("tool_id")
     @classmethod
     def _tool_id(cls, value: str) -> str:
@@ -583,27 +607,170 @@ class ToolStep(_WithInput):
         return value
 
 
-class ApprovalStep(_Sequential):
-    """Pause until a person approves (continue to ``next``) or the timeout passes."""
+def _is_none(value: Any) -> bool:
+    return value is None
+
+
+def _check_wait_value(value: Any, field: str, parse: Any) -> Any:
+    """A literal is checked now; a ``$ref`` / ``$template`` is checked as a marker, its value when the step runs."""
+    if isinstance(value, dict):
+        if REF_KEY not in value and TEMPLATE_KEY not in value:
+            raise ValueError(f'{field} must be a literal, a {{"$ref": ...}} or a {{"$template": ...}}')
+        _check_input_value(value, field)
+        return value
+    if value is not None:
+        try:
+            parse(value)
+        except (SleepValueError, WaitValueError) as exc:
+            raise ValueError(str(exc)) from None
+    return value
+
+
+class _Deadlined(_Sequential):
+    """A step that waits and may end at a deadline of its own: `timeout` (seconds or ISO 8601, 1 s to 90 days, from
+    the step's start) or `deadline` (a timestamp with an offset, at most 90 days ahead; a past one times out at once),
+    either of which may be a ``$ref`` / ``$template``. The deadline is fixed when the step starts. `on_timeout`
+    (declared by each kind) `continue` goes to `timeout_next`."""
+
+    timeout: Any = Field(default=None, exclude_if=_is_none)
+    deadline: Any = Field(default=None, exclude_if=_is_none)
+    timeout_next: str | None = Field(default=None, exclude_if=_is_none)
+
+    @field_validator("timeout")
+    @classmethod
+    def _timeout(cls, value: Any) -> Any:
+        return _check_wait_value(value, "timeout", parse_timeout)
+
+    @field_validator("deadline")
+    @classmethod
+    def _deadline(cls, value: Any) -> Any:
+        return _check_wait_value(value, "deadline", parse_deadline)
+
+    @field_validator("timeout_next")
+    @classmethod
+    def _timeout_next(cls, value: str | None) -> str | None:
+        return value if value is None else _check_step_id(value, "timeout target")
+
+    @model_validator(mode="after")
+    def _continue_shape(self) -> Any:
+        on_timeout = self.on_timeout  # type: ignore[attr-defined]
+        if on_timeout == "continue" and self.timeout_next is None:
+            raise ValueError(f"step '{self.id}': on_timeout 'continue' needs 'timeout_next', the step to go to")
+        if on_timeout != "continue" and self.timeout_next is not None:
+            raise ValueError(f"step '{self.id}': 'timeout_next' is only used with on_timeout 'continue'")
+        return self
+
+    def wait_value(self) -> tuple[str, Any] | None:
+        """``(kind, value)`` of the field that says when the wait ends, or None when the step sets none."""
+        if self.timeout is not None:
+            return "timeout", self.timeout
+        return None if self.deadline is None else ("deadline", self.deadline)
+
+
+class SubWorkflowStep(_OnError, _Deadlined):
+    """Run another published workflow as a child run and wait for its result, at most until the step's `timeout` or
+    `deadline` (neither: until the run's own deadline). At it the child run is cancelled, then `on_timeout` `fail`
+    (default) fails the step ``child_run_timeout`` and `continue` goes to `timeout_next` with the output
+    ``{"timed_out": true}``. A child that ended first wins."""
+
+    type: Literal["workflow"] = "workflow"
+    workflow_id: UUID
+    # null: the latest version published when the top run started (recorded on that run).
+    version: int | None = Field(default=None, ge=1)
+    on_timeout: Literal["fail", "continue"] = Field(default="fail", exclude_if=lambda value: value == "fail")
+
+    @model_validator(mode="after")
+    def _one_deadline(self) -> SubWorkflowStep:
+        if self.timeout is not None and self.deadline is not None:
+            raise ValueError(f"step '{self.id}': a workflow step takes at most one of 'timeout' and 'deadline'")
+        if self.on_timeout != "fail" and self.wait_value() is None:
+            raise ValueError(f"step '{self.id}': 'on_timeout' needs a 'timeout' or a 'deadline'")
+        return self
+
+
+class _TimedWait(_Deadlined):
+    """A step that waits for a person until a deadline: exactly one of `timeout` (seconds or ISO 8601, 1 s to 90
+    days, from the step's start), `deadline` (a timestamp with an offset, at most 90 days ahead; a past one times out
+    at once) and `timeout_hours` (1 to 168). `timeout` and `deadline` may be a ``$ref`` / ``$template``. The deadline
+    is fixed when the step starts.
+
+    `on_timeout` says what happens when nobody decided in time: `fail` (default) fails the run with
+    ``approval_timeout``; `continue` goes to `timeout_next` with the output ``{"timed_out": true}``; the step's own
+    kind may add more. A person's decision and the timeout write the same event, so exactly one of them wins.
+
+    `remind_before` (a duration) records a ``step_reminder`` event that long before the deadline, once."""
+
+    type: str  # each subclass narrows it; declared here so the dumped JSON keeps its key order (and the spec hash)
+    prompt: str = Field(min_length=1, max_length=2000)
+    timeout_hours: int | None = Field(default=None, ge=1, le=168, exclude_if=_is_none)
+    remind_before: int | str | None = Field(default=None, exclude_if=_is_none)
+
+    @field_validator("remind_before")
+    @classmethod
+    def _remind_before(cls, value: Any) -> Any:
+        if value is not None:
+            try:
+                parse_timeout(value, "remind_before")
+            except WaitValueError as exc:
+                raise ValueError(str(exc)) from None
+        return value
+
+    @model_validator(mode="after")
+    def _wait_shape(self) -> Any:
+        if sum(v is not None for v in (self.timeout_hours, self.timeout, self.deadline)) != 1:
+            raise ValueError(
+                f"step '{self.id}': a wait needs exactly one of 'timeout_hours', 'timeout' and 'deadline'"
+            )
+        seconds = self.timeout_hours * 3600 if self.timeout_hours is not None else None
+        if self.timeout is not None and not isinstance(self.timeout, dict):
+            seconds = parse_timeout(self.timeout)
+        if (
+            seconds is not None and self.remind_before is not None
+            and parse_timeout(self.remind_before, "remind_before") >= seconds
+        ):
+            raise ValueError(f"step '{self.id}': remind_before must be shorter than the timeout")
+        return self
+
+    def wait_value(self) -> tuple[Literal["timeout_hours", "timeout", "deadline"], Any]:
+        """``(kind, value)`` of the one field that says when the wait ends."""
+        if self.timeout_hours is not None:
+            return "timeout_hours", self.timeout_hours
+        return ("timeout", self.timeout) if self.timeout is not None else ("deadline", self.deadline)
+
+    def uses_deadline_fields(self) -> bool:
+        """Whether the step uses anything beyond `timeout_hours` with the default `fail`."""
+        return (
+            self.timeout_hours is None or self.remind_before is not None
+            or self.on_timeout != "fail"  # type: ignore[attr-defined]
+        )
+
+
+class ApprovalStep(_TimedWait):
+    """Pause until a person approves (continue to ``next``) or the deadline passes. `on_timeout` may also be
+    `approve` or `reject`: the platform then decides as ``system:timeout``."""
 
     type: Literal["approval"] = "approval"
-    prompt: str = Field(min_length=1, max_length=2000)
-    timeout_hours: int = Field(ge=1, le=168)
+    on_timeout: Literal["fail", "continue", "approve", "reject"] = Field(
+        default="fail", exclude_if=lambda value: value == "fail"
+    )
 
 
 MAX_RESUME_SCHEMA_BYTES = 16 * 1024
 
 
-class InputStep(_Sequential):
+class InputStep(_TimedWait):
     """Pause until a person submits data that satisfies ``resume_schema`` (a JSON Schema object),
-    or the timeout passes. The submitted object is the step's output under ``data`` (``decided_by``
+    or the deadline passes. The submitted object is the step's output under ``data`` (``decided_by``
     names who submitted it). Unlike an approval step this is a data form, not an approve/reject
-    decision; a person may still reject it (the run then fails ``approval_rejected``)."""
+    decision; a person may still reject it (the run then fails ``approval_rejected``). With `on_timeout`
+    `default`, `default_data` (which must satisfy ``resume_schema``) is submitted as ``system:timeout``."""
 
     type: Literal["input"] = "input"
-    prompt: str = Field(min_length=1, max_length=2000)
-    timeout_hours: int = Field(ge=1, le=168)
     resume_schema: dict[str, Any]
+    on_timeout: Literal["fail", "continue", "default"] = Field(
+        default="fail", exclude_if=lambda value: value == "fail"
+    )
+    default_data: dict[str, Any] | None = Field(default=None, exclude_if=_is_none)
 
     @field_validator("resume_schema")
     @classmethod
@@ -623,6 +790,33 @@ class InputStep(_Sequential):
         except jsonschema.SchemaError:
             raise ValueError("resume_schema is not a valid JSON Schema") from None
         return value
+
+    @field_validator("default_data", mode="before")
+    @classmethod
+    def _default_data(cls, value: Any) -> Any:
+        if value is not None:
+            _check_literal(value, "default_data")
+        return value
+
+    @model_validator(mode="after")
+    def _default_fits(self) -> InputStep:
+        if (self.on_timeout == "default") != (self.default_data is not None):
+            raise ValueError(f"step '{self.id}': on_timeout 'default' and 'default_data' go together")
+        if self.default_data is None:
+            return self
+        import jsonschema
+        import referencing
+
+        validator = jsonschema.validators.validator_for(self.resume_schema)(
+            self.resume_schema, registry=referencing.Registry()
+        )
+        error = next(iter(validator.iter_errors(self.default_data)), None)
+        if error is not None:  # the path only: the value may be anything the author pasted
+            where = ".".join(str(part) for part in error.absolute_path) or "the object"
+            raise ValueError(
+                f"step '{self.id}': default_data does not satisfy resume_schema (at {where}: {error.validator})"
+            )
+        return self
 
 
 class BranchCase(BaseModel):
@@ -680,10 +874,6 @@ class ParallelStep(_StepBase):
     @classmethod
     def _join(cls, value: str) -> str:
         return _check_step_id(value, "join target")
-
-
-def _is_none(value: Any) -> bool:
-    return value is None
 
 
 def _require_ref(value: Any, what: str) -> dict[str, str]:
@@ -819,8 +1009,57 @@ class EvaluateStep(_Sequential):
         return self
 
 
+def _check_sleep_value(value: Any, field: str, parse: Any) -> Any:
+    """A literal is checked now; a ``$ref`` / ``$template`` is checked as a marker, its value when the step runs."""
+    if isinstance(value, dict):
+        if REF_KEY not in value and TEMPLATE_KEY not in value:
+            raise ValueError(f'{field} must be a literal, a {{"$ref": ...}} or a {{"$template": ...}}')
+        _check_input_value(value, field)
+        return value
+    if value is not None:
+        try:
+            parse(value)
+        except SleepValueError as exc:
+            raise ValueError(str(exc)) from None
+    return value
+
+
+class SleepStep(_Sequential):
+    """Wait durably for `duration` (seconds or ISO 8601, 1 s to 30 days) or until a timestamp with an offset
+    (`until`, at most 30 days ahead; a past one continues at once), exactly one of them. The wake-up time
+    is fixed when the step starts, so a worker restart waits only for the rest, and cancelling the run ends
+    the wait. Output: ``{wake_at, woke_at}``."""
+
+    type: Literal["sleep"] = "sleep"
+    duration: Any = Field(default=None, exclude_if=_is_none)
+    until: Any = Field(default=None, exclude_if=_is_none)
+
+    @field_validator("duration")
+    @classmethod
+    def _duration(cls, value: Any) -> Any:
+        return _check_sleep_value(value, "duration", parse_sleep_duration)
+
+    @field_validator("until")
+    @classmethod
+    def _until(cls, value: Any) -> Any:
+        return _check_sleep_value(value, "until", parse_sleep_until)
+
+    @model_validator(mode="after")
+    def _one_of(self) -> SleepStep:
+        if (self.duration is None) == (self.until is None):
+            raise ValueError(f"step '{self.id}': a sleep needs exactly one of 'duration' and 'until'")
+        return self
+
+    def sleep_value(self) -> tuple[Literal["duration", "until"], Any]:
+        """``(kind, value)`` of the one field that is set."""
+        return ("duration", self.duration) if self.duration is not None else ("until", self.until)
+
+
 Step = Annotated[
-    Union[AgentStep, ToolStep, BranchStep, ParallelStep, ApprovalStep, InputStep, ForeachStep, LoopStep, EvaluateStep],
+    Union[
+        AgentStep, ToolStep, SubWorkflowStep, BranchStep, ParallelStep, ApprovalStep, InputStep, ForeachStep,
+        LoopStep, EvaluateStep, SleepStep,
+    ],
     Field(discriminator="type"),
 ]
 
@@ -837,7 +1076,16 @@ def step_targets(step: Step) -> list[str]:
         return [case.next for case in step.cases] + [step.default]
     if isinstance(step, ParallelStep):
         return [*step.branches, step.join]
-    return [step.next] if step.next is not None else []
+    targets = [step.next] if step.next is not None else []
+    if isinstance(step, _Deadlined) and step.timeout_next is not None:
+        targets.append(step.timeout_next)
+    return targets
+
+
+def _can_end(step: Step) -> bool:
+    """Whether a path through the graph may end at this step (no ``next``; a waiting step with only a
+    ``timeout_next`` ends the path when it is decided in time)."""
+    return not isinstance(step, (BranchStep, ParallelStep)) and step.next is None
 
 
 def _template_refs(template: dict[str, Any] | None) -> list[str]:
@@ -858,8 +1106,17 @@ def iter_refs(step: Step) -> list[str]:
     branch conditions, an evaluate step's ``value`` and ``expected``, a foreach's ``items``, a
     loop's initial ``state`` and its ``while``. A loop's ``carry`` and ``until`` read the body's
     scope: see ``loop_exit_refs``. Body steps are not included (see ``walk_steps``)."""
+    if isinstance(step, SubWorkflowStep):
+        wait = step.wait_value()
+        return _template_refs(step.input) + (_template_refs(dict([wait])) if wait is not None else [])
     if isinstance(step, (AgentStep, ToolStep)):
         return _template_refs(step.input)
+    if isinstance(step, SleepStep):
+        kind, value = step.sleep_value()
+        return _template_refs({kind: value})
+    if isinstance(step, _TimedWait):
+        wait_kind, wait = step.wait_value()
+        return _template_refs({wait_kind: wait})
     if isinstance(step, BranchStep):
         return [p for case in step.cases for p in case.when.refs()]
     if isinstance(step, EvaluateStep):
@@ -886,6 +1143,11 @@ def walk_steps(steps: tuple[Step, ...], loops: tuple[str, ...] = ()) -> Iterator
         yield loops, step
         if isinstance(step, LOOP_STEP_TYPES):
             yield from walk_steps(step.body.steps, (*loops, step.id))
+
+
+def sub_workflow_refs(spec: WorkflowSpec) -> list[SubWorkflowStep]:
+    """The spec's ``workflow`` steps at every depth, in spec order."""
+    return [step for _, step in walk_steps(spec.steps) if isinstance(step, SubWorkflowStep)]
 
 
 def _loop_bound(step: ForeachStep | LoopStep) -> int:
@@ -943,7 +1205,10 @@ def _labelled_targets(step: Step) -> list[tuple[str, str]]:
         return cases + [("default target", step.default)]
     if isinstance(step, ParallelStep):
         return [("branch target", b) for b in step.branches] + [("join target", step.join)]
-    return [("next target", step.next)] if step.next is not None else []
+    found = [("next target", step.next)] if step.next is not None else []
+    if isinstance(step, _Deadlined) and step.timeout_next is not None:
+        found.append(("timeout target", step.timeout_next))
+    return found
 
 
 def _check_structure(
@@ -1081,7 +1346,7 @@ def _done_sets(
             for _, region in regions[p.id]:
                 ends = [
                     n for n in region
-                    if n not in nested[p.id] and (not step_targets(by_id[n]) or node in step_targets(by_id[n]))
+                    if n not in nested[p.id] and (_can_end(by_id[n]) or node in step_targets(by_id[n]))
                 ]
                 acc |= frozenset.intersection(*(done(e) | {e} for e in ends)) if ends else frozenset()
             result = frozenset(acc)
@@ -1118,7 +1383,7 @@ class _Graph:
 
     def exit_done(self) -> frozenset[str]:
         """Steps finished on EVERY path through the graph when it ends (the virtual exit node)."""
-        ends = [sid for sid, step in self.by_id.items() if not step_targets(step)]
+        ends = [sid for sid, step in self.by_id.items() if _can_end(step)]
         return frozenset.intersection(*(self.done(e) | {e} for e in ends))
 
 
@@ -1389,6 +1654,11 @@ def _check_raw_step_depths(steps: Any) -> None:
                 values += _raw_condition_operands(step.get(field), field)
             if "expected" in step:
                 values.append(("expected", step["expected"]))
+            if step.get("type") == "sleep":
+                values += [(field, step[field]) for field in ("duration", "until") if field in step]
+            if step.get("type") in ("approval", "input", "workflow"):
+                fields = ("timeout", "deadline", "default_data")
+                values += [(field, step[field]) for field in fields if field in step]
             for where, value in values:
                 if nesting_depth(value, MAX_LITERAL_DEPTH) > MAX_LITERAL_DEPTH:
                     raise ValueError(f"step '{step_id}': {where} is nested more than {MAX_LITERAL_DEPTH} levels deep")
@@ -1404,9 +1674,25 @@ def _spec_bytes(data: Any) -> int:
 class WorkflowLimits(OmitNoneModel):
     """Caps on one workflow run. ``max_cost_usd`` caps the cost of the whole run tree (the run, its
     child runs and its judge rows), checked before every loop iteration and top-level agent and
-    evaluate step; reaching it fails the step with ``run_budget_exceeded``."""
+    evaluate step; reaching it fails the step with ``run_budget_exceeded``. ``max_run_duration``
+    (seconds or ISO 8601, 1 s to 365 days) is the run's deadline, counted from its start and fixed
+    then; a step does not start after it and a wait does not outlive it (``workflow_deadline_exceeded``).
+    Without it the platform's default applies, plus the longest single wait of the spec."""
 
     max_cost_usd: Decimal | None = Field(default=None, description="USD, 0.0001 to 1000, at most 4 decimals")
+    max_run_duration: int | str | None = Field(
+        default=None, description="The run deadline: seconds or an ISO 8601 duration, 1 second to 365 days"
+    )
+
+    @field_validator("max_run_duration", mode="before")
+    @classmethod
+    def _run_duration(cls, v: Any) -> Any:
+        if v is not None:
+            try:
+                parse_run_duration(v)
+            except WaitValueError as exc:
+                raise ValueError(str(exc)) from None
+        return v
 
     @field_validator("max_cost_usd")
     @classmethod

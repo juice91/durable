@@ -41,7 +41,15 @@ _shift_flags() {
 }
 case "$tool" in
   docker)
-    if [[ " $* " == *" context inspect "* ]]; then
+    if [[ " $* " == *" -m eap_worker.layout "* ]]; then
+      # A release's workflow layout: STUB_LAYOUT_RUNNING for the image that runs, STUB_LAYOUT_NEW for the built one.
+      # Unset: the image has no such module.
+      if [[ " $* " == *":previous000 "* ]]; then line=${STUB_LAYOUT_RUNNING:-}
+      elif [[ " $* " == *":older0000000 "* ]]; then line=${STUB_LAYOUT_OLDER:-${STUB_LAYOUT_RUNNING:-}}
+      else line=${STUB_LAYOUT_NEW:-}; fi
+      [[ -n "$line" ]] || { printf '%s\n' 'No module named eap_worker.layout' >&2; exit 1; }
+      printf '%s\n' "$line"
+    elif [[ " $* " == *" context inspect "* ]]; then
       printf '%s\n' "${STUB_DOCKER_HOST:-unix://${HOME}/.colima/pydanticos/docker.sock}"
     elif [[ "${1:-}" == context && "${2:-}" == show ]]; then
       if [[ -n "${STUB_DOCKER_SHOW:-}" ]]; then printf '%s\n' "$STUB_DOCKER_SHOW"
@@ -51,12 +59,17 @@ case "$tool" in
     fi
     ;;
   kubectl)
-    # pg_restore --list is fed the dump on stdin. Reject a chosen archive body.
-    if [[ " $* " == *" --list "* ]]; then
-      body=$(cat || true)
-      if [[ -n "${STUB_LIST_REJECT:-}" && "$body" == *"${STUB_LIST_REJECT}"* ]]; then
-        exit 1
-      fi
+    # Keep what was applied from a file, numbered in order: the test reads the manifests themselves.
+    if [[ -n "${STUB_KEEP_APPLIED:-}" && " $* " == *" apply "* ]]; then
+      prev=""
+      for a in "$@"; do
+        if [[ "$prev" == -f && "$a" == *pydanticos-*rendered* ]]; then
+          n=$(_count applied)
+          name=${a##*/pydanticos-}
+          cp -- "$a" "${STUB_STATE}/applied_${n}_${name%.*}.yaml"
+        fi
+        prev=$a
+      done
     fi
     verb=$(_shift_flags "$@")
     if [[ "$verb" == config && "${2:-${1:-}}" == config ]]; then
@@ -109,6 +122,30 @@ case "$tool" in
         [[ -z "${STUB_SCHEMA_UNREADABLE:-}" ]] || exit 2
         printf '%s\n' 0041_previous
       fi
+    elif [[ "$verb" == get && " $* " == *" get configmap pydanticos-release "* ]]; then
+      # EAP_CURRENT_APP_VERSION of a cluster that had a versioned deploy; absent (m1) by default.
+      printf '%s' "${STUB_CURRENT_VERSION:-}"
+    elif [[ "$verb" == get && " $* " == *" get statefulsets -o name "* ]]; then
+      # STUB_WORKER_SETS: the worker StatefulSets in the cluster.
+      for set_name in postgres ${STUB_WORKER_SETS-worker}; do printf 'statefulset.apps/%s\n' "$set_name"; done
+    elif [[ "$verb" == exec && " $* " == *"workflow_status"* ]]; then
+      # Unfinished workflows by version: STUB_VERSION_COUNTS "version=count ...", 0 for the rest. STUB_COUNTS_FAIL breaks
+      # the query; STUB_COUNTS_AFTER replaces the counts after the first query of each version (they finished).
+      [[ -z "${STUB_COUNTS_FAIL:-}" ]] || { printf 'psql: error: connection failed\n' >&2; exit 2; }
+      if [[ "$*" == *"count(*)"* ]]; then
+        arguments=$*
+        version=${arguments##*application_version = \'}
+        version=${version%%\'*}
+        counts=${STUB_VERSION_COUNTS:-}
+        if [[ -n "${STUB_COUNTS_AFTER+x}" ]] && (($(_count "unfinished_$version") > 1)); then counts=$STUB_COUNTS_AFTER; fi
+        found=0
+        for pair in $counts; do [[ "${pair%=*}" != "$version" ]] || found=${pair#*=}; done
+        printf '%s\n' "$found"
+      else
+        printf '%s\n' 'run-1  PENDING  eap.workflow_run'
+      fi
+    elif [[ "$verb" == get && " $* " == *" get configmap restore-in-progress "* ]]; then
+      [[ -z "${STUB_RESTORE_MARKER:-}" ]] || printf 'configmap/restore-in-progress\n'
     elif [[ "$verb" == get && " $* " == *" get configmap deploy-in-progress "* ]]; then
       printf '%s' '2026-01-01T00:00:10Z'
     elif [[ "$verb" == get && " $* " == *" get pods "* && " $* " == *"name=postgres-backup"* ]]; then
@@ -122,7 +159,15 @@ case "$tool" in
       if [[ ",${STUB_ABSENT:-}," != *",${workload},"* ]]; then
         case "$workload" in
           api) printf '%s' "${STUB_API_REPLICAS:-1} pydanticos-python:previous000" ;;
-          worker) printf '%s' '1 pydanticos-python:previous000' ;;
+          worker | worker-*)
+            # The current set runs previous000; every other worker set older0000000.
+            current=${STUB_CURRENT_VERSION:-}
+            current_set=worker
+            [[ -z "$current" || "$current" == m1 ]] || current_set="worker-${current#v-}"
+            image=pydanticos-python:older0000000
+            [[ "$workload" != "$current_set" ]] || image=pydanticos-python:previous000
+            if [[ "$*" == *containers* ]]; then printf '%s' "${STUB_WORKER_REPLICAS:-1} $image"
+            else printf '%s' "${STUB_WORKER_REPLICAS:-1}"; fi ;;
           studio) printf '%s' '1 pydanticos-studio:previous000' ;;
           *) printf '%s' '1' ;;
         esac

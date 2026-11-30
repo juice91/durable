@@ -19,7 +19,7 @@ def test_mcp_crash_after_tool_call(worker, tenant, mcp_env, tmp_path):
     Assert:
     - the run ends needs_attention
     - local_mcp_server.call_count("cancel_order") == 1
-    - the side-effect row for {run_id}:{tool_call_id} is still 'reserved'
+    - the side-effect row for {run_id}:m0:{tool_call_id} (the model request and the call) is still 'reserved'
     """
     schema = new_schema("eap_test_mcp_crash")
     executor_id = f"mcp-crash-{uuid.uuid4().hex[:8]}"
@@ -47,7 +47,7 @@ def test_mcp_crash_after_tool_call(worker, tenant, mcp_env, tmp_path):
             assert server.call_count("cancel_order") == 1
             call_ids = [e[3]["tool_call_id"] for e in event_rows(worker.engine, run_id) if e[2] == "tool_call"]
             assert len(call_ids) == 1
-            key = f"{run_id}:{call_ids[0]}"
+            key = f"{run_id}:m0:{call_ids[0]}"
             with worker.engine.connect() as conn:
                 state = conn.execute(
                     text("SELECT state FROM side_effects WHERE tenant_id = :t AND key = :k"),

@@ -1,4 +1,5 @@
-"""Recording a human decision on an approval a run waits for: one helper for both kinds.
+"""Recording a decision on an approval a run waits for: one helper for both kinds. Only the approval service
+(eap_api.services.approvals) calls it: it holds the preconditions of every decision.
 
 `decide` records the decision event under the run-row lock, with its pending_approvals projection
 update in the same transaction (EventLog.append_step_decision / append_tool_decision, 0014), and
@@ -25,7 +26,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from eap_observability.redaction import log_failure
-from eap_run_store import EventLog, RunNotFound
+from eap_run_store import AuditEntry, EventLog, RunNotFound
 from eap_run_store.approvals import DECISION_BY_EVENT_TYPE, waiting_event_key
 from eap_schemas import RunEvent
 
@@ -90,9 +91,10 @@ def decide(
     decided_by: str,
     comment: str | None,
     resume_data: Any = None,
+    audit: AuditEntry | None = None,
 ) -> DecisionResult:
-    """Record `decision` on the approval (`kind`, `key`) of the tenant's run, then wake the waiting
-    workflow. Never raises for an ordinary outcome; see DecisionResult. A failed wake-up is logged
+    """Record `decision` on the approval (`kind`, `key`) of the tenant's run (with the `audit` row, in the
+    same transaction), then wake the waiting workflow. Never raises for an ordinary outcome; see DecisionResult. A failed wake-up is logged
     (code `approval_notify_failed`) and leaves `notified` False."""
     try:
         event_type = _EVENT_TYPES[(kind, decision)]
@@ -113,7 +115,7 @@ def decide(
         data["resume_data"] = resume_data
     append = event_log.append_tool_decision if kind == "tool" else event_log.append_step_decision
     try:
-        outcome, event = append(tenant_id, run_id, key, event_type, data)
+        outcome, event = append(tenant_id, run_id, key, event_type, data, audit=audit)
     except RunNotFound:
         return DecisionResult("run_not_found")
     waiting = event_log.get_event(tenant_id, run_id, waiting_event_key(kind, key))

@@ -131,18 +131,22 @@ export const LIMIT_LABELS: Record<string, string> = {
 };
 
 export type CapabilityFailureCode =
+  | "run_cancelled"
   | "usage_limit_exceeded"
   | "run_budget_exceeded"
   | "fallback_exhausted"
   | "output_invalid"
-  | "output_mode_unsupported";
+  | "output_mode_unsupported"
+  | "model_timeout";
 
 const FAILURE_TITLES: Record<CapabilityFailureCode, string> = {
+  run_cancelled: "Stopped",
   usage_limit_exceeded: "Usage limit exceeded",
   run_budget_exceeded: "Cost limit reached",
   fallback_exhausted: "Every model failed",
   output_invalid: "Invalid structured output",
   output_mode_unsupported: "Structured output not supported",
+  model_timeout: "The model did not respond",
 };
 
 export interface CapabilityFailure {
@@ -165,7 +169,11 @@ export function turnCapabilityFailure(events: readonly RunEvent[]): CapabilityFa
   if (typeof code !== "string" || !(code in FAILURE_TITLES)) return null;
   const known = code as CapabilityFailureCode;
   let message: string;
-  if (known === "usage_limit_exceeded") {
+  if (known === "run_cancelled") {
+    message = data.status === "needs_attention"
+      ? "The turn was stopped while a tool was still running. Check whether its action happened before you repeat it."
+      : "The turn was stopped.";
+  } else if (known === "usage_limit_exceeded") {
     const limit = typeof data.limit === "string" ? (LIMIT_LABELS[data.limit] ?? data.limit.replace(/_/g, " ")) : null;
     const value = typeof data.value === "number" ? data.value.toLocaleString("en-US") : null;
     message = limit ? `Usage limit exceeded: ${limit}${value ? ` (${value})` : ""}.` : "The run exceeded a usage limit.";
@@ -178,6 +186,8 @@ export function turnCapabilityFailure(events: readonly RunEvent[]): CapabilityFa
     message = `Every model of the agent's fallback chain failed${cause ? ` (first failure: ${cause})` : ""}.`;
   } else if (known === "output_invalid") {
     message = "The answer did not match the agent's output schema within the allowed retries.";
+  } else if (known === "model_timeout") {
+    message = "The model did not respond in time, so the turn was stopped. Send the message again, or choose another model.";
   } else {
     message = "This model does not support native structured output. Use tool mode in the agent's Output step.";
   }

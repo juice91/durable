@@ -39,7 +39,7 @@ MANIFEST_PATH_ENV = "EAP_SYSTEM_MANIFEST_PATH"  # where the worker image keeps i
 BUILD_SHA_ENV = "EAP_BUILD_SHA"  # injected at image build; absent locally
 BEGIN_MARKER = "# BEGIN GENERATED (scripts/ci/system_manifest.py)"
 END_MARKER = "# END GENERATED"
-SUPPORTED_MANIFEST_VERSION = 2
+SUPPORTED_MANIFEST_VERSION = 4
 # A hand-written number is checked against the generated ones only from here up: smaller numbers ("two
 # components", "step 3") are ordinary prose, and the limits worth guarding are all larger.
 MIN_GUARDED_NUMBER = 10
@@ -180,6 +180,7 @@ def generate(providers: Sequence[str], gaps: tuple[GapDecl, ...] = GAPS) -> dict
     """The generated block from code constants and the capability registry (read at call time, so a changed
     constant shows up as a difference). `providers` are the model provider ids (they live in the API)."""
     from eap_schemas import agent_tools as at
+    from eap_schemas import workflow_tools as wt
     from eap_schemas import architect as arch
     from eap_schemas import limits as run_limits
     from eap_schemas import tools as tool_mod
@@ -210,6 +211,13 @@ def generate(providers: Sequence[str], gaps: tuple[GapDecl, ...] = GAPS) -> dict
             "default_max_calls_per_run": at.DEFAULT_MAX_CALLS_PER_RUN,
             "max_calls_per_run": at.MAX_CALLS_PER_RUN_LIMIT,
             "max_timeout_seconds": at.MAX_TIMEOUT_SECONDS,
+        },
+        "workflow_tools": {
+            "max_per_agent": wt.MAX_WORKFLOW_TOOLS_PER_AGENT,
+            "default_max_calls_per_run": wt.DEFAULT_WORKFLOW_MAX_CALLS_PER_RUN,
+            "max_calls_per_run": wt.MAX_WORKFLOW_CALLS_PER_RUN_LIMIT,
+            "default_timeout_seconds": wt.DEFAULT_WORKFLOW_TIMEOUT_SECONDS,
+            "max_timeout_seconds": wt.MAX_WORKFLOW_TIMEOUT_SECONDS,
         },
         "http": {
             "max_response_bytes": tool_mod.HTTP_MAX_RESPONSE_BYTES_CAP,

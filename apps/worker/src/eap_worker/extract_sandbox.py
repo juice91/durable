@@ -22,6 +22,8 @@
 - **Wall timeout:** 2 x the CPU limit for the whole call (reading the output and waiting for the
   exit share one deadline), then the child is killed.
 - **Output:** at most EXTRACT_MAX_OUTPUT_BYTES (64 MiB) of JSON; more kills the child.
+- **Images** (``extract_images_in_sandbox``, docs/knowledge/images.md): a second child with the same
+  limits; in ``pages`` mode it is started with ``--render`` and restricts itself in the kernel.
 - **Concurrency:** at most EAP_KB_EXTRACT_CONCURRENCY (default 2) children per worker process: one
   process-wide, first-come-first-served gate, sized once by the first call (independent of event
   loops).
@@ -42,16 +44,18 @@ kills the child, not the worker.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import signal
 import sys
 import threading
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from eap_knowledge import CodeRef, Document, ExtractionFailed, ExtractLimits, Section
+from eap_schemas.knowledge import IMAGE_MEDIA_TYPES
 from eap_worker.config import EXTRACT_MAX_OUTPUT_BYTES, extract_limits
 
 SANDBOX_MODULE = "eap_knowledge.sandbox"
@@ -62,8 +66,11 @@ _READ_CHUNK = 1024 * 1024
 
 __all__ = [
     "CHILD_ENV",
+    "SandboxImage",
+    "SandboxImages",
     "SandboxResult",
     "SandboxSpawnFailed",
+    "extract_images_in_sandbox",
     "extract_in_sandbox",
     "run_sandbox",
     "sandbox_command",
@@ -75,6 +82,26 @@ class SandboxResult:
     document: Document
     pages: int | None = None
     image_only_pages: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class SandboxImage:
+    data: bytes
+    media_type: str
+    width: int
+    height: int
+    page: int
+    source: str
+    caption: str | None = None
+    bbox: tuple[float, ...] | None = None
+
+
+@dataclass(frozen=True)
+class SandboxImages:
+    images: tuple[SandboxImage, ...]
+    pages: int = 0
+    skipped: Mapping[str, int] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
 
 
 class SandboxSpawnFailed(Exception):
@@ -89,10 +116,12 @@ class SandboxSpawnFailed(Exception):
         return f"the extraction sandbox could not be started (errno {self.errno})"
 
 
-def sandbox_command(limits: ExtractLimits | None = None) -> list[str]:
+def sandbox_command(limits: ExtractLimits | None = None, *, render: bool = False) -> list[str]:
     command = [sys.executable, "-I", "-B", "-m", SANDBOX_MODULE]
     if limits is not None:
         command += ["--cpu", str(limits.extract_cpu_seconds), "--memory", str(limits.extract_memory_mb)]
+    if render:  # the child restricts itself in the kernel and may then render pages with PDFium
+        command.append("--render")
     return command
 
 
@@ -208,7 +237,8 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
 
 
 async def run_sandbox(
-    payload: Mapping[str, Any], limits: ExtractLimits | None = None, *, max_output_bytes: int | None = None
+    payload: Mapping[str, Any], limits: ExtractLimits | None = None, *, max_output_bytes: int | None = None,
+    render: bool = False,
 ) -> dict[str, Any]:
     """Run the child on ``payload``; its parsed JSON result (``{"ok": ...}``). Raises ExtractionFailed
     for a timeout, a signal, a crash, oversized or malformed output. Bounded by the semaphore."""
@@ -220,7 +250,7 @@ async def run_sandbox(
         deadline = loop.time() + limits.extract_wall_seconds
         try:
             proc = await asyncio.create_subprocess_exec(
-                *sandbox_command(limits),
+                *sandbox_command(limits, render=render),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -367,6 +397,66 @@ def parse_result(result: Mapping[str, Any]) -> SandboxResult:
         pages=_int(result.get("pages"), "pages", optional=True),
         image_only_pages=tuple(_int(p, "image_only_pages", minimum=1) or 1 for p in image_only),
     )
+
+
+def parse_images(result: Mapping[str, Any]) -> SandboxImages:
+    """The child's successful image result; its failure as ExtractionFailed(code)."""
+    if not result.get("ok"):
+        parse_result(result)  # raises the child's code
+    raw = result.get("images")
+    skipped = result.get("skipped") or {}
+    warnings = result.get("warnings") or []
+    if not isinstance(raw, list) or not isinstance(skipped, dict) or not isinstance(warnings, list):
+        raise ExtractionFailed("extract_failed", "malformed result: images")
+    images: list[SandboxImage] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ExtractionFailed("extract_failed", "malformed result: image")
+        try:
+            data = base64.b64decode(item.get("data") or "", validate=True)
+        except (TypeError, ValueError):
+            raise ExtractionFailed("extract_failed", "malformed result: image data") from None
+        bbox = item.get("bbox")
+        media_type, source = item.get("media_type"), item.get("source")
+        if not data or media_type not in IMAGE_MEDIA_TYPES or source not in ("embedded", "page"):
+            raise ExtractionFailed("extract_failed", "malformed result: image")
+        if bbox is not None and not (
+            isinstance(bbox, list) and len(bbox) == 4 and all(isinstance(v, (int, float)) for v in bbox)
+        ):
+            raise ExtractionFailed("extract_failed", "malformed result: bbox")
+        images.append(SandboxImage(
+            data=data, media_type=media_type, source=source,
+            width=_int(item.get("width"), "width", minimum=1) or 1,
+            height=_int(item.get("height"), "height", minimum=1) or 1,
+            page=_int(item.get("page"), "page", minimum=1) or 1,
+            caption=_str(item.get("caption"), "caption", optional=True),
+            bbox=tuple(float(v) for v in bbox) if bbox is not None else None,
+        ))
+    return SandboxImages(
+        images=tuple(images),
+        pages=_int(result.get("pages"), "pages") or 0,
+        skipped={str(k): int(v) for k, v in skipped.items() if isinstance(v, int)},
+        warnings=tuple(str(w) for w in warnings),
+    )
+
+
+async def extract_images_in_sandbox(
+    content: str, *, mode: str, max_images: int, max_total_bytes: int, limits: ExtractLimits | None = None
+) -> SandboxImages:
+    """The images of one PDF (``content`` is its base64), in a child of its own with the same limits
+    as text extraction. Only ``pages`` mode starts a rendering (kernel-restricted) child. Raises
+    ExtractionFailed."""
+    limits = limits or extract_limits()
+    payload = {
+        "extractor": "pdf_images",
+        "content": content,
+        "images": {
+            "mode": mode, "max_images": int(max_images), "max_total_bytes": int(max_total_bytes),
+            "cpu_seconds": limits.extract_cpu_seconds,
+        },
+        "limits": {"max_pdf_pages": limits.max_pdf_pages},
+    }
+    return parse_images(await run_sandbox(payload, limits, render=mode == "pages"))
 
 
 async def extract_in_sandbox(

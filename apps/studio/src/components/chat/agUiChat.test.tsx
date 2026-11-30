@@ -237,6 +237,7 @@ let calls: Call[] = [];
 let threadBody: Record<string, unknown> = { messages: [], runs: [], activeRunId: null, conversationId: null };
 let onPost: (body: Record<string, any>) => Response = () => json({ detail: "unset" }, 500);
 let onAttach: (runId: string) => Response = () => json({ detail: "Run not found" }, 404);
+let onCancel: (runId: string) => Response = () => json({ detail: "unset" }, 500);
 
 function installServer() {
   calls = [];
@@ -254,6 +255,8 @@ function installServer() {
       const attach = /\/threads\/[^/]+\/runs\/([^/]+)\/stream$/.exec(new URL(url).pathname);
       if (method === "GET" && attach) return onAttach(decodeURIComponent(attach[1]));
       if (method === "POST" && new URL(url).pathname === "/api/v1/ag-ui/agents/a1") return onPost(body ?? {});
+      const cancel = /\/api\/v1\/runs\/([^/]+)\/cancel$/.exec(new URL(url).pathname);
+      if (method === "POST" && cancel) return onCancel(cancel[1]);
       return json({ detail: `unexpected ${method} ${url}` }, 404);
     }),
   );
@@ -441,6 +444,50 @@ describe("ChatTab over AG-UI", () => {
     await waitFor(() => expect(calls.some((call) => call.method === "GET" && call.url.includes("/threads/c1/runs/x1/stream"))).toBe(true));
     await waitFor(() => expect(screen.getByTestId("chat-message-assistant")).toHaveTextContent("done now"));
     expect(posts()).toHaveLength(0);
+  });
+
+  it("stops a hung turn: Stop cancels the native run and the composer takes the next message", async () => {
+    window.history.replaceState({}, "", "/agents/a1/chat/c1");
+    nav.path = "/agents/a1/chat/c1";
+    const running = { run_id: "r1", agent_id: "a1", version: 2, status: "running", display_status: "running", input: "are you there?", output: null, error: null, conversation_id: "c1", turn: 1 };
+    threadBody = {
+      conversationId: "c1",
+      messages: [{ id: "u-1", role: "user", content: "are you there?" }],
+      runs: [{ runId: "x1", run_id: "r1", turn: 1, status: "running", display_status: "running", superseded: false }],
+      activeRunId: "x1",
+    };
+    vi.mocked(getConversation).mockResolvedValue({ id: "c1", agent_id: "a1", title: "T", turn_count: 1, created_at: "", updated_at: "", resource_id: "u1", runs: [running] } as never);
+    vi.mocked(listEvents).mockResolvedValue([ev(0, "run_started", { input: "are you there?" })]);
+    // The attached stream hangs until the run is cancelled, then ends it as the API does.
+    let end: (() => void) | null = null;
+    onAttach = (runId) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            const push = (seq: number, event: Ev) => controller.enqueue(enc.encode(`id: ${runId}:${seq}\ndata: ${JSON.stringify(event)}\n\n`));
+            push(0, { type: "RUN_STARTED", threadId: "c1", runId });
+            push(1, runInfo("r1"));
+            end = () => {
+              push(2, { type: "RUN_ERROR", message: "run cancelled", code: "run_cancelled" });
+              controller.close();
+            };
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    onCancel = () => {
+      vi.mocked(listEvents).mockResolvedValue([ev(0, "run_started", { input: "are you there?" }), ev(1, "run_failed", { status: "failed", error: "run cancelled", error_code: "run_cancelled" })]);
+      vi.mocked(getRun).mockResolvedValue({ run_id: "r1", display_status: "failed" } as never);
+      end?.();
+      return json({ run_id: "r1", kind: "agent", status: "failed", display_status: "failed", error_code: "run_cancelled", cancelled: true, requested_by: "u1", approvals_closed: 0 }, 202);
+    };
+    render(<ChatTab agentId="a1" conversationId="c1" />);
+    await waitFor(() => expect(end).not.toBeNull());
+    fireEvent.click(await screen.findByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(posts().some((call) => call.url.endsWith("/runs/r1/cancel"))).toBe(true));
+    await waitFor(() => expect(box()).not.toBeDisabled());
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(await screen.findByTestId("turn-capability-error")).toHaveTextContent("The turn was stopped.");
   });
 
   it("shows a gated tool's ApprovalCard from the interrupt and answers it with resume", async () => {

@@ -15,6 +15,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from eap_schemas import settings as platform_settings
+
 ENABLED_ENV = "EAP_EXTERNAL_ACCESS_ENABLED"
 BASE_URL_ENV = "EAP_EXTERNAL_BASE_URL"
 CLIENT_ACTIVE_ENV = "EAP_EXTERNAL_MAX_ACTIVE_RUNS_PER_CLIENT"
@@ -66,27 +68,19 @@ class ExternalSettings:
         from eap_iam import enforcement_requested
 
         env = os.environ if env is None else env
-
-        def positive(name: str, default: int) -> int:
-            try:
-                value = int((env.get(name) or "").strip() or default)
-            except ValueError:
-                return default
-            return value if value >= 0 else default
-
         return cls(
             enabled=(env.get(ENABLED_ENV) or "").strip().lower() in _TRUE,
             base_url=external_base_url(env),
             grants_requested=enforcement_requested(env),
-            client_active=positive(CLIENT_ACTIVE_ENV, DEFAULT_CLIENT_ACTIVE),
-            tenant_active=positive(TENANT_ACTIVE_ENV, DEFAULT_TENANT_ACTIVE),
-            client_per_day=positive(PER_DAY_ENV, DEFAULT_CLIENT_PER_DAY),
-            max_runtime_seconds=positive(MAX_RUN_SECONDS_ENV, DEFAULT_MAX_RUN_SECONDS),
-            key_rate=positive(KEY_RATE_ENV, DEFAULT_KEY_RATE),
-            ip_rate=positive(IP_RATE_ENV, DEFAULT_IP_RATE),
-            card_rate=positive(CARD_RATE_ENV, DEFAULT_CARD_RATE),
-            key_concurrent=positive(KEY_CONCURRENT_ENV, DEFAULT_KEY_CONCURRENT),
-            concurrent=positive(CONCURRENT_ENV, DEFAULT_CONCURRENT),
+            client_active=platform_settings.get(CLIENT_ACTIVE_ENV, env),
+            tenant_active=platform_settings.get(TENANT_ACTIVE_ENV, env),
+            client_per_day=platform_settings.get(PER_DAY_ENV, env),
+            max_runtime_seconds=platform_settings.get(MAX_RUN_SECONDS_ENV, env),
+            key_rate=platform_settings.get(KEY_RATE_ENV, env),
+            ip_rate=platform_settings.get(IP_RATE_ENV, env),
+            card_rate=platform_settings.get(CARD_RATE_ENV, env),
+            key_concurrent=platform_settings.get(KEY_CONCURRENT_ENV, env),
+            concurrent=platform_settings.get(CONCURRENT_ENV, env),
         )
 
 

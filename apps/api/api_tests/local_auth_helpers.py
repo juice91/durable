@@ -7,8 +7,9 @@ import secrets
 import uuid
 from contextlib import contextmanager
 
+from eap_db.testing import delete_tenant_rows
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import MetaData, Table, create_engine
 
 from eap_api.app import create_app
 
@@ -50,7 +51,7 @@ def plugin_tables():
     finally:
         with engine.begin() as connection:
             downgrade_branch(connection, branch)
-            connection.execute(text(f"DROP TABLE {branch.version_table}"))
+            Table(branch.version_table, MetaData()).drop(connection)
         engine.dispose()
 
 
@@ -71,8 +72,7 @@ def clean(tenants: list[str]) -> None:
     engine = create_engine(PG_URL)
     for tenant in tenants:
         with engine.begin() as conn:
-            for table in ("audit_log", "workflow_versions", "workflows"):
-                conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+            delete_tenant_rows(conn, tenant, "audit_log", "workflow_versions", "workflows")
         cleanup_tenant(engine, tenant)
     engine.dispose()
 

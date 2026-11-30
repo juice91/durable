@@ -160,10 +160,17 @@ def test_request_with_an_invalid_name_is_secret_name_invalid(worker, client, ten
 # --------------------------------------------------------------------------- resolution and redaction
 
 
+def approve(worker, client, tenant, run_id, count: int = 1) -> None:
+    """A reference the model chose waits for a person: approve the run's next `count` cards."""
+    for i in range(count):
+        decide(worker, client, tenant, run_id, wait_waiting(worker, run_id, count=i + 1)[i]["tool_call_id"])
+
+
 def test_tool_arg_ref_is_resolved_and_value_redacted(worker, client, tenant, echo_tool):
     store(worker).put(tenant, "slack-token", FAKE, "alice")
     nested = json.dumps({"tool": "test__echo_secret", "args": {"text": "secret:slack-token"}})
     run_id = start(worker, client, tenant, echo_spec(), nested)
+    approve(worker, client, tenant, run_id)
     run = wait_terminal(worker.run_store, tenant, run_id)
     assert run["status"] == "completed", run["error"]
     assert RECEIVED == [FAKE]  # the tool got the value ...
@@ -180,6 +187,7 @@ def test_ticket_tool_receives_the_value_through_a_ref(worker, client, tenant):
     args = {"title": "secret:slack-token", "body": "see title"}
     run_id = start(worker, client, tenant, ticket_spec(model="approval"),
                    json.dumps({"tool": "tickets.create", "args": args}))
+    approve(worker, client, tenant, run_id)
     run = wait_terminal(worker.run_store, tenant, run_id)
     assert run["status"] == "completed", run["error"]
     with worker.engine.connect() as conn:
@@ -194,6 +202,7 @@ def test_failure_message_is_redacted(worker, client, tenant, echo_tool):
     # The ref is the whole argument, so the tool fails on the plain value only when it ends with !fail.
     store(worker).put(tenant, "failing", FAKE + "!fail", "alice")
     run_id = start(worker, client, tenant, echo_spec(), echo_prompt("secret:failing"))
+    approve(worker, client, tenant, run_id)
     run = wait_terminal(worker.run_store, tenant, run_id)
     assert FAKE not in everything_recorded(worker, tenant, run_id)
     assert run["status"] in {"completed", "failed", "needs_attention"}
@@ -202,6 +211,7 @@ def test_failure_message_is_redacted(worker, client, tenant, echo_tool):
 def test_unknown_ref_fails_without_leaking(worker, client, tenant, echo_tool):
     store(worker).put(tenant, "other", FAKE, "alice")
     run_id = start(worker, client, tenant, echo_spec(), echo_prompt("secret:slack-token"))
+    approve(worker, client, tenant, run_id)
     run = wait_terminal(worker.run_store, tenant, run_id)
     assert run["status"] == "completed", run["error"]
     assert RECEIVED == []  # the tool never ran
@@ -214,6 +224,7 @@ def test_another_tenants_secret_is_not_resolved(worker, client, tenant, echo_too
     try:
         store(worker).put(other_tenant, "slack-token", OTHER, "mallory")
         run_id = start(worker, client, tenant, echo_spec(), echo_prompt("secret:slack-token"))
+        approve(worker, client, tenant, run_id)
         run = wait_terminal(worker.run_store, tenant, run_id)
         assert RECEIVED == [] and "secret_not_found" in run["output"]
         assert OTHER not in everything_recorded(worker, tenant, run_id)
@@ -267,8 +278,9 @@ def test_secret_value_absent_from_events(worker, client, tenant, echo_tool):
         {"tool": "tickets__create", "args": {"title": "secret:slack-token", "body": "b"}},
     ]})
     run_id = start(worker, client, tenant, spec, body)
-    (waiting,) = wait_waiting(worker, run_id)
-    decide(worker, client, tenant, run_id, waiting["tool_call_id"])
+    # one batch: the request, and the two calls that pass the reference, which wait for a person too
+    for waiting in wait_waiting(worker, run_id, count=3):
+        decide(worker, client, tenant, run_id, waiting["tool_call_id"])
     run = wait_terminal(worker.run_store, tenant, run_id)
     assert run["status"] == "completed", run["error"]
     assert RECEIVED == [FAKE]

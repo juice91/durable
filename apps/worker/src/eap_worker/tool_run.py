@@ -1,7 +1,7 @@
 """Tool test runs: one platform tool call in a short durable DBOS workflow (`eap.tool_run`).
 
 Hand-off (apps/api/src/eap_api/launcher.py): the API inserts a `runs` row of kind 'tool' and
-enqueues `eap.tool_run` on queue `eap-agent-runs` with workflow_id = run_id and positional args
+enqueues `eap.tool_run` on the run queue with workflow_id = run_id and positional args
 `(run_id, tenant_id, tool_id, input_json)`, `input_json` being the run row's input (the tool's
 validated arguments as canonical JSON text). A separate workflow name keeps `eap.agent_run`'s
 arguments unchanged (queued and in-flight agent runs recover as before); the same queue means one
@@ -31,7 +31,9 @@ If the worker dies after the call and before the reservation is completed (crash
 `after_tool_run_call`), recovery re-executes `eap.tool_call`, finds the reservation `reserved`,
 raises SideEffectOutcomeUnknown and the run ends in `needs_attention`: the tool is never called
 twice, even one that honours an idempotency key. A completed reservation returns the stored result
-without calling again. A read-only tool is simply called again on recovery.
+without calling again. A read-only tool, and a call its declaration marks safe to repeat (an
+`http.request` GET), is simply called again on recovery. The call itself, with its secret references,
+grants and redaction, goes through eap_worker.guarded_call.
 
 The tool sees `ctx.tool_call_id == "tool_run"`, so tools that derive their own idempotency key
 from it (tickets.create: `{run_id}:{tool_call_id}`) use `{run_id}:tool_run`, distinct from the
@@ -44,6 +46,7 @@ import asyncio
 import inspect
 import json
 import logging
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
@@ -56,10 +59,12 @@ from pydantic_core import to_jsonable_python
 
 from eap_observability import log_context, log_failure, run_span, set_run_outcome
 from eap_run_store import PostgresSideEffectStore
-from eap_runtime import ToolNotAllowedError, UnknownToolError, run_side_effect
+from eap_runtime import ToolNotAllowedError, UnknownToolError
+from eap_worker.db_retry import DB_STEP_RETRY
 from eap_worker.config import TOOL_WORKFLOW_NAME
 from eap_worker.crash import crash_point
 from eap_worker.errors import ToolInputInvalid, classify
+from eap_worker.guarded_call import Authored, Ledger, ToolPolicy, guarded_call
 from eap_worker.platform_tools import HIDDEN_TOOL_IDS
 from eap_worker.search_guard import search_guard_for
 from eap_schemas.tools import KNOWLEDGE_SEARCH_TOOL_ID
@@ -97,7 +102,7 @@ _REJECTIONS: dict[str, type[Exception]] = {
 # --------------------------------------------------------------------------- steps
 
 
-@DBOS.step(name="eap.start_tool_run")
+@DBOS.step(name="eap.start_tool_run", **DB_STEP_RETRY)
 async def start_tool_run_step(run_id: str, tenant_id: str, tool_id: str, input_json: str) -> dict[str, Any]:
     """Returns {"traceparent"} (None when the API had telemetry off), plus `"stopped": True` with
     the run's `"status"` and `"error"` when the run is already terminal (loops D12: mark_running
@@ -169,12 +174,16 @@ def call_tool_guarded(
     crash_name: str,
     crash_key: str | None = None,
     loop: asyncio.AbstractEventLoop,
+    authored: Authored | None = None,
 ) -> Any:
     """Call a platform tool once (blocking; run it in a thread) and return its JSON-able result.
 
-    Shared by tool test runs and workflow tool steps. A side-effecting tool runs under
-    run_side_effect(`guard_key`, external_idempotent=False); `crash_name` fires right after the
-    call returned, before the reservation is completed. The tool sees `ctx.tool_call_id ==
+    Shared by tool test runs and workflow tool steps, through the guard every caller uses
+    (eap_worker.guarded_call): secret references resolve where `authored` says their author wrote them (None:
+    the caller is the author, a person's tool run). A side-effecting call runs under
+    run_side_effect(`guard_key`, external_idempotent=False), unless its arguments make it safe to repeat
+    (the declaration's `repeatable_when`); `crash_name` fires right after the call returned, before the
+    reservation is completed. The tool sees `ctx.tool_call_id ==
     tool_call_id`, which must differ from the guard key's suffix (tickets.create reserves
     `{run_id}:{tool_call_id}` itself)."""
     rt = get_runtime()
@@ -183,10 +192,10 @@ def call_tool_guarded(
     deps = rt.tool_deps_for(run_id, tenant_id)
     takes_ctx = Tool(func, name=tool_name_for(tool_id)).takes_ctx
 
-    def invoke() -> Any:
+    def invoke(resolved: dict[str, Any]) -> Any:
         # Python values as the input model parsed them (the implementation's signature matches the
         # declaration, ToolRegistry.register checks that), not the JSON forms.
-        kwargs = dict(declaration.input_model.model_validate(args))
+        kwargs = dict(declaration.input_model.model_validate(resolved))
         if takes_ctx:
             # No model request ever happens here, so there is no model to give the context.
             ctx = RunContext(
@@ -196,23 +205,20 @@ def call_tool_guarded(
         else:
             result = func(**kwargs)
         if inspect.isawaitable(result):
+            # Created on the loop from this thread, so the task sees this call's context (the guard's values).
             result = asyncio.run_coroutine_threadsafe(result, loop).result()
-        return to_jsonable_python(result, fallback=str)
-
-    if not side_effect:
-        value = invoke()
+        value = to_jsonable_python(result, fallback=str)
         crash_point(crash_name, event_key=crash_key)
         return value
 
-    def call() -> dict[str, Any]:
-        value = invoke()
-        crash_point(crash_name, event_key=crash_key)
-        return {"value": value}
-
-    stored, _performed = run_side_effect(
-        PostgresSideEffectStore(rt.engine, tenant_id), guard_key, call, external_idempotent=False
+    policy = replace(ToolPolicy.of(rt.registry, tool_id), side_effect=side_effect)
+    ledger = None
+    if policy.needs_ledger(args):
+        ledger = Ledger(PostgresSideEffectStore(rt.engine, tenant_id), guard_key, external_idempotent=False)
+    return guarded_call(
+        tenant_id=tenant_id, run_id=deps.run_id, policy=policy, args=args, invoke=invoke, authored=authored,
+        engine=rt.engine, ledger=ledger,
     )
-    return stored.get("value")
 
 
 @DBOS.step(name="eap.tool_call", retries_allowed=False)

@@ -12,6 +12,7 @@ from eap_schemas.tools import ClockNowInput, TOOL_DECLARATIONS, ToolDeclaration
 WORKER_BOUND_TOOL_IDS = frozenset({
     "secrets.request", "http.request", "kb.source.get", "settings.connection.check", "kb.source.sync", "workflow.run.wait",
     "workflow.run.result", "feed.parse", "json.query", "html.extract", "text.check", "atproto.richtext", "workflow.history",
+    "workflows.manage",
 })
 
 
@@ -43,6 +44,9 @@ def test_default_registry_uses_shared_declaration_metadata() -> None:
             "description": declaration.description,
             "side_effect": declaration.side_effect,
             "external_idempotent": declaration.external_idempotent,
+            "secret_args": declaration.secret_args,
+            "repeatable_when": declaration.repeatable_when,
+            "own_ledger": declaration.own_ledger,
         }
 
 

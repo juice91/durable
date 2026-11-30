@@ -19,6 +19,9 @@ data:
   ZITADEL_DATABASE_POSTGRES_HOST: postgres.pydanticos.svc.cluster.local
   ZITADEL_DATABASE_POSTGRES_PORT: "5432"
   ZITADEL_DATABASE_POSTGRES_DATABASE: zitadel
+  # Its share of Postgres max_connections (docs/configuration.md, "Database connections").
+  ZITADEL_DATABASE_POSTGRES_MAXOPENCONNS: "10"
+  ZITADEL_DATABASE_POSTGRES_MAXIDLECONNS: "5"
   ZITADEL_DATABASE_POSTGRES_USER_USERNAME: zitadel
   ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE: disable
   ZITADEL_EXTERNALDOMAIN: auth.example-org.ai

@@ -177,6 +177,14 @@ def tenant_secret_context(tenant_id: str, name: str) -> bytes:
     return f"{tenant_id}/secret/{name}".encode()
 
 
+def connected_account_context(tenant_id: str, row_id: str, field: str) -> bytes:
+    """The associated data binding a connected account's sealed value (or a connect flow's) to its row and field.
+
+    Distinct from the other contexts (the `account/` marker), so a sealed value cannot move between rows, tenants,
+    fields or kinds."""
+    return f"{tenant_id}/account/{row_id}/{field}".encode()
+
+
 def load_keyring(env: Mapping[str, str] | None = None) -> Keyring:
     """The platform keyring from the environment; raises a clear SecretsKeyMissing when unset."""
     return Keyring.from_env(env)
@@ -192,6 +200,7 @@ __all__ = [
     "SecretsError",
     "SecretsKeyInvalid",
     "SecretsKeyMissing",
+    "connected_account_context",
     "generate_key",
     "key_id_for",
     "load_keyring",

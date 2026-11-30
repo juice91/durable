@@ -73,21 +73,21 @@ describe("deciding in the Sheet", () => {
     };
     render(<ApprovalsPage />);
     const sheet = await screen.findByTestId("approval-sheet");
-    fireEvent.change(await within(sheet).findByLabelText(/Comment/), { target: { value: "x".repeat(500) } });
-    expect(within(sheet).getByText("500/500")).toBeInTheDocument();
+    fireEvent.change(await within(sheet).findByLabelText(/Comment/), { target: { value: "x".repeat(2000) } });
+    expect(within(sheet).getByText("2000/2000")).toBeInTheDocument();
     fireEvent.click(within(sheet).getByRole("button", { name: "Deny" }));
     const dialog = await screen.findByRole("dialog", { name: /Deny send_email/ });
     fireEvent.click(within(dialog).getByRole("button", { name: "Deny" }));
     await waitFor(() => expect(screen.getByTestId(`approval-row-status-${RUN}:call_1`)).toHaveTextContent("Denied"));
     expect(String(posts()[0][0])).toContain("/tool-approvals/call_1/deny");
-    expect(JSON.parse(String(posts()[0][1].body))).toEqual({ comment: "x".repeat(500) });
+    expect(JSON.parse(String(posts()[0][1].body))).toEqual({ comment: "x".repeat(2000) });
   });
 
-  it("a comment over 500 characters disables Approve and Deny and sends nothing", async () => {
+  it("a comment over 2000 characters disables Approve and Deny and sends nothing", async () => {
     render(<ApprovalsPage />);
     const sheet = await screen.findByTestId("approval-sheet");
-    fireEvent.change(await within(sheet).findByLabelText(/Comment/), { target: { value: "x".repeat(501) } });
-    expect(within(sheet).getByText(/501\/500/)).toBeInTheDocument();
+    fireEvent.change(await within(sheet).findByLabelText(/Comment/), { target: { value: "x".repeat(2001) } });
+    expect(within(sheet).getByText(/2001\/2000/)).toBeInTheDocument();
     expect(within(sheet).getByRole("button", { name: "Approve" })).toBeDisabled();
     expect(within(sheet).getByRole("button", { name: "Deny" })).toBeDisabled();
     expect(posts()).toHaveLength(0);

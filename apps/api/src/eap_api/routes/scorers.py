@@ -1,7 +1,8 @@
 """Reusable scorers (W2.3).
 
 - `POST /scorers`, `GET /scorers`, `GET|PATCH|DELETE /scorers/{id}`: tenant-scoped named evaluators
-  (eap_schemas.scorers: contains, regex, schema_valid, field_equals, max_cost). `GET /scorers` lists
+  (eap_schemas.scorers: contains, regex, schema_valid, field_equals, max_cost, llm_judge; a judge's
+  model must be allowlisted). `GET /scorers/judge-budget` shows the daily limit on judge calls. `GET /scorers` lists
   each with the agents it is attached to. (`GET /evals/scorers` is the separate aggregated view of
   the evaluators the suites use.)
 - `GET /agents/{id}/scorers`, `PUT|DELETE /agents/{id}/scorers/{scorer_id}`: attach a scorer to an
@@ -77,6 +78,13 @@ async def create_scorer(body: ScorerCreate, principal: PrincipalDep, service: Sc
 async def list_scorers(principal: PrincipalDep, service: ScorerServiceDep) -> JSONResponse:
     records = await run_in_threadpool(service.list, principal.tenant_id)
     return JSONResponse(content={"items": [_json(r) for r in records]})
+
+
+@router.get("/scorers/judge-budget")
+async def judge_budget(principal: PrincipalDep, service: ScorerServiceDep) -> JSONResponse:
+    """The daily limit on live LLM-judge calls and cost, and the tenant's use since UTC midnight:
+    `{daily_call_limit, daily_cost_limit_usd, calls_today, cost_today_usd, resets_at}`."""
+    return JSONResponse(content=await run_in_threadpool(service.judge_budget, principal.tenant_id))
 
 
 @router.get("/scorers/{scorer_id}", responses={**etag_responses(write=False)})

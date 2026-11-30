@@ -33,11 +33,12 @@ APP_VERSION = "m1-crash-test"
 
 
 class WorkerProcess:
-    def __init__(self, env: dict[str, str], log_path: Path) -> None:
+    def __init__(self, env: dict[str, str], log_path: Path, module: str = "eap_worker") -> None:
         self.log_path = log_path
         self._log = log_path.open("w")
         self.proc = subprocess.Popen(
-            [sys.executable, "-m", "eap_worker"], env=env, stdout=self._log, stderr=subprocess.STDOUT
+            [sys.executable, "-m", module], env=env, cwd=Path(__file__).resolve().parents[1],
+            stdout=self._log, stderr=subprocess.STDOUT
         )
 
     def wait_ready(self, timeout: float = 60) -> None:

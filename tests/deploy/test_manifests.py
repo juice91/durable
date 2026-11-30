@@ -19,6 +19,7 @@ COMPOSE_FLAGS = [
 WORKLOAD_UIDS = {
     ("Deployment", "api"): 10001,
     ("Deployment", "lgtm"): 1000,
+    ("Deployment", "pgbouncer"): 70,  # the upstream image's postgres user
     ("Deployment", "studio"): 10001,
     ("StatefulSet", "postgres"): 999,
     ("StatefulSet", "worker"): 10001,
@@ -212,10 +213,10 @@ def test_every_pod_may_send_otlp_to_lgtm():
     assert in_ports == {("TCP", 4317), ("TCP", 4318)}
 
 
-def test_postgres_clients_are_api_worker_migrate_and_backup_not_studio():
+def test_postgres_clients_are_api_worker_migrate_backup_and_the_pooler_not_studio():
     peers = _policy("postgres-ingress")["spec"]["ingress"][0]["from"]
     names = {p["podSelector"]["matchLabels"]["app.kubernetes.io/name"] for p in peers}
-    assert names == {"api", "worker", "migrate", "postgres-backup"}
+    assert names == {"api", "worker", "migrate", "postgres-backup", "pgbouncer"}
     assert "studio" not in names
     egress_policy = _policy("postgres-clients-egress")["spec"]
     selected = set(egress_policy["podSelector"]["matchExpressions"][0]["values"])
@@ -394,7 +395,7 @@ def test_studio_image_builds_same_origin_with_the_in_cluster_api_rewrite_target(
 
 
 def test_only_studio_and_the_worker_reach_the_api_port_and_it_stays_cluster_internal():
-    """Design 10 (`allow-api-ingress`): default-deny plus exactly three ingress policies naming the API pods."""
+    """Design 10 (`allow-api-ingress`): default-deny plus only these ingress peers for the API pods."""
     from kustomize_util import kustomize_docs
 
     api_ingress = [

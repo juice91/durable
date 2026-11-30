@@ -22,9 +22,12 @@ from eap_observability import dbos_trace_attributes
 # eap_run_store.approvals so the API's wake-up and the worker's wait (AC.6) share one builder.
 from eap_api.ports import RunLauncher  # noqa: F401 - re-exported: the Protocol lives in eap_api.ports
 from eap_run_store.approvals import tool_approval_topic
+from eap_run_store.pools import pool_size_from_env
 from eap_schemas.knowledge import kb_ingest_partition_key
+from eap_schemas.run_queue import RUN_QUEUE_NAME, run_queue_target
 
-QUEUE_NAME = "eap-agent-runs"
+# Runs go on the partitioned run queue (eap_schemas.run_queue), keyed by tenant.
+QUEUE_NAME = RUN_QUEUE_NAME
 WORKFLOW_NAME = "eap.agent_run"
 # Tool test runs (POST /tools/{tool_id}/runs): their own workflow name, because their arguments are
 # not the agent run's, on the same queue, so one worker pool and one app_version serve both.
@@ -82,6 +85,7 @@ RECOVERED_LOOKBACK = timedelta(days=14)
 RECOVERED_PAGE = 1000
 RECOVERED_MAX_PAGES = 50
 _DEFAULT_DBOS_URL = "postgresql://eap_dbos:eap_dbos_password@localhost:54329/eap_dbos"
+DEFAULT_DBOS_POOL_SIZE = 5  # of one API process, on the system database (Postgres itself, never the pooler)
 
 
 @dataclass(frozen=True)
@@ -89,6 +93,7 @@ class LauncherSettings:
     system_database_url: str
     system_schema: str
     app_version: str
+    pool_size: int = DEFAULT_DBOS_POOL_SIZE
 
     @classmethod
     def from_env(cls) -> "LauncherSettings":
@@ -99,11 +104,12 @@ class LauncherSettings:
             ),
             system_schema=os.environ.get("EAP_DBOS_SYSTEM_SCHEMA", "dbos"),
             app_version=os.environ.get("EAP_APP_VERSION", "m1"),
+            pool_size=pool_size_from_env("EAP_API_DBOS_POOL_SIZE", DEFAULT_DBOS_POOL_SIZE),
         )
 
 
 class DBOSRunLauncher:
-    """Enqueues `eap.agent_run`, `eap.tool_run`, `eap.workflow_run` and `eap.eval_run` on `eap-agent-runs`, and
+    """Enqueues `eap.agent_run`, `eap.tool_run`, `eap.workflow_run` and `eap.eval_run` on the run queue (partitioned by tenant), and
     `eap.kb_ingest` on the partitioned `eap-kb-ingest-fair` (keyed by tenant and knowledge base). The DBOSClient is created on first use."""
 
     def __init__(self, settings: LauncherSettings, client: Any | None = None) -> None:
@@ -122,6 +128,7 @@ class DBOSRunLauncher:
                     lazy=True,
                     # Fail the request instead of blocking it while the system DB is down.
                     retry_connection_errors=False,
+                    system_database_pool_size=self.settings.pool_size,
                 )
             return self._client
 
@@ -136,7 +143,7 @@ class DBOSRunLauncher:
         input_text: str,
         traceparent: str | None = None,
     ) -> None:
-        options = self._options(WORKFLOW_NAME, run_id, traceparent)
+        options = self._options(WORKFLOW_NAME, run_id, traceparent, tenant_id=tenant_id)
         self._get_client().enqueue(options, str(run_id), tenant_id, str(agent_id), version, spec_json, input_text)
 
     def launch_tool(
@@ -149,7 +156,7 @@ class DBOSRunLauncher:
         traceparent: str | None = None,
     ) -> None:
         """Enqueue `eap.tool_run(run_id, tenant_id, tool_id, input_json)`, workflow_id = run_id."""
-        options = self._options(TOOL_WORKFLOW_NAME, run_id, traceparent)
+        options = self._options(TOOL_WORKFLOW_NAME, run_id, traceparent, tenant_id=tenant_id)
         self._get_client().enqueue(options, str(run_id), tenant_id, tool_id, input_json)
 
     def launch_workflow(
@@ -162,7 +169,7 @@ class DBOSRunLauncher:
         traceparent: str | None = None,
     ) -> None:
         """Enqueue `eap.workflow_run(run_id, tenant_id, workflow_version_id, input_json)`, workflow_id = run_id."""
-        options = self._options(WORKFLOW_RUN_NAME, run_id, traceparent)
+        options = self._options(WORKFLOW_RUN_NAME, run_id, traceparent, tenant_id=tenant_id)
         self._get_client().enqueue(options, str(run_id), tenant_id, workflow_version_id, input_json)
 
     def launch_kb_ingest(
@@ -176,8 +183,11 @@ class DBOSRunLauncher:
     ) -> None:
         """Enqueue `eap.kb_ingest(run_id, tenant_id, knowledge_base_id, input_json)`, workflow_id = run_id
         (see KB_INGEST_WORKFLOW_NAME for the input modes)."""
-        options = self._options(KB_INGEST_WORKFLOW_NAME, run_id, traceparent, queue_name=KB_INGEST_QUEUE_NAME)
-        options["queue_partition_key"] = kb_ingest_partition_key(tenant_id, str(knowledge_base_id))
+        target = {
+            "queue_name": KB_INGEST_QUEUE_NAME,
+            "queue_partition_key": kb_ingest_partition_key(tenant_id, str(knowledge_base_id)),
+        }
+        options = self._options(KB_INGEST_WORKFLOW_NAME, run_id, traceparent, target=target)
         self._get_client().enqueue(options, str(run_id), tenant_id, str(knowledge_base_id), input_json)
 
     def launch_eval(
@@ -190,7 +200,7 @@ class DBOSRunLauncher:
     ) -> None:
         """Enqueue `eap.eval_run(run_id, tenant_id, input_json)`, workflow_id = run_id (see
         EVAL_WORKFLOW_NAME)."""
-        options = self._options(EVAL_WORKFLOW_NAME, run_id, traceparent)
+        options = self._options(EVAL_WORKFLOW_NAME, run_id, traceparent, tenant_id=tenant_id)
         self._get_client().enqueue(options, str(run_id), tenant_id, input_json)
 
     def launch_kb_source_sync(
@@ -203,13 +213,13 @@ class DBOSRunLauncher:
         traceparent: str | None = None,
     ) -> None:
         """Enqueue `eap.kb_source_sync(run_id, tenant_id, source_id, request_json)`, workflow_id = run_id."""
-        options = self._options(KB_SOURCE_SYNC_WORKFLOW_NAME, run_id, traceparent)
+        options = self._options(KB_SOURCE_SYNC_WORKFLOW_NAME, run_id, traceparent, tenant_id=tenant_id)
         self._get_client().enqueue(options, str(run_id), tenant_id, str(source_id), request_json)
 
     def launch_score(self, *, run_id: UUID, tenant_id: str, scorer_ids: list[str]) -> None:
         """Enqueue `eap.score_run_on_demand(run_id, tenant_id, scorer_ids)`: the worker scores the finished run with
         those scorers and appends `score` events. Workflow id `score:{run_id}:{random}`."""
-        options = self._options(SCORE_WORKFLOW_NAME, run_id, None)
+        options = self._options(SCORE_WORKFLOW_NAME, run_id, None, tenant_id=tenant_id)
         options["workflow_id"] = f"score:{run_id}:{uuid4().hex}"
         self._get_client().enqueue(options, str(run_id), tenant_id, list(scorer_ids))
 
@@ -283,10 +293,12 @@ class DBOSRunLauncher:
         return found
 
     def _options(
-        self, workflow_name: str, run_id: UUID, traceparent: str | None, *, queue_name: str = QUEUE_NAME
+        self, workflow_name: str, run_id: UUID, traceparent: str | None, *,
+        tenant_id: str | None = None, target: dict[str, str] | None = None,
     ) -> dict[str, Any]:
+        """The enqueue options: on `target`, else on the run queue in `tenant_id`'s partition."""
         options: dict[str, Any] = {
-            "queue_name": queue_name,
+            **(target or run_queue_target(tenant_id)),
             "workflow_name": workflow_name,
             "workflow_id": str(run_id),
             "app_version": self.settings.app_version,

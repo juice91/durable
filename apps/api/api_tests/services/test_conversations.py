@@ -30,8 +30,15 @@ def conv(**over):
     return {**base, **over}
 
 
+def run_store_mock() -> MagicMock:
+    """A mock RunStore: the store bound to the request's connection (`within`) is the same mock."""
+    store = MagicMock()
+    store.within.return_value = store
+    return store
+
+
 def service(run_store=None, memory=None, db=None):
-    return ConversationService(db or MagicMock(), run_store or MagicMock(), MagicMock(), memory)
+    return ConversationService(db or MagicMock(), run_store or run_store_mock(), MagicMock(), memory)
 
 
 def test_clone_title_fits_the_limit_and_names_an_untitled_thread():
@@ -51,7 +58,7 @@ def test_malformed_ids_are_not_found():
 
 
 def test_refusals_carry_the_plain_body_the_routes_always_had():
-    store = MagicMock()
+    store = run_store_mock()
     store.get_conversation.return_value = None
     with pytest.raises(NotFound) as info:
         service(store).get(TENANT, uuid.uuid4())
@@ -59,7 +66,7 @@ def test_refusals_carry_the_plain_body_the_routes_always_had():
 
 
 def test_create_refuses_another_agents_conversation_and_an_id_in_use():
-    store = MagicMock()
+    store = run_store_mock()
     agent_id = uuid.uuid4()
     db = MagicMock()
     db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = SimpleNamespace(
@@ -74,7 +81,7 @@ def test_create_refuses_another_agents_conversation_and_an_id_in_use():
 
 
 def test_create_defaults_the_resource_to_the_user_and_refuses_an_archived_agent():
-    store = MagicMock()
+    store = run_store_mock()
     agent_id = uuid.uuid4()
     db = MagicMock()
     query = db.query.return_value.filter.return_value.with_for_update.return_value
@@ -91,7 +98,7 @@ def test_create_defaults_the_resource_to_the_user_and_refuses_an_archived_agent(
 
 
 def test_list_pages_with_an_opaque_cursor_and_refuses_a_foreign_one():
-    store = MagicMock()
+    store = run_store_mock()
     store.list_conversations.return_value = [conv()]
     out = service(store).list(TENANT, agent_id=None, q=None, limit=1, before=None)
     assert out["next_before"] is not None and len(out["items"]) == 1
@@ -100,7 +107,7 @@ def test_list_pages_with_an_opaque_cursor_and_refuses_a_foreign_one():
 
 
 def test_rename_of_an_unknown_conversation_is_not_found():
-    store = MagicMock()
+    store = run_store_mock()
     store.rename_conversation.side_effect = ConversationNotFound(TENANT, "c")
     with pytest.raises(NotFound):
         service(store).rename(TENANT, uuid.uuid4(), "x")
@@ -111,7 +118,7 @@ def test_record_and_launch_turn_replays_a_recorded_run_and_refuses_a_different_r
 
     launched = []
     monkeypatch.setattr(module, "launch_recorded_run", lambda *a: launched.append(a) or a[4])
-    store = MagicMock()
+    store = run_store_mock()
     recorded = {"id": str(uuid.uuid4()), "conversation_id": "c"}
     store.get_run.return_value = recorded
     svc = service(store)
@@ -128,7 +135,7 @@ def test_record_and_launch_turn_replays_a_recorded_run_and_refuses_a_different_r
 
 def test_record_and_launch_turn_maps_store_refusals(monkeypatch):
     options = SimpleNamespace(target=SimpleNamespace(version=1), store_kwargs=lambda: {})
-    store = MagicMock()
+    store = run_store_mock()
     store.get_run.return_value = None
     store.create_turn.side_effect = ConversationNotFound(TENANT, "c")
     with pytest.raises(NotFound):

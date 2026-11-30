@@ -23,7 +23,7 @@ pytestmark = requires_pg
 def test_the_person_is_read_from_the_runs_recorded_actor():
     assert _requested_by("user", "user:ann@example.com", None) == "ann@example.com"
     assert _requested_by("user", "user:zitadel:abc", "zitadel:abc") == "zitadel:abc"
-    assert _requested_by("api_key", "apikey:k1", "ann@example.com") == "ann@example.com"  # a key acts for its owner
+    assert _requested_by("api_key", "api_key:k1", "ann@example.com") is None  # a key's run acts for the key, not a person
     assert _requested_by(None, None, None) is None  # a legacy run: nobody
 
 

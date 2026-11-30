@@ -8,16 +8,21 @@ import { Button } from "@/components/ui/Button";
 import { toast } from "@/components/ui/Toaster";
 import {
   createScorer,
+  DEFAULT_JUDGE_MAX_TOKENS,
   deleteScorer,
   describeEvaluator,
   evaluatorFromForm,
   listReusableScorers,
   SCORER_KIND_LABELS,
   SCORER_KINDS,
+  type JudgeForm,
   type ReusableScorer,
   type ScorerKind,
 } from "@/lib/scorers";
 import { Select } from "@/components/ui/Select";
+import { useJudgeModels } from "@/components/evals/EvaluatorsEditor";
+import { JudgeBudgetNotice } from "@/components/shared/JudgeBudgetNotice";
+import { ModelPicker } from "@/components/shared/ModelPicker";
 
 const field =
   "rounded-md border border-input bg-surface px-2 py-1.5 text-label text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
@@ -28,9 +33,53 @@ const PRIMARY: Record<ScorerKind, { label: string; placeholder: string } | null>
   schema_valid: null,
   field_equals: { label: "Field path", placeholder: "status" },
   max_cost: { label: "Max cost (USD)", placeholder: "0.05" },
+  llm_judge: null,
 };
 
 const WRITE_ACTION = ["write"] as const;
+
+const BLANK_JUDGE: JudgeForm = { model: "", maxTokens: String(DEFAULT_JUDGE_MAX_TOKENS), includeInput: true, passThreshold: "" };
+
+/** The LLM judge's part of the new scorer form: rubric, model, token limit and the daily cap. */
+function JudgeFields({ rubric, onRubric, judge, onChange }: { rubric: string; onRubric: (value: string) => void; judge: JudgeForm; onChange: (patch: Partial<JudgeForm>) => void }) {
+  const models = useJudgeModels();
+  const separator = judge.model.indexOf(":");
+  return (
+    <div className="flex w-full min-w-0 flex-col gap-3">
+      <label className="flex flex-col gap-1 text-caption text-muted-foreground">
+        Rubric
+        <textarea className={field} rows={3} value={rubric} placeholder="The answer is polite and names the order number." onChange={(e) => onRubric(e.target.value)} />
+      </label>
+      <ModelPicker
+        providerId="scorer-judge-provider"
+        modelId="scorer-judge-model"
+        providerLabel="Judge provider"
+        modelLabel="Judge model"
+        provider={separator < 0 ? judge.model : judge.model.slice(0, separator)}
+        name={separator < 0 ? "" : judge.model.slice(separator + 1)}
+        models={models.options}
+        loadError={models.error}
+        onChange={({ provider, name }) => onChange({ model: provider || name ? `${provider}:${name}` : "" })}
+      />
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="flex flex-col gap-1 text-caption text-muted-foreground">
+          Max answer tokens
+          <input className={field} inputMode="numeric" value={judge.maxTokens} onChange={(e) => onChange({ maxTokens: e.target.value })} />
+        </label>
+        <label className="flex flex-col gap-1 text-caption text-muted-foreground">
+          Pass threshold (optional, 0 to 1)
+          <input className={field} inputMode="decimal" value={judge.passThreshold} onChange={(e) => onChange({ passThreshold: e.target.value })} />
+        </label>
+        <label className="flex items-center gap-2 text-caption text-muted-foreground">
+          <input type="checkbox" checked={judge.includeInput} onChange={(e) => onChange({ includeInput: e.target.checked })} />
+          Show the judge the input
+        </label>
+      </div>
+      <p className="text-caption text-muted-foreground">A judge is a model call on every sampled run, after the run has answered.</p>
+      <JudgeBudgetNotice />
+    </div>
+  );
+}
 
 /**
  * Reusable scorers: named checks the worker applies to the finished runs of the agents they are
@@ -47,6 +96,7 @@ export function ReusableScorers() {
   const [secondary, setSecondary] = useState("");
   const [negate, setNegate] = useState(false);
   const [regexField, setRegexField] = useState("");
+  const [judge, setJudge] = useState<JudgeForm>(BLANK_JUDGE);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -71,7 +121,7 @@ export function ReusableScorers() {
     event.preventDefault();
     if (!mayWrite) return;
     if (!name.trim()) return setFormError("Enter a name.");
-    const evaluator = evaluatorFromForm(kind, primary, secondary, { negate, field: regexField });
+    const evaluator = evaluatorFromForm(kind, primary, secondary, { negate, field: regexField }, judge);
     if (typeof evaluator === "string") return setFormError(evaluator);
     setSaving(true);
     setFormError(null);
@@ -82,6 +132,7 @@ export function ReusableScorers() {
       setSecondary("");
       setNegate(false);
       setRegexField("");
+      setJudge(BLANK_JUDGE);
       await load();
     } catch (err) {
       setFormError(err instanceof Error && err.message ? err.message : "Could not save the scorer");
@@ -163,6 +214,9 @@ export function ReusableScorers() {
               Value (JSON)
               <input className={field} value={secondary} placeholder={'"ok"'} onChange={(e) => setSecondary(e.target.value)} />
             </label>
+          ) : null}
+          {kind === "llm_judge" ? (
+            <JudgeFields rubric={primary} onRubric={setPrimary} judge={judge} onChange={(patch) => setJudge((current) => ({ ...current, ...patch }))} />
           ) : null}
           <Button type="submit" size="sm" disabled={saving}>Add scorer</Button>
           {formError ? <p role="alert" className="w-full text-label text-destructive-text">{formError}</p> : null}

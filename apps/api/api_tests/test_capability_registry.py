@@ -113,7 +113,7 @@ def test_the_named_entries_and_their_status():
 
 
 def test_architect_format_matches_the_authoring_format():
-    assert set(architect_step_kinds()) == {"agent", "tool", "parallel", "branch"}
+    assert set(architect_step_kinds()) == {"agent", "tool", "parallel", "branch", "sleep", "workflow"}
 
 
 # ----------------------------------------------------------------------------------------------- gaps

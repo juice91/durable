@@ -1,7 +1,7 @@
 // Built-in trace view (P0.13): the GET /runs/{id}/trace client, span tree and waterfall geometry,
 // span labels, number formatting, and the Traces list URL filters (the Metrics drill-down contract).
 import { BASE_URL, apiErrorFromResponse, apiHeaders } from "./api";
-import { RUN_KIND_LABELS, type Run, type RunKind } from "./runs";
+import { isRunKind, RUN_KIND_LABELS, type Run, type RunKind } from "./runs";
 
 export type SpanKind =
   | "run"
@@ -570,8 +570,6 @@ export const EMPTY_FILTERS: TraceFilters = {
   tags: [], metadata: [], q: null, source: "all",
 };
 
-const KINDS: ReadonlySet<string> = new Set<RunKind>(["agent", "tool", "workflow", "kb_ingest", "eval"]);
-
 export function parseTraceFilters(params: URLSearchParams | { get(name: string): string | null; getAll?(name: string): string[] }): TraceFilters {
   const one = (name: string) => {
     const v = params.get(name);
@@ -589,7 +587,7 @@ export function parseTraceFilters(params: URLSearchParams | { get(name: string):
     model: one("model"),
     provider: one("provider"),
     agent_id: one("agent_id"),
-    kind: kind && KINDS.has(kind) ? (kind as TraceFilters["kind"]) : null,
+    kind: isRunKind(kind) ? kind : null,
     tags: Array.from(new Set((params.getAll ? params.getAll("tags") : [params.get("tags") ?? ""]).flatMap((t) => (t ?? "").split(",")).map((t) => t.trim()).filter(Boolean))),
     metadata: Array.from(new Set((params.getAll ? params.getAll("metadata") : [params.get("metadata") ?? ""]).map((m) => (m ?? "").trim()).filter((m) => m.includes("=")))),
     q: one("q"),

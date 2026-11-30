@@ -18,6 +18,7 @@ import httpx2
 from eap_mcp_runtime import k8s_models as m
 from eap_mcp_runtime.k8s_models import MANAGED_BY
 from eap_mcp_runtime.models import RuntimeHandle, RuntimeSpec, RuntimeStatus
+from eap_mcp_runtime.sensitive import mask_log_text
 
 log = logging.getLogger("eap_mcp_runtime.operator")
 FIELD_MANAGER = "pydanticos-mcp-runtime"
@@ -56,7 +57,6 @@ CALL_TIMEOUT = 45.0  # bound for one Kubernetes API call (the HTTP timeouts boun
 # service-account token file on first use and re-reads it after a 401, so the kubelet's token rotation
 # is picked up without re-creating the client. Verified in lightkube/config/client_adapter.py.
 HTTP_TIMEOUT = httpx2.Timeout(connect=5, read=30, write=30, pool=5)
-_REDACT_ASSIGNMENT = re.compile(r"(?i)((?:token|key|secret|password)=)\S+")
 REDACTED = "***"
 STATE_BY_PHASE = {
     "Pending": "starting",
@@ -744,7 +744,7 @@ class OperatorRuntime:
         return None
 
     async def logs(self, handle: RuntimeHandle, tail: int = 200, secret_values: Sequence[str] = ()) -> list[str]:
-        """Backend pod log lines with secret values and `token|key|secret|password=...` redacted.
+        """Backend pod log lines with secret values, and values beside a credential name or flag, redacted.
         The values come from this process's own `start()` and from `secret_values` (a different process,
         such as the API, passes the spec's values); the pattern covers the rest."""
         pods = await self._api.pod_names(handle.namespace, f"{m.POD_LABEL}={handle.cr_name}")
@@ -755,8 +755,7 @@ class OperatorRuntime:
         values = sorted({*self._secret_values.get(handle, ()), *(v for v in secret_values if v)}, key=len, reverse=True)
         for v in values:
             text = text.replace(v, REDACTED)
-        text = _REDACT_ASSIGNMENT.sub(lambda mt: mt.group(1) + REDACTED, text)
-        return text.splitlines()
+        return mask_log_text(text, REDACTED).splitlines()
 
     def endpoint(self, handle: RuntimeHandle) -> str:
         return m.endpoint_url(handle.namespace, handle.cr_name)

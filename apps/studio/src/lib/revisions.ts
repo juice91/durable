@@ -27,6 +27,8 @@ export const revisionKey = {
   source: (id: string) => `source:${id}`,
   scorer: (id: string) => `scorer:${id}`,
   mcpServer: (id: string) => `mcp:${id}`,
+  app: (slug: string) => `app:${slug}`,
+  oauthClient: (provider: string) => `oauth-client:${provider}`,
 };
 
 export function rememberRevision(key: string, revision: unknown): void {

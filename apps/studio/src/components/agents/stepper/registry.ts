@@ -24,10 +24,10 @@ import { outputStep } from "./OutputStep";
  */
 const CORE_SPEC_KEYS: Record<string, readonly string[]> = {
   // AC.13: the Identity step's "Limits and fallback models" group and the Tools step's approvals.
-  identity: ["name", "model", "model_settings", "limits", "fallback_models"],
+  identity: ["name", "model", "model_settings", "limits", "fallback_models", "bot"],
   instructions: ["instructions"],
-  tools: ["tools", "mcp_tools", "approvals", "agent_tools"],
-  "request-context": ["context_fields"],
+  tools: ["tools", "mcp_tools", "approvals", "agent_tools", "workflow_tools", "supervision"],
+  "request-context": ["context_fields", "accept_client_context"],
   processors: ["input_processors", "output_processors"],
 };
 

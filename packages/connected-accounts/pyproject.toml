@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "eap-connected-accounts"
+version = "0.5.0"
+description = "Connected accounts: provider definitions, the OAuth client and the token broker"
+readme = "README.md"
+requires-python = ">=3.13"
+license = "Apache-2.0"
+dependencies = [
+    "eap-secrets",
+    "eap-schemas",
+    "httpx2>=2.16",
+    "anyio>=4",
+]
+
+[tool.uv.sources]
+eap-secrets = { workspace = true }
+eap-schemas = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/eap_connected_accounts"]

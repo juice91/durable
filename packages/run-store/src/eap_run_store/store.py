@@ -1,10 +1,11 @@
 """Postgres store for durable runs and event logging."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
+import copy
 import json
 import logging
 import re
@@ -31,6 +32,7 @@ from sqlalchemy import (
     case,
     and_,
     false,
+    literal,
     null,
     or_,
     tuple_,
@@ -39,6 +41,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.sql.elements import Null
 
 from eap_run_store.actor import RunActor, current_actor
 from eap_run_store.cursor import ConversationCursor, RunCursor
@@ -47,10 +50,13 @@ from sqlalchemy.orm import (
     aliased,
     Mapped,
     mapped_column,
+    Session,
     sessionmaker,
 )
 
-from eap_schemas import LOOP_ERROR_MESSAGES, RunEvent, RunEventType, status_for_end
+from eap_schemas import LOOP_ERROR_MESSAGES, RUN_EVENTS_CHANNEL, RUN_KINDS, RunEvent, RunEventType, status_for_end
+from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
+from eap_schemas.scorers import SCORING_USAGE_PREFIX
 
 log = logging.getLogger(__name__)
 
@@ -72,7 +78,6 @@ class Base(DeclarativeBase):
 
 
 TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "needs_attention", "skipped"})
-RUN_KINDS = ("agent", "tool", "workflow", "kb_ingest", "eval", "kb_source_sync")
 
 # runs.error of a run whose hand-off to the orchestrator failed (the API could not enqueue it).
 # Stable text: RunStore.requeue_after_enqueue_failure recognises the state by it.
@@ -119,7 +124,7 @@ MODEL_REQUEST_OPERATIONS = ("chat", "embedding")
 RUN_PARENT_LINK_CHECK = (
     "(parent_run_id IS NULL AND parent_step_id IS NULL)"
     " OR (parent_run_id IS NOT NULL AND parent_step_id IS NOT NULL AND kind IN ('agent', 'workflow')"
-    " AND conversation_id IS NULL)"
+    " AND (conversation_id IS NULL OR kind = 'agent'))"  # a reopened child agent run is turn 1 (0052)
 )
 # runs.output_format (0014_approvals): `json` when runs.output is a structured output's canonical
 # JSON text; NULL = text. Same text as migration 0014_approvals.
@@ -250,6 +255,8 @@ class RunModel(Base):
     # fields only; NULL = none). draft_spec: the agent draft snapshot of a draft test run
     # (agent_version NULL); a retry relaunches from it, never from the live draft.
     request_context: Mapped[dict | None] = mapped_column("request_context", JSONB, nullable=True)
+    # 0047_run_client_context: an AG-UI turn's free-form client context ([{description, value}]).
+    client_context: Mapped[list | None] = mapped_column("client_context", JSONB, nullable=True)
     # Per-run model settings overrides (0018_run_model_settings): only the fields the caller set
     # (NULL = none); the worker merges them over the spec's model settings.
     model_settings: Mapped[dict | None] = mapped_column("model_settings", JSONB, nullable=True)
@@ -295,10 +302,14 @@ class RunModel(Base):
     principal: Mapped[str | None] = mapped_column("principal", Text, nullable=True)
     on_behalf_of: Mapped[str | None] = mapped_column("on_behalf_of", Text, nullable=True)
     started_by_kind: Mapped[str | None] = mapped_column("started_by_kind", Text, nullable=True)
-    # 0040_run_grant_set: what the run may use (MCP servers, secrets), computed once at its start. NULL: not enforced.
+    # 0040_run_grant_set: what the run may use (MCP servers, secrets), written once at its start. NULL: none was computed
+    # (under enforcement such a run may use nothing gated).
     grant_set: Mapped[dict | None] = mapped_column("grant_set", JSONB, nullable=True)
     # 0041_run_actor_roles: the starting person's tenant roles (a child copies its parent's). NULL: not a person.
     actor_roles: Mapped[list | None] = mapped_column("actor_roles", JSONB(none_as_null=True), nullable=True)
+    # 0050_run_started_by_key: the API key that started the run, directly or through a parent run (a child copies it).
+    # NULL: no key (a run from before 0050 started by a tenant key still names it in `principal`).
+    started_by_key: Mapped[str | None] = mapped_column("started_by_key", Text, nullable=True)
 
     __table_args__ = (
         # Redundant with the primary key, but lets tenant-owned children reference (tenant_id, id).
@@ -326,6 +337,11 @@ class RunModel(Base):
         Index("ix_runs_parent_run", "parent_run_id"),
         Index("ix_runs_rerun_of", "rerun_of"),
         Index("ix_runs_schedule_id", "schedule_id"),
+        # 0048: a workflow's finished runs by finish time (eap_run_store.run_subscriptions.discover).
+        Index(
+            "ix_runs_subscription_source", "tenant_id", "workflow_id", "finished_at",
+            postgresql_where=text("kind = 'workflow' AND finished_at IS NOT NULL"),
+        ),
         Index(
             "ix_runs_trigger_active", "tenant_id", "trigger_id",
             postgresql_where=text(
@@ -519,6 +535,42 @@ class RunIdConflict(Exception):
         return f"Run ID {self.run_id} already exists under a different tenant"
 
 
+class DerivedRunMismatch(RunIdConflict):
+    """The run found under a derived id is not the run the caller would have created: it is not adopted.
+    `fields` names what differs (never a value)."""
+
+    code = DERIVED_RUN_MISMATCH
+
+    def __init__(self, run_id: Any, fields: tuple[str, ...] = ()):
+        Exception.__init__(self, run_id, fields)  # pickle-safe
+        self.run_id, self.fields = run_id, fields
+
+    def __str__(self) -> str:
+        return f"Run ID {self.run_id} is already used by a different run ({', '.join(self.fields)})"
+
+
+def _comparable(name: str, value: Any) -> Any:
+    if value is None or not (name == "id" or name.endswith("_id")):
+        return value
+    try:
+        return str(UUID(str(value)))
+    except ValueError:
+        return str(value)
+
+
+def require_derived_run(run: Mapping[str, Any] | None, /, **expected: Any) -> Mapping[str, Any]:
+    """`run` (as `RunStore.get_run` returns it) when every field of `expected` matches; DerivedRunMismatch otherwise,
+    or when there is no such run of this tenant. Ids compare by value; None means the field must be empty."""
+    if run is None:
+        raise DerivedRunMismatch(None, ("tenant_id",))
+    differs = tuple(
+        name for name, value in expected.items() if _comparable(name, run.get(name)) != _comparable(name, value)
+    )
+    if differs:
+        raise DerivedRunMismatch(run.get("id"), differs)
+    return run
+
+
 class ConversationNotFound(ValueError):
     """No conversation with this id belongs to the tenant (unknown, or another tenant's)."""
 
@@ -638,19 +690,22 @@ RECOVERING_AFTER = timedelta(seconds=20)
 
 
 # Display-only statuses (never stored): derived from the heartbeat and the approvals projection.
-DISPLAY_ONLY_STATUSES = ("recovering", "waiting_approval")
+DISPLAY_ONLY_STATUSES = ("recovering", "waiting_approval", "sleeping")
 
 
-def _display_status(run: RunModel, waiting_approval: bool = False) -> str:
+def _display_status(run: RunModel, waiting_approval: bool = False, wake_at: datetime | None = None) -> str:
     """The stored status, except for a running run: `recovering` while its heartbeat is stale (a
     worker restart, until recovery replays), else `waiting_approval` while it (or, for a workflow
     run, one of its child runs) has an open pending_approvals row (`waiting_approval`, computed by
-    the read with eap_run_store.approvals.open_approval_exists)."""
+    the read with eap_run_store.approvals.open_approval_exists), else `sleeping` while a `sleep` step
+    waits (`wake_at`, eap_run_store.sleeps.open_sleep_wake_at)."""
     if run.status == "running" and run.heartbeat_at is not None:
         if datetime.now(timezone.utc) - run.heartbeat_at > RECOVERING_AFTER:
             return "recovering"
     if run.status == "running" and waiting_approval:
         return "waiting_approval"
+    if run.status == "running" and wake_at is not None:
+        return "sleeping"
     return run.status
 
 
@@ -661,9 +716,9 @@ def _stale_heartbeat() -> Any:
 
 
 def _status_condition(statuses: list[str]) -> Any:
-    """`status IN (...)`; the display-only `recovering` matches running runs with a stale heartbeat
-    and `waiting_approval` running runs with an open approval and a fresh heartbeat (as
-    _display_status), so a list filter on them is not always empty. `running` keeps matching every
+    """`status IN (...)`; the display-only `recovering` matches running runs with a stale heartbeat,
+    `waiting_approval` running runs with an open approval and a fresh heartbeat, and `sleeping` those
+    with an open sleep and neither (as _display_status), so a list filter on them is not always empty. `running` keeps matching every
     running run, recovering and waiting ones included."""
     conditions = []
     stored = [s for s in statuses if s not in DISPLAY_ONLY_STATUSES]
@@ -675,6 +730,14 @@ def _status_condition(statuses: list[str]) -> Any:
         from eap_run_store.approvals import open_approval_exists
 
         conditions.append((RunModel.status == "running") & ~_stale_heartbeat() & open_approval_exists())
+    if "sleeping" in statuses:
+        from eap_run_store.approvals import open_approval_exists
+        from eap_run_store.sleeps import open_sleep_wake_at
+
+        conditions.append(
+            (RunModel.status == "running") & ~_stale_heartbeat() & ~open_approval_exists()
+            & open_sleep_wake_at().is_not(None)
+        )
     return or_(*conditions)
 
 
@@ -803,13 +866,14 @@ def run_filter_conditions(
 
 
 def _run_select() -> Any:
-    """SELECT runs plus whether each has an open approval (for _run_dict's display status)."""
+    """SELECT runs plus whether each has an open approval and its next wake-up (for _run_dict's display status)."""
     from eap_run_store.approvals import open_approval_exists
+    from eap_run_store.sleeps import open_sleep_wake_at
 
-    return select(RunModel, open_approval_exists().label("waiting_approval"))
+    return select(RunModel, open_approval_exists().label("waiting_approval"), open_sleep_wake_at().label("wake_at"))
 
 
-def _run_dict(run: RunModel, waiting_approval: bool = False) -> dict[str, Any]:
+def _run_dict(run: RunModel, waiting_approval: bool = False, wake_at: datetime | None = None) -> dict[str, Any]:
     return {
         "id": run.id,
         "tenant_id": run.tenant_id,
@@ -822,7 +886,9 @@ def _run_dict(run: RunModel, waiting_approval: bool = False) -> dict[str, Any]:
         "parent_run_id": run.parent_run_id,
         "parent_step_id": run.parent_step_id,
         "status": run.status,
-        "display_status": _display_status(run, waiting_approval),
+        "display_status": _display_status(run, waiting_approval, wake_at),
+        # A sleeping run's earliest wake-up still ahead; null otherwise.
+        "wake_at": wake_at,
         "input": run.input,
         "output": run.output,
         "error": run.error,
@@ -841,6 +907,7 @@ def _run_dict(run: RunModel, waiting_approval: bool = False) -> dict[str, Any]:
         "started_at": run.started_at,
         "finished_at": run.finished_at,
         "request_context": run.request_context,
+        "client_context": run.client_context,
         "model_settings": run.model_settings,
         "draft_spec": run.draft_spec,
         "knowledge_base_id": run.knowledge_base_id,
@@ -889,6 +956,25 @@ def _status_values(
     return values
 
 
+_NOTIFY_RUN = text(
+    "SELECT pg_notify(:channel, json_strip_nulls(json_build_object('tenant_id', tenant_id, 'run_id', id,"
+    " 'parent_run_id', parent_run_id, 'seq', CAST(:seq AS bigint)))::text)"
+    " FROM runs WHERE tenant_id = :tenant_id AND id = :run_id"
+)
+
+
+def notify_run_in_session(session, tenant_id: str, run_id: UUID | str, seq: int | None = None) -> None:
+    """Tell listeners (the API's streams) that the run has something new: an event `seq`, or a status
+    change without one. NOTIFY is part of the caller's transaction: Postgres delivers it on commit,
+    drops it on rollback and folds identical payloads of one transaction into one. The payload names
+    the run and its parent only, never data (RUN_EVENTS_CHANNEL; well under the 8000 byte limit).
+    A notification may be missed (a reconnecting listener), so readers also poll slowly."""
+    session.execute(
+        _NOTIFY_RUN,
+        {"channel": RUN_EVENTS_CHANNEL, "tenant_id": tenant_id, "run_id": str(run_id), "seq": seq},
+    )
+
+
 def set_status_in_session(
     session, tenant_id: str, run_id: UUID | str, status: str, output: str | None = None, error: str | None = None,
 ) -> None:
@@ -905,6 +991,15 @@ def set_status_in_session(
     ).fetchone()
     if updated is None:
         raise RunNotFound(tenant_id, run_id)
+    notify_run_in_session(session, tenant_id, run_id)
+
+
+def not_scoring_usage(model: Any = None) -> Any:
+    """SQL: the usage row is the run's own. A live LLM judge's row (`score:judge:{scorer_id}`) is
+    the cost of scoring the run: never part of its totals, its budget, its trace or its chat usage
+    (metrics show it as the `scoring` operation)."""
+    column = (model or RunModelRequestModel).request_key
+    return ~column.startswith(SCORING_USAGE_PREFIX, autoescape=True)
 
 
 def _finish_values(tenant_id: str, run_id: str, status: str) -> dict[str, Any]:
@@ -955,6 +1050,7 @@ def _totals_values(tenant_id: str, run_id: str) -> dict[str, Any]:
         .where(
             RunModelRequestModel.tenant_id == tenant_id,
             or_(RunModelRequestModel.run_id == run_id, RunModelRequestModel.run_id.in_(child_ids)),
+            not_scoring_usage(),
         )
         .subquery()
     )
@@ -978,11 +1074,20 @@ END_EVENT_KEY = "end"
 # never change the status, and stay allowed after `end`.
 POST_END_EVENT_KEY_PREFIXES = (
     "memory:observe:", "memory:reflect:", "embed:index:", "memory:post_turn:", "score:",
-    "feedback:",
+    "feedback:", "subscription:", "agent_message:",
 )
 
 # The key of the cancel request (`cancel_requested`, written by POST /runs/{id}/cancel).
 CANCEL_EVENT_KEY = "cancel"
+# The kinds whose unfinished cancels the reconciler finishes. A knowledge base source sync watches its own
+# `cancel_requested` between its steps and is finished by the run that cancelled it.
+RECONCILED_CANCEL_KINDS = ("workflow", "agent", "tool", "eval")
+
+# A run whose durable workflow ended, or never existed, without finishing it (finish_stranded).
+RUN_STRANDED_CODE = "run_stranded"
+RUN_STRANDED_ERROR = "RunStranded: the run's workflow ended without finishing the run"
+STRANDED_ACTOR = "system:stranded-runs"
+STRANDED_AUDIT_ACTION = "run.reconcile"
 
 
 def _lock_run(session, tenant_id: str, run_id: UUID | str) -> Any:
@@ -1092,25 +1197,9 @@ def _cancel_one_in_session(session, tenant_id: str, run_id: str) -> tuple[str | 
         return None, False
     end = _end_event(session, tenant_id, run_id)
     if end is not None:
-        expected = status_for_end(end.type, end.data)
         if current.status in TERMINAL_RUN_STATUSES:
             return current.status, False
-        data = end.data or {}
-        values: dict[str, Any] = {"status": expected, "updated_at": datetime.now(timezone.utc)}
-        if end.type == "run_completed" and isinstance(data.get("output"), str):
-            values["output"] = data["output"]
-            if "output_json" in data:
-                values["output_format"] = "json"
-        if end.type == "run_failed" and isinstance(data.get("error"), str):
-            values["error"] = data["error"]
-        values.update(_finish_values(tenant_id, run_id, expected))
-        session.execute(
-            update(RunModel)
-            .where(RunModel.id == run_id, RunModel.tenant_id == tenant_id)
-            .values(**values)
-            .execution_options(synchronize_session=False)
-        )
-        return expected, False
+        return _finish_from_end_in_session(session, tenant_id, run_id, end), False
     if current.status in TERMINAL_RUN_STATUSES:
         # Terminal without `end`: a failed hand-off (mark_enqueue_failed), or a row written before
         # the guards. Finalise it with an `end` matching its status, so it can never be revived
@@ -1133,6 +1222,34 @@ def _cancel_one_in_session(session, tenant_id: str, run_id: str) -> tuple[str | 
             .execution_options(synchronize_session=False)
         )
         return current.status, True
+    return _fail_unfinished_in_session(session, tenant_id, run_id, RUN_CANCELLED_ERROR, RUN_CANCELLED_CODE), True
+
+
+def _finish_from_end_in_session(session, tenant_id: str, run_id: str, end: "ExecutionEventModel") -> str:
+    """Give a locked, unfinished run the status, output or error its `end` event fixes; returns the status."""
+    expected = status_for_end(end.type, end.data)
+    data = end.data or {}
+    values: dict[str, Any] = {"status": expected, "updated_at": datetime.now(timezone.utc)}
+    if end.type == "run_completed" and isinstance(data.get("output"), str):
+        values["output"] = data["output"]
+        if "output_json" in data:
+            values["output_format"] = "json"
+    if end.type == "run_failed" and isinstance(data.get("error"), str):
+        values["error"] = data["error"]
+    values.update(_finish_values(tenant_id, run_id, expected))
+    session.execute(
+        update(RunModel)
+        .where(RunModel.id == run_id, RunModel.tenant_id == tenant_id)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    notify_run_in_session(session, tenant_id, run_id)
+    return expected
+
+
+def _fail_unfinished_in_session(session, tenant_id: str, run_id: str, error: str, error_code: str) -> str:
+    """End a locked, unfinished run that has no `end`: `failed`, or `needs_attention` when one of its side effects
+    (`{run_id}:...`) is still `reserved` (its outcome is unknown). Returns the status."""
     reserved = session.execute(
         select(SideEffectModel.key)
         .where(
@@ -1145,18 +1262,18 @@ def _cancel_one_in_session(session, tenant_id: str, run_id: str) -> tuple[str | 
     status = "needs_attention" if reserved is not None else "failed"
     append_event_in_session(
         session, tenant_id, run_id, END_EVENT_KEY, "run_failed",
-        {"status": status, "error": RUN_CANCELLED_ERROR, "error_code": RUN_CANCELLED_CODE},
+        {"status": status, "error": error, "error_code": error_code},
     )
     session.execute(
         update(RunModel)
         .where(RunModel.id == run_id, RunModel.tenant_id == tenant_id)
         .values(
-            status=status, error=RUN_CANCELLED_ERROR, updated_at=datetime.now(timezone.utc),
+            status=status, error=error, updated_at=datetime.now(timezone.utc),
             **_finish_values(tenant_id, run_id, status),
         )
         .execution_options(synchronize_session=False)
     )
-    return status, True
+    return status
 
 
 def _write_status_in_session(
@@ -1218,7 +1335,18 @@ def _write_status_in_session(
     if terminal:
         values.update(_finish_values(tenant_id, str(run_id), status))
     session.execute(update(RunModel).where(*where).values(**values).execution_options(synchronize_session=False))
+    notify_run_in_session(session, tenant_id, run_id)
     return True
+
+
+def starting_key(started_by_key: str | None, started_by_kind: str | None, principal: str | None) -> str | None:
+    """The API key that started a run, from its stored columns; a run from before 0050 started by a tenant key names it
+    in `principal` only."""
+    if started_by_key is not None:
+        return started_by_key
+    if started_by_kind == "api_key" and principal is not None and principal.startswith("api_key:"):
+        return principal.removeprefix("api_key:")
+    return None
 
 
 def _actor_values(actor: RunActor | None) -> dict[str, Any]:
@@ -1229,6 +1357,7 @@ def _actor_values(actor: RunActor | None) -> dict[str, Any]:
     return {
         "principal": actor.principal, "on_behalf_of": actor.on_behalf_of, "started_by_kind": actor.kind,
         **({} if roles is None else {"actor_roles": roles}),
+        **({} if actor.key_id is None else {"started_by_key": actor.key_id}),
     }
 
 
@@ -1238,6 +1367,24 @@ class RunStore:
     def __init__(self, engine):
         self.engine = engine
         self.Session = sessionmaker(bind=engine)
+
+    def within(self, session: Session) -> "RunStore":
+        """This store on `session`'s connection while `session` is in a transaction (what it writes commits when
+        `session` commits), and on the pool otherwise.
+
+        For a caller that holds `session`'s connection, often with a row lock, while it records a run: taking a
+        second connection from the same pool deadlocks once more callers than the pool has connections each hold
+        one."""
+        pooled = self.Session
+        bound = copy.copy(self)
+
+        def open_session() -> Session:
+            if session.in_transaction():
+                return Session(bind=session.connection(), join_transaction_mode="create_savepoint")
+            return pooled()
+
+        bound.Session = open_session
+        return bound
 
     def create_run(
         self,
@@ -1292,17 +1439,20 @@ class RunStore:
         *,
         knowledge_base_id: UUID | str | None = None,
         actor: RunActor | None = None,
+        grant_set: dict[str, Any] | None = None,
     ) -> tuple[UUID, bool]:
         """Create a tool run (kind 'tool': one call of `tool_id`, `input` = its JSON arguments as text).
 
         `knowledge_base_id`: the knowledge base the run searches (the knowledge base search tester),
         so its cost is listed with the knowledge base's runs; the caller has checked the tenant.
+        `grant_set`: the run's start-time grant set (`runs.grant_set`), stored with the row.
         Same idempotency and tenant rules as create_run: (run_id, created), RunIdConflict for
         another tenant's run_id, and an existing row of this tenant is returned as is.
         """
         return self._insert_run(
             tenant_id,
             run_id,
+            **({} if grant_set is None else {"grant_set": grant_set}),  # absent: SQL NULL, not JSON null
             kind="tool",
             tool_id=tool_id,
             input=input,
@@ -1505,9 +1655,10 @@ class RunStore:
         `eval_run_id` (same tenant: fk_runs_tenant_parent_run): kind 'workflow', `parent_step_id =
         case:{case_id}`. Same idempotency rules as create_run, and the parent rules of
         create_eval_child_run (refused once the eval run ended or its cancel was requested)."""
-        return self._insert_run(
+        return self._insert_derived_run(
             tenant_id,
             run_id,
+            match=("workflow_id", "workflow_version", "input"),
             kind="workflow",
             workflow_id=str(workflow_id),
             workflow_version=workflow_version,
@@ -1536,9 +1687,10 @@ class RunStore:
         `draft_spec` (exactly one, else ValueError). Same idempotency rules as create_run."""
         if (agent_version is None) == (draft_spec is None):
             raise ValueError("exactly one of agent_version and draft_spec is required")
-        return self._insert_run(
+        return self._insert_derived_run(
             tenant_id,
             run_id,
+            match=("agent_id", "agent_version", "input", "draft_spec"),
             kind="agent",
             agent_id=str(agent_id),
             agent_version=agent_version,
@@ -1568,9 +1720,10 @@ class RunStore:
             on_behalf_of = session.execute(
                 select(RunModel.on_behalf_of).where(RunModel.tenant_id == tenant_id, RunModel.id == str(parent_run_id))
             ).scalar_one_or_none()
-        return self._insert_run(
+        return self._insert_derived_run(
             tenant_id,
             run_id,
+            match=("agent_id", "input"),  # the version is the caller's to compare: a replay may resolve a newer one
             kind="agent",
             agent_id=str(agent_id),
             agent_version=agent_version,
@@ -1582,6 +1735,76 @@ class RunStore:
             on_behalf_of=on_behalf_of,
             started_by_kind="run",
         )
+
+    def create_child_workflow_run(
+        self,
+        tenant_id: str,
+        workflow_id: UUID | str,
+        workflow_version: int,
+        input: str,
+        run_id: UUID,
+        parent_run_id: UUID | str,
+        parent_step_id: str,
+        traceparent: str | None = None,
+    ) -> tuple[UUID, bool]:
+        """Create the workflow run that executes `workflow` step `parent_step_id` of workflow run `parent_run_id`
+        (a sub-workflow). Same idempotency, tenant and parent rules as create_child_agent_run: refused once the
+        parent ended or its cancel was requested, and it acts as `run:<parent>` for whoever the parent acts for."""
+        with self.Session() as session:
+            on_behalf_of = session.execute(
+                select(RunModel.on_behalf_of).where(RunModel.tenant_id == tenant_id, RunModel.id == str(parent_run_id))
+            ).scalar_one_or_none()
+        return self._insert_derived_run(
+            tenant_id,
+            run_id,
+            match=("workflow_id", "input"),  # the version is the caller's to compare: a replay may resolve a newer one
+            kind="workflow",
+            workflow_id=str(workflow_id),
+            workflow_version=workflow_version,
+            input=input,
+            parent_run_id=str(parent_run_id),
+            parent_step_id=parent_step_id,
+            traceparent=traceparent,
+            principal=f"run:{parent_run_id}",
+            on_behalf_of=on_behalf_of,
+            started_by_kind="run",
+        )
+
+    def _insert_derived_run(
+        self, tenant_id: str, run_id: UUID, *, match: tuple[str, ...], **values: Any
+    ) -> tuple[UUID, bool]:
+        """`_insert_run` for a derived run id: an existing row is returned only when its kind, parent, parent step
+        and the `match` fields are those of `values` (DerivedRunMismatch otherwise, another tenant's row included)."""
+        try:
+            found, created = self._insert_run(tenant_id, run_id, **values)
+        except RunIdConflict:
+            raise DerivedRunMismatch(run_id, ("tenant_id",)) from None
+        if not created:
+            # `draft_spec` is passed as SQL null() when there is none.
+            expected = {
+                name: None if isinstance(values[name], Null) else values[name]
+                for name in ("kind", "parent_run_id", "parent_step_id", *match)
+            }
+            require_derived_run(self.get_run(tenant_id, run_id), **expected)
+        return found, created
+
+    def create_scheduled_run(
+        self, tenant_id: str, workflow_id: UUID | str, workflow_version: int, input: str, run_id: UUID,
+        schedule_id: UUID | str, *, actor: RunActor | None = None,
+    ) -> dict[str, Any]:
+        """The run of one schedule fire (its id derives from the schedule and the fire time): created, or the one an
+        earlier attempt at the same fire committed, with the version and input it recorded. DerivedRunMismatch when
+        the id names any other run."""
+        try:
+            self.create_workflow_run(
+                tenant_id, workflow_id, workflow_version, input, run_id, schedule_id=schedule_id, actor=actor
+            )
+        except RunIdConflict:
+            raise DerivedRunMismatch(run_id, ("tenant_id",)) from None
+        return dict(require_derived_run(
+            self.get_run(tenant_id, run_id), kind="workflow", workflow_id=workflow_id, schedule_id=schedule_id,
+            parent_run_id=None, trigger_id=None,
+        ))
 
     def _insert_run(self, tenant_id: str, run_id: UUID, **values: Any) -> tuple[UUID, bool]:
         from sqlalchemy.dialects.postgresql import insert
@@ -1599,11 +1822,17 @@ class RunStore:
                 _lock_run(session, tenant_id, parent_run_id)
                 # A child never acts for anyone else (design 4.1): it carries its parent's person and their roles.
                 parent = session.execute(
-                    select(RunModel.on_behalf_of, RunModel.actor_roles)
-                    .where(RunModel.tenant_id == tenant_id, RunModel.id == str(parent_run_id))
+                    select(
+                        RunModel.on_behalf_of, RunModel.actor_roles, RunModel.started_by_key,
+                        RunModel.started_by_kind, RunModel.principal,
+                    ).where(RunModel.tenant_id == tenant_id, RunModel.id == str(parent_run_id))
                 ).first()
                 if parent is not None and parent.actor_roles is not None:
                     values = {**values, "on_behalf_of": parent.on_behalf_of, "actor_roles": parent.actor_roles}
+                if parent is not None:
+                    key_id = starting_key(parent.started_by_key, parent.started_by_kind, parent.principal)
+                    if key_id is not None:
+                        values = {**values, "started_by_key": key_id}
                 existing = session.execute(
                     select(RunModel.id, RunModel.tenant_id).where(RunModel.id == str(run_id))
                 ).first()
@@ -1815,6 +2044,7 @@ class RunStore:
                 session.rollback()
                 log.debug("run %s: mark_running refused: the run is terminal", run_id)
                 return False
+            notify_run_in_session(session, tenant_id, run_id)
             session.commit()
             return True
 
@@ -1861,6 +2091,8 @@ class RunStore:
                 )
                 .returning(RunModel.id)
             ).fetchone()
+            if updated is not None:
+                notify_run_in_session(session, tenant_id, run_id)
             session.commit()
             return updated is not None
 
@@ -1874,6 +2106,8 @@ class RunStore:
                 .values(**values, updated_at=datetime.now(timezone.utc))
                 .returning(RunModel.id)
             ).fetchone()
+            if updated is not None:
+                notify_run_in_session(session, tenant_id, run_id)
             session.commit()
             return updated is not None
 
@@ -1881,14 +2115,17 @@ class RunStore:
         """Who the run acts as, as recorded when it was created; None when none was (or the run is unknown)."""
         with self.Session() as session:
             row = session.execute(
-                select(RunModel.principal, RunModel.started_by_kind, RunModel.on_behalf_of, RunModel.actor_roles)
-                .where(RunModel.id == str(run_id), RunModel.tenant_id == tenant_id)
+                select(
+                    RunModel.principal, RunModel.started_by_kind, RunModel.on_behalf_of, RunModel.actor_roles,
+                    RunModel.started_by_key,
+                ).where(RunModel.id == str(run_id), RunModel.tenant_id == tenant_id)
             ).first()
         if row is None or row.principal is None or row.started_by_kind is None:
             return None
         return RunActor(
             kind=row.started_by_kind, subject=row.principal.removeprefix(f"{row.started_by_kind}:"),
             on_behalf_of=row.on_behalf_of, roles=None if row.actor_roles is None else tuple(row.actor_roles),
+            key_id=starting_key(row.started_by_key, row.started_by_kind, row.principal),
         )
 
     def conversation_starters(self, tenant_id: str, conversation_id: UUID | str) -> set[str | None]:
@@ -1901,7 +2138,7 @@ class RunStore:
             ).scalars().all())
 
     def get_grant_set(self, tenant_id: str, run_id: UUID) -> dict | None:
-        """The start-time grant set of the run (`runs.grant_set`), None when it has none (not enforced) or is unknown."""
+        """The start-time grant set of the run (`runs.grant_set`), None when it has none or is unknown."""
         with self.Session() as session:
             return session.execute(
                 select(RunModel.grant_set).where(RunModel.id == str(run_id), RunModel.tenant_id == tenant_id)
@@ -2019,7 +2256,7 @@ class RunStore:
     def find_unfinished_cancels(
         self, older_than: timedelta = timedelta(seconds=30), limit: int = 100
     ) -> list[dict[str, Any]]:
-        """Cancelled workflow runs the reconciler (D12 step 4) must still finish, across tenants,
+        """Cancelled runs (RECONCILED_CANCEL_KINDS) the reconciler (D12 step 4) must still finish, across tenants,
         oldest request first: `[{tenant_id, run_id, requested_at}]`, at most `limit`.
 
         A run is listed when its cancel was requested more than `older_than` ago and it is not
@@ -2053,7 +2290,7 @@ class RunStore:
                 select(RunModel.tenant_id, RunModel.id, cancel.ts)
                 .join(cancel, (cancel.tenant_id == RunModel.tenant_id) & (cancel.run_id == RunModel.id))
                 .where(
-                    RunModel.kind == "workflow",
+                    RunModel.kind.in_(RECONCILED_CANCEL_KINDS),
                     cancel.event_key == CANCEL_EVENT_KEY,
                     cancel.type == "cancel_requested",
                     cancel.ts < cutoff,
@@ -2063,6 +2300,111 @@ class RunStore:
                 .limit(limit)
             ).all()
         return [{"tenant_id": r[0], "run_id": r[1], "requested_at": r[2]} for r in rows]
+
+    # ------------------------------------------------------------------ stranded runs
+
+    def find_stranded_candidates(
+        self, quiet_for: timedelta, limit: int = 500, after: tuple[datetime, str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Unfinished runs, across tenants, that neither changed nor sent a heartbeat for `quiet_for`: what the
+        reconciler compares with the orchestrator (eap_worker.stranded_runs). Oldest first, at most `limit`;
+        `after` = the (`created_at`, `run_id`) of the previous page's last row. A run whose cancel was requested is
+        left to the cancel reconciler (RECONCILED_CANCEL_KINDS). Each row: `{tenant_id, run_id, kind, created_at,
+        quiet_seconds, parent_unfinished}`."""
+        parent = aliased(RunModel)
+        last_seen = func.greatest(RunModel.updated_at, func.coalesce(RunModel.heartbeat_at, RunModel.updated_at))
+        cancelled = (
+            select(ExecutionEventModel.seq)
+            .where(
+                ExecutionEventModel.tenant_id == RunModel.tenant_id,
+                ExecutionEventModel.run_id == RunModel.id,
+                ExecutionEventModel.event_key == CANCEL_EVENT_KEY,
+            )
+            .exists()
+        )
+        parent_unfinished = (
+            select(parent.id)
+            .where(
+                parent.tenant_id == RunModel.tenant_id,
+                parent.id == RunModel.parent_run_id,
+                parent.status.not_in(sorted(TERMINAL_RUN_STATUSES)),
+            )
+            .exists()
+        )
+        now = datetime.now(timezone.utc)
+        query = (
+            select(
+                RunModel.tenant_id, RunModel.id, RunModel.kind, RunModel.created_at, last_seen, parent_unfinished
+            )
+            .where(
+                RunModel.status.not_in(sorted(TERMINAL_RUN_STATUSES)),
+                last_seen < now - quiet_for,
+                ~(RunModel.kind.in_(RECONCILED_CANCEL_KINDS) & cancelled),
+            )
+            .order_by(RunModel.created_at, RunModel.id)
+            .limit(limit)
+        )
+        if after is not None:
+            query = query.where(tuple_(RunModel.created_at, RunModel.id) > tuple_(literal(after[0]), literal(after[1])))
+        with self.Session() as session:
+            rows = session.execute(query).all()
+        return [
+            {
+                "tenant_id": r[0], "run_id": str(r[1]), "kind": r[2], "created_at": r[3],
+                "quiet_seconds": (now - r[4]).total_seconds(), "parent_unfinished": bool(r[5]),
+            }
+            for r in rows
+        ]
+
+    def finish_stranded(self, tenant_id: str, run_id: UUID | str, *, quiet_for: timedelta, reason: str) -> str | None:
+        """Finish a run whose workflow is gone, in ONE transaction under the run's row lock, with its audit row
+        (action `run.reconcile`, `reason` = what the orchestrator said). A run with an `end` event gets the status
+        that event fixes (its finish was lost); any other gets finish_with_end's `end` and status: `failed`, or
+        `needs_attention` while one of its side effects is still `reserved`.
+
+        Returns the status written, or None and changes nothing when the run is unknown, already finished, changed or
+        sent a heartbeat within `quiet_for`, or (RECONCILED_CANCEL_KINDS) has a cancel request. Idempotent."""
+        from eap_run_store.audit import AuditEntry, add_in_session
+
+        if not tenant_id:
+            raise ValueError("tenant_id is required")
+        rid = str(run_id)
+        with self.Session() as session:
+            # The lock order of every event append (root, then run), so this never deadlocks with a late one.
+            if lock_run_for_append(session, tenant_id, rid) is None:
+                session.rollback()
+                return None
+            run = session.execute(
+                select(RunModel.status, RunModel.kind, RunModel.updated_at, RunModel.heartbeat_at)
+                .where(RunModel.id == rid, RunModel.tenant_id == tenant_id)
+            ).one()
+            since = datetime.now(timezone.utc) - quiet_for
+            cancelled = run.kind in RECONCILED_CANCEL_KINDS and session.execute(
+                select(ExecutionEventModel.seq).where(
+                    ExecutionEventModel.tenant_id == tenant_id,
+                    ExecutionEventModel.run_id == rid,
+                    ExecutionEventModel.event_key == CANCEL_EVENT_KEY,
+                )
+            ).first() is not None
+            recent = any(at is not None and at >= since for at in (run.updated_at, run.heartbeat_at))
+            if run.status in TERMINAL_RUN_STATUSES or recent or cancelled:
+                session.rollback()
+                return None
+            end = _end_event(session, tenant_id, rid)
+            if end is not None:
+                status = _finish_from_end_in_session(session, tenant_id, rid, end)
+            else:
+                status = _fail_unfinished_in_session(session, tenant_id, rid, RUN_STRANDED_ERROR, RUN_STRANDED_CODE)
+            add_in_session(
+                session,
+                AuditEntry(
+                    tenant_id=tenant_id, actor_kind="system", actor_subject=STRANDED_ACTOR,
+                    action=STRANDED_AUDIT_ACTION, outcome="success", resource_kind="run", resource_id=rid,
+                    run_id=rid, detail={"status": status, "reason": reason},
+                ),
+            )
+            session.commit()
+            return status
 
     def unfinished_child_syncs(self, tenant_id: str, parent_id: UUID | str) -> list[UUID]:
         """The knowledge-base source sync runs the workflow run `parent_id` started (same tenant) that have not
@@ -2097,6 +2439,7 @@ class RunStore:
                     " WHERE c.tenant_id = :t AND tree.depth < 16"
                     ") SELECT COALESCE(SUM(m.cost_usd), 0) FROM tree"
                     " JOIN run_model_requests m ON m.run_id = tree.id AND m.tenant_id = :t"
+                    " AND m.request_key NOT LIKE 'score:judge:%'"
                 ),
                 {"t": tenant_id, "r": str(run_id)},
             ).scalar_one()
@@ -2121,7 +2464,7 @@ class RunStore:
             row = session.execute(
                 _run_select().where(RunModel.id == str(run_id), RunModel.tenant_id == tenant_id)
             ).one_or_none()
-            return None if row is None else _run_dict(row[0], row[1])
+            return None if row is None else _run_dict(*row)
 
     def list_runs(
         self,
@@ -2186,7 +2529,7 @@ class RunStore:
         query = query.order_by(RunModel.created_at.desc(), RunModel.id.desc()).limit(limit)
         with self.Session() as session:
             if timeout_ms is None:
-                return [_run_dict(r, waiting) for r, waiting in session.execute(query).all()]
+                return [_run_dict(*row) for row in session.execute(query).all()]
             from sqlalchemy.exc import DBAPIError
 
             from eap_run_store.metrics import MetricsQueryTimeout
@@ -2194,7 +2537,7 @@ class RunStore:
             try:
                 # SET LOCAL: only this read's transaction, reset when the session ends it.
                 session.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
-                return [_run_dict(r, waiting) for r, waiting in session.execute(query).all()]
+                return [_run_dict(*row) for row in session.execute(query).all()]
             except DBAPIError as exc:
                 if getattr(getattr(exc, "orig", None), "sqlstate", None) == "57014":  # query_canceled
                     raise MetricsQueryTimeout(timeout_ms) from None
@@ -2221,17 +2564,17 @@ class RunStore:
         ids = [str(r) for r in run_ids]
         if not ids:
             return {}
-        not_chat_key = (
-            "({k} LIKE 'moderation:%' OR {k} LIKE 'memory:observe:%' OR {k} LIKE 'memory:reflect:%')"
-        )
+        not_chat = ["moderation:%", "memory:observe:%", "memory:reflect:%"]  # request keys that are not chat
         sql = text(
             "WITH rows AS ("
             "  SELECT run_id,"
             "   sum(input_tokens) FILTER (WHERE chat) AS inp, sum(output_tokens) FILTER (WHERE chat) AS outp,"
             "   sum(cost_usd) FILTER (WHERE chat) AS cost, count(*) FILTER (WHERE chat) AS recorded,"
             "   count(*) FILTER (WHERE chat AND cost_usd IS NULL) AS unpriced"
-            "  FROM (SELECT q.*, (q.operation = 'chat' AND NOT " + not_chat_key.format(k="q.request_key") + ") AS chat"
-            "        FROM run_model_requests q WHERE q.tenant_id = :t AND q.run_id = ANY(:ids)) r"
+            "  FROM (SELECT q.*, (q.operation = 'chat'"
+            "         AND NOT q.request_key LIKE ANY(CAST(:not_chat AS text[]))) AS chat"
+            "        FROM run_model_requests q WHERE q.tenant_id = :t AND q.run_id = ANY(:ids)"
+            "         AND q.request_key NOT LIKE 'score:judge:%') r"
             "  GROUP BY run_id),"
             " unrecorded AS ("
             "  SELECT e.run_id, count(DISTINCT k.key) AS n"
@@ -2239,7 +2582,7 @@ class RunStore:
             "  CROSS JOIN LATERAL (SELECT CASE WHEN e.event_key LIKE '%\\:final'"
             "                      THEN left(e.event_key, -6) ELSE e.event_key END AS key) k"
             "  WHERE e.tenant_id = :t AND e.run_id = ANY(:ids) AND e.type = 'model_message'"
-            "   AND NOT " + not_chat_key.format(k="k.key") + ""
+            "   AND NOT k.key LIKE ANY(CAST(:not_chat AS text[]))"
             "   AND NOT EXISTS (SELECT 1 FROM run_model_requests q"
             "                   WHERE q.tenant_id = e.tenant_id AND q.run_id = e.run_id AND q.request_key = k.key)"
             "  GROUP BY e.run_id),"
@@ -2257,7 +2600,7 @@ class RunStore:
         )
         out: dict[str, dict[str, Any]] = {}
         with self.Session() as session:
-            for row in session.execute(sql, {"t": tenant_id, "ids": ids}):
+            for row in session.execute(sql, {"t": tenant_id, "ids": ids, "not_chat": not_chat}):
                 requests = row.recorded + row.unrecorded
                 no_tokens = requests > 0 and row.recorded == 0
                 missing_cost = row.unpriced or row.unrecorded
@@ -2476,7 +2819,7 @@ class RunStore:
                 .where(RunModel.tenant_id == tenant_id, RunModel.conversation_id == str(conversation_id))
                 .order_by(RunModel.turn)
             ).all()
-            return [_run_dict(r, waiting) for r, waiting in rows]
+            return [_run_dict(*row) for row in rows]
 
     def create_turn(
         self,
@@ -2495,6 +2838,7 @@ class RunStore:
         model_settings: dict[str, Any] | None = None,
         client_tools: list[dict[str, Any]] | None = None,
         client_tool_results: list[dict[str, Any]] | None = None,
+        client_context: list[dict[str, str]] | None = None,
         ag_ui_run: Any = None,
         actor: RunActor | None = None,
     ) -> tuple[UUID, bool]:
@@ -2510,6 +2854,8 @@ class RunStore:
         `client_tools` / `client_tool_results` (0016_ag_ui): an AG-UI turn's client tool
         declarations and its results for the previous turn's pending calls, JSON arrays stored
         as given (the API validates them); None (the default) for every other turn.
+        `client_context` (0047_run_client_context): the turn's free-form AG-UI client context,
+        stored as given (the API validates it); None or empty is SQL NULL.
         `ag_ui_run` (an eap_run_store.ag_ui.AgUiRunWrite, scope `agent` of this conversation's
         agent, else ValueError / AgUiScopeMismatch): the AG-UI run that starts this turn, written
         in the turn's transaction (ON CONFLICT DO NOTHING), so the turn never exists without it.
@@ -2576,6 +2922,7 @@ class RunStore:
                     # SQL NULL explicitly (JSONB binds Python None as the JSON value `null`).
                     client_tools=null() if client_tools is None else client_tools,
                     client_tool_results=null() if client_tool_results is None else client_tool_results,
+                    client_context=client_context or null(),
                     **_actor_values(actor),
                 )
                 .on_conflict_do_nothing()  # no target: runs_pkey and uq_runs_tenant_id_id both fire in a race
@@ -2685,6 +3032,7 @@ class RunStore:
                         model_overridden=run.model_overridden,
                         started_at=run.started_at, finished_at=run.finished_at,
                         request_context=_sql_null_if_none(run.request_context),
+                        client_context=_sql_null_if_none(run.client_context),
                         draft_spec=_sql_null_if_none(run.draft_spec),
                         model_settings=_sql_null_if_none(run.model_settings),
                         output_format=run.output_format, client_tools=_sql_null_if_none(run.client_tools),
@@ -2726,6 +3074,7 @@ def _recorded_cost_in_session(session, tenant_id: str, run_ids: list[str]) -> De
         select(func.coalesce(func.sum(RunModelRequestModel.cost_usd), 0)).where(
             RunModelRequestModel.tenant_id == tenant_id,
             RunModelRequestModel.run_id.in_(run_ids),
+            not_scoring_usage(),
         )
     ).scalar_one()
     return Decimal(total)
@@ -2779,8 +3128,10 @@ class LockedRun:
 def lock_run_for_append(session, tenant_id: str, run_id: UUID | str) -> LockedRun | None:
     """Lock the tenant's run for an event append: its ROOT run's row first, then its own (one lock
     order for every appender, so no two appenders deadlock). A run without `parent_run_id` is its
-    own root; `parent_run_id` never changes, so reading it before locking is safe. None for an
-    unknown run or another tenant's. Every path that appends an event takes the locks through this.
+    own root, and so is a sub-workflow run (a workflow run whose parent is a workflow run): it has
+    its own stream and commit order, which its agent steps' runs join. `parent_run_id` and `kind`
+    never change, so reading them before locking is safe. None for an unknown run or another
+    tenant's. Every path that appends an event takes the locks through this.
 
     Throughput: the root lock is held from here until the append's transaction commits, so a whole
     tree (a workflow run and its agent steps' child runs; an eval run and its case runs) appends one
@@ -2793,12 +3144,17 @@ def lock_run_for_append(session, tenant_id: str, run_id: UUID | str) -> LockedRu
     call, a network request): it stalls every writer of the tree. kb_ingest, memory and
     conversation runs are roots, so they are unaffected."""
     found = session.execute(
-        text("SELECT parent_run_id FROM runs WHERE id = :run_id AND tenant_id = :tenant_id"),
+        text(
+            "SELECT r.parent_run_id, r.kind, p.kind AS parent_kind FROM runs r"
+            " LEFT JOIN runs p ON p.tenant_id = r.tenant_id AND p.id = r.parent_run_id"
+            " WHERE r.id = :run_id AND r.tenant_id = :tenant_id"
+        ),
         {"run_id": str(run_id), "tenant_id": tenant_id},
     ).fetchone()
     if found is None:
         return None
-    root = str(found.parent_run_id) if found.parent_run_id else str(run_id)
+    sub_workflow = found.kind == "workflow" and found.parent_kind in ("workflow", "agent")
+    root = str(found.parent_run_id) if found.parent_run_id and not sub_workflow else str(run_id)
     if root != str(run_id):
         session.execute(
             text("SELECT id FROM runs WHERE id = :root AND tenant_id = :tenant_id FOR UPDATE"),
@@ -2884,6 +3240,7 @@ def append_event_in_session(
     )
     session.add(event_model)
     session.flush()
+    notify_run_in_session(session, tenant_id, run_id, new_seq)
     for row in usage_rows(usage):
         # A usage row on a finished run (post-turn steps) also refreshes the run's totals.
         insert_usage_in_session(session, tenant_id, run_id, row, event_model.ts)
@@ -3053,8 +3410,46 @@ class EventLog:
             session.commit()
             return AppendResult(event, created)
 
+    def append_step_reminder(self, tenant_id: str, run_id: UUID | str, step_id: str, data: dict) -> bool:
+        """Record that a waiting step's deadline is near: the event `step:{step_id}:reminder` (type step_reminder),
+        under the run-row lock and only while the step still waits (the run is not terminal, its waiting event exists,
+        no decision does) and no reminder was written yet. Returns whether this call wrote it. Raises RunNotFound
+        for an unknown run or another tenant's run."""
+        from eap_run_store import approvals
+
+        if not tenant_id:
+            raise ValueError("tenant_id is required")
+        waiting_key = approvals.waiting_event_key("step", step_id)
+        decision_key = approvals.decision_event_key("step", step_id)
+        reminder_key = approvals.reminder_event_key(step_id)
+        with self.Session() as session:
+            try:
+                owned = lock_run_for_append(session, tenant_id, run_id)
+                if owned is None:
+                    raise RunNotFound(tenant_id, run_id)
+                keys = set(
+                    session.execute(
+                        select(ExecutionEventModel.event_key).where(
+                            ExecutionEventModel.run_id == str(run_id),
+                            ExecutionEventModel.event_key.in_([waiting_key, decision_key, reminder_key, "end"]),
+                        )
+                    ).scalars()
+                )
+                if owned.status in TERMINAL_RUN_STATUSES or keys != {waiting_key}:
+                    session.rollback()
+                    return False
+                appended = append_event_in_session(
+                    session, tenant_id, run_id, reminder_key, "step_reminder", dict(data)
+                )
+            except BaseException:
+                session.rollback()
+                raise
+            session.commit()
+            return not appended.dropped and appended[1]
+
     def append_step_decision(
-        self, tenant_id: str, run_id: UUID | str, step_id: str, type: RunEventType, data: dict | None = None
+        self, tenant_id: str, run_id: UUID | str, step_id: str, type: RunEventType, data: dict | None = None,
+        *, audit: Any = None,
     ) -> tuple[str, RunEvent | None]:
         """Record the one decision of a workflow approval step, atomically under the run-row lock.
 
@@ -3063,17 +3458,19 @@ class EventLog:
         `step:{step_id}:waiting` event exists and no decision exists yet. Returns
         ("created", event), ("exists", the earlier decision) or ("not_waiting", None); exactly one
         caller ever gets "created" (the API's approve/reject and the worker's timeout race on it).
-        The step's pending_approvals row is closed in the same transaction (0014_approvals).
+        The step's pending_approvals row is closed in the same transaction (0014_approvals), and so is
+        `audit` (an eap_run_store.audit.AuditEntry) added when, and only when, this call recorded the decision.
         Raises RunNotFound for an unknown run or another tenant's run. Same seq rules as append.
         """
         from eap_run_store import approvals
 
         if type not in approvals.STEP_DECISION_TYPES:
             raise ValueError(f"a step decision is one of {approvals.STEP_DECISION_TYPES}")
-        return self._append_decision(tenant_id, run_id, "step", step_id, type, data)
+        return self._append_decision(tenant_id, run_id, "step", step_id, type, data, audit)
 
     def append_tool_decision(
-        self, tenant_id: str, run_id: UUID | str, tool_call_id: str, type: RunEventType, data: dict | None = None
+        self, tenant_id: str, run_id: UUID | str, tool_call_id: str, type: RunEventType, data: dict | None = None,
+        *, audit: Any = None,
     ) -> tuple[str, RunEvent | None]:
         """Record the one decision of a gated tool call, atomically under the run-row lock.
 
@@ -3082,17 +3479,18 @@ class EventLog:
         absent or None for a timeout). Same rules and results as append_step_decision: written only
         while `tool:{tool_call_id}:approval:waiting` exists, no decision exists and the run is not
         terminal (no `end` event); ("created", event) | ("exists", the earlier decision) |
-        ("not_waiting", None). The call's pending_approvals row is closed in the same transaction.
-        Raises RunNotFound for an unknown run or another tenant's run.
+        ("not_waiting", None). The call's pending_approvals row is closed in the same transaction, and
+        `audit` is added to it, as for a step. Raises RunNotFound for an unknown run or another tenant's run.
         """
         from eap_run_store import approvals
 
         if type not in approvals.TOOL_DECISION_TYPES:
             raise ValueError(f"a tool decision is one of {approvals.TOOL_DECISION_TYPES}")
-        return self._append_decision(tenant_id, run_id, "tool", tool_call_id, type, data)
+        return self._append_decision(tenant_id, run_id, "tool", tool_call_id, type, data, audit)
 
     def _append_decision(
-        self, tenant_id: str, run_id: UUID | str, kind: str, approval_key: str, type: str, data: dict | None
+        self, tenant_id: str, run_id: UUID | str, kind: str, approval_key: str, type: str, data: dict | None,
+        audit: Any = None,
     ) -> tuple[str, RunEvent | None]:
         from eap_run_store import approvals
 
@@ -3140,6 +3538,7 @@ class EventLog:
                 )
                 session.add(event_model)
                 session.flush()
+                notify_run_in_session(session, tenant_id, run_id, new_seq)
                 approvals.record_decision_in_session(
                     session,
                     tenant_id=tenant_id,
@@ -3150,6 +3549,10 @@ class EventLog:
                     data=data or {},
                     decided_at=event_model.ts,
                 )
+                if audit is not None:
+                    from eap_run_store.audit import add_in_session
+
+                    add_in_session(session, audit)
                 event = _run_event_from_model(event_model)
             except BaseException:
                 session.rollback()
@@ -3159,7 +3562,7 @@ class EventLog:
 
     def list_root_events(self, tenant_id: str, root_run_id: UUID | str, after: int | None = None) -> list[OrderedEvent]:
         """The events of a root run and of its children (a workflow's agent steps, an eval's
-        cases) in the root's commit order (`root_order`), after position `after` (None: from the
+        cases; never a sub-workflow's run, which has its own order) in the root's commit order (`root_order`), after position `after` (None: from the
         start). A reader always sees a gapless prefix, so a position, once seen, never has an
         earlier event added. [] for another tenant's run.
 
@@ -3175,7 +3578,11 @@ class EventLog:
         root = str(root_run_id)
         with self.Session() as session:
             ids = [str(i) for i in session.execute(
-                text("SELECT id FROM runs WHERE tenant_id = :t AND (id = :root OR parent_run_id = :root)"),
+                text(
+                    "SELECT c.id FROM runs c WHERE c.tenant_id = :t AND (c.id = :root OR (c.parent_run_id = :root"
+                    " AND NOT (c.kind = 'workflow' AND EXISTS (SELECT 1 FROM runs p WHERE p.tenant_id = :t"
+                    " AND p.id = :root AND p.kind IN ('workflow', 'agent')))))"
+                ),
                 {"t": tenant_id, "root": root},
             ).scalars()]
             if not ids:

@@ -256,11 +256,13 @@ class _Stub:
 
         outer = self
         self.status, self.body, self.delay, self.paths = status, body, delay, []
+        self.answered, self._closing = threading.Event(), threading.Event()
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 outer.paths.append(self.path)
-                time.sleep(outer.delay)
+                outer._closing.wait(outer.delay)
+                outer.answered.set()
                 try:
                     self.send_response(outer.status)
                     self.send_header("Content-Length", str(len(outer.body)))
@@ -277,6 +279,7 @@ class _Stub:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self):
+        self._closing.set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -349,12 +352,12 @@ def test_errors_still_apply_after_validation_only(client, tenant, source, error)
 
 
 def test_a_slow_loki_hits_the_client_timeout_and_is_503(client, tenant, stub, monkeypatch):
-    monkeypatch.setenv("EAP_LOKI_URL", stub(delay=3.0, body=b"{}").url)
+    loki = stub(delay=60.0, body=b"{}")
+    monkeypatch.setenv("EAP_LOKI_URL", loki.url)
     monkeypatch.setenv("EAP_LOKI_TIMEOUT_SECONDS", "1")
-    started = time.monotonic()
     response = _get(client, tenant)
     assert response.status_code == 503 and response.json() == {"detail": "Log search is unavailable"}
-    assert time.monotonic() - started < 2.5
+    assert not loki.answered.is_set()  # the client gave up while Loki still had not answered
 
 
 @pytest.mark.parametrize(

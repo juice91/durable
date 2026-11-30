@@ -48,6 +48,7 @@ from eap_observability.logcontext import (
     log_context,
     reset_log_context,
 )
+from eap_observability.logurls import install_log_url_redaction
 from eap_observability.context import current_trace_context, current_trace_id  # noqa: F401 - re-exported
 from eap_observability.http import install_access_logging, server_request_hook
 from eap_observability.redaction import (
@@ -374,6 +375,7 @@ __all__ = [
     "LogContextProcessor",
     "bind_log_context",
     "current_log_context",
+    "install_log_url_redaction",
     "log_context",
     "reset_log_context",
     "LOCAL_ONLY_LOG_ATTRIBUTE",

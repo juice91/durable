@@ -343,6 +343,17 @@ describe("tool approvals: a refused resume (409, e.g. a reused runId)", () => {
   });
 });
 
+describe("tool approvals: a decision this person may not make", () => {
+  it("shows the server's reason, as the REST decision answers it", async () => {
+    const detail = "This version newly uses MCP server `tickets`. Approving the publish grants them, so an admin must approve it.";
+    serveApproval(() => json({ detail, code: "grant_approval_required" }, 403));
+    render(<ChatTab agentId="a1" />);
+    await send("pay 5");
+    const card = await screen.findByRole("region", { name: "Approval for tool pay" });
+    fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(document.body.textContent).toContain(detail));
+  });
+});
 
 // ------------------------------------------------------------------ decisions, lost races, expiry (review fixes)
 /** The recorded resume stream with its approval_decided set to `decision` (what the server recorded). */

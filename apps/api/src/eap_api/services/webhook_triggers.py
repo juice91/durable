@@ -366,13 +366,19 @@ class WebhookTriggerService(AccessBound):
 
     def _check_references(self, tenant_id: str, refs: list[str], preset: str) -> None:
         """Every reference names an existing secret of this tenant; a `standard_webhooks` one must decode."""
-        names = {r["name"] for r in SecretStore(self._engine, None).names(tenant_id)}
+        secrets = SecretStore(self._engine, None)
+        names = {r["name"] for r in secrets.names(tenant_id)}
         for ref in refs:
             name = is_secret_ref(ref)
             if name is None:
                 raise InvalidInput("secrets must be references of the form secret:<name>, never a value", code="secret_ref_invalid")
             if name not in names:
                 raise InvalidInput(f"secret {name!r} does not exist in this tenant", code="secret_not_found")
+        if reserved := secrets.reserved(tenant_id, [is_secret_ref(ref) or "" for ref in refs]):
+            raise InvalidInput(
+                f"secret {sorted(reserved)[0]!r} is the client secret of an OAuth client; it cannot sign a webhook",
+                code="secret_reserved",
+            )
         if preset == "standard_webhooks":
             store = self._keyed_store(self._engine)
             for ref in refs:

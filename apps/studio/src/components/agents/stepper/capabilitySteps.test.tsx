@@ -292,7 +292,7 @@ describe("Tools step: approvals", () => {
     fireEvent.change(screen.getByLabelText(/^Approval timeout \(hours/), { target: { value: "6" } });
     await save();
     expect(saved[0].approvals).toEqual({ tools: ["docs/search"], timeout_hours: 6 });
-    fireEvent.click(screen.getByRole("button", { name: "Remove docs/search" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "docs/search" }));
     await save();
     expect(saved[1]).not.toHaveProperty("approvals");
     expect(saved[1]).not.toHaveProperty("mcp_tools");

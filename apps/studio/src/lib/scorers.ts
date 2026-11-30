@@ -4,7 +4,7 @@ import { apiErrorFromResponse, apiHeaders, BASE_URL } from "./api";
 import { revisionKey, track, trackAll, writeResource } from "./revisions";
 import { listEvents } from "./runs";
 
-export const SCORER_KINDS = ["contains", "regex", "schema_valid", "field_equals", "max_cost"] as const;
+export const SCORER_KINDS = ["contains", "regex", "schema_valid", "field_equals", "max_cost", "llm_judge"] as const;
 export type ScorerKind = (typeof SCORER_KINDS)[number];
 
 export const SCORER_KIND_LABELS: Record<ScorerKind, string> = {
@@ -13,14 +13,43 @@ export const SCORER_KIND_LABELS: Record<ScorerKind, string> = {
   schema_valid: "Valid against the output schema",
   field_equals: "Field equals",
   max_cost: "Max cost",
+  llm_judge: "LLM judge",
 };
+
+export const DEFAULT_JUDGE_MAX_TOKENS = 512;
 
 export type ScorerEvaluator =
   | { kind: "contains"; value: string; case_sensitive?: boolean }
   | { kind: "regex"; pattern: string; negate?: boolean; field?: string }
   | { kind: "schema_valid"; json_schema?: Record<string, unknown> | null }
   | { kind: "field_equals"; path: string; value: unknown }
-  | { kind: "max_cost"; usd: string | number };
+  | { kind: "max_cost"; usd: string | number }
+  | {
+      kind: "llm_judge";
+      rubric: string;
+      model: { provider: string; name: string };
+      include_input?: boolean;
+      pass_threshold?: number | null;
+      max_tokens?: number;
+    };
+
+/** The judge's settings in a form, next to the rubric. */
+export interface JudgeForm {
+  /** `provider:name`. */
+  model: string;
+  maxTokens: string;
+  includeInput: boolean;
+  passThreshold: string;
+}
+
+/** The daily limit on live judge calls and cost, and today's use (`GET /scorers/judge-budget`). */
+export interface JudgeBudget {
+  daily_call_limit: number;
+  daily_cost_limit_usd: string | null;
+  calls_today: number;
+  cost_today_usd: string;
+  resets_at: string;
+}
 
 export interface ReusableScorer {
   id: string;
@@ -51,6 +80,11 @@ export interface ScoreEvent {
   score: number | null;
   passed: boolean;
   reason: string | null;
+  /** An LLM judge the daily cap refused: nothing was judged, and the run can be scored again. */
+  skipped?: boolean;
+  /** An LLM judge's model and the cost of its call (null: no price). */
+  model_id?: string;
+  cost_usd?: string | null;
 }
 
 async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -64,6 +98,10 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export async function listReusableScorers(signal?: AbortSignal): Promise<ReusableScorer[]> {
   return trackAll((await call<{ items: ReusableScorer[] }>("/api/v1/scorers", { signal })).items, (s) => revisionKey.scorer(s.id));
+}
+
+export function getJudgeBudget(signal?: AbortSignal): Promise<JudgeBudget> {
+  return call<JudgeBudget>("/api/v1/scorers/judge-budget", { signal });
 }
 
 export function createScorer(body: { name: string; description?: string | null; evaluator: ScorerEvaluator }): Promise<ReusableScorer> {
@@ -112,6 +150,9 @@ export async function listRunScores(runId: string, signal?: AbortSignal): Promis
       score: typeof data.score === "number" ? data.score : null,
       passed: data.passed === true,
       reason: typeof data.reason === "string" ? data.reason : null,
+      ...(data.skipped === true ? { skipped: true } : {}),
+      ...(typeof data.model_id === "string" ? { model_id: data.model_id } : {}),
+      ...(typeof data.cost_usd === "string" ? { cost_usd: data.cost_usd } : {}),
     });
   }
   return scores;
@@ -169,6 +210,7 @@ export function describeEvaluator(evaluator: ScorerEvaluator): string {
     case "schema_valid": return "valid against the output schema";
     case "field_equals": return `${evaluator.path} equals ${JSON.stringify(evaluator.value)}`;
     case "max_cost": return `costs at most $${evaluator.usd}`;
+    case "llm_judge": return `judged by ${evaluator.model.provider}:${evaluator.model.name}, at most ${evaluator.max_tokens ?? DEFAULT_JUDGE_MAX_TOKENS} answer tokens`;
   }
 }
 
@@ -180,6 +222,7 @@ export function evaluatorFromForm(
   primary: string,
   secondary: string,
   regex: { negate?: boolean; field?: string } = {},
+  judge?: JudgeForm,
 ): ScorerEvaluator | string {
   const text = primary.trim();
   switch (kind) {
@@ -192,6 +235,23 @@ export function evaluatorFromForm(
     }
     case "schema_valid": return { kind };
     case "max_cost": return Number(text) > 0 ? { kind, usd: text } : "Enter a cost above zero, in USD.";
+    case "llm_judge": {
+      if (!text) return "Enter a rubric.";
+      const separator = (judge?.model ?? "").indexOf(":");
+      if (!judge || separator < 1 || separator === judge.model.length - 1) return "Choose a judge model.";
+      const maxTokens = Number(judge.maxTokens);
+      if (!Number.isInteger(maxTokens) || maxTokens < 64 || maxTokens > 4096) return "Max answer tokens is a whole number from 64 to 4096.";
+      const threshold = judge.passThreshold.trim() ? Number(judge.passThreshold) : null;
+      if (threshold !== null && !(threshold >= 0 && threshold <= 1)) return "The pass threshold must be between 0 and 1.";
+      return {
+        kind,
+        rubric: primary,
+        model: { provider: judge.model.slice(0, separator), name: judge.model.slice(separator + 1) },
+        include_input: judge.includeInput,
+        max_tokens: maxTokens,
+        ...(threshold === null ? {} : { pass_threshold: threshold }),
+      };
+    }
     case "field_equals": {
       if (!text) return "Enter the field path.";
       try {

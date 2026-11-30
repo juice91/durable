@@ -37,6 +37,11 @@ spec:
                 readOnlyRootFilesystem: true
               command: ["sh", "-eu", "/scripts/backup.sh"]
               env:
+                # The physical backup of the cluster (pg_basebackup) connects over the replication protocol, as the
+                # cluster's superuser.
+                - name: POSTGRES_PASSWORD
+                  valueFrom:
+                    secretKeyRef: {name: pydanticos-secrets, key: POSTGRES_PASSWORD}
                 - name: EAP_APP_DATABASE_PASSWORD
                   valueFrom:
                     secretKeyRef: {name: pydanticos-secrets, key: EAP_APP_DATABASE_PASSWORD}

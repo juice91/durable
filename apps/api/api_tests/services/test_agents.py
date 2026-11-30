@@ -16,6 +16,7 @@ from eap_api.services.tools import ToolService, canonical_json
 from eap_run_store import RunIdConflict
 from eap_run_store.revisions import RevisionMismatch
 from eap_schemas import AgentSpec
+from eap_schemas.tools import TOOL_DECLARATIONS
 
 TENANT = "t1"
 SPEC = AgentSpec.model_validate({"name": "a", "instructions": "hi", "model": {"provider": "test", "name": "echo"}})
@@ -182,6 +183,62 @@ def test_run_id_reuse_by_a_different_request_is_a_conflict():
     store.create_tool_run.side_effect = RunIdConflict(uuid.uuid4())
     with pytest.raises(Conflict, match="already in use"):
         tool_service(store).start_run(TENANT, declaration.id, {}, uuid.uuid4())
+
+
+def _secret_args(*names):
+    return {"method": "GET", "url": "https://api.example.com/x",
+            "headers": {f"X-{i}": f"secret:{n}" for i, n in enumerate(names)}}
+
+
+def _grant_holder(*held):
+    access = MagicMock(supports_grants=True)
+    access.allowed.side_effect = lambda action, kind, rid: (action, kind) == ("grant_use", "secret") and rid in held
+    return access
+
+
+def _secret_run_service(access, *, created=True, stored=None):
+    store, launcher = MagicMock(), MagicMock()
+    store.create_tool_run.return_value = (uuid.uuid4(), created)
+    args = _secret_args("mine", "theirs")
+    input_json = canonical_json(TOOL_DECLARATIONS["http.request"].input_model.model_validate(args).model_dump(mode="json"))
+    store.get_run.return_value = _run("http.request", input=input_json)
+    store.get_grant_set.return_value = stored
+    return ToolService(store, launcher, access), store, launcher, args
+
+
+def test_a_tool_run_stores_the_secrets_its_starter_may_grant(monkeypatch):
+    monkeypatch.setenv("EAP_AGENT_GRANTS_ENFORCE", "1")
+    svc, store, _launcher, args = _secret_run_service(_grant_holder("mine"))
+    run_id = uuid.uuid4()
+    svc.start_run(TENANT, "http.request", args, run_id)
+    assert store.create_tool_run.call_args.kwargs["grant_set"] == {
+        "enforced": True, "subject": {"kind": "run", "id": str(run_id), "name": str(run_id)},
+        "mcp_servers": [], "secrets": ["mine"], "unavailable": False,
+    }
+
+
+@pytest.mark.parametrize("enforce,supports", [("0", True), ("1", False)])
+def test_a_tool_run_stores_no_grant_set_when_nothing_is_enforced(monkeypatch, enforce, supports):
+    monkeypatch.setenv("EAP_AGENT_GRANTS_ENFORCE", enforce)
+    access = _grant_holder("mine")
+    access.supports_grants = supports
+    svc, store, _launcher, args = _secret_run_service(access)
+    svc.start_run(TENANT, "http.request", args, None)
+    assert "grant_set" not in store.create_tool_run.call_args.kwargs
+    assert all(c.args[0] != "grant_use" for c in access.allowed.call_args_list)
+
+
+def test_a_retry_may_not_start_a_run_holding_secrets_the_caller_may_not_grant(monkeypatch):
+    monkeypatch.setenv("EAP_AGENT_GRANTS_ENFORCE", "1")
+    stored = {"enforced": True, "secrets": ["mine"], "mcp_servers": []}
+    svc, store, launcher, args = _secret_run_service(_grant_holder(), created=False, stored=stored)
+    with pytest.raises(Conflict):
+        svc.start_run(TENANT, "http.request", args, uuid.uuid4())
+    store.requeue_after_enqueue_failure.assert_not_called()
+    launcher.launch_tool.assert_not_called()
+    svc, store, launcher, args = _secret_run_service(_grant_holder("mine"), created=False, stored=stored)
+    svc.start_run(TENANT, "http.request", args, uuid.uuid4())
+    launcher.launch_tool.assert_called_once()
 
 
 # -- processors and models -----------------------------------------------------------------------

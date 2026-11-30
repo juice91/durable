@@ -108,14 +108,16 @@ class DraftRequest(BaseModel):
 
 
 @router.post("/draft", responses={409: {"description": "choose_model"}, 422: {"description": "draft_invalid"}})
-def draft(body: DraftRequest, principal: PrincipalDep, service: ArchitectServiceDep) -> JSONResponse:
+async def draft(body: DraftRequest, principal: PrincipalDep, service: ArchitectServiceDep) -> JSONResponse:
     """Run the drafter once (a normal agent run of the built-in `architect-drafter`, seeded on first use)
     and wait for its structured answer, at most 60 s. 200 `{spec: ArchitectAgentSpec, assumptions:
     [string], dropped: [{kind: tool | mcp_tool | knowledge_base | model | id, id}], run_id, model}`: the
     spec is cut down to what the allowlist offers (see /architect/options), `dropped` lists what was
     removed. 422 `{code: "draft_invalid", raw, problems}` when the answer is not a valid definition
     (`raw` is the text); 502 `draft_failed` when the run failed; 504 `draft_timeout`; 409 `choose_model`."""
-    return JSONResponse(content=service.draft_agent(principal.tenant_id, principal.user_id, body.description, body.current))
+    return JSONResponse(
+        content=await service.draft_agent(principal.tenant_id, principal.user_id, body.description, body.current)
+    )
 
 
 class DraftWorkflowRequest(BaseModel):
@@ -128,7 +130,7 @@ class DraftWorkflowRequest(BaseModel):
 @router.post(
     "/draft-workflow", responses={409: {"description": "choose_model"}, 422: {"description": "draft_invalid"}}
 )
-def draft_workflow(body: DraftWorkflowRequest, principal: PrincipalDep, service: ArchitectServiceDep) -> JSONResponse:
+async def draft_workflow(body: DraftWorkflowRequest, principal: PrincipalDep, service: ArchitectServiceDep) -> JSONResponse:
     """`/architect/draft` for a workflow (the built-in `architect-workflow-drafter`). 200 `{spec:
     ArchitectWorkflowSpec, assumptions: [string], dropped: [{kind: agent | tool | id, id}], run_id,
     model}`: a step that uses an agent or tool the allowlist did not offer is removed and reported (a
@@ -136,7 +138,7 @@ def draft_workflow(body: DraftWorkflowRequest, principal: PrincipalDep, service:
     with `raw` and `problems`; 502 `draft_failed`; 504 `draft_timeout`; 409 `choose_model`. The page
     saves the result through POST /architect/workflows, which validates it again."""
     return JSONResponse(
-        content=service.draft_workflow(principal.tenant_id, principal.user_id, body.description, body.current)
+        content=await service.draft_workflow(principal.tenant_id, principal.user_id, body.description, body.current)
     )
 
 

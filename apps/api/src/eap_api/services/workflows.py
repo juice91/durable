@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from eap_api.models import AgentModel
@@ -29,6 +29,7 @@ from eap_run_store.definitions import (
     set_workflow_archived,
 )
 from eap_run_store.revisions import RevisionMismatch, bump_row
+from eap_run_store.sub_workflows import referenced_workflow_ids
 from eap_run_store.workflow_checks import (  # noqa: F401 - re-exported: the API's users and tests import them from here
     CAP_BOUNDS,
     LOOP_ITERATIONS_ENV,
@@ -116,6 +117,11 @@ class WorkflowService(AccessBound):
 
     def _require(self, action: str, workflow_id: str | None) -> None:
         acl.require(self._access, action, "workflow", None if workflow_id is None else str(workflow_id))
+
+    def _require_children(self, spec: Any) -> None:
+        """Publishing a spec that runs other workflows needs `run` on each (docs/iam.md, "Sub-workflows")."""
+        for child_id in referenced_workflow_ids(spec):
+            self._require("run", child_id)
 
     # ----------------------------------------------------------------------------- helpers
 
@@ -227,12 +233,32 @@ class WorkflowService(AccessBound):
         )
         return self._grants().status("workflow", str(workflow_id), None if latest is None else latest.spec)
 
-    def publish(self, tenant_id: str, user_id: str, workflow_id: str) -> Versioned:
+    def publish(
+        self, tenant_id: str, user_id: str, workflow_id: str, *, expected_revision: int | None = None,
+        created_via: str | None = None,
+    ) -> Versioned:
+        """Publish the draft. `expected_revision`: only the draft at that revision (a person approved exactly it);
+        `created_via`: who made the version beyond `user_id` (an agent's run)."""
         self._require("publish", workflow_id)
+        draft = self._get(tenant_id, workflow_id).draft_spec
+        self._require_children(draft)
         grants = self._grants()
-        plan = grants.plan("workflow", str(workflow_id), self._get(tenant_id, workflow_id).draft_spec)
+        plan = grants.plan("workflow", str(workflow_id), draft)
         grants.require_approvable(plan)  # newly used secrets: an admin approves, and approving grants them
-        result = self._run_op(lambda conn: publish_workflow(conn, tenant_id, str(workflow_id), created_by=user_id))
+
+        def unchanged(conn: Any) -> None:
+            if expected_revision is None:
+                return
+            current = conn.execute(
+                select(WorkflowModel.revision)
+                .where(WorkflowModel.id == str(workflow_id), WorkflowModel.tenant_id == tenant_id)
+            ).scalar_one_or_none()
+            if current != expected_revision:
+                raise Conflict("the draft changed while it was being published", code="changed_since_approval")
+
+        result = self._run_op(lambda conn: publish_workflow(
+            conn, tenant_id, str(workflow_id), created_by=user_id, created_via=created_via,
+            after_lock=lambda: unchanged(conn)))
         grants.apply(plan, f"published version {result.version['version']}")
         return {**_version_json(result.version), "warnings": result.warnings}, result.revision
 
@@ -246,6 +272,7 @@ class WorkflowService(AccessBound):
             .filter(WorkflowVersionModel.workflow_id == str(workflow_id), WorkflowVersionModel.tenant_id == tenant_id,
                     WorkflowVersionModel.version == version_num).first()
         )
+        self._require_children(None if old is None else old.spec)
         plan = grants.plan("workflow", str(workflow_id), None if old is None else old.spec)
         grants.require_approvable(plan)
         result = self._run_op(

@@ -10,6 +10,16 @@ from eap_iam.chain import (
 )
 from eap_iam.config import IamSettings, auth_mode, require_iam_configured
 from eap_iam.constraints import ACTION_SCOPES, ROLE_SCOPES, has_required_scope, permits, scopes_for_roles
+from eap_iam.keys import (
+    APPROVALS_OWN_SCOPE,
+    PUBLISH_SCOPE,
+    TENANT_KEY_ACTIONS,
+    acting_key,
+    key_owner,
+    key_principal,
+    key_scope_allows,
+    owner_principal,
+)
 from eap_iam.protocols import (
     GROUP_IDENTITY,
     GROUP_MEMBERSHIP,
@@ -29,6 +39,7 @@ from eap_iam.types import (
     ACTION_INGEST_OTLP,
     ACTION_INGEST_WEBHOOK,
     ACTION_MCP_MANAGE,
+    ACTION_AGENT_WORKFLOWS,
     ACTION_MCP_READ,
     ACTION_RUN_AGUI,
     ACTION_RUN_EXTERNAL,
@@ -39,6 +50,7 @@ from eap_iam.types import (
     AuthError,
     CatalogEntry,
     Decision,
+    EXTRA_DEV_BEARER,
     Except,
     GRANT_RELATIONS,
     GRANT_SUBJECT_ROLE,
@@ -72,6 +84,7 @@ from eap_iam.use_grants import (
     UseGrant,
     enforcement_active,
     enforcement_requested,
+    grant_set_document,
     load_policy,
     supports_grants,
 )

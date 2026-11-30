@@ -141,11 +141,21 @@ def launch_sync(
         raise SourceLaunchError("run_id_conflict", 409, "run_id is already in use")
     if not created:
         existing = syncs.get_by_run(tenant_id, str(run_uuid))
+        recorded = json.dumps({**request, "source_id": str(source.id)}, sort_keys=True, separators=(",", ":"))
         same = (
             run.get("kind") == "kb_source_sync"
-            and (existing is None or (existing.request_hash == digest and existing.source_id == source.id))
+            and run.get("parent_run_id") is None
             and str(run.get("knowledge_base_id")) == str(source.knowledge_base_id)
         )
+        if existing is None:  # a start that stopped between the run row and the sync row
+            same = same and run.get("input") == recorded
+        else:  # the same request, by the same calling run (None: not a tool call)
+            same = same and (
+                existing.request_hash == digest
+                and existing.source_id == source.id
+                and (None if existing.parent_run_id is None else str(existing.parent_run_id))
+                == (None if parent_run_id is None else str(parent_run_id))
+            )
         if not same:
             raise SourceLaunchError("run_id_conflict", 409, "run_id is already used by a different request")
     try:

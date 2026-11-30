@@ -23,7 +23,6 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from eap_api import model_discovery
-from eap_api.approvals import DecisionResult, decide
 from eap_api.models import AgentModel
 from eap_api.ports import RunLauncher
 from eap_api.services.access import Access
@@ -31,13 +30,16 @@ from eap_api.services.converse import require_own_conversation
 from eap_api.services.conversations import ConversationService
 from eap_api.services.errors import Conflict, InvalidInput, NotFound, ServiceError
 from eap_api.services.run_filters import plain_refusals
-from eap_api.services.run_options import RunOptions
+from eap_api.services.request_context import RequestContextService
+from eap_api.services.run_options import RunOptions, client_context_max_bytes
 from eap_api.services.runs import launch_recorded_run, lock_agent
 from eap_run_store import (
     AgUiRunModel,
     AgUiRunRecord,
     AgUiRunWrite,
     AgUiScopeMismatch,
+    DerivedRunMismatch,
+    require_derived_run,
     AgUiStore,
     ApprovalStore,
     ConversationIdConflict,
@@ -54,6 +56,7 @@ from eap_run_store.chat_attachments import (
     accepts_by_capabilities,
 )
 from eap_schemas import RunEvent
+from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
 
 log = logging.getLogger("eap_api")
 
@@ -101,12 +104,12 @@ class LockedAgent:
 
     def new_turn_options(
         self, *, version: Any, request_context: dict[str, Any] | None, model: Any, model_settings: Any,
-        input_text: str,
+        input_text: str, context_entries: Sequence[Any] = (),
     ) -> RunOptions:
         """409 AGENT_ARCHIVED for an archived agent, then 404/409/422/413 (ConversationService.new_turn_options)."""
         return self.conversations.new_turn_options(
             self._tenant_id, self.agent, version=version, request_context=request_context, model=model,
-            model_settings=model_settings, input_text=input_text,
+            model_settings=model_settings, input_text=input_text, context_entries=context_entries,
         )
 
 
@@ -218,7 +221,8 @@ class AgUiService:
                 text(
                     "SELECT model_id, request_key, operation, input_tokens, output_tokens,"
                     " cache_read_tokens, cache_write_tokens FROM run_model_requests"
-                    " WHERE tenant_id = :t AND run_id = :r ORDER BY created_at, request_key"
+                    " WHERE tenant_id = :t AND run_id = :r AND request_key NOT LIKE 'score:judge:%'"
+                    " ORDER BY created_at, request_key"
                 ),
                 {"t": tenant_id, "r": run_id},
             ).mappings().all()
@@ -363,6 +367,19 @@ class AgUiService:
             return None
         return record
 
+    def require_own_turn(
+        self, tenant_id: str, run_id: str, *, agent_id: str, conversation_id: str, input_text: str
+    ) -> None:
+        """The run found under a thread's derived turn id is that turn: this agent's, in the thread's conversation,
+        with this input. Conflict otherwise, and nothing is recorded for it."""
+        try:
+            require_derived_run(
+                self.run_store.get_run(tenant_id, uuid.UUID(run_id)), kind="agent", agent_id=agent_id,
+                conversation_id=conversation_id, parent_run_id=None, input=input_text,
+            )
+        except DerivedRunMismatch:
+            raise Conflict("runId names a run of a different request", code=DERIVED_RUN_MISMATCH) from None
+
     def record_concurrent(
         self, tenant_id: str, key: Mapping[str, str], *, run_id: str, fingerprint: str,
         input_message_ids: Sequence[str],
@@ -397,17 +414,6 @@ class AgUiService:
             ) from None
         except ConversationIdConflict:
             raise Conflict("threadId is already in use") from None
-
-    # -- interrupts --------------------------------------------------------------------------------
-
-    def decide_approval(
-        self, tenant_id: str, *, run_id: str, kind: Any, key: str, decision: Any, decided_by: str, comment: str | None
-    ) -> DecisionResult:
-        """Record one approval decision (idempotent) and wake the waiting run (eap_api.approvals)."""
-        return decide(
-            self.event_log, self.launcher, tenant_id=tenant_id, run_id=run_id, kind=kind, key=key,
-            decision=decision, decided_by=decided_by, comment=comment,
-        )
 
     # -- attachments of a turn ---------------------------------------------------------------------
 
@@ -489,6 +495,29 @@ class AgUiService:
         with Session(self.engine) as db:
             return launch_recorded_run(db, self.launcher, self.run_store, tenant_id, run, False)
 
+    # -- agent info --------------------------------------------------------------------------------
+
+    def agent_info(self, tenant_id: str, agent_id: str, version: int | None) -> dict[str, Any]:
+        """What a client needs to know to run a published version (the latest when None): its context
+        fields and whether other `context` entries reach the model (and their cap). 404 for an unknown
+        agent or version, 409 without a published version."""
+        with Session(self.engine) as db:
+            _, resolved, spec = RequestContextService(db).spec_of(tenant_id, uuid.UUID(agent_id), version)
+        return {
+            "agentId": agent_id,
+            "name": spec.name,
+            "version": resolved,
+            "contextFields": [
+                {
+                    "name": f.name, "type": f.type, "required": f.required, "description": f.description,
+                    "maxLength": f.max_length, "values": list(f.values),
+                }
+                for f in spec.context_fields
+            ],
+            "acceptClientContext": spec.accept_client_context,
+            "clientContextMaxBytes": client_context_max_bytes() if spec.accept_client_context else None,
+        }
+
     # -- recording a new turn ------------------------------------------------------------------------
 
     @contextmanager
@@ -522,6 +551,7 @@ class AgUiService:
         attachment_capabilities: dict[str, Any] | None,
         client_tools: list[dict[str, Any]] | None,
         client_tool_results: list[dict[str, Any]] | None,
+        context_entries: Sequence[Any] = (),
     ) -> tuple[dict[str, Any], bool]:
         """Record the turn idempotently on `run_id` (with its AG-UI row) and hand it to the worker; validated
         again under the agent lock, so an archive or a version change during a wait is seen.
@@ -540,7 +570,7 @@ class AgUiService:
             def options() -> RunOptions:
                 built = locked.new_turn_options(
                     version=version, request_context=request_context, model=model,
-                    model_settings=model_settings, input_text=input_text,
+                    model_settings=model_settings, input_text=input_text, context_entries=context_entries,
                 )
                 if attachment_capabilities is None:
                     return built

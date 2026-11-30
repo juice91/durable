@@ -21,6 +21,9 @@ dependencies = [
     # the version the lock already had through other dependencies.
     "cryptography==50.0.2",
     "pyyaml==6.0.3",
+    # Renders PDF pages (docs/knowledge/images.md), in the kernel-restricted sandbox child only.
+    # Apache-2.0 OR BSD-3-Clause; the bundled PDFium is BSD-3-Clause with permissive dependencies.
+    "pypdfium2==5.14.0",
 ]
 
 [tool.uv.sources]

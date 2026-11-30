@@ -38,6 +38,7 @@ from eap_api.services.agent_archive import refuse_if_archived
 from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.errors import Conflict, InvalidInput, NotFound, ServiceError, Unavailable
+from eap_api.services.run_authoring import require_run_options
 from eap_api.services.run_options import (
     DRAFT,
     RunTarget,
@@ -47,6 +48,7 @@ from eap_api.services.run_options import (
     stored_target,
 )
 from eap_api.services.workflow_inputs import input_schema_errors, non_finite_errors
+from eap_api.services.workflow_tool_access import require_workflow_tool_run
 from eap_api.text_checks import unstorable_strings
 from eap_api.workflows.models import WorkflowModel, WorkflowVersionModel
 from eap_observability.redaction import log_failure
@@ -141,6 +143,13 @@ def side_effect_warnings(spec: AgentSpec) -> list[dict[str, str]]:
                 "kind": "mcp",
                 "message": f"MCP tool {name} may have side effects; every case that calls it runs it for real",
             })
+    for ref in spec.workflow_tools:
+        warnings.append({
+            "code": "workflow_tool_side_effect",
+            "tool": ref.workflow_id,
+            "kind": "workflow",
+            "message": f"Workflow {ref.workflow_id} runs for real when a case calls it",
+        })
     return warnings
 
 
@@ -603,6 +612,7 @@ class EvalService(AccessBound):
         latest, or the draft) and hand it to the worker. Idempotent by `run_id`: a retry of the same
         request is relaunched as recorded, a different request is a Conflict."""
         agent = self._agent(tenant_id, agent_id, "run")
+        require_run_options(self._access, "agent", str(agent_id), version=version)
         run = self.run_store.get_run(tenant_id, run_id)
         created = False
         if run is None:
@@ -610,6 +620,8 @@ class EvalService(AccessBound):
             # one (same run_id) is answered and relaunched as recorded.
             refuse_if_archived(agent)
             target = resolve_target(self.db, tenant_id, agent, version)
+            if target.is_draft:
+                require_workflow_tool_run(self._access, target.spec_dict)
             with _store_refusals():
                 snapshot = self.store.snapshot(tenant_id, suite_id, agent_id=agent_id, max_concurrency=max_concurrency)
             _check_judge_models(snapshot)

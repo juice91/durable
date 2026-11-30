@@ -22,12 +22,15 @@ A refused publish saves nothing (one transaction). Running an agent goes through
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 import anyio
+import anyio.to_thread
 from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
@@ -38,13 +41,17 @@ from eap_api.ports import RunStarter, RunWaitTimeout
 from eap_api.schemas import RunCreate
 from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
+from eap_api.services.drafter_start import start_in_turn
 from eap_api.services.errors import Conflict, InvalidInput, NotFound
 from eap_api.services.mcp_connection import McpConnectionService
 from eap_api.services.model_catalog import model_items
+from eap_api.services.workflow_tool_access import require_workflow_tool_run
 from eap_run_store import definitions
 from eap_run_store.agent_checks import draft_hash
 from eap_run_store.definition_errors import DefinitionError, refuse
 from eap_run_store.knowledge import KnowledgeStore
+from eap_run_store.seed_lock import seed_reconcile_lock
+from eap_run_store.sub_workflows import callable_workflows, referenced_workflow_ids
 from eap_run_store.workflow_checks import allowed_tool_ids
 from eap_schemas import AgentSpec
 from eap_schemas.architect import (
@@ -55,6 +62,7 @@ from eap_schemas.architect import (
     AllowlistKnowledgeBase,
     AllowlistMcpServer,
     AllowlistModel,
+    AllowlistWorkflow,
     ArchitectAgentSpec,
     ArchitectWorkflowSpec,
     as_uuid,
@@ -178,31 +186,43 @@ def _seed_one(conn: Connection, tenant_id: str, user_id: str, slug: str, name: s
         spec = dict(locked.draft_spec or {})
         latest = definitions.latest_agent_version(conn, str(row.id))
         clean = latest is not None and draft_hash(spec) == latest.spec_hash  # no unpublished edits
+        # Decided again on the locked draft: another seeder (a second process, a second request) may have repaired it
+        # while this one waited for the lock, and then there is nothing to write or publish.
         have = set(spec.get("tools") or [])
-        spec["tools"] = [*(spec.get("tools") or []), *(t for t in new_tools if t not in have)]  # never removes
+        new_tools = [t for t in new_tools if t not in have]
+        spec["tools"] = [*(spec.get("tools") or []), *new_tools]  # never removes
         missing = gated_approvals_missing(spec)
         if missing:
             approvals = dict(spec.get("approvals") or {})
             approvals["tools"] = [*(approvals.get("tools") or []), *missing]
             spec["approvals"] = approvals
-        conn.execute(
-            text("UPDATE agents SET draft_spec = CAST(:s AS jsonb), updated_at = now(), revision = revision + 1"
-                " WHERE id = :i AND tenant_id = :t"),
-            {"s": json.dumps(spec), "i": str(row.id), "t": tenant_id},
-        )
-        if clean:
-            try:
-                with conn.begin_nested():
-                    definitions.publish_agent(conn, tenant_id, str(row.id), created_by=user_id)
-            except DefinitionError:
-                log.warning("architect seed: repaired draft could not be published tenant=%s slug=%s", tenant_id, slug)
-        else:
-            log.info(
-                "architect seed: repaired the draft only (unpublished edits) tenant=%s slug=%s tools=%s approvals=%s",
-                tenant_id, slug, new_tools, missing,
-            )
+        if new_tools or missing:
+            _write_repair(conn, tenant_id, user_id, str(row.id), slug, spec, clean, new_tools, missing)
         row = conn.execute(_BY_SLUG, {"t": tenant_id, "s": slug}).one()
     return row, False
+
+
+def _write_repair(
+    conn: Connection, tenant_id: str, user_id: str, agent_id: str, slug: str, spec: dict[str, Any], clean: bool,
+    new_tools: list[str], missing: list[str],
+) -> None:
+    """Store the repaired draft of a built-in agent, and publish it when the draft was `clean` before."""
+    conn.execute(
+        text("UPDATE agents SET draft_spec = CAST(:s AS jsonb), updated_at = now(), revision = revision + 1"
+            " WHERE id = :i AND tenant_id = :t"),
+        {"s": json.dumps(spec), "i": agent_id, "t": tenant_id},
+    )
+    if clean:
+        try:
+            with conn.begin_nested():
+                definitions.publish_agent(conn, tenant_id, agent_id, created_by=user_id)
+        except DefinitionError:
+            log.warning("architect seed: repaired draft could not be published tenant=%s slug=%s", tenant_id, slug)
+    else:
+        log.info(
+            "architect seed: repaired the draft only (unpublished edits) tenant=%s slug=%s tools=%s approvals=%s",
+            tenant_id, slug, new_tools, missing,
+        )
 
 
 def ensure_seed(engine: Engine, tenant_id: str, user_id: str) -> tuple[dict[str, Any], bool]:
@@ -276,8 +296,16 @@ def reconcile_all_seeds(engine: Engine) -> int:
     """At startup: run `ensure_seed` for every tenant that already has an Architect row (new built-in tool
     ids reach existing tenants), then republish each seeded agent whose latest version differs from the
     current seed text (model and tenant-added tools kept; agents with unpublished draft edits skipped).
-    Never raises (a tenant that fails is logged and skipped). Returns the number of tenants reconciled;
-    the log line also counts the republished agents."""
+    A tenant that fails is logged and skipped. Returns the number of tenants reconciled; the log line also counts
+    the republished agents.
+
+    Every API process calls this when it starts: it runs under one database lock, so one process does the work and the
+    others, in turn, find it done (raises when the lock cannot be taken in time)."""
+    with seed_reconcile_lock(engine):
+        return _reconcile_all_seeds(engine)
+
+
+def _reconcile_all_seeds(engine: Engine) -> int:
     with engine.connect() as conn:
         tenants = [r.tenant_id for r in conn.execute(text("SELECT DISTINCT tenant_id FROM agents WHERE slug = :s AND builtin"), {"s": ARCHITECT_SLUG})]
     done = 0
@@ -360,6 +388,7 @@ def drafter_input(description: str, current: ArchitectAgentSpec | None, allowlis
     mcp = [f"{s.id}/{t}" for s in allowlist.mcp_servers for t in s.tools]
     lines.append("MCP tools (server/tool): " + ("; ".join(mcp) or "none"))
     lines.append("Knowledge bases (id): " + ("; ".join(f"{kb.id} ({kb.name})" for kb in allowlist.knowledge_bases) or "none"))
+    lines.append("Workflows it may call (id): " + ("; ".join(f"{w.id} ({w.name})" for w in allowlist.workflows) or "none"))
     if current is not None:
         lines += ["", "--- Current definition (change only what the description asks for) ---",
                   current.model_dump_json(exclude_none=True)]
@@ -589,6 +618,9 @@ class ArchitectService(AccessBound):
             agents = tuple(
                 AllowlistAgent(id=r.slug, name=r.name, row_id=str(r.id)) for r in conn.execute(_CREATED_AGENTS, {"t": tenant_id})
             )
+            runnable = tuple(AllowlistWorkflow(**w) for w in callable_workflows(conn, tenant_id))
+        shown = set(acl.keep(acl.visible(self._access, "workflow", "run"), [w.row_id for w in runnable]))
+        runnable = tuple(w for w in runnable if w.row_id in shown)
         wanted = {n: i for n, i in servers.items() if mcp_servers is None or n in mcp_servers}
         found = anyio.from_thread.run(self._mcp_tools, tenant_id, wanted) if wanted else {}
         kbs = self.knowledge.list_knowledge_bases(tenant_id)
@@ -601,24 +633,28 @@ class ArchitectService(AccessBound):
             knowledge_bases=tuple(AllowlistKnowledgeBase(id=str(kb["id"]), name=str(kb["name"])) for kb in kbs),
             models=models,
             agents=agents,
+            workflows=runnable,
             default_model=default if default in {m.id for m in models} else (models[0].id if models else None),
         )
 
     # ------------------------------------------------------------------------------------ draft
 
-    def run_drafter(
+    async def run_drafter(
         self, tenant_id: str, drafter_agent_id: str, prompt: str, what: str, timeout: float | None = None,
     ) -> tuple[dict[str, Any], list[str], str, str, str | None]:
         """One run of a built-in drafter and its answer: `(parsed object, assumptions, raw, run_id, model)`.
-        The parsed object has `assumptions` removed; 502, 504 and 422 `draft_invalid` for the failures."""
+        The parsed object has `assumptions` removed; 502, 504 and 422 `draft_invalid` for the failures.
+        Waiting for the run holds no worker thread (see RunStarter.wait_for_run)."""
         try:
             RunCreate(run_id=uuid.uuid4(), input=prompt)
         except ValidationError:
             raise InvalidInput("The description is too long.", code="description_too_long") from None
-        started = self.runs.start_agent_run(tenant_id, uuid.UUID(drafter_agent_id), input_text=prompt)
+        started = await start_in_turn(
+            functools.partial(self.runs.start_agent_run, tenant_id, uuid.UUID(drafter_agent_id), input_text=prompt)
+        )
         run_id = str(started.run_id)
         try:
-            finished = self.runs.wait_for_run(
+            finished = await self.runs.wait_for_run(
                 tenant_id, started.run_id, timeout=DRAFT_TIMEOUT_S if timeout is None else timeout,
                 poll_interval=DRAFT_POLL_S,
             )
@@ -638,14 +674,21 @@ class ArchitectService(AccessBound):
         assumptions = [a for a in listed if isinstance(a, str)][:12] if isinstance(listed, list) else []
         return parsed, assumptions, raw, run_id, finished.get("model_id")
 
-    def draft_agent(
+    def _prepare_draft(
+        self, tenant_id: str, user_id: str, kind: str, mcp_servers: set[str] | None
+    ) -> tuple[dict[str, Any], Allowlist]:
+        """What a draft needs before its drafter runs (blocking): the right to create, the built-in agents and the
+        allowlist."""
+        acl.require(self._access, "create", kind, None)
+        ids, _ = self.ensure_seed(tenant_id, user_id)
+        return ids, self.build_allowlist(tenant_id, mcp_servers=mcp_servers)
+
+    async def draft_agent(
         self, tenant_id: str, user_id: str, description: str, current: ArchitectAgentSpec | None
     ) -> dict[str, Any]:
         """Run the drafter once and wait for its structured answer, cut down to the allowlist."""
-        acl.require(self._access, "create", "agent", None)
-        ids, _ = self.ensure_seed(tenant_id, user_id)
-        allowlist = self.build_allowlist(tenant_id)
-        parsed, assumptions, raw, run_id, model = self.run_drafter(
+        ids, allowlist = await anyio.to_thread.run_sync(self._prepare_draft, tenant_id, user_id, "agent", None)
+        parsed, assumptions, raw, run_id, model = await self.run_drafter(
             tenant_id, ids["drafter_agent_id"], drafter_input(description, current, allowlist), "agent",
         )
         bad_id = parsed.get("id") if isinstance(parsed.get("id"), str) and not AGENT_ID_PATTERN.fullmatch(parsed["id"]) else None
@@ -666,14 +709,12 @@ class ArchitectService(AccessBound):
             "model": model,
         }
 
-    def draft_workflow(
+    async def draft_workflow(
         self, tenant_id: str, user_id: str, description: str, current: ArchitectWorkflowSpec | None
     ) -> dict[str, Any]:
         """`draft_agent` for a workflow (the built-in workflow drafter)."""
-        acl.require(self._access, "create", "workflow", None)
-        ids, _ = self.ensure_seed(tenant_id, user_id)
-        allowlist = self.build_allowlist(tenant_id, mcp_servers=set())
-        parsed, assumptions, raw, run_id, model = self.run_drafter(
+        ids, allowlist = await anyio.to_thread.run_sync(self._prepare_draft, tenant_id, user_id, "workflow", set())
+        parsed, assumptions, raw, run_id, model = await self.run_drafter(
             tenant_id, ids["workflow_drafter_agent_id"], workflow_drafter_input(description, current, allowlist),
             "workflow",
         )
@@ -703,13 +744,17 @@ class ArchitectService(AccessBound):
         """Save an agent from the restricted format as the draft of the Architect-made agent with `spec.id`
         (a new one when it is empty), and with `publish` publish it as the user."""
         allowlist = self.build_allowlist(tenant_id, mcp_servers={r.server for r in spec.mcp_tools})
-        try:
-            compiled: AgentSpec = compile_agent(spec, allowlist)
-        except ValueError as exc:
-            raise _compile_refusal(exc) from None
+
+        def build(draft: dict[str, Any] | None) -> dict[str, Any]:
+            try:
+                compiled: AgentSpec = compile_agent(spec, allowlist, draft)
+            except ValueError as exc:
+                raise _compile_refusal(exc) from None
+            return compiled.model_dump(mode="json")
+
         return self._save(
-            tenant_id, user_id, AGENTS, slug=spec.id, name=compiled.name,
-            spec_json=compiled.model_dump(mode="json"), expected_version=expected_version, publish=publish,
+            tenant_id, user_id, AGENTS, slug=spec.id, name=spec.name, build=build,
+            expected_version=expected_version, publish=publish,
         )
 
     def save_workflow(
@@ -721,17 +766,21 @@ class ArchitectService(AccessBound):
             compiled = compile_workflow(spec, allowlist)
         except ValueError as exc:
             raise _compile_refusal(exc) from None
+        spec_json = compiled.model_dump(mode="json")
         return self._save(
-            tenant_id, user_id, WORKFLOWS, slug=spec.id, name=compiled.name,
-            spec_json=compiled.model_dump(mode="json"), expected_version=expected_version, publish=publish,
+            tenant_id, user_id, WORKFLOWS, slug=spec.id, name=compiled.name, build=lambda _draft: spec_json,
+            expected_version=expected_version, publish=publish,
         )
 
     def _save(
-        self, tenant_id: str, user_id: str, kind: _Kind, *, slug: str | None, name: str, spec_json: dict[str, Any],
-        expected_version: int | None, publish: bool,
+        self, tenant_id: str, user_id: str, kind: _Kind, *, slug: str | None, name: str,
+        build: Callable[[dict[str, Any] | None], dict[str, Any]], expected_version: int | None, publish: bool,
     ) -> dict[str, Any]:
         """Write the draft of one Architect definition by slug (a new row, or the Architect-made row that has
-        the slug) and optionally publish it, in one transaction."""
+        the slug) and optionally publish it, in one transaction. `build` makes the spec to write from the row's
+        draft (None: a new row), which stays locked until it is written."""
+        # Before the transaction: no provider is asked while a row is locked.
+        tool_calling = model_discovery.tool_calling_reports() if publish and kind is AGENTS else None
         with self.engine.begin() as conn:
             if slug is None:
                 slug = _free_slug(conn, kind, tenant_id, name)
@@ -753,6 +802,10 @@ class ArchitectService(AccessBound):
                 acl.require(self._access, "edit", kind.label, str(row["id"]))
                 if publish:
                     acl.require(self._access, "publish", kind.label, str(row["id"]))
+            spec_json = build(None if row is None else row["draft_spec"])
+            if publish and kind is WORKFLOWS:
+                for child_id in referenced_workflow_ids(spec_json):  # a sub-workflow step needs `run` on its child
+                    acl.require(self._access, "run", "workflow", child_id)
             if row is not None:
                 if row["builtin"]:
                     raise InvalidInput(f"{slug!r} is a built-in agent; it is not edited here.", code="reserved_id")
@@ -780,7 +833,10 @@ class ArchitectService(AccessBound):
                     raise Conflict(f"The id {slug!r} was taken a moment ago; try again.", code="id_conflict") from None
             warnings: list[dict[str, str]] = []
             if publish:
-                op = definitions.publish_agent if kind is AGENTS else definitions.publish_workflow
+                if kind is AGENTS:
+                    require_workflow_tool_run(self._access, spec_json)
+                op = (functools.partial(definitions.publish_agent, tool_calling=tool_calling) if kind is AGENTS
+                      else definitions.publish_workflow)
                 result = op(conn, tenant_id, row_id, created_by=user_id, created_via=PAGE_MARKER)
                 warnings = result.warnings
             version = conn.execute(kind.latest, {"d": row_id, "t": tenant_id}).scalar()

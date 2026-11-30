@@ -36,6 +36,8 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from eap_mcp_runtime import McpRuntime, RuntimeHandle
+from eap_schemas import settings as platform_settings
+from eap_schemas.settings import SettingError
 from eap_worker.mcp import get_mcp_runtime
 from eap_worker.runtime import get_runtime
 
@@ -47,7 +49,7 @@ STEP_NAME = "eap.mcp_runtime_sweep.run"
 SCHEDULE_ENV = "EAP_MCP_RUNTIME_SWEEP_SCHEDULE"
 IDLE_MINUTES_ENV = "EAP_MCP_IDLE_MINUTES"
 DEFAULT_SCHEDULE = "0 * * * * *"  # every minute (DBOS crons put the seconds first)
-DEFAULT_IDLE_MINUTES = 30
+DEFAULT_IDLE_MINUTES = platform_settings.default(IDLE_MINUTES_ENV)
 STARTING_TIMEOUT = timedelta(minutes=10)
 OFF = "off"
 BATCH = 100
@@ -63,13 +65,8 @@ class RuntimeSweepConfigError(ValueError):
 
 
 def idle_minutes(env: Mapping[str, str] | None = None) -> int:
-    """EAP_MCP_IDLE_MINUTES: a positive integer; 30 when unset or unusable."""
-    raw = (os.environ if env is None else env).get(IDLE_MINUTES_ENV, "")
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return DEFAULT_IDLE_MINUTES
-    return value if 1 <= value <= 7 * 24 * 60 else DEFAULT_IDLE_MINUTES
+    """EAP_MCP_IDLE_MINUTES (default 30, 1 to 10080). SettingError for any other value."""
+    return platform_settings.get(IDLE_MINUTES_ENV, env)
 
 
 @dataclass(frozen=True)
@@ -83,9 +80,10 @@ class RuntimeSweepConfig:
         raw = (env.get(SCHEDULE_ENV) or "").strip()
         if raw.lower() == OFF:
             return cls(off=True)
-        raw_idle = (env.get(IDLE_MINUTES_ENV) or "").strip()
-        if raw_idle and not (raw_idle.isdigit() and int(raw_idle) >= 1):
-            raise RuntimeSweepConfigError(IDLE_MINUTES_ENV, "must be a positive integer")
+        try:
+            idle_minutes(env)
+        except SettingError as error:
+            raise RuntimeSweepConfigError(error.name, f"must be {error.rule}") from None
         return cls(schedule=raw or DEFAULT_SCHEDULE)  # DBOS validates the cron at apply time
 
 

@@ -17,7 +17,7 @@ apart from any other text. So exported telemetry never carries exception message
   description is reduced to its leading exception type (else "error").
 
 `redact` scrubs credentials (bearer/basic tokens, `sk-` API keys, URL user:password, and values of
-api_key/token/secret/password/authorization-like keys) and bounds the length. It is the last line
+credential-like keys (`eap_secrets.sensitive`)) and bounds the length. It is the last line
 for free text that must be logged; it cannot recognise prompt text, which is why exception text is
 dropped instead of redacted.
 """
@@ -34,6 +34,8 @@ from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.trace import Status, StatusCode
 
+from eap_secrets.sensitive import SENSITIVE_NAMES
+
 from eap_observability.pathredact import template_route_attributes
 from eap_observability.logcontext import RUN_LOG_ATTRIBUTE, TENANT_LOG_ATTRIBUTE
 
@@ -46,10 +48,8 @@ _MAX_BODY = 2000
 _MAX_ATTRIBUTE = 1000
 _MAX_CONTEXT = 128
 
-_SENSITIVE_KEYS = (
-    r"x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token"
-    r"|client[_-]?secret|secret|password|passwd|pwd|authorization|proxy-authorization|cookie|set-cookie"
-)
+# The platform's list; here a name needs a word boundary on both sides (`input_tokens` is a count, not a token).
+_SENSITIVE_KEYS = "|".join(SENSITIVE_NAMES)
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # Authorization schemes: "Bearer abc...", "Basic abc...".
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}"), r"\1 " + REDACTED),

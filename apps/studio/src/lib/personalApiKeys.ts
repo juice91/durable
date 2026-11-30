@@ -6,7 +6,7 @@ import { ApiError, apiErrorFromResponse, apiHeaders, BASE_URL } from "./api";
 import type { IamMe } from "./iam";
 
 export type PersonalKeyStatus = "active" | "revoked" | "expired";
-export type PersonalScope = "agui:run" | "mcp" | "manage" | "otlp";
+export type PersonalScope = "agui:run" | "mcp" | "manage" | "otlp" | "publish" | "approvals:own";
 
 export interface PersonalApiKey {
   id: string;
@@ -27,15 +27,17 @@ export interface PersonalApiKeyCreated extends PersonalApiKey {
 export const PERSONAL_SCOPES: { scope: PersonalScope; label: string; hint: string }[] = [
   { scope: "mcp", label: "mcp", hint: "Read agents, workflows, runs and knowledge bases over MCP." },
   { scope: "agui:run", label: "agui:run", hint: "Run agents and workflows over AG-UI." },
-  { scope: "manage", label: "manage", hint: "Change things over MCP: publish, start runs, decide approvals." },
+  { scope: "manage", label: "manage", hint: "Change things over MCP: edit, publish and start runs, as far as your roles allow." },
+  { scope: "publish", label: "publish", hint: "Publish and archive agents and workflows." },
+  { scope: "approvals:own", label: "approvals:own", hint: "Decide approvals of the runs this key starts." },
   { scope: "otlp", label: "otlp", hint: "Send OpenTelemetry traces." },
 ];
 
 /** `eap_iam.ROLE_SCOPES`: what each role may put on a key. The server is the enforcer; this only greys out the rest. */
 const ROLE_SCOPES: Record<string, PersonalScope[]> = {
   viewer: ["mcp"],
-  editor: ["agui:run", "mcp", "manage"],
-  admin: ["agui:run", "mcp", "manage", "otlp"],
+  editor: ["agui:run", "mcp", "manage", "publish", "approvals:own"],
+  admin: ["agui:run", "mcp", "manage", "otlp", "publish", "approvals:own"],
 };
 
 export const MAX_EXPIRY_DAYS = 365;

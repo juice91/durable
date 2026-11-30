@@ -37,12 +37,17 @@ Rules:
   tells a step which errors are worth another attempt.
 - Vectors are matched to inputs by the provider's `index` (a gateway may return them in any order);
   missing or duplicate indices, and non-finite or zero vectors, are EmbeddingFailed.
+- Images (`embed_images`, docs/knowledge/images.md): only with a model EAP_IMAGE_EMBEDDING_MODELS
+  lists (ImageModelRequired otherwise), one image per request in the gateway's native form
+  `input: [{"type": "image_url", "image_url": {"url": "data:<type>;base64,..."}}]` (never a bare
+  data URL string), the same dimensions, vector checks and one usage record per call.
 - No text in events, spans or logs: the event data holds counts only, and spans come from
   Pydantic AI's instrumentation configured by eap_observability with content excluded.
 """
 
 from __future__ import annotations
 
+import base64
 import logging
 import math
 import os
@@ -52,15 +57,19 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from pydantic_ai.embeddings import Embedder, EmbeddingSettings
+from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError
+
+from eap_schemas import settings as platform_settings
 
 from eap_schemas.embedding_policy import (
     EmbeddingDimensionMismatch,
     EmbeddingModel,
     EmbeddingModelNotAllowed,
+    model_listed,
 )
 from eap_schemas.knowledge import approx_tokens
 from eap_worker.config import WorkerSettings
-from eap_worker.models import scripted_embedding_model
+from eap_worker.models import scripted_embedding_model, scripted_image_embedding
 from eap_worker.pricing import embedding_usage_record
 
 log = logging.getLogger("eap_worker")
@@ -70,6 +79,7 @@ OPENAI_EMBEDDING_API_KEY_ENV = "EAP_OPENAI_EMBEDDING_API_KEY"
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 # OpenAI models that reject the `dimensions` parameter.
 _NO_DIMENSIONS_PARAM = frozenset({"openai:text-embedding-ada-002"})
+IMAGE_EMBEDDING_MODELS_ENV = "EAP_IMAGE_EMBEDDING_MODELS"
 
 InputType = Literal["document", "query"]
 
@@ -79,7 +89,10 @@ __all__ = [
     "EmbeddingDimensionMismatch",
     "EmbeddingFailed",
     "EmbeddingModelNotAllowed",
+    "ImageModelRequired",
     "embed_documents",
+    "embed_images",
+    "image_capable",
     "embed_query",
     "is_retryable",
     "plan_requests",
@@ -100,6 +113,19 @@ class EmbeddingFailed(RuntimeError):
 
     def __str__(self) -> str:
         return f"embedding call to '{self.model_id}' failed: {self.reason}"
+
+
+class ImageModelRequired(EmbeddingFailed):
+    """The model does not take images (EAP_IMAGE_EMBEDDING_MODELS)."""
+
+    code = "image_model_required"
+
+    def __init__(self, model_id: str, reason: str = f"not listed in {IMAGE_EMBEDDING_MODELS_ENV}") -> None:
+        super().__init__(model_id, reason)
+
+
+def image_capable(model_id: str) -> bool:
+    return model_listed(platform_settings.get(IMAGE_EMBEDDING_MODELS_ENV), model_id)
 
 
 @dataclass(frozen=True)
@@ -257,6 +283,16 @@ def plan_requests(texts: Sequence[str], max_inputs: int, max_tokens: int) -> lis
 # ----------------------------------------------------------------------------- calls
 
 
+def _checked_vector(model: EmbeddingModel, embedding: Sequence[float]) -> tuple[float, ...]:
+    model.check_dimensions(len(embedding))  # raises EmbeddingDimensionMismatch
+    vector = tuple(float(x) for x in embedding)
+    if not all(math.isfinite(x) for x in vector):
+        raise EmbeddingFailed(model.id, "provider returned a vector with non-finite values")
+    if math.sqrt(sum(x * x for x in vector)) <= 0.0:
+        raise EmbeddingFailed(model.id, "provider returned a zero vector (no cosine similarity)")
+    return vector
+
+
 async def _embed(
     settings: WorkerSettings,
     *,
@@ -289,14 +325,7 @@ async def _embed(
                 raise EmbeddingFailed(
                     model.id, f"provider returned {len(result.embeddings)} vectors for {len(batch)} inputs"
                 )
-            for embedding in result.embeddings:
-                model.check_dimensions(len(embedding))  # raises EmbeddingDimensionMismatch
-                vector = tuple(float(x) for x in embedding)
-                if not all(math.isfinite(x) for x in vector):
-                    raise EmbeddingFailed(model.id, "provider returned a vector with non-finite values")
-                if math.sqrt(sum(x * x for x in vector)) <= 0.0:
-                    raise EmbeddingFailed(model.id, "provider returned a zero vector (no cosine similarity)")
-                vectors.append(vector)
+            vectors.extend(_checked_vector(model, embedding) for embedding in result.embeddings)
             usage = result.usage
             tokens = int(getattr(usage, "input_tokens", 0) or 0)
             # Pydantic AI maps an omitted usage block to an empty RequestUsage (0 tokens); a non-empty
@@ -308,21 +337,34 @@ async def _embed(
     finally:
         if client is not None:
             await client.close()
+    return _call(
+        tenant_id=tenant_id, run_id=run_id, request_key=request_key, model=model, input_type=input_type,
+        vectors=vectors, input_tokens=input_tokens, measured=measured, provider_model_name=provider_model_name,
+        requests=len(spans),
+    )
+
+
+def _call(
+    *, tenant_id: str, run_id: str, request_key: str, model: EmbeddingModel, input_type: InputType,
+    vectors: list[tuple[float, ...]], input_tokens: int, measured: bool, provider_model_name: str | None,
+    requests: int,
+) -> EmbeddingCall:
+    """The priced result of one call (`vectors` one per input)."""
     row, event_data = embedding_usage_record(
         request_key,
         model_id=model.id,
         provider_model_name=provider_model_name,
         input_tokens=input_tokens,
         usage_measured=measured,
-        inputs=len(sent),
+        inputs=len(vectors),
         dimensions=model.dimensions,
         input_type=input_type,
         at=datetime.now(timezone.utc),
     )
-    event_data["requests"] = len(spans)
+    event_data["requests"] = requests
     log.info(
         "embedding call tenant=%s run=%s key=%s model=%s inputs=%d requests=%d tokens=%d measured=%s",
-        tenant_id, run_id, request_key, model.id, len(sent), len(spans), row["input_tokens"], measured,
+        tenant_id, run_id, request_key, model.id, len(vectors), requests, row["input_tokens"], measured,
     )
     return EmbeddingCall(
         request_key=request_key,
@@ -332,7 +374,80 @@ async def _embed(
         vectors=tuple(vectors),
         usage=row,
         event_data=event_data,
-        requests=len(spans),
+        requests=requests,
+    )
+
+
+async def _request_image(client: Any, model: EmbeddingModel, media_type: str, data: bytes) -> Any:
+    """One image in one request; provider errors as Pydantic AI's, without the response body (which
+    may echo the input)."""
+    from openai import APIConnectionError, APIStatusError
+
+    url = f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
+    request: dict[str, Any] = {
+        "model": model.name,
+        "input": [{"type": "image_url", "image_url": {"url": url}}],
+        "encoding_format": "float",
+    }
+    if model.id not in _NO_DIMENSIONS_PARAM:
+        request["dimensions"] = model.dimensions
+    try:
+        return await client.embeddings.create(**request)
+    except APIStatusError as exc:
+        raise ModelHTTPError(exc.status_code, model.name, headers=dict(exc.response.headers)) from None
+    except APIConnectionError:
+        raise ModelConnectionError(model.name, "the embedding provider could not be reached") from None
+
+
+async def embed_images(
+    settings: WorkerSettings,
+    *,
+    tenant_id: str,
+    run_id: str,
+    request_key: str,
+    model_id: str,
+    images: Sequence[tuple[str, bytes]],
+) -> EmbeddingCall:
+    """Embed images ((media type, bytes) each) as documents, one provider request per image, in one
+    call with one usage record. Records nothing, with the errors of embed_documents plus
+    ImageModelRequired before any request."""
+    if not request_key:
+        raise ValueError("request_key is required")
+    if not images:
+        raise ValueError("images must not be empty")
+    model = settings.allowed_embedding_models.resolve(model_id)
+    if not image_capable(model.id):
+        raise ImageModelRequired(model.id)
+    if model.provider not in ("test", "litellm"):
+        raise ImageModelRequired(model.id, f"provider '{model.provider}' has no image embedding client (use litellm:*)")
+    vectors: list[tuple[float, ...]] = []
+    input_tokens, measured = 0, True
+    provider_model_name: str | None = None
+    client = None
+    if model.provider == "litellm":
+        _, client = _embedding_model(model, settings)
+    try:
+        for media_type, data in images:
+            if client is None:
+                embedding, tokens = scripted_image_embedding(model.name, data)
+                name: str | None = model.name
+            else:
+                response = await _request_image(client, model, media_type, data)
+                embedding = response.data[0].embedding
+                usage = getattr(response, "usage", None)
+                tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                name = getattr(response, "model", None)
+            vectors.append(_checked_vector(model, embedding))
+            measured = measured and tokens > 0
+            input_tokens += tokens
+            provider_model_name = provider_model_name or name
+    finally:
+        if client is not None:
+            await client.close()
+    return _call(
+        tenant_id=tenant_id, run_id=run_id, request_key=request_key, model=model, input_type="document",
+        vectors=vectors, input_tokens=input_tokens, measured=measured, provider_model_name=provider_model_name,
+        requests=len(images),
     )
 
 

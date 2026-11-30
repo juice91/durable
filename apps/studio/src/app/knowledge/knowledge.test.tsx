@@ -133,6 +133,16 @@ describe("/knowledge", () => {
   });
 });
 
+describe("/knowledge/:id?tab=settings", () => {
+  it("has a Settings tab with the image setting", async () => {
+    nextRouter.reset(["/knowledge/kb1?tab=settings"]);
+    render(<KeyboardHarness><KnowledgeBasePage /></KeyboardHarness>);
+    expect(await screen.findByTestId("knowledge-images-cost")).toBeInTheDocument();
+    expect(screen.getByTestId("knowledge-tab-settings")).toHaveAttribute("href", "/knowledge/kb1?tab=settings");
+    expect(screen.queryByTestId("knowledge-document-row")).toBeNull();
+  });
+});
+
 async function renderDetail() {
   render(<KeyboardHarness><KnowledgeBasePage /></KeyboardHarness>);
   await screen.findAllByTestId("knowledge-document-row");
