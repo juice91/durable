@@ -69,9 +69,9 @@
 <h3>為什麼這樣設計</h3>
 <ul class="lst">
 <li>Run 的狀態存在 database，process 重啟不會遺失</li>
-<li>兩個 process、一個 Postgres；durable execution 的五項保證</li>
+<li>兩個 process、一個 Postgres；持久執行的保證</li>
 <li>Workflow 與 Agent 的分工；Identity 整合</li>
-<li>九條 import-linter 規則、設計取捨、風險</li>
+<li>以工具自動檢查的分層規則、設計取捨、風險</li>
 </ul>
 <p class="lnk"><a href="https://github.com/juice91/durable/blob/main/docs/design/architecture.zh-TW.md">開啟 Architecture</a></p>
 </div>
@@ -79,10 +79,10 @@
 <p class="tag">開發方法</p>
 <h3>如何用 agent 開發</h3>
 <ul class="lst">
-<li>四種角色：人、Orchestrator、Implementer、Reviewer</li>
-<li>七個步驟：plan、wave 並行、兩次整體 review、merge</li>
-<li>四層 quality gate；Harness 的邊界與反模式</li>
-<li>12 條經驗教訓、成效衡量與改善</li>
+<li>角色：人、Orchestrator、Implementer、Reviewer</li>
+<li>流程：plan、分批並行實作、整體 review、merge</li>
+<li>Quality gate；Harness 的邊界與反模式</li>
+<li>經驗教訓、成效衡量與改善</li>
 </ul>
 <p class="lnk"><a href="https://github.com/juice91/durable/blob/main/docs/design/ai-assisted-development.zh-TW.md">開啟開發方法</a></p>
 </div>
@@ -112,16 +112,16 @@
 </div>
 <table class="tbl rise" style="--i:0">
 <tr><th style="width:22%">需求</th><th style="width:48%">內容</th><th style="width:30%">驗證</th></tr>
-<tr><td>Durable</td><td>在任何 step 被 kill -9 後，新的 Worker 會接手完成；已完成的 step 不重跑</td><td>Crash matrix，19 個中斷點</td></tr>
+<tr><td>Durable</td><td>在任何 step 被 kill -9 後，新的 Worker 會接手完成；已完成的 step 不重跑</td><td>Crash matrix：在 19 個指定位置強制中斷，再檢查結果</td></tr>
 <tr><td>Exactly-once side effect</td><td>對外動作先預留、再呼叫、再記錄；結果不確定時進入 needs_attention 交人判斷，不自動重試</td><td>模擬外部服務，以 idempotency key 確認只被呼叫一次</td></tr>
 <tr><td>Event 完整</td><td>seq 連續、不重複；重複寫入只保留一筆；SSE 重連後看到的內容與 database 一致</td><td>Crash matrix：檢查 event 不漏、不重複</td></tr>
 <tr><td>Tenant isolation</td><td>讀取其他 tenant 的資料一律回 404；log 查詢也不跨 tenant</td><td>每項功能都測跨 tenant 情境</td></tr>
 <tr><td>輸入防護</td><td>過大、格式錯誤或巢狀過深的請求一律拒絕，且不回顯內容</td><td>Request guard 測試</td></tr>
 <tr><td>Egress 與 secret</td><td>MCP 只走 https、不連內網、不跟隨 redirect；secret 加密保存且不回傳</td><td>Egress policy 測試</td></tr>
-<tr><td>分層邊界</td><td>九條 import-linter 規則，違反就無法 build</td><td>import-linter</td></tr>
+<tr><td>分層邊界</td><td>各層之間的依賴規則由工具檢查，違反就無法 build</td><td>import-linter</td></tr>
 </table>
 <div class="footer"><p class="ft">Durable · 總覽 · Spec</p><p class="ft pg"></p></div>
-<aside>Spec 有 15 條非功能需求，這裡列出 7 條核心。重點在右欄：每一條都有自動化驗證，不靠人記得。</aside>
+<aside>這裡列出 Spec 中最核心的非功能需求。重點在右欄：每一條都有自動化驗證，不靠人記得。</aside>
 </section>
 <section data-n="7" id="spec-accept">
 <div class="head">
@@ -132,7 +132,7 @@
 <div class="box rise" style="--i:0"><h3>自動檢查</h3><p class="txt">1. 全部測試通過且沒有 skip：import-linter、pytest（含 crash matrix）、API 接真實 Postgres、Studio vitest。</p><p class="txt">2. Crash matrix 的每個情境：side effect 只發生一次、seq 連續、run 以 completed 結束、SSE 重連結果一致。</p><p class="txt">3. Hosted CI 與自建 CI 在 main 上全部通過；每晚另外跑 worker 與 recovery 測試。</p></div>
 <div class="box rise" style="--i:1"><h3>人工檢查</h3><p class="txt">4. 建立 Agent、publish、在 Playground 執行，再看 trace、log、metrics，整條路徑走得通。</p><p class="txt">5. 含 Approval 的 Workflow：執行到 approval 停下，重啟 Worker，按下同意後流程跑完；decision event 只有一筆。</p><p class="txt">6. Knowledge 與 Memory：上傳文件、完成匯入、回答附上出處、更新 working memory；刪除使用者後 memory 一併清除。</p></div>
 </div>
-<p class="note">Merge 條件：final review 沒有未解決的 Critical 或 Important；Studio 在各種螢幕寬度、深淺色、純鍵盤操作下都可正常使用，無障礙評分 95 以上。完整文件：<a href="https://github.com/juice91/durable/blob/main/docs/design/system-spec.zh-TW.md">Spec</a></p>
+<p class="note">Merge 條件：final review 沒有未解決的 Critical 或 Important；Studio 在各種螢幕寬度、深淺色、純鍵盤操作下都可正常使用；以 Lighthouse 檢測，無障礙項目 95 分以上（滿分 100）。完整文件：<a href="https://github.com/juice91/durable/blob/main/docs/design/system-spec.zh-TW.md">Spec</a></p>
 <div class="footer"><p class="ft">Durable · 總覽 · Spec</p><p class="ft pg"></p></div>
 <aside>Spec 節收尾。左邊由機器判定，右邊由人實際走一次；兩邊都通過才算驗收。</aside>
 </section>
@@ -170,14 +170,14 @@
 <div class="step rise" style="--i:4"><p class="n">05</p><div class="body"><h3>Run 結束</h3><p class="txt">以 completed、failed 或 needs_attention 結束；Worker 每 5 秒送出 heartbeat，超過 20 秒沒有回報就顯示為 recovering。</p></div></div>
 </div>
 <div class="footer"><p class="ft">Durable · 總覽 · Architecture</p><p class="ft pg"></p></div>
-<aside>Agent、conversation、tool 測試、workflow、KB 匯入、memory 整理、retention 清除，八種 run 都走這條路，差別只在 DBOS workflow 與 queue。</aside>
+<aside>Agent、conversation、tool 測試、workflow、KB 匯入、memory 整理、retention 清除，各種 run 都走這條路，差別只在 DBOS workflow 與 queue。</aside>
 </section>
 <section data-n="10" id="arch-durable">
 <div class="head">
 <p class="eyebrow">Architecture · Durable execution</p>
 <h2>持久執行的五項保證</h2>
 </div>
-<p class="lead">Crash matrix 在 19 個具名中斷點以 kill -9 終止真實 process，逐項驗證。</p>
+<p class="lead">以 Crash matrix 測試驗證：在 19 個指定位置以 kill -9 強制終止 process，再逐項檢查以下保證。</p>
 <div class="cards five">
 <div class="card rise" style="--i:0"><p class="tag">一</p><h3>每個 run 都能接續</h3><p class="txt">Workflow id 等於 run id；重啟後 replay 已完成的 step，不重新執行。</p></div>
 <div class="card rise" style="--i:1"><p class="tag">二</p><h3>Event 不漏、不重複</h3><p class="txt">每筆 event 有唯一的 event_key；seq 依序編號；重複寫入只保留一筆。</p></div>
@@ -215,12 +215,12 @@
 <p class="lead">一人加 AI agent 在七天內實現這套系統：人決定範圍與邊界，agent 在邊界內實作，規則由工具自動檢查。</p>
 <div class="cards">
 <div class="card rise" style="--i:0"><p class="tag">角色</p><h3>人與三類 agent</h3><ul class="lst"><li>人決定範圍、邊界與是否 merge</li><li>Orchestrator 撰寫 plan、拆解並分派任務</li><li>Implementer 實作；Reviewer 以全新 context 獨立 review</li></ul></div>
-<div class="card rise" style="--i:1"><p class="tag">流程</p><h3>七個步驟</h3><ul class="lst"><li>撰寫 plan，人審核決策表</li><li>依 wave 實作、測試、review、commit</li><li>兩次整體 review 與 browser check 後，由人決定 merge</li></ul></div>
-<div class="card rise" style="--i:2"><p class="tag">品質</p><h3>四層關卡</h3><ul class="lst"><li>分層規則與測試由工具檢查，違反就無法 build</li><li>Crash matrix 以 kill -9 驗證持久執行</li><li>Critical 與 Important 全部解決才能 merge</li></ul></div>
+<div class="card rise" style="--i:1"><p class="tag">流程</p><h3>開發流程</h3><ul class="lst"><li>撰寫 plan，人審核決策表</li><li>依 wave 實作、測試、review、commit</li><li>checkpoint 與 final 兩次整體 review，加上 browser check，再由人決定 merge</li></ul></div>
+<div class="card rise" style="--i:2"><p class="tag">品質</p><h3>品質關卡</h3><ul class="lst"><li>分層規則與測試由工具檢查，違反就無法 build</li><li>Crash matrix 以 kill -9 驗證持久執行</li><li>Critical 與 Important 全部解決才能 merge</li></ul></div>
 </div>
 <p class="note">角色、流程、品質關卡與邊界管理的細節在附錄。完整文件：<a href="https://github.com/juice91/durable/blob/main/docs/design/ai-assisted-development.zh-TW.md">開發方法</a></p>
 <div class="footer"><p class="ft">Durable · 總覽 · 開發方法</p><p class="ft pg"></p></div>
-<aside>開發方法只留這一頁摘要。重點是品質不靠人逐行閱讀，而是靠獨立 review 與會自動失敗的規則；細節在附錄四頁。</aside>
+<aside>開發方法只留這一頁摘要。重點是品質不靠人逐行閱讀，而是靠獨立 review 與會自動失敗的規則；細節在附錄。</aside>
 </section>
 <section data-n="13" id="appendix" class="dark cover">
 <p class="eyebrow">附錄</p>
@@ -275,9 +275,9 @@
 </div>
 <table class="tbl rise" style="--i:0">
 <tr><th style="width:16%">層級</th><th style="width:24%">Gate</th><th style="width:60%">內容</th></tr>
-<tr><td>1 結構</td><td>import-linter</td><td>九條依賴規則：底層 package 不依賴上層；API 不 import Worker 或 Agent framework；只有 observability package 可以 import OpenTelemetry</td></tr>
+<tr><td>1 結構</td><td>import-linter</td><td>各層之間的依賴規則，例如：底層 package 不依賴上層；API 不 import Worker 或 Agent framework；只有 observability package 可以 import OpenTelemetry</td></tr>
 <tr><td>2 單元測試</td><td>pytest、vitest、tsc、lint</td><td>測試使用 scripted model，不呼叫真實 LLM；Studio 的測試數量只能增加，commit 訊息需註明前後數量</td></tr>
-<tr><td>3 整合與恢復</td><td>API 接真實 Postgres；crash matrix</td><td>在具名中斷點以 kill -9 終止 Worker，再由新的 Worker 接手；確認 side effect 只發生一次、seq 連續、SSE 一致</td></tr>
+<tr><td>3 整合與恢復</td><td>API 接真實 Postgres；crash matrix</td><td>在指定位置以 kill -9 強制終止 Worker，再由新的 Worker 接手；確認 side effect 只發生一次、seq 連續、SSE 一致</td></tr>
 <tr><td>4 Review 與人工</td><td>任務 review → checkpoint → final → browser check</td><td>問題分為 Critical、Important、Minor；前兩級全部解決才能 merge；browser check 涵蓋多種螢幕寬度、深淺色、純鍵盤操作與無障礙</td></tr>
 </table>
 <p class="note">規則寫進工具，而不是靠提醒：agent 在長時間任務後段容易忽略架構規則，因此分層、schema 版本、測試數量都設定為 build 失敗。部署只能手動觸發、只從 main 進行，secret 在部署當下才取用。</p>
@@ -316,7 +316,7 @@
 </div>
 <p class="note">邊界由人決定，Orchestrator 寫進 plan（Owns 欄位、分層規則）。邊界會在 agent 的 context 中逐漸流失，因此過程中需要人介入調整：任務碰到邊界時，Implementer 停下回報，人確認後才調整規則與 plan。完整文件：<a href="https://github.com/juice91/durable/blob/main/docs/design/ai-assisted-development.zh-TW.md">開發方法</a></p>
 <div class="footer"><p class="ft">Durable · 總覽 · 開發方法</p><p class="ft pg"></p></div>
-<aside>Harness 是包在模型外、讓它能實際執行工作的框架；它的任務之一是把邊界說清楚，讓 agent 不必猜。左邊給 Orchestrator 撰寫 plan 時使用，右邊給 Reviewer 使用；前八項反模式在 Durable 一律視為 Critical。</aside>
+<aside>Harness 是包在模型外、讓它能實際執行工作的框架；它的任務之一是把邊界說清楚，讓 agent 不必猜。左邊給 Orchestrator 撰寫 plan 時使用，右邊給 Reviewer 使用；右欄前五條所列的反模式在 Durable 一律視為 Critical。</aside>
 </section>
 </div>
 </main>
