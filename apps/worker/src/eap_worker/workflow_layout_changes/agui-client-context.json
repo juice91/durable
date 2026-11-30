@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Only a run with runs.client_context (new column, 0047) gets the new start_run key and, with it, the second input processor pass over that text; a run recorded without it has no key, runs the same processor steps once, builds the same prompt, stores the same messages and records the same operations. accept_client_context is omitted from specs while false."
+}

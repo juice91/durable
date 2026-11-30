@@ -15,6 +15,7 @@ import logging
 from dbos import DBOS
 
 from eap_run_store.spans import materialise_spans as _materialise
+from eap_worker.db_retry import DB_STEP_RETRY
 from eap_worker.runtime import get_runtime
 
 log = logging.getLogger("eap_worker.spans")
@@ -27,7 +28,7 @@ async def materialise_spans(run_id: str, tenant_id: str) -> int:
     return await asyncio.to_thread(_materialise, get_runtime().engine, tenant_id, run_id)
 
 
-@DBOS.step(name="eap.record_spans")
+@DBOS.step(name="eap.record_spans", **DB_STEP_RETRY)
 async def record_spans_step(run_id: str, tenant_id: str) -> int:
     return await materialise_spans(run_id, tenant_id)
 

@@ -33,7 +33,7 @@ class McpAuthError(Exception):
 
 
 def has_manage(principal: AgUiPrincipal) -> bool:
-    return principal.kind == "dev" or MANAGE_SCOPE in principal.scopes
+    return principal.kind in ("dev", "user") or MANAGE_SCOPE in principal.scopes
 
 
 def actor_id(principal: AgUiPrincipal) -> str:

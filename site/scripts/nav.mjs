@@ -28,6 +28,8 @@ export const NAV = [
     items: [
       page("guides/agents.md", "guides/agents", "Agents"),
       page("agents/agent-tools.md", "guides/agents-as-tools", "Agents as tools"),
+      page("agents/run-subscriptions.md", "guides/run-subscriptions", "Run subscriptions"),
+      page("agents/supervision.md", "guides/supervision", "Supervision (Bots)"),
       page("architect.md", "guides/architect", "Architect"),
       page("evals.md", "guides/eval-rules", "Eval rules"),
     ],
@@ -37,6 +39,9 @@ export const NAV = [
     items: [
       page("guides/workflows.md", "guides/workflows", "Workflows"),
       page("workflows/loops.md", "guides/workflow-loops", "Loops"),
+      page("workflows/sleep.md", "guides/workflow-sleep", "Sleep steps"),
+      page("workflows/sub-workflows.md", "guides/sub-workflows", "Sub-workflows"),
+      page("workflows/deadlines.md", "guides/workflow-deadlines", "Deadlines and timeouts"),
       page("workflows/authoring.md", "guides/workflow-authoring", "Authoring conventions"),
       page("guides/schedules.md", "guides/schedules", "Schedules"),
       page("guides/approvals.md", "guides/approvals", "Approvals"),
@@ -48,6 +53,7 @@ export const NAV = [
     items: [
       page("guides/knowledge-bases.md", "guides/knowledge-bases", "Knowledge bases"),
       page("knowledge-import.md", "guides/knowledge-import", "Import a directory"),
+      page("knowledge/images.md", "guides/knowledge-images", "Images"),
       page("providers/github.md", "guides/github-source", "GitHub source"),
       page("mcp-servers.md", "guides/mcp-servers", "MCP servers"),
       page("mcp-control.md", "guides/mcp-control", "Operate over MCP"),
@@ -70,11 +76,13 @@ export const NAV = [
     label: "Reference",
     items: [
       page("configuration.md", "reference/configuration", "Configuration"),
+      page("configuration-tuning.md", "reference/configuration-tuning", "Tuning settings"),
       {
         label: "Built-in tools",
         collapsed: true,
         items: [
           page("tools/index.md", "reference/tools", "All tools"),
+          page("tools/guarded-tool-calls.md", "reference/tools/guarded-tool-calls", "How a tool call is guarded"),
           page("tools/http-request.md", "reference/tools/http-request", "http.request"),
           page("tools/feed-parse.md", "reference/tools/feed-parse", "feed.parse"),
           page("tools/html-extract.md", "reference/tools/html-extract", "html.extract"),

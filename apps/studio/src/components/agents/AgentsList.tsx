@@ -4,7 +4,7 @@ import { Can } from "@/lib/permissions";
 import React, { useEffect, useId, useState } from "react";
 import Link from "next/link";
 import { LayoutGrid, List } from "lucide-react";
-import type { AgentSpec, AgentSpecSummary } from "@/lib/api";
+import type { AgentSpec, AgentSpecSummary, BotSection } from "@/lib/api";
 import { DraftDirtyBadge } from "@/components/agents/DraftDirtyBadge";
 import { cn } from "@/lib/cn";
 import { ICON_STROKE_WIDTH } from "@/lib/icons";
@@ -26,6 +26,8 @@ export interface AgentListItem {
   draft_spec?: AgentSpec;
   builtin?: boolean;
   builtin_role?: "architect" | "drafter" | null;
+  /** Set for a Bot (`{}` counts). */
+  bot?: BotSection | null;
 }
 
 /** Which agents the list shows: the active ones, or the archived ones (`/agents?view=archived`). */
@@ -56,6 +58,7 @@ export interface AgentsListUIProps {
 export const AGENTS_SEARCH_PLACEHOLDER = "Search by name or instructions";
 const EMPTY = { title: "No agents yet", description: "Create your first agent to get started." };
 const EMPTY_ARCHIVED = { title: "No archived agents", description: "Agents you archive from their page's More actions menu appear here." };
+const EMPTY_BOTS = { title: "No Bots", description: "Turn on Bot in an agent's editor, on the Identity and model step, and publish it." };
 
 /** Case-insensitive match on the name or the instructions; an empty query matches every agent. */
 export function filterAgents<T extends { name: string; draft_spec?: AgentSpec }>(agents: T[], query: string): T[] {
@@ -135,10 +138,26 @@ function BuiltInChips({ agent }: { agent: AgentListItem }) {
   );
 }
 
+/** A Bot's icon (decoration: the "Bot" chip says what it is). */
+function BotIcon({ agent }: { agent: AgentListItem }) {
+  return agent.bot?.icon ? <span aria-hidden="true">{agent.bot.icon}</span> : null;
+}
+
+function BotChip({ agent }: { agent: AgentListItem }) {
+  if (!agent.bot) return null;
+  return (
+    <span className="rounded-sm border border-border px-1.5 py-0.5 text-caption font-normal text-muted-foreground" data-testid="bot-badge" title={agent.bot.summary}>
+      Bot
+    </span>
+  );
+}
+
 function NameWithChips({ agent }: { agent: AgentListItem }) {
   return (
     <span className="inline-flex flex-wrap items-center gap-2">
+      <BotIcon agent={agent} />
       {agent.name}
+      <BotChip agent={agent} />
       <BuiltInChips agent={agent} />
     </span>
   );
@@ -184,7 +203,7 @@ const columns: DataListColumn<AgentListItem>[] = [
  * card grid; the choice persists in `localStorage["studio.agents.view"]`. A row opens the agent's chat.
  */
 export function AgentsListUI({
-  agents,
+  agents: allAgents,
   loading = false,
   error = null,
   onRetry,
@@ -201,8 +220,16 @@ export function AgentsListUI({
       Show system agents
     </label>
   ) : null;
+  const [botsOnly, setBotsOnly] = useState(false);
+  const agents = botsOnly ? allAgents.filter((agent) => agent.bot) : allAgents;
+  const botToggle = (
+    <label className="inline-flex items-center gap-1.5 text-caption text-muted-foreground">
+      <input type="checkbox" checked={botsOnly} onChange={(event) => setBotsOnly(event.target.checked)} />
+      Bots only
+    </label>
+  );
   const archivedScope = scope === "archived";
-  const empty = archivedScope ? EMPTY_ARCHIVED : EMPTY;
+  const empty = botsOnly && allAgents.length > 0 ? EMPTY_BOTS : archivedScope ? EMPTY_ARCHIVED : EMPTY;
   const unarchiveButton = (agent: AgentListItem) =>
     onUnarchive && archivedScope ? (
       <Can kind="agent" id={agent.id} action="archive">
@@ -245,9 +272,9 @@ export function AgentsListUI({
 
   const matching = filterAgents(agents, query).length;
   const count =
-    agents.length > 0 ? (
+    allAgents.length > 0 ? (
       <span data-testid="agents-count" className="text-caption tabular-nums text-muted-foreground">
-        {query.trim() ? `${matching} of ${agents.length} agents` : `${agents.length} agent${agents.length === 1 ? "" : "s"}`}
+        {query.trim() || botsOnly ? `${matching} of ${allAgents.length} agents` : `${allAgents.length} agent${allAgents.length === 1 ? "" : "s"}`}
       </span>
     ) : null;
 
@@ -285,6 +312,7 @@ export function AgentsListUI({
             <>
               {count}
               {scopeSwitch}
+              {botToggle}
               {systemToggle}
               {viewToggle}
             </>
@@ -321,6 +349,7 @@ export function AgentsListUI({
         />
         {count}
         {scopeSwitch}
+        {botToggle}
         {systemToggle}
         {viewToggle}
       </div>
@@ -346,7 +375,9 @@ export function AgentsListUI({
                 className={cn("flex min-w-0 flex-1 flex-col gap-1 rounded-lg border border-border bg-surface p-3 hover:bg-fill-hover", focusRing)}
               >
                 <span className="flex min-w-0 flex-wrap items-center gap-2 font-medium text-foreground">
+                  <BotIcon agent={agent} />
                   <span className="truncate">{agent.name}</span>
+                  <BotChip agent={agent} />
                   <BuiltInChips agent={agent} />
                 </span>
                 <span className="line-clamp-2 text-label text-muted-foreground">{agentPurpose(agent.draft_spec)}</span>

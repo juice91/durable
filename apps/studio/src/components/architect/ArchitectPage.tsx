@@ -96,14 +96,18 @@ export function ArchitectPage() {
     setTab("form");
     try {
       const agent = await api.agents.get(item.agent_id);
+      // A stored spec names workflows by row id; the form's options name the Architect's own by slug.
+      const workflowIds = new Map(
+        (load.kind === "ready" ? load.state.workflows : []).flatMap((workflow) => (workflow.workflow_id ? [[workflow.workflow_id, workflow.id] as const] : [])),
+      );
       setSource((current) => ({
         key: current.key + 1,
-        value: { spec: storedSpecToArchitect(agent.draft_spec as unknown as Record<string, unknown>, item.id), version: agent.latest_version, agentRowId: item.agent_id ?? null },
+        value: { spec: storedSpecToArchitect(agent.draft_spec as unknown as Record<string, unknown>, item.id, workflowIds), version: agent.latest_version, agentRowId: item.agent_id ?? null },
       }));
     } catch (reason: unknown) {
       setOpenError(reason instanceof Error ? reason.message : "Failed to open the agent");
     }
-  }, []);
+  }, [load]);
 
   const state = load.kind === "ready" ? load.state : null;
   const changeModel = useCallback(async (model: string) => {

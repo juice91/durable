@@ -293,7 +293,7 @@ def test_save_workflow_creates_a_draft_with_marker(engine, tenant):
 
 def test_workflow_step_kinds_lists_the_supported_kinds_only():
     result = run(list_workflow_step_kinds())
-    assert [k["kind"] for k in result["step_kinds"]] == ["agent", "parallel", "tool", "branch"]
+    assert [k["kind"] for k in result["step_kinds"]] == ["agent", "parallel", "tool", "workflow", "sleep", "branch"]
     assert "{{previous}}" in result["placeholders"]
 
 
@@ -515,6 +515,41 @@ def test_save_agent_takes_an_output_schema(engine, tenant):
     assert row["draft_spec"]["output"]["json_schema"] == schema
     bad = run(save_agent(engine, tenant, agent_spec(id="picker2", output_schema={"type": "string"}), allowlist=allowlist()))
     assert bad["error"]["code"] == "agent_invalid"
+
+
+def test_save_agent_keeps_what_its_format_cannot_state(engine, tenant):
+    run(save_agent(engine, tenant, agent_spec(id="desk", tools=("clock.now",)), allowlist=allowlist()))
+    (row,) = agents_rows(engine, tenant)
+    # A person edits the draft: the Bot mark, supervision, a section the format has no field for, a tool it may not grant.
+    edited = {
+        **row["draft_spec"], "tools": ["clock.now", "workflows.manage"], "bot": {"icon": "A"},
+        "supervision": {"change_approval": "first_publish"}, "limits": {"max_requests": 9},
+    }
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE agents SET draft_spec = CAST(:s AS jsonb) WHERE id = :i"),
+                     {"s": json.dumps(edited), "i": row["id"]})
+    listed = run(list_created_agents(engine, tenant))["agents"][0]
+    assert listed["bot"] == {"icon": "A"} and listed["supervision"] == {"change_approval": "first_publish"}
+
+    result = run(save_agent(engine, tenant, agent_spec(id="desk", instructions="New text.", tools=("clock.now",)),
+                            allowlist=allowlist()))
+    assert result["status"] == "draft", result
+    (row,) = agents_rows(engine, tenant)
+    saved = row["draft_spec"]
+    assert saved["instructions"] == "New text."
+    assert saved["bot"] == {"icon": "A"} and saved["supervision"]["change_approval"] == "first_publish"
+    assert saved["limits"] == {"max_requests": 9} and saved["tools"] == ["clock.now", "workflows.manage"]
+
+    stated = agent_spec(id="desk", tools=("clock.now",), bot={"icon": "B"}, supervision={})
+    assert run(save_agent(engine, tenant, stated, allowlist=allowlist()))["status"] == "draft"
+    (row,) = agents_rows(engine, tenant)
+    assert row["draft_spec"]["bot"] == {"icon": "B"} and "supervision" not in row["draft_spec"]
+    # An agent that has neither section lists neither.
+    run(save_agent(engine, tenant, agent_spec(id="plain"), allowlist=allowlist()))
+    plain = next(a for a in run(list_created_agents(engine, tenant))["agents"] if a["id"] == "plain")
+    assert "bot" not in plain and "supervision" not in plain
+    refused = run(save_agent(engine, tenant, agent_spec(id="plain", tools=("workflows.manage",)), allowlist=allowlist()))
+    assert refused["error"]["code"] == "tool_not_allowed"
 
 
 def _approved(engine, tenant):

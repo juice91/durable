@@ -31,6 +31,10 @@ DEFAULT_MAX_CALLS_PER_RUN = 5
 MAX_CALLS_PER_RUN_LIMIT = 20
 MAX_DESCRIPTION_CHARS = 1000
 LATEST = "latest"
+# `wait` returns the child's answer; `background` returns a run reference as soon as the child is queued, and the caller
+# may talk to it (docs/agents/communication.md).
+WAIT = "wait"
+BACKGROUND = "background"
 
 # Stable error codes (publish refusals and call-time tool errors).
 AGENT_TOOL_CYCLE = "agent_tool_cycle"
@@ -56,6 +60,9 @@ class AgentToolRef(OmitNoneModel):
     description: str | None = Field(default=None, max_length=MAX_DESCRIPTION_CHARS)
     version: int | Literal["latest"] = Field(
         default=LATEST, description="`latest` published version (resolved once per call) or a pinned version"
+    )
+    mode: Literal["wait", "background"] = Field(
+        default=WAIT, description="`wait` for the answer, or start it in the `background` (timeout_seconds then unused)"
     )
     timeout_seconds: int = Field(default=DEFAULT_TIMEOUT_SECONDS, ge=1, le=MAX_TIMEOUT_SECONDS)
     max_calls_per_run: int = Field(default=DEFAULT_MAX_CALLS_PER_RUN, ge=1, le=MAX_CALLS_PER_RUN_LIMIT)
@@ -107,6 +114,8 @@ class AgentToolRef(OmitNoneModel):
                     data.pop(name, None)
             if self.version == LATEST:
                 data.pop("version", None)
+            if self.mode == WAIT:
+                data.pop("mode", None)
             if self.timeout_seconds == DEFAULT_TIMEOUT_SECONDS:
                 data.pop("timeout_seconds", None)
             if self.max_calls_per_run == DEFAULT_MAX_CALLS_PER_RUN:
@@ -162,6 +171,8 @@ __all__ = [
     "AGENT_TOOL_TIMEOUT",
     "AGENT_TOOL_UNKNOWN_AGENT",
     "AGENT_TOOL_VERSION_NOT_FOUND",
+    "BACKGROUND",
+    "WAIT",
     "DEFAULT_MAX_CALLS_PER_RUN",
     "DEFAULT_TIMEOUT_SECONDS",
     "LATEST",

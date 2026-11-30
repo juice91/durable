@@ -180,9 +180,9 @@ source_modules = ["eap_api", "eap_run_store"]
 # parser-free format registry (eap_knowledge.formats) and extract() (markdown_it), never the
 # worker-side extractor modules, the sandbox entry point or their parsers.
 forbidden_modules = [
-    "docutils", "pypdf", "pypdfium2", "PIL", "eap_knowledge.formats.rst",
+    "docutils", "pypdf", "PIL", "eap_knowledge.formats.rst",
     "eap_knowledge.formats.structured", "eap_knowledge.formats.doxygen", "eap_knowledge.formats.pdf",
-    "eap_knowledge.sandbox",
+    "eap_knowledge.sandbox", "eap_knowledge.formats.pdf_images", "eap_knowledge.isolation", "pypdfium2",
 ]
 
 [[tool.importlinter.contracts]]
@@ -193,9 +193,9 @@ source_modules = ["eap_worker"]
 # process; a parser bug or bomb must kill that child, never the worker. Importing a parser here would
 # put it in the worker's own process.
 forbidden_modules = [
-    "docutils", "pypdf", "pypdfium2", "PIL", "eap_knowledge.formats.rst",
+    "docutils", "pypdf", "PIL", "eap_knowledge.formats.rst",
     "eap_knowledge.formats.structured", "eap_knowledge.formats.doxygen", "eap_knowledge.formats.pdf",
-    "eap_knowledge.sandbox",
+    "eap_knowledge.sandbox", "eap_knowledge.formats.pdf_images", "eap_knowledge.isolation", "pypdfium2",
 ]
 
 [[tool.importlinter.contracts]]

@@ -193,6 +193,7 @@ export function respond(url: URL): unknown {
   if (p === "/agents/a1/request-context") return { agent_id: "a1", version: 2, draft: false, fields: [], schema: { type: "object", properties: {} } };
   if (p === "/agents/a1/conversations" || p === "/conversations") return { items: [{ id: "c1", agent_id: "a1", title: "Refund question", turn_count: 2, created_at: T0, updated_at: T1 }], next_before: null };
   if (p === "/conversations/c1") return { id: "c1", agent_id: "a1", title: "Refund question", turn_count: 1, created_at: T0, updated_at: T1, runs: [run("r1", { conversation_id: "c1", turn: 1 })] };
+  if (p === "/run-subscriptions") return { items: [] };
   if (p === "/models") return { items: modelsFixture };
   if (p === "/providers") return { items: [{ id: "litellm", label: "LiteLLM gateway", configured: true, env_var: "EAP_LITELLM_API_KEY", base_url_host: "gateway.example.test", status: "ok", model_count: 3, checked_at: T0, error: null }] };
   if (p === "/iam/capabilities") return { mode: "dev", identity: [], policy: { name: "p", transitional: true, features: [] }, membership: null, actions: [], me: { subject: "zitadel:u1", email: "zed@example.test", tenant_id: "acme", kind: "user", roles: ["editor"], provider: "cf-access" } };

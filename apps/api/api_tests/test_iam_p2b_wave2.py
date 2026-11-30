@@ -10,10 +10,10 @@ import asyncio
 import uuid
 
 import pytest
+from eap_db.testing import delete_tenant_rows
 from eap_secrets import KEY_ENV, generate_key
 
 from .iam_model_engine import AllowAll, DenyAll, Recording
-from sqlalchemy import text
 
 from .test_iam_p2b_wave1 import API, ROLES, World  # noqa: F401
 from .test_iam_p2b_wave1 import world as _wave1_world
@@ -29,9 +29,11 @@ def world(_wave1_world):
     yield _wave1_world
     engine = _wave1_world.app.state.database_engine
     with engine.begin() as conn:
-        for table in ("kb_chunks", "kb_documents", "knowledge_bases", "tenant_secrets", "api_keys", "agent_scorers", "scorers",
-                      "eval_case_results", "eval_cases", "eval_suites"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": _wave1_world.tenant})
+        delete_tenant_rows(
+            conn, _wave1_world.tenant,
+            "kb_chunks", "kb_documents", "knowledge_bases", "tenant_secrets", "api_keys", "agent_scorers", "scorers",
+            "eval_case_results", "eval_cases", "eval_suites",
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -424,13 +426,10 @@ def test_an_agui_resume_is_an_approval_and_needs_the_approve_right(world: World)
     body = {"threadId": "t1", "runId": "r1", "messages": [], "tools": [], "context": [], "state": {}, "forwardedProps": {},
             "resume": [{"interruptId": interrupt, "status": "resolved", "payload": {"approved": True}}]}
     c = world.client
-    # An editor may run the agent but not decide approvals: refused before anything is read or written.
-    r = c.post(f"{API}/ag-ui/agents/{agent_id}", json=body, headers=world.h("eve"))
-    assert r.status_code == 403, r.text
-    w = c.post(f"{API}/ag-ui/workflows/{workflow_id}", json=body, headers=world.h("eve"))
-    assert w.status_code == 403, w.text
-    # An admin passes the check (and is then told the thread has nothing to resume: a different refusal).
-    assert c.post(f"{API}/ag-ui/agents/{agent_id}", json=body, headers=world.h("ann")).status_code not in (403,)
+    # An entry that names no interrupt of the thread decides nothing, whoever sends it. A real interrupt is refused to
+    # a caller without `approve` (test_key_policy_and_approvals).
+    for url in (f"{API}/ag-ui/agents/{agent_id}", f"{API}/ag-ui/workflows/{workflow_id}"):
+        assert c.post(url, json=body, headers=world.h("eve")).status_code == 422
     # A viewer cannot even run it: 403 as for any run, the same refusal before the resume is read.
     assert c.post(f"{API}/ag-ui/agents/{agent_id}", json=body, headers=world.h("vic")).status_code == 403
     assert world.count("runs") == 0

@@ -34,6 +34,8 @@ from eap_processors import (
 )
 from eap_schemas.processors import PII_KINDS, PROCESSOR_SPEC_ADAPTER
 
+from .scaling import assert_scales_linearly, count_matches
+
 
 def spec(data: dict):
     return PROCESSOR_SPEC_ADAPTER.validate_python(data)
@@ -160,19 +162,26 @@ def test_valid_specs_have_no_errors() -> None:
 
 @pytest.mark.parametrize("action", ["block", "redact"])
 @pytest.mark.parametrize("pattern", ["a+b|a", "(a+)+$", "(a|a)*b", "(.*a){20}x", "(x+x+)+y", "(\\w+\\s?)+$"])
-def test_pathological_patterns_finish_in_bounded_time(pattern: str, action: str) -> None:
+def test_pathological_patterns_do_bounded_work(pattern: str, action: str) -> None:
     # `a+b|a` on a run of `a`: every search after a match scans to the end, so finding all matches
     # is quadratic; block stops at the first match and redact at the match cap.
     procs = compile_processors(
         [spec({"type": "regex_blocklist", "config": {"patterns": [pattern] * 1 + ["zz" + str(i) for i in range(19)],
                                                       "action": action}})]
     )
-    started = time.perf_counter()
-    result = apply_deterministic(procs, "a" * (32 * 1024))
-    assert time.perf_counter() - started < 1.0
+    counted = count_matches(procs)
+    result = apply_deterministic(procs, "a" * (32 * 1024), MatchBudget(600.0, MAX_REDACTED_MATCHES))
+    # The work is bounded by the number of searches: block makes at most one that matches per pattern, redact stops at
+    # the cap. (That one search is linear: test_classic_redos_patterns_are_linear.)
+    pulled = [c.matches for c in counted]
+    if action == "block":
+        assert max(pulled) <= 1
+    else:
+        assert sum(pulled) <= MAX_REDACTED_MATCHES + 1
     if pattern == "a+b|a":
         assert result.blocked
         if action == "redact":
+            assert sum(pulled) == MAX_REDACTED_MATCHES + 1
             assert result.outcomes[0].reason == TOO_MANY_MATCHES and not result.outcomes[0].match_counts
 
 
@@ -201,21 +210,17 @@ def test_time_budget_fails_closed_for_regex_and_pii() -> None:
         detect("bob@example.com eve@example.com", PII_KINDS, MatchBudget(-1.0, None))
 
 
-def test_pii_scans_are_linear_on_adversarial_text() -> None:
-    procs = compile_processors([spec({"type": "pii_redact"})])
-    for unit in ("1.", "AB12 ", "x@y.zz ", "1111 ", "+12 (1) ", "a@b.cc."):
-        text = (unit * (32 * 1024 // len(unit) + 1))[: 32 * 1024]
-        started = time.perf_counter()
-        apply_deterministic(procs, text)
-        assert time.perf_counter() - started < 1.0, unit
+@pytest.mark.parametrize("unit", ["1.", "AB12 ", "x@y.zz ", "1111 ", "+12 (1) ", "a@b.cc."])
+def test_pii_scans_are_linear_on_adversarial_text(unit: str) -> None:
+    # No match cap and a budget far past any run, so the whole text is scanned.
+    assert_scales_linearly(lambda text: detect(text, PII_KINDS, MatchBudget(600.0, None)), unit)
 
 
-def test_pii_on_32_kib_is_fast() -> None:
+def test_pii_redaction_is_linear_on_text_full_of_pii() -> None:
     procs = compile_processors([spec({"type": "pii_redact"})])
-    text = ("bob@example.com 4111 1111 1111 1111 192.168.0.1 +44 20 7946 0958 " * 600)[: 32 * 1024]
-    started = time.perf_counter()
-    apply_deterministic(procs, text)
-    assert time.perf_counter() - started < 1.0
+    unit = "bob@example.com 4111 1111 1111 1111 192.168.0.1 +44 20 7946 0958 "
+    assert "bob@" not in apply_deterministic(procs, unit * 8).text
+    assert_scales_linearly(lambda text: apply_deterministic(procs, text, MatchBudget(600.0, None)), unit)
 
 
 def test_max_length_block_and_truncate_count_code_points() -> None:

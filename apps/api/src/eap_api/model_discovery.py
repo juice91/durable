@@ -26,6 +26,9 @@ model list and cached with it), `static` (a table of the Anthropic and OpenAI fa
 (the old provider rules of eap_run_store.chat_attachments.model_accepts, used for anything else and
 whenever `/model/info` fails). A failed `/model/info` never fails discovery.
 
+The same info carries `supports_function_calling` (Cloudflare: the catalogue's `function_calling` property), kept as
+`ModelEntry.function_calling`; eap_schemas.tool_calling decides what a model supports from it.
+
 A successful check is cached per provider for CACHE_TTL_S. A failed or unconfigured check is
 kept only for FAILURE_TTL_S, so a transient outage does not leave wildcard providers in free-text
 mode for the full TTL. POST /providers/{id}/test refreshes the cache, but a result younger than
@@ -47,6 +50,7 @@ from urllib.parse import quote, urlsplit
 
 from eap_run_store.chat_attachments import IMAGE_TYPES, PDF_TYPE, model_accepts
 from eap_schemas.models_policy import ANTHROPIC_FALLBACK
+from eap_schemas.tool_calling import cloudflare_function_calling, gateway_tool_calling
 
 log = logging.getLogger(__name__)
 
@@ -127,7 +131,8 @@ class ModelEntry:
     capabilities: Capabilities
     # "discovered" (the provider listed it) or "fallback" (the small static set used when its listing failed)
     source: str = "discovered"
-    # Reported by providers that publish them (Cloudflare's catalogue); None = unknown.
+    # Reported by providers that publish them (Cloudflare's catalogue, LiteLLM's model info for tool calling);
+    # None = unknown.
     function_calling: bool | None = None
     structured_output: bool | None = None
     context_window: int | None = None
@@ -251,20 +256,24 @@ def _gateway_info(body: Any) -> dict[str, dict[str, Any]]:
                     merged[flag] = b if a is None else a
                 else:
                     merged[flag] = bool(a) and bool(b)
+    tools = gateway_tool_calling(body)
+    for name, merged in out.items():
+        merged["supports_function_calling"] = tools.get(name)
     return out
 
 
 def _entry(provider: str, name: str, gateway: dict[str, dict[str, Any]]) -> ModelEntry:
     assumed = assumed_capabilities(provider, name)
     info = gateway.get(name)
+    function_calling = None if info is None else info.get("supports_function_calling")
     if info is not None and (info.get("supports_vision") is not None or info.get("supports_pdf_input") is not None):
         vision, pdf = info.get("supports_vision"), info.get("supports_pdf_input")
         return ModelEntry(name, Capabilities(
             image=assumed.image if vision is None else bool(vision),
             pdf=assumed.pdf if pdf is None else bool(pdf),
             source="gateway",
-        ))
-    return ModelEntry(name, static_capabilities(provider, name) or assumed)
+        ), function_calling=function_calling)
+    return ModelEntry(name, static_capabilities(provider, name) or assumed, function_calling=function_calling)
 
 
 def _fallback(provider: str) -> tuple[ModelEntry, ...]:
@@ -330,7 +339,7 @@ def _cloudflare_entry(row: dict[str, Any]) -> ModelEntry:
     name = row["name"]
     props = _property_map(row.get("properties"))
     static = CLOUDFLARE_STATIC.get(name, {})
-    function_calling = _truthy(props.get("function_calling"))
+    function_calling = cloudflare_function_calling(row)
     context = props.get("context_window", props.get("max_total_tokens"))
     try:
         context_window = int(str(context).replace(",", "")) if context is not None else None
@@ -494,15 +503,42 @@ def model_names(status: ProviderStatus) -> list[str]:
     return [m.name for m in status.models]
 
 
-def capabilities_for(provider: str, name: str) -> Capabilities:
-    """What a model takes as input. A discoverable provider's cached listing answers first (one
-    discovery refresh serves the model list and these, same TTLs); a model it does not list, a failed
-    or missing discovery and every other provider (`test:`, ...) fall back to the static table, then
-    the assumed old provider rules."""
+def _discovered(provider: str, name: str) -> ModelEntry | None:
+    """The model as its provider's cached listing has it (one discovery refresh serves the model list and every
+    lookup, same TTLs); None for a model it does not list, a failed or missing discovery and any other provider."""
     if provider in PROVIDER_BY_ID:
         status = provider_status(provider)
         if status.status == OK:
             for entry in status.models:
                 if entry.name == name:
-                    return entry.capabilities
+                    return entry
+    return None
+
+
+def capabilities_for(provider: str, name: str) -> Capabilities:
+    """What a model takes as input: the provider's listing answers first, else the static table, then the assumed
+    old provider rules."""
+    entry = _discovered(provider, name)
+    if entry is not None:
+        return entry.capabilities
     return static_capabilities(provider, name) or assumed_capabilities(provider, name)
+
+
+def reported_tool_calling(provider: str, name: str) -> bool | None:
+    """What the provider says about a model's tool calling; None when it says nothing."""
+    entry = _discovered(provider, name)
+    return None if entry is None else entry.function_calling
+
+
+# The providers whose listing says whether a model calls tools.
+TOOL_CALLING_PROVIDERS = ("litellm", "cloudflare")
+
+
+def tool_calling_reports() -> Callable[[str, str], bool | None]:
+    """Every provider's reports, fetched now: a caller that goes on to hold a row lock does no I/O under it."""
+    reports = {
+        (provider, entry.name): entry.function_calling
+        for provider in TOOL_CALLING_PROVIDERS
+        for entry in provider_status(provider).models
+    }
+    return lambda provider, name: reports.get((provider, name))

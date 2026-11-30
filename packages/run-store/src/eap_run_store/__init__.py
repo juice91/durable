@@ -15,9 +15,25 @@ from eap_run_store.actor import RunActor, bind_actor, current_actor
 from eap_run_store.secrets import SecretStore
 from eap_run_store.webhooks import TriggerNameConflict, WebhookStore  # noqa: F401  0037: registers the webhook tables
 from eap_run_store.external_access import ExternalAccessStore  # noqa: F401  0043: registers the external access tables
+from eap_run_store.member_removals import MemberAdminRemovals  # noqa: F401  0044: registers the table
 from eap_run_store.audit import AuditEntry, AuditLogModel, AuditStore  # noqa: F401  0036: registers audit_log
 from eap_run_store.provenance import CapabilitySnapshotModel, DefinitionProvenanceModel, ProvenanceStore  # noqa: F401  0037, 0038: registers the tables
+from eap_run_store.executors import ExecutorClaim, ExecutorStore, WorkerExecutorModel  # noqa: F401  0045
+from eap_run_store.limits import (  # noqa: F401  0046: registers the shared limit tables
+    ConcurrencyLeaseStore,
+    Lease,
+    RateBucketStore,
+    limiter_engine,
+)
+from eap_run_store.supervision import (  # noqa: F401  0051: registers the agent supervision tables
+    AgentSupervisionStore,
+    Assessment,
+    ManagedWorkflow,
+    ManagingRun,
+    RootActor,
+)
 from eap_run_store.revisions import RevisionMismatch
+from eap_run_store.transient import is_transient
 from eap_run_store.schedules import ScheduleNameConflict, ScheduleStore
 from eap_run_store.cursor import ConversationCursor, InvalidRunCursor, RunCursor
 from eap_run_store.store import (
@@ -28,9 +44,14 @@ from eap_run_store.store import (
     POST_END_EVENT_KEY_PREFIXES,
     RUN_CANCELLED_CODE,
     RUN_CANCELLED_ERROR,
+    RUN_STRANDED_CODE,
+    RUN_STRANDED_ERROR,
+    STRANDED_ACTOR,
+    STRANDED_AUDIT_ACTION,
     ParentRunStopped,
     RunStore,
     EventLog,
+    starting_key,
     PostgresSideEffectStore,
     ConversationIdConflict,
     ConversationNotFound,
@@ -38,6 +59,8 @@ from eap_run_store.store import (
     CONVERSATION_TITLE_MAX_LENGTH,
     RESOURCE_ID_PATTERN,
     RunIdConflict,
+    DerivedRunMismatch,
+    require_derived_run,
     RunNotFound,
     ENQUEUE_FAILED_ERROR,
     RUN_KINDS,
@@ -56,6 +79,18 @@ from eap_run_store.store import (
     auto_title,
     get_side_effect_store,
     validate_resource_id,
+)
+from eap_run_store.agent_messages import (  # 0052: registers the agent link and message tables
+    AgentLinkModel,
+    AgentMessageModel,
+    AgentMessageStore,
+)
+from eap_run_store.restore_quiesce import RestoreQuiesceStore  # 0056
+from eap_run_store.run_subscriptions import (  # 0049: registers the run subscription tables
+    RunSubscriptionDeliveryModel,
+    RunSubscriptionModel,
+    RunSubscriptionStore,
+    SubscriptionExists,
 )
 from eap_run_store.ag_ui import (
     AG_UI_SCOPE_KINDS,
@@ -192,6 +227,28 @@ from eap_run_store.store import (
 )
 
 __all__ = [
+    "RUN_STRANDED_CODE",
+    "RUN_STRANDED_ERROR",
+    "STRANDED_ACTOR",
+    "STRANDED_AUDIT_ACTION",
+    "is_transient",
+    "RestoreQuiesceStore",
+    "starting_key",
+    "AgentLinkModel",
+    "AgentMessageModel",
+    "AgentMessageStore",
+    "RunSubscriptionDeliveryModel",
+    "RunSubscriptionModel",
+    "RunSubscriptionStore",
+    "SubscriptionExists",
+    "AgentSupervisionStore",
+    "Assessment",
+    "ManagedWorkflow",
+    "ManagingRun",
+    "RootActor",
+    "ExecutorClaim",
+    "ExecutorStore",
+    "WorkerExecutorModel",
     "ExternalAccessStore",
     "AG_UI_SCOPE_KINDS",
     "AgUiRunModel",
@@ -332,6 +389,8 @@ __all__ = [
     "turn_approx_tokens",
     "working_memory_ledger_key",
     "RunIdConflict",
+    "DerivedRunMismatch",
+    "require_derived_run",
     "ENQUEUE_FAILED_ERROR",
     "RUN_KINDS",
     "TERMINAL_RUN_STATUSES",

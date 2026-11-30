@@ -6,12 +6,14 @@ from uuid import UUID
 
 from eap_schemas import AgentSpec, ModelRef, ModelSettings
 from eap_schemas.model_settings_support import drop_recorded_decision
+from eap_schemas.run_ids import ClientRunId
 from eap_schemas.evals import DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY, EvaluatorSpec
 from eap_schemas.knowledge import (
     ChunkingConfig,
     ExtractConfig,
     new_knowledge_base_chunking,
     validate_metadata as validate_kb_metadata,
+    PdfImages,
 )
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictInt, ValidationError, field_validator, model_validator
 
@@ -78,7 +80,10 @@ class PublishWarning(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    code: Literal["cost_cap_unpriced_model", "redaction_may_break_output_schema"]
+    code: Literal[
+        "cost_cap_unpriced_model", "redaction_may_break_output_schema", "model_cannot_call_tools",
+        "model_tool_calling_unknown",
+    ]
     path: str
     message: str
 
@@ -131,7 +136,7 @@ class RunCreate(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    run_id: UUID  # client-generated; retrying with the same run_id is idempotent
+    run_id: ClientRunId  # client-generated; retrying with the same run_id is idempotent
     input: str
     version: RunVersion = None
     request_context: dict[str, Any] | None = None
@@ -329,13 +334,23 @@ class KnowledgeBaseCreate(BaseModel):
 
 
 class KnowledgeBaseUpdate(BaseModel):
-    """Body of PATCH /knowledge-bases/{id}: `name` and/or `description` (null clears it). The
-    embedding model changes only through POST /knowledge-bases/{id}/reindex."""
+    """Body of PATCH /knowledge-bases/{id}: `name` and/or `description` (null clears it), and
+    `pdf_images` (`off`, `embedded` or `pages`: which images of its PDFs are indexed from now on;
+    documents already there change when they are re-extracted). The embedding model changes only
+    through POST /knowledge-bases/{id}/reindex."""
 
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, max_length=1000)
     description: str | None = Field(default=None, max_length=MAX_KB_DESCRIPTION_LENGTH)
+    pdf_images: PdfImages | None = None
+
+    @field_validator("pdf_images", mode="before")
+    @classmethod
+    def validate_pdf_images(cls, value: Any) -> Any:
+        if value is None:
+            raise ValueError("pdf_images cannot be null; send 'off' to turn images off")
+        return value
 
     @field_validator("name")
     @classmethod
@@ -366,7 +381,7 @@ class DocumentPut(BaseModel):
     mime_type: str = Field(max_length=MAX_MIME_TYPE_LENGTH)
     source_url: str | None = None
     metadata: dict[str, Any] | None = None
-    run_id: UUID | None = None
+    run_id: ClientRunId | None = None
 
     @field_validator("source_url")
     @classmethod
@@ -390,7 +405,7 @@ class IngestRunCreate(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    run_id: UUID | None = None
+    run_id: ClientRunId | None = None
 
 
 class ReindexCreate(BaseModel):
@@ -400,7 +415,7 @@ class ReindexCreate(BaseModel):
 
     embedding_model: str = Field(max_length=300)
     dry_run: bool = False
-    run_id: UUID | None = None
+    run_id: ClientRunId | None = None
 
 
 class ReextractCreate(BaseModel):
@@ -817,7 +832,7 @@ class EvalRunCreate(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    run_id: UUID
+    run_id: ClientRunId
     suite_id: UUID
     version: RunVersion = None
     max_concurrency: int = Field(default=DEFAULT_MAX_CONCURRENCY, ge=1, le=MAX_MAX_CONCURRENCY)
@@ -827,7 +842,7 @@ class EvalRunCreate(BaseModel):
 
 
 class RunCancelResponse(BaseModel):
-    """202 answer of POST /runs/{run_id}/cancel (a workflow run). `status` is the run's status
+    """202 answer of POST /runs/{run_id}/cancel. `status` is the run's status
     after the cancel, always equal to what its `end` event fixes: `failed` (or `needs_attention`
     when one of its side effects was still reserved) with `error_code` `run_cancelled`, or the
     run's own outcome when it had already ended by itself before the terminal write (a retry).
@@ -837,7 +852,7 @@ class RunCancelResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     run_id: str
-    kind: Literal["workflow", "kb_source_sync"]
+    kind: Literal["workflow", "kb_source_sync", "agent", "tool", "eval"]
     status: str
     display_status: str
     error_code: str | None
@@ -847,7 +862,8 @@ class RunCancelResponse(BaseModel):
 
 
 class CancelNotSupportedDetail(BaseModel):
-    """409 answer of POST /runs/{run_id}/cancel for a run that is not a workflow run."""
+    """409 answer of POST /runs/{run_id}/cancel for a run that cannot be cancelled: a knowledge base ingest, or a
+    child run (cancelled with its parent)."""
 
     model_config = ConfigDict(extra="forbid")
 

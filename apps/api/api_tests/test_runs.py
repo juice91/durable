@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -214,7 +213,8 @@ class TestStartRun:
         assert len(fake_dbos.calls) == 1
         options, args = fake_dbos.calls[0]
         assert options == {
-            "queue_name": "eap-agent-runs",
+            "queue_name": "eap-agent-runs-fair",
+            "queue_partition_key": tenant,
             "workflow_name": "eap.agent_run",
             "workflow_id": run_id,
             "app_version": "m1-test",
@@ -353,6 +353,26 @@ class TestStream:
         by_header = read_all_frames(client, url + "?after_seq=0", {**h, "Last-Event-ID": "2"})
         assert [f.id for f in by_header if f.event == "run_event"] == ["3", "4"]
 
+    @pytest.mark.parametrize("stream_settings", [[StreamSettings(poll_interval=600.0, heartbeat_interval=0.05)]])
+    def test_the_route_is_woken_by_notifications_long_before_the_fallback_poll(self, pg, tenant_of):
+        client, app = pg
+        _, h = tenant_of()
+        run_id = start(client, h, make_agent(client, h)).json()["run_id"]
+        seed(app, run_id, FULL_RUN[:1])
+        seen: list[str] = []
+        with client.stream("GET", f"/api/v1/runs/{run_id}/stream", headers=h) as response:
+            for frame in iter_frames(response):
+                if frame.event != "run_event":
+                    continue
+                seen.append(frame.id)
+                if seen == ["0"]:
+                    seed(app, run_id, FULL_RUN[1:])
+                    # The end event's status is written by raw SQL in `seed`; this one notifies.
+                    from eap_run_store import RunStore
+
+                    RunStore(app.state.database_engine).set_status(_tenant_of_run(app, run_id), run_id, "completed")
+        assert seen == ["0", "1", "2", "3", "4"]
+
     @pytest.mark.parametrize("stream_settings", [[StreamSettings(poll_interval=0.02, heartbeat_interval=0.05)]])
     def test_live_events_deltas_heartbeat_then_close(self, pg, tenant_of, deltas):
         client, app = pg
@@ -460,16 +480,18 @@ class TestStreamGenerator:
 
     def test_maximum_lifetime_closes_nonterminal_stream_cleanly(self):
         run = {"id": "r1", "status": "running", "display_status": "running"}
-        started = time.monotonic()
+        polls = []
         chunks = _collect(
             run_event_stream(
-                run_id="r1", after_seq=-1, load_events=lambda after: [], load_run=lambda: run,
+                run_id="r1", after_seq=-1, load_events=lambda after: polls.append(after) or [], load_run=lambda: run,
                 delta_source=no_deltas,
                 settings=StreamSettings(poll_interval=0.01, heartbeat_interval=30.0, max_lifetime=0.04),
             )
         )
         assert len(chunks) == 1 and chunks[0].startswith("event: status\n")
-        assert time.monotonic() - started < 0.5
+        # It ended (a running run ends only by its lifetime), and no later than the lifetime says: at most the polls
+        # that fit in 0.04 s at one per 0.01 s, plus the first and the last read. A slow runner makes fewer.
+        assert 1 <= len(polls) <= 7, len(polls)
 
 
 def test_stream_limiter_enforces_caps_and_releases_slots():
@@ -544,6 +566,8 @@ def test_stream_caps_return_429_before_opening_stream(
 
 def test_concurrent_delta_subscribers_share_one_connection_and_route_by_run(monkeypatch):
     class Notify:
+        channel = "eap_run_deltas"
+
         def __init__(self, payload):
             self.payload = payload
 
@@ -552,7 +576,7 @@ def test_concurrent_delta_subscribers_share_one_connection_and_route_by_run(monk
             self.queue = asyncio.Queue()
 
         async def execute(self, statement):
-            assert statement == "LISTEN eap_run_deltas"
+            assert statement in ("LISTEN eap_run_deltas", "LISTEN eap_run_events")
 
         async def close(self):
             pass

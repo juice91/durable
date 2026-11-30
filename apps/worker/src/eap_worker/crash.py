@@ -17,6 +17,8 @@
   the platform `retrieve` call step (eap_worker.platform_tools), after the search and before the
   checkpoint; there it is filtered by `EAP_CRASH_EVENT_KEY` against `retrieve:offset:{n}` (n: the
   sources the run's earlier retrieve calls returned), so `retrieve:offset:[1-9]*` targets a later call.
+- `after_agent_tool_call`: inside the call step of an agent run's side-effect built-in tool
+  (eap_worker.guarded_call), right after the call returned and before `side_effects.complete`.
 - `after_tool_run_call`: inside the `eap.tool_call` step of a tool test run (eap_worker.tool_run),
   right after the tool function returned and before its result is recorded (for a side-effecting
   tool: before `side_effects.complete` of the run's `{run_id}:tool` reservation; for any tool:
@@ -35,12 +37,19 @@
   right after the child agent run row is inserted (naming the resolved agent version) and before
   the step's result is checkpointed. Recovery re-runs the step, finds the row and reuses ITS
   version (never re-resolving 'latest'). Filtered by `EAP_CRASH_EVENT_KEY` against
-  `step:{step_id}:child`.
+  `step:{step_id}:child`. A `workflow` step's `eap.workflow_resolve_child` has the same point, after its
+  child workflow run row; recovery uses the version and input that row names.
+- `after_child_workflow_start`: in a `workflow` step, right after the child's DBOS workflow was started and
+  before the parent waits for it. Filtered like `after_child_run_insert`. Recovery resumes both workflows:
+  one child run, one child workflow.
 - `after_agent_tool_start` / `after_agent_tool_result` (agents as tools, eap_worker.agent_tools): in the
   caller's workflow, right after the child agent run's workflow was started / right after its result
   was awaited, and before the caller records `agent_tool_completed`. Filtered by `EAP_CRASH_EVENT_KEY`
   against `agent_tool:{tool_call_id}:started`. Recovery resumes both workflows: one child run, one
   completion event, one tool result.
+- `after_workflow_tool_start` / `after_workflow_tool_result` (workflows as tools, eap_worker.workflow_tools): in the
+  calling agent run, after the child workflow was started and after its result arrived, before the caller records either.
+  Filtered by `EAP_CRASH_EVENT_KEY` against `workflow_tool:{tool_call_id}:started`.
 - `foreach_refill` (LP.10): in a foreach step, right after the parent recorded the start of the
   item that refills the window (item i+c, after awaiting item i) and before it awaits the next
   item. Filtered by `EAP_CRASH_EVENT_KEY` against `loop:{S}:refill` (S: the refilled item's
@@ -55,6 +64,12 @@
   usage row. Filtered by `EAP_CRASH_EVENT_KEY` against `step:{step_id}:judge_{k}` (scoped in a
   loop body, e.g. `loop:refine.1:step:judge:judge_0`). Recovery replays the recorded response, so
   each judge key gets exactly one row.
+- `workflow_sleeping`: in a workflow sleep step, right after `eap.workflow_sleep_begin` was
+  checkpointed (the wake-up time is recorded) and before the wait starts. Filtered by
+  `EAP_CRASH_EVENT_KEY` against `step:{step_id}:sleeping` (scoped in a loop body).
+- `after_child_expire`: in a workflow step whose deadline passed, right after `eap.workflow_child_expire` asked the
+  child to stop (its `cancel_requested` event) and before the cascade. Filtered by `EAP_CRASH_EVENT_KEY` against the
+  child run id. Recovery cancels the child once and records the same outcome.
 - `workflow_waiting`: in a workflow approval step, right after its `step_waiting` event is
   recorded and before the workflow starts waiting for the decision. Filtered by
   `EAP_CRASH_EVENT_KEY` against `step:{step_id}:waiting`.
@@ -66,6 +81,20 @@
   (`eap-moderator__model.request`), right after the moderation model answered and before the step
   checkpoint. Recovery calls the moderation model again; its usage row is still written once, with
   the `processor_result` event that follows the step.
+- `score_judge_request` (live LLM-judge scorers): inside the live judge's model request step
+  (`eap-score-judge__model.request`), right after the judge answered and before the step checkpoint.
+  Recovery calls the judge again; its score event and usage row are written once, and the budget
+  counts the call once.
+- `after_run_subscription_turn` / `before_run_subscription_start` (run subscriptions, eap_worker.run_subscriptions):
+  inside `eap.run_subscriptions.deliver` right after a delivery committed its turn run, and in the tick workflow after
+  that step is checkpointed and before any turn is enqueued. Recovery (or the next tick) enqueues the turn once.
+- `after_agent_inbox_claim` (agent messages, eap_worker.agent_messages): inside `eap.agent_inbox`, right after the
+  claim of at least one waiting message committed and before the step checkpoint. Recovery re-runs the step, which answers the
+  same messages. Filtered by `EAP_CRASH_EVENT_KEY` against `inbox:{model request}`.
+- `after_agent_question`: inside `eap.agent_ask`, right after the question was recorded and before the step
+  checkpoint. Recovery re-runs the step, which finds it. Filtered by `EAP_CRASH_EVENT_KEY` against `tool:{call}`.
+- `after_agent_message_turn` / `before_agent_message_start`: inside `eap.agent_messages.deliver` right after a
+  follow-up turn committed, and in the tick workflow before any turn is enqueued. The turn is enqueued once.
 - `after_check_budget` (AC.5): in the agent workflow, right after `eap.check_budget` for model
   request n was checkpointed and before that model request starts. Filtered by
   `EAP_CRASH_EVENT_KEY` against `budget:{n}`. Recovery replays the recorded decision (the step is
@@ -162,14 +191,18 @@ CRASH_POINTS = frozenset(
         "model_request",
         "after_tool_call",
         "after_tool_run_call",
+        "after_agent_tool_call",
         "after_event_write",
         "workflow_mid_step",
         "after_workflow_tool_call",
         "workflow_waiting",
         "foreach_refill",
         "after_child_run_insert",
+        "after_child_workflow_start",
         "after_agent_tool_start",
         "after_agent_tool_result",
+        "after_workflow_tool_start",
+        "after_workflow_tool_result",
         "input_processors",
         "output_processors",
         "moderation_request",
@@ -191,6 +224,13 @@ CRASH_POINTS = frozenset(
         "tool_approval_waiting",
         "eval_child_done",
         "eval_case_scored",
+        "score_judge_request",
+        "after_run_subscription_turn",
+        "before_run_subscription_start",
+        "after_agent_inbox_claim",
+        "after_agent_question",
+        "after_agent_message_turn",
+        "before_agent_message_start",
     }
 )
 

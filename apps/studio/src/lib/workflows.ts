@@ -53,20 +53,49 @@ export interface ToolStep extends StepBase {
   next?: string | null;
 }
 
-export interface ApprovalStep extends StepBase {
-  type: "approval";
-  prompt: string;
-  timeout_hours: number;
+/** Run another published workflow as a child run; its output is the step's output. */
+export interface SubWorkflowStep extends StepBase {
+  type: "workflow";
+  workflow_id: string;
+  /** null: the latest version published when the top run started. */
+  version?: number | null;
+  /** "fail" when omitted. */
+  on_error?: "fail" | "continue";
+  input?: Record<string, unknown>;
+  /** At most one of `timeout` (seconds or ISO 8601) and `deadline`: how long the parent waits for the child. */
+  timeout?: number | string | Record<string, unknown>;
+  deadline?: string | Record<string, unknown>;
+  on_timeout?: "fail" | "continue";
+  timeout_next?: string | null;
   next?: string | null;
 }
 
-/** A step that waits for a person to submit data matching `resume_schema` (a JSON Schema object). */
-export interface InputStep extends StepBase {
-  type: "input";
+/** What happens when nobody decides in time; "fail" when omitted. */
+export type OnTimeout = "fail" | "continue" | "approve" | "reject" | "default";
+
+/** A waiting step's deadline: exactly one of `timeout_hours`, `timeout` (seconds or ISO 8601) and `deadline`. */
+interface TimedWait extends StepBase {
   prompt: string;
-  timeout_hours: number;
-  resume_schema: JsonSchema;
+  timeout_hours?: number;
+  timeout?: number | string | Record<string, unknown>;
+  deadline?: string | Record<string, unknown>;
+  /** The step `on_timeout: "continue"` goes to. */
+  timeout_next?: string | null;
+  remind_before?: number | string;
   next?: string | null;
+}
+
+export interface ApprovalStep extends TimedWait {
+  type: "approval";
+  on_timeout?: Exclude<OnTimeout, "default">;
+}
+
+/** A step that waits for a person to submit data matching `resume_schema` (a JSON Schema object). */
+export interface InputStep extends TimedWait {
+  type: "input";
+  resume_schema: JsonSchema;
+  on_timeout?: "fail" | "continue" | "default";
+  default_data?: Record<string, unknown>;
 }
 
 export interface BranchStep extends StepBase {
@@ -132,16 +161,27 @@ export interface EvaluateStep extends StepBase {
   next?: string | null;
 }
 
+/** Wait durably for `duration` (seconds or ISO 8601) or `until` a time with an offset (exactly one is set; either
+ *  may be a $ref or a $template). Output: {wake_at, woke_at}. */
+export interface SleepStep extends StepBase {
+  type: "sleep";
+  duration?: number | string | Record<string, unknown>;
+  until?: string | Record<string, unknown>;
+  next?: string | null;
+}
+
 export type WorkflowStep =
   | AgentStep
   | ToolStep
+  | SubWorkflowStep
   | ApprovalStep
   | InputStep
   | BranchStep
   | ParallelStep
   | ForeachStep
   | LoopStep
-  | EvaluateStep;
+  | EvaluateStep
+  | SleepStep;
 export type StepType = WorkflowStep["type"];
 export type LoopKindStep = ForeachStep | LoopStep;
 
@@ -153,6 +193,8 @@ export function isLoopStep(step: { type: string }): step is LoopKindStep {
 export interface WorkflowLimits {
   /** USD as a decimal string or number (0.0001 to 1000). */
   max_cost_usd?: string | number | null;
+  /** How long one run may live: seconds or an ISO 8601 duration, at most 365 days. */
+  max_run_duration?: string | number | null;
 }
 
 export interface WorkflowSpec {
@@ -397,7 +439,7 @@ export async function resumeStep(
 /** 202 answer of POST /runs/{run_id}/cancel (RunCancelResponse). */
 export interface RunCancelResult {
   run_id: string;
-  kind: "workflow";
+  kind: "workflow" | "kb_source_sync" | "agent" | "tool" | "eval";
   /** The run's status after the cancel, as its `end` event fixes it. */
   status: string;
   display_status: RunStatus;
@@ -409,8 +451,9 @@ export interface RunCancelResult {
 }
 
 /**
- * Cancel a workflow run and its whole tree (idempotent: a retry answers 202 again). Throws ApiError
- * with the server's detail: 404 unknown run, 409 already ended or not a workflow run, 503 recorded
+ * Cancel a run (a workflow run, a chat turn, a tool or eval run) and its whole tree (idempotent: a retry
+ * answers 202 again). Throws ApiError with the server's detail: 404 unknown run, 409 already ended or a run
+ * that cannot be cancelled, 503 recorded
  * but not finished (it completes automatically; retrying finishes it at once).
  */
 export async function cancelRun(runId: string): Promise<RunCancelResult> {

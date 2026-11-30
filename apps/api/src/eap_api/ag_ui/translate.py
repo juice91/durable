@@ -119,10 +119,12 @@ SILENT_EVENT_TYPES = frozenset(
     {"embedding", "memory_updated", "memory_observe_failed", "memory_observe_trimmed", "post_turn_done",
      "eval_case_result", "ingest_progress", "extracted", "text_delta", "cancel_requested",
      # `score` is read by Studio's Scores tab from /runs/{id}/events, never from the AG-UI stream.
-     "score",
+     "score", "score_judge_requested",
      # Agents as tools: the child run's link (Studio reads it from /runs/{id}/events); the AG-UI client
      # sees the call and its result as an ordinary tool call.
      "agent_tool_started", "agent_tool_completed",
+     # Workflows as tools: the same, for a workflow's child run.
+     "workflow_tool_started", "workflow_tool_completed",
      # The Architect's context provenance (hashes only); Studio reads it from /runs/{id}/events.
      "system_context_loaded",
      # Agent-bound grants: a refused use of a server or secret; the model got the readable tool error, Studio's run view
@@ -130,7 +132,16 @@ SILENT_EVENT_TYPES = frozenset(
      "permission_denied",
      # `message_feedback` run events are legacy and no longer written: feedback is per user, so the
      # replay sends the viewer's own rows (FeedbackItems), never the shared run event.
-     "message_feedback"}
+     "message_feedback",
+     # A waiting step's deadline is near: Studio's run view and the inbox show it from the native events.
+     "step_reminder", "step_deadline",
+     # A finished run's subscriptions (written after `end`); Studio reads it from /runs/{id}/events.
+     "subscription_delivery",
+     # Messages between a supervising run and its background children: the AG-UI client sees the tool calls and turns;
+     # Studio reads these from /runs/{id}/events.
+     "agent_message_sent", "agent_message_received", "agent_message_undelivered",
+     # A child's question went to a person: its approval card is what the client sees (`tool_approval_waiting`).
+     "agent_question_escalated"}
 )
 STEP_DECISIONS = {"step_approved": "approved", "step_rejected": "rejected", "step_timed_out": "timed_out"}
 TOOL_DECISIONS = {"tool_approved": "approved", "tool_denied": "denied", "tool_approval_timed_out": "timed_out"}
@@ -912,6 +923,10 @@ class AgUiFormatter:
                 extra.update(iterations_started=0, iterations_done=0, iterations_failed=0)
             ops = self._step_status(step_id, "running", extra or None)
             return events + self._state_ops(ops)
+        if kind == "step_sleeping" and step_id:
+            if in_body:
+                return []  # body instances emit no STATE_DELTA (D17)
+            return self._state_ops(self._step_status(step_id, "sleeping", {"wake_at": data.get("wake_at")}))
         if kind == "step_waiting" and step_id:
             events = self._state_ops(self._step_status(step_id, "waiting"))
             if not self.ctx.closes_on([step_interrupt_id(self.ctx.native_run_id, step_id)]):

@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Adds the workflow eap.agent_messages, and the step eap.agent_inbox that runs only in a run whose eap.start_run recorded the new inbox flag (a child started in the background, which no older run can be). Background agent tools, send_to_child and the new eap.agent_tool_resolve argument apply only to specs with mode background, which no older release could publish; older recordings replay the same operations and values."
+}

@@ -111,7 +111,7 @@ def test_workflow_run_is_recorded_and_enqueued(api, fake):
     }
     (options, args), = fake.calls
     assert options["workflow_name"] == "eap.workflow_run" and options["workflow_id"] == run_id
-    assert options["queue_name"] == "eap-agent-runs"
+    assert options["queue_name"] == "eap-agent-runs-fair"
     with app.state.database_engine.connect() as conn:
         version_id = conn.execute(
             text("SELECT id FROM workflow_versions WHERE workflow_id = :w"), {"w": workflow_id}
@@ -329,3 +329,36 @@ def test_rerun_of_must_be_a_run_of_the_same_workflow_and_tenant(api, fake):
     for bad in (run_b, run_other, str(uuid.uuid4())):
         r = client.post(f"/api/v1/workflows/{wf_a}/runs", json={"input": {"q": "hi"}, "rerun_of": bad}, headers=headers)
         assert r.status_code == 404, (bad, r.text)
+
+
+def test_a_run_id_must_be_version_4(api):
+    client, _, tenant_of = api
+    _, headers = tenant_of()
+    workflow_id = publish_demo(client, headers)
+    derived = str(uuid.uuid5(uuid.uuid4(), "step"))
+    r = client.post(f"/api/v1/workflows/{workflow_id}/runs", json={"input": {"q": "x"}, "run_id": derived}, headers=headers)
+    assert r.status_code == 422, r.text
+    assert "version 4" in r.text
+
+
+def test_a_retry_never_adopts_a_child_run(api, fake):
+    from eap_run_store import RunStore
+
+    client, app, tenant_of = api
+    tenant, headers = tenant_of()
+    workflow_id = publish_demo(client, headers)
+    spec_input = {"q": "x"}
+    first = client.post(f"/api/v1/workflows/{workflow_id}/runs", json={"input": spec_input}, headers=headers)
+    assert first.status_code == 202, first.text
+    runs = RunStore(app.state.database_engine)
+    parent = uuid.UUID(first.json()["run_id"])
+    child = uuid.uuid4()
+    stored = runs.get_run(tenant, parent)["input"]
+    runs.create_child_workflow_run(tenant, workflow_id, 1, stored, child, parent, "sub")
+    calls = len(fake.calls)
+
+    r = client.post(f"/api/v1/workflows/{workflow_id}/runs", json={"input": spec_input, "run_id": str(child)},
+                    headers=headers)
+
+    assert r.status_code == 409, r.text
+    assert len(fake.calls) == calls

@@ -11,11 +11,13 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from eap_schemas.run_ids import ClientRunId
+
+from eap_api.services.approvals import MAX_DECISION_COMMENT_CHARS
 from eap_api.services.scorer_suggestions import DEFAULT_SUGGESTIONS, MAX_SUGGESTIONS
 from eap_api.services.scorers import SCORER_DESCRIPTION_MAX_CHARS, SCORER_NAME_MAX_CHARS
 
-MAX_COMMENT_CHARS = 2000  # a workflow approval or input step's comment
-MAX_TOOL_COMMENT_CHARS = 500  # a tool approval's comment
+MAX_COMMENT_CHARS = MAX_DECISION_COMMENT_CHARS  # any decision's comment (eap_api.services.approvals)
 
 
 class ScorerCreate(BaseModel):
@@ -53,7 +55,7 @@ class WorkflowRunCreate(BaseModel):
 
     input: dict[str, Any]
     version: int | None = Field(default=None, ge=1)
-    run_id: uuid.UUID | None = None
+    run_id: ClientRunId | None = None
     rerun_of: uuid.UUID | None = None
     pause_after_each_step: bool = False
 
@@ -84,7 +86,7 @@ class ToolApprovalDecision(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    comment: str | None = Field(default=None, max_length=MAX_TOOL_COMMENT_CHARS)
+    comment: str | None = Field(default=None, max_length=MAX_COMMENT_CHARS)
 
 
 

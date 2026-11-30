@@ -31,12 +31,15 @@ import { CopyButton } from "@/components/ui/CopyButton";
 import Link from "next/link";
 import { routes } from "@/lib/routes";
 import { stepSummary, type StepSummary } from "@/lib/workflowStepSummary";
+import { sleepSummary } from "@/lib/workflowSleep";
+import { waitSummary } from "@/lib/workflowDeadlines";
 import { isLoopStep, type LoopKindStep, type WorkflowSpec, type WorkflowStep } from "@/lib/workflows";
 
 export const NODE_STATE_LABELS: Record<NodeState, string> = {
   pending: "Pending",
   running: "Running",
   waiting: "Waiting",
+  sleeping: "Sleeping",
   completed: "Completed",
   failed: "Failed",
   // A step the run never executed. "Skipped" is the run status of a "nothing to do" exit, a different thing.
@@ -48,6 +51,7 @@ export const NODE_STATE_CLASSES: Record<NodeState, string> = {
   pending: "border-border bg-card text-card-foreground",
   running: "border-primary bg-accent text-accent-foreground ring-2 ring-primary/40 animate-pulse motion-reduce:animate-none",
   waiting: "border-warning bg-warning/10 text-warning-text",
+  sleeping: "border-info bg-info/10 text-info-text",
   completed: "border-success bg-success/10 text-success-text",
   failed: "border-destructive bg-destructive/10 text-destructive-text",
   skipped: "border-dashed border-border bg-muted text-muted-foreground opacity-40",
@@ -57,6 +61,7 @@ export const NODE_STATE_CLASSES: Record<NodeState, string> = {
 export const STEP_TYPE_LABELS: Record<WorkflowStep["type"], string> = {
   agent: "Agent",
   tool: "Tool",
+  workflow: "Workflow",
   branch: "Branch",
   parallel: "Parallel",
   approval: "Approval",
@@ -64,6 +69,7 @@ export const STEP_TYPE_LABELS: Record<WorkflowStep["type"], string> = {
   foreach: "Foreach",
   loop: "Loop",
   evaluate: "Evaluate",
+  sleep: "Sleep",
 };
 
 /** A step kind's label; an unknown kind (a newer spec) shows its raw type. */
@@ -85,7 +91,9 @@ export function stepSubtitle(step: WorkflowStep, agentNames?: Readonly<Record<st
   switch (step.type) {
     case "approval":
     case "input":
-      return `timeout ${step.timeout_hours}h`;
+      return waitSummary(step);
+    case "sleep":
+      return sleepSummary(step);
     case "branch":
       return `${step.cases.length} case${step.cases.length === 1 ? "" : "s"} + default`;
     case "parallel":
@@ -222,7 +230,7 @@ function LoopGroupNode({ data }: NodeProps<Node<StepNodeData>>) {
 const nodeTypes = { step: StepNode, loopGroup: LoopGroupNode };
 
 function edgeStyle(edge: GraphEdge, dead: boolean): Partial<Edge> {
-  const dashed = edge.kind === "join" || edge.kind === "default";
+  const dashed = edge.kind === "join" || edge.kind === "default" || edge.kind === "timeout";
   return {
     type: "smoothstep",
     label: edge.label,
@@ -553,7 +561,7 @@ export function useNotReachedOpen(): [boolean, (open: boolean) => void] {
 /** One line saying what a tool or agent step does: the tool id (monospace) or the agent's name (a link), then its input summary. */
 export function StepSummaryLine({ step, agentNames }: { step: WorkflowStep; agentNames?: Readonly<Record<string, string>> }) {
   const summary: StepSummary | null = stepSummary(step, agentNames);
-  const onError = step.type === "tool" && step.on_error === "continue";
+  const onError = (step.type === "tool" || step.type === "workflow") && step.on_error === "continue";
   if (!summary && !onError) return null;
   return (
     <span data-testid={`step-summary-${step.id}`} className="mt-0.5 flex min-w-0 flex-wrap items-baseline gap-x-1.5 text-caption text-foreground">
@@ -561,6 +569,8 @@ export function StepSummaryLine({ step, agentNames }: { step: WorkflowStep; agen
         <>
           {summary.kind === "agent" && summary.agentId ? (
             <Link href={routes.agentIndex(summary.agentId)} data-testid={`step-agent-link-${step.id}`} className="rounded-sm font-medium text-info-text underline-offset-2 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring" onClick={(e) => e.stopPropagation()}>{summary.lead}</Link>
+          ) : summary.kind === "workflow" && summary.workflowId ? (
+            <Link href={routes.workflow(summary.workflowId)} data-testid={`step-workflow-link-${step.id}`} className="rounded-sm font-medium text-info-text underline-offset-2 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring" onClick={(e) => e.stopPropagation()}>{summary.lead}</Link>
           ) : <span className="font-mono">{summary.lead}</span>}
           {summary.detail ? <span className="min-w-0 break-all text-muted-foreground">{summary.detail}</span> : null}
         </>
@@ -587,7 +597,7 @@ export interface WorkflowStepListProps {
    * closed at first (remembered in this browser). A selected step in the group opens it.
    */
   foldNotReached?: boolean;
-  /** Agent names by agent id, for an agent step's summary. */
+  /** Agent names by agent id (and workflow names by workflow id), for a step's summary. */
   agentNames?: Readonly<Record<string, string>>;
 }
 

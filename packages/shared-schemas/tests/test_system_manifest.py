@@ -41,7 +41,7 @@ def with_generated(raw: str) -> str:
 def test_the_committed_manifest_loads_and_its_generated_block_matches_the_code():
     raw = text()
     loaded = load_manifest(REPO / sm.MANIFEST_RELATIVE_PATH)
-    assert loaded.manifest_version == 2
+    assert loaded.manifest_version == 4
     assert loaded.manifest.generated.limits["workflow"]["max_steps"] > 0
     # the providers come from the API, so only the rest of the block is compared here
     block = yaml.safe_load(raw)["generated"]
@@ -109,7 +109,7 @@ def test_hand_written_text_may_not_repeat_a_generated_number_or_id():
 
 def test_an_unknown_key_or_an_undeclared_relationship_end_is_refused():
     with pytest.raises(ValueError):
-        parse_manifest(text().replace("manifest_version: 2", "manifest_version: 2\nsurprise: true", 1))
+        parse_manifest(text().replace("manifest_version: 4", "manifest_version: 4\nsurprise: true", 1))
     with pytest.raises(ValueError):
         parse_manifest(text().replace("target: worker, via: \"a durable queue", "target: nowhere, via: \"a durable queue", 1))
 

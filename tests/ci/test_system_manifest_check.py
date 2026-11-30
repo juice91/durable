@@ -78,10 +78,13 @@ def test_a_declared_gap_whose_designed_in_is_missing_fails(sources):
 def test_hand_written_changes_need_a_higher_manifest_version(sources):
     # The base is the committed text with the previous version number (the code supports the current one).
     current = MANIFEST.read_text(encoding="utf-8")
-    base = current.replace("manifest_version: 2", "manifest_version: 1", 1)
+    version = script.parse_manifest(current).manifest_version
+    now, previous = f"manifest_version: {version}\n", f"manifest_version: {version - 1}\n"
+    base = current.replace(now, previous, 1)
     edited = base.replace("Control plane.", "The control plane.", 1)
+    assert current != base != edited  # both replacements found their text
     assert any("bump it" in p for p in check(edited, sources, base_text=base))
-    bumped = edited.replace("manifest_version: 1", "manifest_version: 2", 1)
+    bumped = edited.replace(previous, now, 1)
     assert not any("bump it" in p for p in check(bumped, sources, base_text=base))
     assert not any("bump it" in p for p in check(base, sources, base_text=base))  # nothing changed
     assert not any("bump it" in p for p in check(edited, sources, base_text=None))  # no base to compare with

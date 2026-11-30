@@ -3,18 +3,34 @@
 The change is made in the source (ZITADEL), the single source of truth: this service holds no member data. Every call
 is admin only (`tenant.manage_members`, decided by the policy engine; the transitional `openaccess` engine allows
 every user). With no membership source configured the whole surface answers 404, the same as an unknown route, so a
-client cannot tell a missing plug-in from a missing page. Refusals of the source map to the service errors."""
+client cannot tell a missing plug-in from a missing page. Refusals of the source map to the service errors.
+
+The last admin is never demoted or removed, across replicas and a lagging identity provider. Each of the three writes
+holds the tenant's cross-replica lock (`services/member_lock.py`), so no check races another write. The source's own
+check reads a member list that can be a minute behind, so a demotion or removal also needs another admin in that list
+whom the platform has not taken away in the last minutes (`eap_run_store.member_removals`, recorded before the
+write)."""
 
 from __future__ import annotations
 
-from typing import Any
+import asyncio
+import logging
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from typing import Any, Protocol
 
-from eap_iam import Member, MembershipError, MembershipSource, Principal, ResourceRef
+from eap_iam import ROLE_ADMIN, Member, MembershipError, MembershipSource, Principal, ResourceRef
+from eap_observability.redaction import log_failure
 
 from eap_api.services.authz import AuthzService
 from eap_api.services.errors import Conflict, Forbidden, InvalidInput, NotFound, Unavailable
+from eap_api.services.member_lock import MemberWriteGate
+
+log = logging.getLogger(__name__)
 
 ACTION_MANAGE_MEMBERS = "manage_members"
+# Refusals a source raises before it writes anything: the removal recorded for this call did not happen.
+_NOTHING_WRITTEN = frozenset({"last_admin", "not_found", "invalid"})
 _ERRORS: dict[str, type[Exception]] = {
     "not_found": NotFound,
     "conflict": Conflict,
@@ -29,10 +45,33 @@ def _view(member: Member) -> dict[str, Any]:
     return member.model_dump()
 
 
+class AdminRemovals(Protocol):
+    def record(self, tenant_id: str, member_id: str) -> bool: ...
+
+    def recent(self, tenant_id: str) -> frozenset[str]: ...
+
+    def discard(self, tenant_id: str, member_id: str) -> None: ...
+
+
+async def _state(operation: Callable[..., Any], *args: str) -> Any:
+    """A call to the record of recent removals; without it no admin is taken away."""
+    try:
+        return await asyncio.to_thread(operation, *args)
+    except Exception as exc:
+        log_failure(log, "the record of recent admin removals failed", exc, code="members_state_unavailable")
+        raise Unavailable(
+            "members cannot be changed right now: recent changes cannot be checked", code="members_state_unavailable"
+        ) from None
+
+
 class MembersService:
-    def __init__(self, source: MembershipSource | None, authz: AuthzService) -> None:
+    def __init__(
+        self, source: MembershipSource | None, authz: AuthzService, gate: MemberWriteGate, removals: AdminRemovals
+    ) -> None:
         self._source = source
         self._authz = authz
+        self._gate = gate
+        self._removals = removals
 
     async def _guard(self, principal: Principal) -> MembershipSource:
         if self._source is None or not getattr(self._source, "configured", True):
@@ -66,7 +105,11 @@ class MembersService:
         source = await self._guard(principal)
         self._require_mutable(source)
         try:
-            return _view(await source.invite(principal.tenant_id, email, role))
+            async with self._gate.hold(principal.tenant_id):
+                member = await source.invite(principal.tenant_id, email, role)
+                if role == ROLE_ADMIN:
+                    await self._admin_again(principal.tenant_id, member.id)
+                return _view(member)
         except MembershipError as exc:
             raise self._refuse(exc) from None
 
@@ -74,7 +117,14 @@ class MembersService:
         source = await self._guard(principal)
         self._require_mutable(source)
         try:
-            return _view(await source.set_role(principal.tenant_id, member_id, role))
+            async with self._gate.hold(principal.tenant_id):
+                if role == ROLE_ADMIN:
+                    member = await source.set_role(principal.tenant_id, member_id, role)
+                    await self._admin_again(principal.tenant_id, member_id)
+                else:
+                    async with self._taking_admin(source, principal.tenant_id, member_id, "demoted"):
+                        member = await source.set_role(principal.tenant_id, member_id, role)
+                return _view(member)
         except MembershipError as exc:
             raise self._refuse(exc) from None
 
@@ -82,9 +132,40 @@ class MembersService:
         source = await self._guard(principal)
         self._require_mutable(source)
         try:
-            await source.remove(principal.tenant_id, member_id)
+            async with self._gate.hold(principal.tenant_id):
+                async with self._taking_admin(source, principal.tenant_id, member_id, "removed"):
+                    await source.remove(principal.tenant_id, member_id)
         except MembershipError as exc:
             raise self._refuse(exc) from None
+
+    @asynccontextmanager
+    async def _taking_admin(self, source: MembershipSource, tenant_id: str, member_id: str, verb: str) -> AsyncIterator[None]:
+        """Around a write after which `member_id` is no admin: another one must be certain to stay. The removal is
+        recorded first and stays recorded unless the source says nothing was written (a timeout may have written)."""
+        members = await source.list_members(tenant_id)
+        gone = await _state(self._removals.recent, tenant_id)
+        if not any(
+            ROLE_ADMIN in m.roles and m.status != "inactive" and m.id != member_id and m.id not in gone for m in members
+        ):
+            raise MembershipError(
+                "last_admin",
+                f"the last admin cannot be {verb}; promote someone else first (a change made in the last few minutes "
+                "may not count yet)",
+            )
+        added = await _state(self._removals.record, tenant_id, member_id)
+        try:
+            yield
+        except MembershipError as exc:
+            if added and exc.code in _NOTHING_WRITTEN:
+                await self._admin_again(tenant_id, member_id)
+            raise
+
+    async def _admin_again(self, tenant_id: str, member_id: str) -> None:
+        """Forget a recorded removal. A failure only leaves the check stricter until the entry expires."""
+        try:
+            await asyncio.to_thread(self._removals.discard, tenant_id, member_id)
+        except Exception as exc:
+            log_failure(log, "a recorded admin removal was not forgotten", exc, code="members_state_unavailable")
 
     @staticmethod
     def _require_mutable(source: MembershipSource) -> None:

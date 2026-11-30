@@ -11,9 +11,13 @@ Only with `--cloudflare-access TEAM` it also creates (or repairs) a confidential
 to use as its identity provider, and prints the Cloudflare setup. Without the option it neither reads nor writes such an
 application: one that exists is kept (it is never deleted here).
 
+Only with `--bot-app` it also creates (or repairs) the confidential web application of the Bot API server (code + PKCE,
+client secret, refresh tokens) and raises the instance's refresh token lifetimes to 30 days if they are shorter. Its
+client secret is never printed: it is written to the new file `--bot-secret-file` names, readable by its owner only.
+
 A second run changes nothing: every step first reads what exists and writes only a difference. The client ids and the
-Access client secret go to STDOUT only, as instructions for the operator; nothing is logged, and the secret is shown
-once, when ZITADEL issues it (`--rotate-access-secret` issues a new one).
+Access client secret go to STDOUT only, as instructions for the operator; nothing is logged, and a secret is issued
+once, when ZITADEL creates the application (`--rotate-access-secret` and `--rotate-bot-secret` issue a new one).
 
 `--platform-users` and `--instance-policy` do something else (and only that): the split machine users and the instance
 login policy of the tenant provisioning design; see `platform_setup`."""
@@ -25,7 +29,7 @@ import asyncio
 import os
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, TextIO
 
@@ -41,9 +45,15 @@ PROJECT_NAME = "durable"
 ROLES = (("admin", "Admin"), ("editor", "Editor"), ("viewer", "Viewer"))
 STUDIO_APP = "Durable Studio"
 ACCESS_APP = "Cloudflare Access"
+BOT_APP = "Durable Bot API"
 DEFAULT_ISSUER = "https://auth.example-org.ai"
 DEFAULT_PUBLIC_URL = "https://durable.example-org.ai"
 DEFAULT_LOOPBACK_URL = "http://127.0.0.1:13000"
+DEFAULT_BOT_URL = "https://bot.example-org.ai"
+DEFAULT_BOT_LOOPBACK_URL = "http://127.0.0.1:13100"
+REFRESH_IDLE_MINIMUM = 30 * 24 * 3600  # seconds
+OIDC_SETTINGS = "/admin/v1/settings/oidc"
+OIDC_LIFETIMES = ("accessTokenLifetime", "idTokenLifetime", "refreshTokenIdleExpiration", "refreshTokenExpiration")
 EQUALS = "TEXT_QUERY_METHOD_EQUALS"
 EQUALS_IC = "TEXT_QUERY_METHOD_EQUALS_IGNORE_CASE"
 
@@ -66,6 +76,8 @@ class Result:
     access_client_id: str = ""
     access_client_secret: str | None = None  # only on the run that created (or rotated) it
     admin_user_id: str = ""
+    bot_client_id: str = ""
+    bot_secret_issued: bool = False  # the secret itself is never kept here: it goes straight to the operator's file
     changes: list[str] = field(default_factory=list)
     planned: list[str] = field(default_factory=list)  # dry run: what WOULD be written
 
@@ -98,6 +110,16 @@ def access_config(team: str) -> dict[str, Any]:
     }
 
 
+def bot_config(bot_url: str, loopback_url: str) -> dict[str, Any]:
+    """The Bot API server: Studio's redirect and token settings, as a confidential web client. It sends PKCE as well as
+    the secret (ZITADEL checks a code challenge whenever the authorization request carries one)."""
+    return {
+        **studio_config(bot_url, loopback_url),
+        "appType": "OIDC_APP_TYPE_WEB",
+        "authMethodType": "OIDC_AUTH_METHOD_TYPE_BASIC",
+    }
+
+
 # ZITADEL's JSON responses OMIT enum fields holding the proto zero value. These are the zero values (enum value 0) of
 # zitadel/app.proto: OIDCAppType.OIDC_APP_TYPE_WEB = 0, OIDCAuthMethodType.OIDC_AUTH_METHOD_TYPE_BASIC = 0 and
 # OIDCTokenType.OIDC_TOKEN_TYPE_BEARER = 0. A missing key therefore means that value, not "different".
@@ -125,13 +147,17 @@ def _same(existing: Mapping[str, Any], desired: Mapping[str, Any], keys: tuple[s
 
 class Bootstrap:
     def __init__(self, client: ManagementClient, *, tenant: str, public_url: str, loopback_url: str, access_team: str | None,
-                 admin_user: str, rotate_access_secret: bool = False, dry_run: bool = False) -> None:
+                 admin_user: str, rotate_access_secret: bool = False, dry_run: bool = False, bot: dict[str, Any] | None = None,
+                 rotate_bot_secret: bool = False, store_bot_secret: Callable[[str], None] | None = None) -> None:
         self.client = client
         self.tenant = tenant
         self.studio = studio_config(public_url, loopback_url)
         self.access = access_config(access_team) if access_team else None  # None: not asked for
         self.admin_user = admin_user
         self.rotate = rotate_access_secret
+        self.bot = bot  # None: not asked for
+        self.rotate_bot = rotate_bot_secret
+        self.store_bot_secret = store_bot_secret
         self.dry_run = dry_run
         self._project_exists = True
         self.result = Result()
@@ -141,9 +167,16 @@ class Bootstrap:
         res.org_id = await self._org()
         res.project_id = await self._project()
         await self._roles()
-        res.studio_client_id = await self._app(STUDIO_APP, self.studio, STUDIO_CONFIG_KEYS, public=True)
+        res.studio_client_id = await self._app(STUDIO_APP, self.studio, STUDIO_CONFIG_KEYS)
         if self.access:
-            res.access_client_id = await self._app(ACCESS_APP, self.access, ACCESS_CONFIG_KEYS, public=False)
+            res.access_client_id = await self._app(
+                ACCESS_APP, self.access, ACCESS_CONFIG_KEYS, secret=self._keep_access_secret, rotate=self.rotate
+            )
+        if self.bot:
+            res.bot_client_id = await self._app(
+                BOT_APP, self.bot, STUDIO_CONFIG_KEYS, secret=self._keep_bot_secret, rotate=self.rotate_bot
+            )
+            await self._refresh_lifetimes()
         res.admin_user_id = await self._admin_grant()
         return res
 
@@ -193,7 +226,11 @@ class Bootstrap:
                 )
                 self.result.changes.append(f"created role {key}")
 
-    async def _app(self, name: str, desired: dict[str, Any], keys: tuple[str, ...], *, public: bool) -> str:
+    async def _app(
+        self, name: str, desired: dict[str, Any], keys: tuple[str, ...], *,
+        secret: Callable[[str, str | None], None] | None = None, rotate: bool = False,
+    ) -> str:
+        """Create or repair one application; `secret` (confidential applications only) receives an issued client secret."""
         pid = self.result.project_id
         found = (
             await self._call(
@@ -218,21 +255,50 @@ class Bootstrap:
                     # Defence in depth: ZITADEL rejects a PUT that changes nothing (HTTP 400, COMMAND-1m88i).
                     if "COMMAND-1m88i" not in str(exc) and "No changes" not in str(exc):
                         raise
-            if not public and self.rotate:
+            if secret and rotate:
                 made = await self._call(
                     "POST", f"/management/v1/projects/{pid}/apps/{app['id']}/oidc_config/_generate_client_secret", {}
                 )
-                self.result.access_client_secret = made.get("clientSecret") or None
                 self.result.changes.append(f"rotated the client secret of {name}")
+                secret(name, made.get("clientSecret") or None)
             return client_id
         made = await self._call("POST", f"/management/v1/projects/{pid}/apps/oidc", {"name": name, **desired})
         self.result.changes.append(f"created application {name}")
-        if not public:
-            self.result.access_client_secret = made.get("clientSecret") or None
         client_id = str(made.get("clientId") or "")
         if not client_id:
             raise BootstrapError(f"ZITADEL did not return a client id for {name!r}")
+        if secret:
+            secret(name, made.get("clientSecret") or None)
         return client_id
+
+    def _keep_access_secret(self, name: str, value: str | None) -> None:
+        self.result.access_client_secret = value
+
+    def _keep_bot_secret(self, name: str, value: str | None) -> None:
+        if self.dry_run:
+            return
+        if not value or self.store_bot_secret is None:
+            raise BootstrapError(f"ZITADEL returned no client secret for {name!r}: run again with --rotate-bot-secret")
+        self.store_bot_secret(value)
+        self.result.bot_secret_issued = True
+
+    async def _refresh_lifetimes(self) -> None:
+        """The Bot keeps working between visits on its refresh token, so the idle lifetime must be 30 days or more. The
+        setting is the INSTANCE's (it applies to every application); it is only ever raised. ZITADEL rotates refresh
+        tokens itself: there is nothing to switch on."""
+        have = (await self._call("GET", OIDC_SETTINGS)).get("settings") or {}
+        try:
+            seconds = {key: float(str(have[key]).removesuffix("s")) for key in OIDC_LIFETIMES}
+        except (KeyError, ValueError):
+            raise BootstrapError(f"GET {OIDC_SETTINGS} did not answer the four token lifetimes") from None
+        if min(seconds["refreshTokenIdleExpiration"], seconds["refreshTokenExpiration"]) >= REFRESH_IDLE_MINIMUM:
+            return
+        wanted = {key: have[key] for key in OIDC_LIFETIMES}
+        for key in ("refreshTokenIdleExpiration", "refreshTokenExpiration"):  # the absolute one bounds the idle one
+            if seconds[key] < REFRESH_IDLE_MINIMUM:
+                wanted[key] = f"{REFRESH_IDLE_MINIMUM}s"
+        await self._call("PUT", OIDC_SETTINGS, wanted)
+        self.result.changes.append("raised the instance refresh token lifetimes to at least 30 days")
 
     async def _admin_grant(self) -> str:
         want = self.admin_user.strip().lower()
@@ -273,7 +339,7 @@ class Bootstrap:
         return user_id
 
 
-_FUTURE = (("created", "create"), ("updated", "update"), ("granted", "grant"), ("added", "add"), ("rotated", "rotate"))
+_FUTURE = (("created", "create"), ("updated", "update"), ("granted", "grant"), ("added", "add"), ("rotated", "rotate"), ("raised", "raise"))
 
 
 def _would(change: str) -> str:
@@ -303,8 +369,10 @@ def render_dry_run(res: Result, *, issuer: str, calls: list[tuple[str, str, int]
     return "\n".join(lines) + "\n"
 
 
-def render(res: Result, *, issuer: str, tenant: str, access_team: str | None = None) -> str:
-    """The operator's instructions. With `_access_setup`, the ONLY place the client ids and the Access secret are written."""
+def render(res: Result, *, issuer: str, tenant: str, access_team: str | None = None, bot: dict[str, Any] | None = None,
+           bot_secret_file: str = "") -> str:
+    """The operator's instructions. With `_access_setup`, the ONLY place the client ids and the Access secret are written.
+    The Bot's client secret is never in here: `_bot_setup` names the file that holds it."""
     lines = [
         "ZITADEL bootstrap complete." if res.changes else "ZITADEL bootstrap: nothing to change (already set up).",
         *(f"  - {change}" for change in res.changes),
@@ -320,6 +388,8 @@ def render(res: Result, *, issuer: str, tenant: str, access_team: str | None = N
     ]
     if access_team:
         lines += _access_setup(res, issuer=issuer, team=access_team)
+    if bot:
+        lines += _bot_setup(res, issuer=issuer, config=bot, secret_file=bot_secret_file)
     lines += ["", f"Bootstrap admin user id: {res.admin_user_id} (holds the admin role)"]
     return "\n".join(lines) + "\n"
 
@@ -339,6 +409,67 @@ def _access_setup(res: Result, *, issuer: str, team: str) -> list[str]:
             "  The client secret is shown only now. Store it as EAP_ZITADEL_ACCESS_CLIENT_SECRET in your secret store at once.",
         ]
     return lines + ["  Client secret                    (not shown: already issued; run again with --rotate-access-secret for a new one)"]
+
+
+def _bot_setup(res: Result, *, issuer: str, config: Mapping[str, Any], secret_file: str) -> list[str]:
+    scopes = (
+        f"openid email profile offline_access urn:zitadel:iam:org:project:id:{res.project_id}:aud"
+        " urn:zitadel:iam:org:projects:roles urn:zitadel:iam:user:resourceowner"
+    )
+    lines = [
+        "",
+        f"Bot API server sign-in ({BOT_APP}: authorization code + PKCE, client_secret_basic):",
+        f"  Issuer                           {issuer}",
+        f"  Client ID                        {res.bot_client_id}",
+        f"  Redirect URIs                    {' '.join(config['redirectUris'])}",
+        f"  Post-logout URIs                 {' '.join(config['postLogoutRedirectUris'])}",
+        f"  Scopes                           {scopes}",
+    ]
+    if res.bot_secret_issued:
+        return lines + [
+            f"  Client secret                    written to {secret_file} (owner-only; not printed)",
+            "  Store it in your secret store for the Bot API server's deployment, then delete the file.",
+        ]
+    return lines + ["  Client secret                    (not issued by this run; --rotate-bot-secret issues a new one)"]
+
+
+class SecretFile:
+    """A new owner-only file, opened before ZITADEL is asked for a secret (a secret that cannot be saved is lost).
+    An existing file is never overwritten; a file that received nothing is removed."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._handle = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8")
+        self._written = False
+
+    def write(self, secret: str) -> None:
+        try:
+            self._handle.write(secret)
+            self._handle.flush()
+        except OSError as exc:
+            raise BootstrapError(
+                f"cannot write the bot secret file ({type(exc).__name__}): run again with --rotate-bot-secret"
+            ) from None
+        self._written = True
+
+    def close(self) -> None:
+        self._handle.close()
+        if not self._written:
+            os.unlink(self.path)
+
+
+def _bot_url(value: str) -> str:
+    url = value.strip().rstrip("/")
+    if not re.fullmatch(r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d+)?", url):
+        raise argparse.ArgumentTypeError("expected https://<host>[:port], without a path or a wildcard")
+    return url
+
+
+def _bot_loopback_url(value: str) -> str:
+    url = value.strip().rstrip("/")
+    if not re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", url):
+        raise argparse.ArgumentTypeError("expected http://127.0.0.1:<port>")
+    return url
 
 
 def _team(value: str) -> str:
@@ -365,6 +496,15 @@ def _args(argv: list[str] | None, env: Mapping[str, str]) -> argparse.Namespace:
     p.add_argument("--dry-run", action="store_true",
                    help="read only: call the API to see what exists, print what a real run would create, write nothing")
     p.add_argument("--rotate-access-secret", action="store_true", help="with --cloudflare-access: issue a new client secret for that application")
+    p.add_argument("--bot-app", action="store_true",
+                   help="also create or repair the web application the Bot API server signs people in through, and raise the "
+                        "instance's refresh token lifetimes to 30 days if shorter")
+    p.add_argument("--bot-url", type=_bot_url, help=f"with --bot-app: the Bot's public URL (default: {DEFAULT_BOT_URL})")
+    p.add_argument("--bot-loopback-url", type=_bot_loopback_url,
+                   help=f"with --bot-app: the Bot API server in development (default: {DEFAULT_BOT_LOOPBACK_URL})")
+    p.add_argument("--bot-secret-file", help="with --bot-app: a new file (mode 0600) that receives the client secret when "
+                                             "one is issued; not needed with --dry-run")
+    p.add_argument("--rotate-bot-secret", action="store_true", help="with --bot-app: issue a new client secret for that application")
     p.add_argument("--platform-users", action="store_true",
                    help="create platform-provisioner and platform-members with their memberships; print each new key once")
     p.add_argument("--instance-policy", action="store_true",
@@ -380,6 +520,12 @@ def _args(argv: list[str] | None, env: Mapping[str, str]) -> argparse.Namespace:
         p.error("--rotate-access-secret needs --cloudflare-access")
     if args.cloudflare_access and (args.platform_users or args.instance_policy):
         p.error("--cloudflare-access cannot be combined with --platform-users or --instance-policy")
+    if not args.bot_app and any((args.bot_url, args.bot_loopback_url, args.bot_secret_file, args.rotate_bot_secret)):
+        p.error("--bot-url, --bot-loopback-url, --bot-secret-file and --rotate-bot-secret need --bot-app")
+    if args.bot_app and not (args.bot_secret_file or args.dry_run):
+        p.error("--bot-app needs --bot-secret-file (or --dry-run)")
+    if args.bot_app and (args.platform_users or args.instance_policy):
+        p.error("--bot-app cannot be combined with --platform-users or --instance-policy")
     if args.rotate_key and not args.platform_users:
         p.error("--rotate-key needs --platform-users")
     if args.no_force_mfa and not args.instance_policy:
@@ -435,10 +581,20 @@ async def amain(
         return 2
     issuer = args.issuer.rstrip("/")
     host = issuer.split("://", 1)[-1].split("/", 1)[0]
+    bot = bot_config(args.bot_url or DEFAULT_BOT_URL, args.bot_loopback_url or DEFAULT_BOT_LOOPBACK_URL) if args.bot_app else None
+    secret_file = None
+    if bot and not args.dry_run:
+        try:
+            secret_file = SecretFile(args.bot_secret_file)
+        except OSError as exc:
+            print(f"cannot create the bot secret file {args.bot_secret_file}: {type(exc).__name__} "
+                  "(it must be a new file in an existing directory)", file=sys.stderr)
+            return 2
     client = ManagementClient(api_url=args.api_url or issuer, issuer=issuer, host=host, key=key, http=http)
     boot = Bootstrap(
         client, tenant=args.tenant, public_url=args.public_url, loopback_url=args.loopback_url,
         access_team=args.cloudflare_access, admin_user=args.admin_user, rotate_access_secret=args.rotate_access_secret, dry_run=args.dry_run,
+        bot=bot, rotate_bot_secret=args.rotate_bot_secret, store_bot_secret=secret_file.write if secret_file else None,
     )
     platform = args.platform_users or args.instance_policy
     try:
@@ -448,16 +604,21 @@ async def amain(
         result = await boot.run()
     except (BootstrapError, ZitadelApiError) as exc:
         print(f"bootstrap failed: {exc}", file=sys.stderr)
+        if boot.result.bot_secret_issued:
+            print(f"the client secret of {BOT_APP} was issued and is in {args.bot_secret_file}", file=sys.stderr)
         if client.trace:  # what was reached before it failed
             print("calls made: " + ", ".join(f"{m} {p} -> {st or 'no answer'}" for m, p, st in client.trace), file=sys.stderr)
         return 1
     finally:
+        if secret_file:
+            secret_file.close()
         if http is None:
             await client.aclose()
     if args.dry_run:
         out.write(render_dry_run(result, issuer=issuer, calls=client.trace))
         return 0
-    out.write(render(result, issuer=issuer, tenant=args.tenant, access_team=args.cloudflare_access))
+    out.write(render(result, issuer=issuer, tenant=args.tenant, access_team=args.cloudflare_access, bot=bot,
+                     bot_secret_file=args.bot_secret_file or ""))
     return 0
 
 

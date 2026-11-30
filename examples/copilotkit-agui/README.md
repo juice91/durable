@@ -13,6 +13,7 @@ It shows:
 | Server tool calls (MCP, built-in) with CopilotKit's tool card | `useDefaultRenderTool()` in `app/chat.tsx` |
 | A frontend tool that runs in the browser | `useFrontendTool` (`set_theme_color`) |
 | A human-in-the-loop tool: the agent asks, the user answers | `useHumanInTheLoop` (`confirm_with_user`) |
+| Page context: a readable fills the agent's `page` context field | `useAgentContext` (`PageContext` in `app/chat.tsx`), agent `pageAware` |
 | Approvals of gated tools and workflow approval steps (AG-UI interrupts) | `useInterrupt` |
 | A workflow's read-only progress (`STATE_SNAPSHOT` / `STATE_DELTA`) | `WorkflowState` |
 
@@ -26,6 +27,11 @@ Exact pins: `@copilotkit/runtime@1.83.0`, `@copilotkit/react-core@1.83.0`, `@ag-
 on. Another copy makes two `AbstractAgent` classes, and the runtime's `agents` map fails to
 typecheck. The example has its own pnpm workspace root and lockfile; it is not part of the repo's
 workspace.
+
+`package.json` also has `pnpm.overrides` that move vulnerable transitive pins to fixed versions
+(`postcss`, `undici` 5, `graphql-scalars`, `katex`, `@hono/node-server`). `zod` stays on 3.x, with a
+known advisory (GHSA-mrhx-c7xc-m3w5, fixed only in 4.x): CopilotKit's A2UI packages do not build
+with zod 4. Do not expose this example to untrusted clients.
 
 ## Try it on a throwaway stack (no LLM)
 
@@ -46,6 +52,7 @@ The scripted models take JSON prompts. Pick the agent in the header, then type:
 | `pydanticosAgent` | `{"tool": "lookup_order", "args": {"order_id": "42"}}` | The MCP tool runs on the server; its card shows the result |
 | `browserTools` | `{"tool": "set_theme_color", "args": {"color": "teal"}}` | The page's accent turns teal; the agent answers `tool said: …` |
 | `browserTools` | `{"tool": "confirm_with_user", "args": {"question": "Ship it?"}}` | Yes/No buttons; the answer continues the turn |
+| `pageAware` | Pick a page above the chat, then type anything | The answer quotes the instructions with `{{context.page}}` filled by the readable |
 | `gatedTickets` | `{"tool": "tickets.create", "args": {"title": "Printer", "body": "On fire"}}` | An approval card; Approve runs the tool once on the server |
 | `pydanticosWorkflow` | `{"q": "refund order 42"}` | The agent step, then an approval card; the side panel shows the steps |
 | `pydanticosAgent` | `{"tool": "slow_lookup", "args": {"order_id": "7", "seconds": 8}}`, then reload during the call and send another message | The missed answer appears, then the new turn runs (previous-turn healing) |
@@ -66,6 +73,10 @@ same agents on a dev-mode API with a real model.
 
 ## Behaviour worth knowing
 
+- **Page context.** CopilotKit's readables (`useAgentContext`, the v2 name of
+  `useCopilotReadable`) become AG-UI `context`. A description equal to an agent's context field
+  fills it; any other entry reaches the model only for an agent with `accept_client_context`. See
+  [page context](../../docs/ag-ui.md#page-context-context).
 - **One workflow run per thread.** A workflow thread is one run; use "New thread" for the next
   one. Client tools are scoped to agents (`agentId` on the hooks), because CopilotKit sends every
   unscoped tool to every agent, and a workflow run refuses client tools.

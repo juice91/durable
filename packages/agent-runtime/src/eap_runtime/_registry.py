@@ -4,6 +4,7 @@ import re
 from typing import Any, Callable
 
 from eap_schemas import ToolDeclaration
+from eap_schemas.secrets import SecretArguments
 from pydantic_ai.tools import Tool
 
 
@@ -52,12 +53,17 @@ class ToolRegistry:
         description: str = "",
         side_effect: bool = False,
         external_idempotent: bool = False,
+        secret_args: SecretArguments = SecretArguments(),
+        own_ledger: bool = False,
         approval_summary: Callable[[dict], str] | None = None,
     ) -> None:
         """Bind an implementation to a declaration.
 
         `approval_summary(args) -> str` words what a gated call would do; the approval card shows it
         above the arguments (`summary_for`).
+
+        `secret_args`, `own_ledger`, `side_effect` and `external_idempotent` describe a tool registered by id; a declaration
+        carries its own.
 
         String IDs remain supported for dynamically registered test and extension tools. Built-in
         tools use declarations so their public metadata cannot drift from their implementations.
@@ -74,6 +80,9 @@ class ToolRegistry:
                 "description": description,
                 "side_effect": side_effect,
                 "external_idempotent": external_idempotent,
+                "secret_args": secret_args,
+                "repeatable_when": {},
+                "own_ledger": own_ledger,
             }
         else:
             tool_id = declaration.id
@@ -89,6 +98,9 @@ class ToolRegistry:
                 "description": declaration.description,
                 "side_effect": declaration.side_effect,
                 "external_idempotent": declaration.external_idempotent,
+                "secret_args": declaration.secret_args,
+                "repeatable_when": declaration.repeatable_when,
+                "own_ledger": declaration.own_ledger,
             }
         if tool_id in self._tools:
             raise ValueError(f"Tool '{tool_id}' is already registered")

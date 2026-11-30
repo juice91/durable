@@ -8,6 +8,8 @@ Tables (Alembic owns them; the models here are what `alembic check` compares):
 - `kb_documents`: the latest uploaded content of `(tenant_id, kb_id, document_key)`.
   `latest_version` counts changing uploads, `active_version` is the version retrieval reads (NULL
   until the first ingest finalises).
+- Images (0055, docs/knowledge/images.md): a chunk of `kind` 'image' has its record in `image` and its
+  bytes in the blob store; `kb_documents.image_extraction` says which version had images extracted.
 - `kb_chunks`: chunk rows per `(document_id, doc_version, generation, ordinal)`, embedding NULL
   until embedded. Partial expression HNSW index per dimension (768, 1024, 1536).
 
@@ -43,11 +45,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -69,13 +70,21 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID as PG_UUID, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column, sessionmaker
 
+from eap_schemas import settings as platform_settings
 from eap_schemas import EmbeddingDimensionMismatch, KnowledgeBaseNotFound
 from eap_schemas.embedding_policy import ALLOWED_EMBEDDING_DIMENSIONS, parse_embedding_model_id
 from eap_schemas.tools import KNOWLEDGE_SEARCH_TOOL_ID
 from eap_schemas.knowledge import (
     MAX_CHUNKS_PER_KNOWLEDGE_BASE,
+    CHUNK_KIND_IMAGE,
+    CHUNK_KIND_TEXT,
+    IMAGE_ORDINAL_BASE,
     MAX_DOCUMENTS_PER_KNOWLEDGE_BASE,
+    ChunkImage,
     ChunkingConfig,
+    ExtractConfig,
+    image_approx_tokens,
+    image_embed_hash,
     validate_filter,
     validate_metadata,
 )
@@ -123,6 +132,8 @@ EXACT_SEARCH_MAX_CHUNKS_ENV = "EAP_KB_EXACT_SEARCH_MAX_CHUNKS"
 MAX_SEARCH_TOP_K = 200
 DEFAULT_BATCH_CHUNKS = 64
 DEFAULT_BATCH_TOKENS = 100_000
+# Images per embedding batch: each is a request of its own, and a retry repeats the batch.
+MAX_BATCH_IMAGES = 8
 _INSERT_BATCH = 500  # chunk rows per INSERT (17 parameters each, well under psycopg's 65,535)
 
 
@@ -188,6 +199,8 @@ class KbDocumentModel(Base):
     error: Mapped[str | None] = mapped_column("error", Text, nullable=True)
     chunk_count: Mapped[int] = mapped_column("chunk_count", Integer, nullable=False, server_default=text("0"))
     last_run_id: Mapped[str | None] = mapped_column("last_run_id", String, nullable=True)
+    # {"doc_version", "stamp", "images"}: the images of that version were extracted with that setting.
+    image_extraction: Mapped[dict | None] = mapped_column("image_extraction", JSONB, nullable=True, deferred=True)
     created_at: Mapped[datetime] = mapped_column(
         "created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
@@ -239,6 +252,8 @@ class KbChunkModel(Base):
     created_at: Mapped[datetime] = mapped_column(
         "created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
+    kind: Mapped[str] = mapped_column("kind", String, nullable=False, server_default=text("'text'"))
+    image: Mapped[dict | None] = mapped_column("image", JSONB, nullable=True)
     # Untyped vector (`public.vector` in the migration): one column for every dimension, with the
     # partial expression HNSW indexes below. Writes cast the text form; the ORM never loads it.
     embedding: Mapped[Any] = mapped_column("embedding", Vector(), nullable=True, deferred=True)
@@ -262,6 +277,9 @@ class KbChunkModel(Base):
         CheckConstraint(CHUNK_EMBEDDING_CHECK, name="ck_kb_chunks_embedding"),
         Index("ix_kb_chunks_tenant_kb_generation", "tenant_id", "kb_id", "generation", "document_id"),
         Index("ix_kb_chunks_tenant_kb_generation_hash", "tenant_id", "kb_id", "generation", "embed_text_hash"),
+        Index(
+            "ix_kb_chunks_images", "tenant_id", "kb_id", "generation", postgresql_where=text("kind = 'image'")
+        ),
         # The un-embedded chunks of a generation, in batch order (next batch, progress, cache fill).
         Index(
             "ix_kb_chunks_unembedded",
@@ -284,25 +302,13 @@ class KbChunkModel(Base):
 
 def exact_search_max_chunks() -> int:
     """EAP_KB_EXACT_SEARCH_MAX_CHUNKS (default EXACT_SEARCH_MAX_CHUNKS; 0 turns the fallback off)."""
-    raw = os.environ.get(EXACT_SEARCH_MAX_CHUNKS_ENV)
-    try:
-        return max(0, int(raw)) if raw else EXACT_SEARCH_MAX_CHUNKS
-    except ValueError:
-        return EXACT_SEARCH_MAX_CHUNKS
+    return platform_settings.get(EXACT_SEARCH_MAX_CHUNKS_ENV)
 
 
 def check_exact_search_max_chunks() -> None:
     """Startup check (API and worker): EAP_KB_EXACT_SEARCH_MAX_CHUNKS, when set, is an integer
-    of 0 or more. ValueError otherwise (searches would silently use the default)."""
-    raw = os.environ.get(EXACT_SEARCH_MAX_CHUNKS_ENV)
-    if raw is None or not raw.strip():
-        return
-    try:
-        value = int(raw)
-    except ValueError:
-        raise ValueError(f"{EXACT_SEARCH_MAX_CHUNKS_ENV} must be an integer of 0 or more, got {raw!r}") from None
-    if value < 0:
-        raise ValueError(f"{EXACT_SEARCH_MAX_CHUNKS_ENV} must be an integer of 0 or more, got {raw!r}")
+    of 0 or more. SettingError (a ValueError) otherwise."""
+    exact_search_max_chunks()
 
 
 # ---------------------------------------------------------------------------------------- errors
@@ -466,6 +472,8 @@ class PendingChunk:
     embed_text: str
     embed_text_hash: str
     approx_tokens: int
+    kind: str = CHUNK_KIND_TEXT
+    image: dict[str, Any] | None = None  # the ChunkImage record of an image chunk
 
 
 @dataclass(frozen=True)
@@ -521,6 +529,8 @@ class SearchHit:
     metadata: dict[str, Any]
     distance: float
     score: float  # 1 - cosine distance
+    kind: str = CHUNK_KIND_TEXT
+    image: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -533,6 +543,7 @@ class SearchResult:
 
     hits: list[SearchHit]
     moved: dict[str, str]
+    images: list[SearchHit] = field(default_factory=list)  # image chunks, only when asked for
 
 
 _UNSET: Any = object()
@@ -639,6 +650,17 @@ def _doc_dict(row: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+# A document `d` whose latest version is in flight under a live run (see
+# `outdated_extraction_documents`; binds :orphan).
+_IN_FLIGHT = (
+    "(d.status IN ('pending', 'ingesting')"
+    " AND (d.active_version IS NULL OR d.latest_version > d.active_version)"
+    " AND (EXISTS (SELECT 1 FROM runs r WHERE r.tenant_id = d.tenant_id AND r.id = d.last_run_id"
+    "     AND r.status NOT IN ('completed', 'failed', 'needs_attention', 'skipped'))"
+    "   OR (NOT EXISTS (SELECT 1 FROM runs r WHERE r.tenant_id = d.tenant_id AND r.id = d.last_run_id)"
+    "     AND d.updated_at > now() - make_interval(secs => :orphan))))"
+)
+
 # A metadata filter key with its own meaning: a path prefix on the `path` metadata (equality filters
 # `kind`, `language` and `path` already work on the document metadata copied to every chunk).
 PATH_PREFIX_FILTER_KEY = "path_prefix"
@@ -710,6 +732,28 @@ def _scrub_search_tester_runs(conn: Any, tenant_id: str, kb_id: str, *, document
     )
     _scrub_runs(conn, tenant_id, run_ids, all_side_effects=True)
     return run_ids
+
+
+def _search_hit(r: Mapping[str, Any]) -> SearchHit:
+    return SearchHit(
+        chunk_id=str(r["id"]),
+        kb_id=str(r["kb_id"]),
+        document_id=str(r["document_id"]),
+        document_key=r["document_key"],
+        document_title=r["document_title"],
+        doc_version=r["doc_version"],
+        generation=r["generation"],
+        ordinal=r["ordinal"],
+        title=r["title"],
+        heading_path=tuple(r["heading_path"] or ()),
+        anchor_url=r["anchor_url"],
+        content=r["content"],
+        metadata=r["metadata"] or {},
+        distance=float(r["distance"]),
+        score=1.0 - float(r["distance"]),
+        kind=r["kind"],
+        image=r["image"],
+    )
 
 
 class KnowledgeStore:
@@ -842,6 +886,34 @@ class KnowledgeStore:
         if row is None:
             raise KnowledgeBaseNotFound(kid)
         return _kb_dict(row)
+
+    def set_pdf_images(self, tenant_id: str, kb_id: str, mode: str) -> dict[str, Any]:
+        """Set `chunking.extract.pdf_images` (`off` removes it, so the stored config reads as before
+        images). Affects ingests from now on; existing documents change when they are re-extracted.
+        Raises KnowledgeBaseNotFound."""
+        kid = _canonical_uuid(kb_id)
+        if kid is None:
+            raise KnowledgeBaseNotFound(str(kb_id))
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                text("SELECT chunking FROM knowledge_bases WHERE tenant_id = :t AND id = :id FOR UPDATE"),
+                {"t": tenant_id, "id": kid},
+            ).first()
+            if row is None:
+                raise KnowledgeBaseNotFound(kid)
+            config = ChunkingConfig.model_validate(row.chunking)
+            extract = (config.extract or ExtractConfig()).model_copy(
+                update={"pdf_images": None if mode == "off" else ExtractConfig(pdf_images=mode).pdf_images}
+            )
+            chunking = config.model_copy(update={"extract": None if extract.is_empty() else extract})
+            updated = conn.execute(
+                text(
+                    "UPDATE knowledge_bases SET chunking = CAST(:c AS jsonb), updated_at = now()"
+                    " WHERE tenant_id = :t AND id = :id RETURNING *"
+                ),
+                {"t": tenant_id, "id": kid, "c": json.dumps(chunking.model_dump(mode="json"))},
+            ).mappings().one()
+        return _kb_dict(updated)
 
     def delete_knowledge_base(self, tenant_id: str, kb_id: str) -> bool:
         """Delete the knowledge base; its documents and chunks cascade in the same statement.
@@ -1387,12 +1459,7 @@ class KnowledgeStore:
                     "   ON cur.mime = lower(btrim(split_part(d.mime_type, ';', 1)))"
                     " LEFT JOIN ev ON ev.doc_id = CAST(d.id AS text)"
                     " WHERE d.tenant_id = :t AND d.kb_id = :kb"
-                    " AND NOT (d.status IN ('pending', 'ingesting')"
-                    "   AND (d.active_version IS NULL OR d.latest_version > d.active_version)"
-                    "   AND (EXISTS (SELECT 1 FROM runs r WHERE r.tenant_id = d.tenant_id AND r.id = d.last_run_id"
-                    "       AND r.status NOT IN ('completed', 'failed', 'needs_attention', 'skipped'))"
-                    "     OR (NOT EXISTS (SELECT 1 FROM runs r WHERE r.tenant_id = d.tenant_id AND r.id = d.last_run_id)"
-                    "       AND d.updated_at > now() - make_interval(secs => :orphan))))"
+                    f" AND NOT {_IN_FLIGHT}"
                     " AND CASE WHEN ev.data IS NOT NULL THEN (CASE WHEN cur.extractor IS NULL"
                     "   THEN ev.data ->> 'extractor' IS NOT NULL"
                     "   ELSE NOT (ev.data ->> 'extractor' IS NOT DISTINCT FROM cur.extractor"
@@ -1670,6 +1737,245 @@ class KnowledgeStore:
             session.commit()
         return UpsertResult(total=len(chunks), inserted=inserted)
 
+    def upsert_image_chunks(
+        self,
+        tenant_id: str,
+        document_id: str,
+        doc_version: int,
+        generation: int,
+        images: Sequence[Mapping[str, Any]],
+        *,
+        stamp: str,
+        metadata: Mapping[str, Any],
+        extractor_version: int,
+    ) -> UpsertResult:
+        """Make `images` (ChunkImage records, in page order) the version's image chunks in
+        `generation`, and record on the document that this version's images were extracted with
+        `stamp` (also when there are none). Rows already there for the same slot and picture are
+        kept with their embeddings, so a re-executed step inserts 0; others are replaced. The same
+        locks, errors and chunk cap as `upsert_chunks`."""
+        _require_tenant(tenant_id)
+        did = _require_uuid(document_id, "document_id")
+        meta = validate_metadata(dict(metadata))
+        records = [ChunkImage.model_validate(dict(image)) for image in images]
+        with self.Session() as session:
+            try:
+                kid = self._document_kb(session, tenant_id, did)
+                self._writable_generation(session, tenant_id, kid, int(generation), "FOR SHARE")
+                doc = session.execute(
+                    text(
+                        "SELECT kb_id, title, source_url FROM kb_documents WHERE tenant_id = :t AND id = :id"
+                        " FOR NO KEY UPDATE"
+                    ),
+                    {"t": tenant_id, "id": did},
+                ).mappings().first()
+                if doc is None or str(doc["kb_id"]) != kid:
+                    raise DocumentNotFound(did)
+            except Exception:
+                session.rollback()
+                raise
+            slot = {"t": tenant_id, "id": did, "v": int(doc_version), "g": int(generation)}
+            rows = []
+            for index, record in enumerate(records):
+                row_meta = {
+                    **meta,
+                    "eap": {"extractor": "pdf", "extractor_version": int(extractor_version), "page": record.page},
+                }
+                anchor = f"{doc['source_url']}#page={record.page}" if doc["source_url"] else None
+                rows.append(
+                    {
+                        "tenant_id": tenant_id,
+                        "kb_id": kid,
+                        "document_id": did,
+                        "doc_version": int(doc_version),
+                        "generation": int(generation),
+                        "ordinal": IMAGE_ORDINAL_BASE + index,
+                        "heading_path": [],
+                        "title": f"{doc['title']}, page {record.page}"[:500],
+                        "anchor_url": anchor,
+                        "content": record.caption or f"Image on page {record.page}",
+                        "embed_text": f"image:{record.sha256}",  # never sent: an image is embedded from its bytes
+                        "embed_text_hash": image_embed_hash(record.sha256),
+                        "approx_tokens": image_approx_tokens(record.width, record.height),
+                        "overlap": 0,
+                        "metadata": row_meta,
+                        "kind": CHUNK_KIND_IMAGE,
+                        "image": record.model_dump(mode="json"),
+                    }
+                )
+            session.execute(
+                text(
+                    "DELETE FROM kb_chunks c WHERE c.tenant_id = :t AND c.document_id = :id AND c.doc_version = :v"
+                    " AND c.generation = :g AND c.kind = 'image' AND NOT EXISTS (SELECT 1 FROM"
+                    " unnest(CAST(:ords AS int[]), CAST(:hashes AS text[])) AS n(ordinal, hash)"
+                    " WHERE n.ordinal = c.ordinal AND n.hash = c.embed_text_hash)"
+                ),
+                {**slot, "ords": [r["ordinal"] for r in rows], "hashes": [r["embed_text_hash"] for r in rows]},
+            )
+            others = session.execute(
+                text(
+                    "SELECT count(*) FROM kb_chunks WHERE tenant_id = :t AND kb_id = :kb AND generation = :g"
+                    " AND NOT (document_id = :id AND kind = 'image')"
+                ),
+                {"t": tenant_id, "kb": kid, "g": int(generation), "id": did},
+            ).scalar_one()
+            if others + len(rows) > MAX_CHUNKS_PER_KNOWLEDGE_BASE:
+                session.rollback()
+                raise KnowledgeBaseLimitExceeded(kid, "chunks", MAX_CHUNKS_PER_KNOWLEDGE_BASE)
+            inserted = 0
+            if rows:
+                inserted = len(
+                    session.execute(
+                        insert(KbChunkModel.__table__)
+                        .values(rows)
+                        .on_conflict_do_nothing(constraint="uq_kb_chunks_document_slot")
+                        .returning(KbChunkModel.__table__.c.id)
+                    ).all()
+                )
+            session.execute(
+                text(
+                    "UPDATE kb_documents SET image_extraction = CAST(:record AS jsonb)"
+                    " WHERE tenant_id = :t AND id = :id"
+                ),
+                {
+                    "t": tenant_id,
+                    "id": did,
+                    "record": json.dumps({"doc_version": int(doc_version), "stamp": stamp, "images": len(rows)}),
+                },
+            )
+            session.commit()
+        return UpsertResult(total=len(rows), inserted=inserted)
+
+    def drop_image_chunks(self, tenant_id: str, document_id: str, doc_version: int, generation: int) -> int:
+        """Remove the version's image chunks in `generation` and its image extraction record (their
+        embedding failed): the version goes on with its text. Returns the rows removed. Raises
+        DocumentNotFound, KnowledgeBaseNotFound, GenerationNotWritable."""
+        _require_tenant(tenant_id)
+        did = _require_uuid(document_id, "document_id")
+        with self.Session() as session:
+            kid = self._document_kb(session, tenant_id, did)
+            self._writable_generation(session, tenant_id, kid, int(generation), "FOR SHARE")
+            params = {"t": tenant_id, "id": did, "v": int(doc_version), "g": int(generation)}
+            removed = session.execute(
+                text(
+                    "DELETE FROM kb_chunks WHERE tenant_id = :t AND document_id = :id AND doc_version = :v"
+                    " AND generation = :g AND kind = 'image'"
+                ),
+                params,
+            ).rowcount
+            session.execute(
+                text(
+                    "UPDATE kb_documents SET image_extraction = NULL WHERE tenant_id = :t AND id = :id"
+                    " AND image_extraction ->> 'doc_version' = CAST(:v AS text)"
+                ),
+                params,
+            )
+            session.commit()
+        return removed
+
+    def image_extraction(self, tenant_id: str, document_id: str) -> dict[str, Any] | None:
+        """The document's image extraction record ({"doc_version", "stamp", "images"}), or None."""
+        did = _require_uuid(document_id, "document_id")
+        with self.engine.connect() as conn:
+            return conn.execute(
+                text("SELECT image_extraction FROM kb_documents WHERE tenant_id = :t AND id = :id"),
+                {"t": tenant_id, "id": did},
+            ).scalar()
+
+    def documents_missing_images(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        stamp: str,
+        mimes: Sequence[str],
+        *,
+        orphan_after_seconds: float = 60.0,
+    ) -> list[dict[str, Any]]:
+        """The documents (without content, by key) of the base MIME types `mimes` whose active version
+        did not have its images extracted with `stamp`. A document with a version in flight under a
+        live run is left out, as in `outdated_extraction_documents`; one with no active version is
+        too (its next ingest takes the images)."""
+        kid = _canonical_uuid(kb_id)
+        if kid is None or not mimes:
+            return []
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    f"SELECT {', '.join('d.' + c.strip() for c in _DOC_COLUMNS.split(','))} FROM kb_documents d"
+                    " WHERE d.tenant_id = :t AND d.kb_id = :kb AND d.active_version IS NOT NULL"
+                    " AND lower(btrim(split_part(d.mime_type, ';', 1))) = ANY(CAST(:mimes AS text[]))"
+                    " AND (d.image_extraction ->> 'doc_version' IS DISTINCT FROM CAST(d.active_version AS text)"
+                    "   OR d.image_extraction ->> 'stamp' IS DISTINCT FROM :stamp)"
+                    f" AND NOT {_IN_FLIGHT}"
+                    " ORDER BY d.document_key"
+                ),
+                {"t": tenant_id, "kb": kid, "mimes": list(mimes), "stamp": stamp, "orphan": float(orphan_after_seconds)},
+            ).mappings().all()
+        return [_doc_dict(r) for r in rows]
+
+    def has_image_chunks(self, tenant_id: str, kb_ids: Iterable[str]) -> bool:
+        """Whether any of the tenant's knowledge bases among `kb_ids` has an image chunk in its active
+        or pending generation."""
+        ids = [i for i in (_canonical_uuid(k) for k in kb_ids) if i is not None]
+        if not ids:
+            return False
+        with self.engine.connect() as conn:
+            return bool(
+                conn.execute(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM knowledge_bases kb JOIN kb_chunks c ON c.tenant_id = kb.tenant_id"
+                        " AND c.kb_id = kb.id AND c.generation IN (kb.active_generation, kb.pending_generation)"
+                        " WHERE kb.tenant_id = :t AND kb.id = ANY(CAST(:ids AS uuid[])) AND c.kind = 'image')"
+                    ),
+                    {"t": tenant_id, "ids": ids},
+                ).scalar()
+            )
+
+    def find_image(self, tenant_id: str, kb_ids: Iterable[str], sha256: str) -> dict[str, Any] | None:
+        """The image `sha256` as an ACTIVE chunk of one of the tenant's knowledge bases among `kb_ids`
+        references it: {"kb_id", "document_key", "document_title", "image"}, or None. The authority for
+        serving its bytes."""
+        ids = [i for i in (_canonical_uuid(k) for k in kb_ids) if i is not None]
+        if not ids or not _SHA256_HEX.fullmatch(sha256 or ""):
+            return None
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT c.kb_id, d.document_key, d.title AS document_title, c.image FROM kb_chunks c"
+                    " JOIN knowledge_bases kb ON kb.tenant_id = c.tenant_id AND kb.id = c.kb_id"
+                    " AND kb.active_generation = c.generation"
+                    " JOIN kb_documents d ON d.tenant_id = c.tenant_id AND d.id = c.document_id"
+                    " AND d.active_version = c.doc_version"
+                    " WHERE c.tenant_id = :t AND c.kb_id = ANY(CAST(:ids AS uuid[])) AND c.kind = 'image'"
+                    " AND c.embed_text_hash = :hash ORDER BY d.document_key, c.ordinal LIMIT 1"
+                ),
+                {"t": tenant_id, "ids": ids, "hash": image_embed_hash(sha256)},
+            ).mappings().first()
+        if row is None:
+            return None
+        return {
+            "kb_id": str(row["kb_id"]),
+            "document_key": row["document_key"],
+            "document_title": row["document_title"],
+            "image": dict(row["image"]),
+        }
+
+    def image_hashes(self, tenant_id: str, kb_id: str) -> list[str]:
+        """The distinct image sha256s any chunk of the knowledge base references (its blobs)."""
+        kid = _canonical_uuid(kb_id)
+        if kid is None:
+            return []
+        with self.engine.connect() as conn:
+            return list(
+                conn.execute(
+                    text(
+                        "SELECT DISTINCT image ->> 'sha256' FROM kb_chunks"
+                        " WHERE tenant_id = :t AND kb_id = :kb AND kind = 'image'"
+                    ),
+                    {"t": tenant_id, "kb": kid},
+                ).scalars()
+            )
+
     def apply_cached_embeddings(
         self,
         tenant_id: str,
@@ -1777,8 +2083,10 @@ class KnowledgeStore:
         max_tokens: int = DEFAULT_BATCH_TOKENS,
     ) -> list[PendingChunk]:
         """Up to `max_chunks` chunks still without an embedding, in (document, version, ordinal)
-        order, cut at `max_tokens` approximate tokens (never fewer than one chunk). Empty when
-        everything is embedded (a re-executed batch step then makes no provider call)."""
+        order, cut at `max_tokens` approximate tokens (never fewer than one chunk). A batch holds one
+        kind of chunk: it ends where text turns into images or back, and holds at most
+        MAX_BATCH_IMAGES images. Empty when everything is embedded (a re-executed batch step then
+        makes no provider call)."""
         kid = _require_uuid(kb_id, "kb_id")
         if max_chunks < 1:
             raise ValueError("max_chunks must be at least 1")
@@ -1786,7 +2094,8 @@ class KnowledgeStore:
         with self.engine.connect() as conn:
             rows = conn.execute(
                 text(
-                    "SELECT id, document_id, doc_version, ordinal, embed_text, embed_text_hash, approx_tokens"
+                    "SELECT id, document_id, doc_version, ordinal, embed_text, embed_text_hash, approx_tokens,"
+                    " kind, image"
                     " FROM kb_chunks WHERE tenant_id = :t AND kb_id = :kb AND generation = :g AND embedding IS NULL"
                     f"{scope} ORDER BY document_id, doc_version, ordinal LIMIT :n"
                 ),
@@ -1795,7 +2104,11 @@ class KnowledgeStore:
         batch: list[PendingChunk] = []
         tokens = 0
         for r in rows:
-            if batch and tokens + r["approx_tokens"] > max_tokens:
+            if batch and (
+                tokens + r["approx_tokens"] > max_tokens
+                or r["kind"] != batch[0].kind
+                or (r["kind"] == CHUNK_KIND_IMAGE and len(batch) >= MAX_BATCH_IMAGES)
+            ):
                 break
             tokens += r["approx_tokens"]
             batch.append(
@@ -1807,6 +2120,8 @@ class KnowledgeStore:
                     embed_text=r["embed_text"],
                     embed_text_hash=r["embed_text_hash"],
                     approx_tokens=r["approx_tokens"],
+                    kind=r["kind"],
+                    image=r["image"],
                 )
             )
         return batch
@@ -2038,9 +2353,10 @@ class KnowledgeStore:
 
     _COPY_ACTIVE_CHUNKS = (
         "INSERT INTO kb_chunks (tenant_id, kb_id, document_id, doc_version, generation, ordinal, heading_path, title,"
-        " anchor_url, content, embed_text, embed_text_hash, approx_tokens, overlap, metadata)"
+        " anchor_url, content, embed_text, embed_text_hash, approx_tokens, overlap, metadata, kind, image)"
         " SELECT c.tenant_id, c.kb_id, c.document_id, c.doc_version, :to_g, c.ordinal, c.heading_path, c.title,"
-        " c.anchor_url, c.content, c.embed_text, c.embed_text_hash, c.approx_tokens, c.overlap, c.metadata"
+        " c.anchor_url, c.content, c.embed_text, c.embed_text_hash, c.approx_tokens, c.overlap, c.metadata,"
+        " c.kind, c.image"
         " FROM kb_chunks c JOIN kb_documents d ON d.tenant_id = c.tenant_id AND d.id = c.document_id"
         " AND d.active_version = c.doc_version"
         " WHERE c.tenant_id = :t AND c.kb_id = :kb AND c.generation = :from_g"
@@ -2163,6 +2479,21 @@ class KnowledgeStore:
                 raise
         return result
 
+    def fail_unfinished_ingest(self, tenant_id: str, knowledge_base_id: str, run_input: str, error: str) -> None:
+        """What an ingest or reindex run that will never finish would have recorded, from the run's stored `input`, so
+        its document or reindex is not left in progress. Each write is guarded, so a repeat changes nothing."""
+        try:
+            params = json.loads(run_input or "")
+        except ValueError:
+            return
+        if "reindex" in params:  # only while that generation is still pending
+            self.mark_reindex_failed(tenant_id, knowledge_base_id, int(params["reindex"]), error)
+            return
+        document_id, version = str(params.get("document_id")), int(params.get("doc_version") or 0)
+        document = self.get_document_by_id(tenant_id, document_id)
+        if document is not None and document["active_version"] != version:  # not switched in: it never will be
+            self.mark_document_failed(tenant_id, document_id, version, error)
+
     def mark_reindex_failed(self, tenant_id: str, kb_id: str, generation: int, error: str) -> bool:
         """Status 'reindex_failed' with `error`; the pending generation and its embedded chunks stay
         for a retry (a new kb_ingest run of the same generation). Retrieval is unaffected."""
@@ -2270,7 +2601,7 @@ class KnowledgeStore:
         return (
             "SELECT * FROM ("
             " SELECT c.id, c.kb_id, c.document_id, d.document_key, d.title AS document_title, c.doc_version,"
-            " c.generation, c.ordinal, c.title, c.heading_path, c.anchor_url, c.content, c.metadata,"
+            " c.generation, c.ordinal, c.title, c.heading_path, c.anchor_url, c.content, c.metadata, c.kind, c.image,"
             f" (c.embedding::public.vector({dims})) OPERATOR(public.<=>) CAST(:q AS public.vector({dims})) AS distance"
             " FROM kb_chunks c"
             " JOIN knowledge_bases kb ON kb.tenant_id = c.tenant_id AND kb.id = c.kb_id"
@@ -2294,6 +2625,7 @@ class KnowledgeStore:
         top_k: int,
         min_score: float | None,
         metadata_filter: Mapping[str, Any] | None,
+        kind: str | None = None,
     ) -> tuple[tuple[str, str, dict[str, Any]] | None, dict[str, str]]:
         """((ANN SQL, exact SQL, params) with this transaction's HNSW settings applied, or None when
         no knowledge base is eligible; the requested knowledge bases of the tenant under another
@@ -2325,6 +2657,8 @@ class KnowledgeStore:
         if not eligible:
             return None, moved
         clauses, params = _filter_clauses(metadata_filter)
+        if kind is not None:  # one of the two constants: inlined, so the planner sees it
+            clauses = [*clauses, f"c.kind = '{CHUNK_KIND_IMAGE if kind == CHUNK_KIND_IMAGE else CHUNK_KIND_TEXT}'"]
         ef_search = min(HNSW_MAX_EF_SEARCH, max(MIN_EF_SEARCH, 4 * int(top_k)))
         # SET LOCAL equivalents (bindable): reset when this transaction ends.
         session.execute(text("SELECT set_config('hnsw.ef_search', :v, true)"), {"v": str(ef_search)})
@@ -2350,7 +2684,7 @@ class KnowledgeStore:
         )
 
     @staticmethod
-    def _active_chunk_count(session, params: Mapping[str, Any], limit: int) -> int:
+    def _active_chunk_count(session, params: Mapping[str, Any], limit: int, kind: str | None = None) -> int:
         """The embedded chunks of the eligible knowledge bases' active generations (every document
         version: an upper bound), counted up to `limit + 1` only."""
         return int(
@@ -2359,7 +2693,9 @@ class KnowledgeStore:
                     "SELECT count(*) FROM (SELECT 1 FROM kb_chunks c JOIN knowledge_bases kb"
                     " ON kb.tenant_id = c.tenant_id AND kb.id = c.kb_id AND kb.active_generation = c.generation"
                     " WHERE c.tenant_id = :t AND c.kb_id = ANY(CAST(:kb_ids AS uuid[])) AND kb.tenant_id = :t"
-                    " AND c.embedding IS NOT NULL LIMIT :n) x"
+                    " AND c.embedding IS NOT NULL"
+                    + ("" if kind is None else f" AND c.kind = '{kind}'")
+                    + " LIMIT :n) x"
                 ),
                 {"t": params["t"], "kb_ids": params["kb_ids"], "n": int(limit) + 1},
             ).scalar_one()
@@ -2410,50 +2746,68 @@ class KnowledgeStore:
         top_k: int,
         min_score: float | None = None,
         metadata_filter: Mapping[str, Any] | None = None,
+        images_top_k: int = 0,
     ) -> SearchResult:
         """`search`, plus which requested knowledge bases are under another embedding model
         (SearchResult.moved), all read in ONE snapshot: the transaction is REPEATABLE READ and read
         only, so the knowledge base models, the active generations and the chunks it sees are
         consistent. A reindex that switches a knowledge base's model while the caller embedded the
         query is therefore always reported in `moved` (never silently an empty result), and the
-        caller can re-embed with the new model and search again (eap_worker.platform_tools)."""
+        caller can re-embed with the new model and search again (eap_worker.platform_tools).
+
+        With `images_top_k` and image chunks in the searched knowledge bases, `hits` are text chunks
+        only and `images` the nearest `images_top_k` image chunks (docs/knowledge/images.md): without
+        `min_score`, since cross-modal similarities run far lower than text ones. Otherwise the
+        search is exactly as without it."""
         with self.Session() as session:
             # First statement of the transaction: every later statement reads the same snapshot.
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            ids = list(knowledge_base_ids)
+            with_images = images_top_k > 0 and self._has_active_images(session, tenant_id, ids)
+            kind = CHUNK_KIND_TEXT if with_images else None
             prepared, moved = self._prepare_search(
-                session, tenant_id, knowledge_base_ids, query_embedding, embedding_model, top_k, min_score,
-                metadata_filter,
+                session, tenant_id, ids, query_embedding, embedding_model, top_k, min_score, metadata_filter, kind,
             )
             if prepared is None:
                 session.rollback()
                 return SearchResult([], moved)
-            sql, exact_sql, params = prepared
-            rows = session.execute(text(sql), params).mappings().all()
-            if len(rows) < int(top_k):
-                limit = exact_search_max_chunks()
-                if limit > 0 and len(rows) < self._active_chunk_count(session, params, limit) <= limit:
-                    rows = session.execute(text(exact_sql), params).mappings().all()
+            rows = self._nearest(session, prepared, int(top_k), kind)
+            image_rows: Sequence[Any] = []
+            if with_images:
+                images, _ = self._prepare_search(
+                    session, tenant_id, ids, query_embedding, embedding_model, images_top_k, None, metadata_filter,
+                    CHUNK_KIND_IMAGE,
+                )
+                assert images is not None  # the same eligible knowledge bases as the text search
+                image_rows = self._nearest(session, images, int(images_top_k), CHUNK_KIND_IMAGE)
             session.commit()
-        return SearchResult([
-            SearchHit(
-                chunk_id=str(r["id"]),
-                kb_id=str(r["kb_id"]),
-                document_id=str(r["document_id"]),
-                document_key=r["document_key"],
-                document_title=r["document_title"],
-                doc_version=r["doc_version"],
-                generation=r["generation"],
-                ordinal=r["ordinal"],
-                title=r["title"],
-                heading_path=tuple(r["heading_path"] or ()),
-                anchor_url=r["anchor_url"],
-                content=r["content"],
-                metadata=r["metadata"] or {},
-                distance=float(r["distance"]),
-                score=1.0 - float(r["distance"]),
-            )
-            for r in rows
-        ], moved)
+        return SearchResult([_search_hit(r) for r in rows], moved, [_search_hit(r) for r in image_rows])
+
+    @staticmethod
+    def _has_active_images(session, tenant_id: str, knowledge_base_ids: Sequence[str]) -> bool:
+        ids = [i for i in (_canonical_uuid(k) for k in knowledge_base_ids) if i is not None]
+        return bool(ids) and bool(
+            session.execute(
+                text(
+                    "SELECT EXISTS (SELECT 1 FROM knowledge_bases kb JOIN kb_chunks c ON c.tenant_id = kb.tenant_id"
+                    " AND c.kb_id = kb.id AND c.generation = kb.active_generation"
+                    " WHERE kb.tenant_id = :t AND kb.id = ANY(CAST(:ids AS uuid[])) AND c.kind = 'image')"
+                ),
+                {"t": tenant_id, "ids": ids},
+            ).scalar()
+        )
+
+    def _nearest(
+        self, session, prepared: tuple[str, str, dict[str, Any]], top_k: int, kind: str | None
+    ) -> Sequence[Any]:
+        """The ANN query, and the exact one when it under-fills a small set (see `search`)."""
+        sql, exact_sql, params = prepared
+        rows = session.execute(text(sql), params).mappings().all()
+        if len(rows) < top_k:
+            limit = exact_search_max_chunks()
+            if limit > 0 and len(rows) < self._active_chunk_count(session, params, limit, kind) <= limit:
+                rows = session.execute(text(exact_sql), params).mappings().all()
+        return rows
 
     def explain_search(
         self,
@@ -2506,6 +2860,7 @@ __all__ = [
     "KnowledgeBaseModel",
     "KnowledgeBaseNameConflict",
     "KnowledgeStore",
+    "MAX_BATCH_IMAGES",
     "PendingChunk",
     "PutDocumentResult",
     "ReindexEstimate",

@@ -29,7 +29,17 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, TypeVar
 
 from eap_iam import ACTION_RUN_EXTERNAL, Principal
-from eap_run_store import ApiKeyStore, AuditEntry, AuditStore, InvalidRunCursor, RunActor, RunCursor, RunStore
+from eap_run_store import (
+    ApiKeyStore,
+    AuditEntry,
+    AuditStore,
+    DerivedRunMismatch,
+    InvalidRunCursor,
+    RunActor,
+    RunCursor,
+    RunStore,
+    require_derived_run,
+)
 from eap_run_store.api_keys import RUN_SCOPE
 from eap_run_store.definition_errors import DefinitionError
 from eap_run_store.external_access import (
@@ -44,6 +54,7 @@ from eap_run_store.external_access import (
     workflow_contract,
 )
 from eap_run_store.store import ENQUEUE_FAILED_ERROR, RUN_CANCELLED_CODE, TERMINAL_RUN_STATUSES
+from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
 from eap_schemas.workflows import WorkflowSpec
 from sqlalchemy.orm import Session
 
@@ -422,6 +433,7 @@ class ExternalRunService:
         if claimed is not None:
             if claimed["input_hash"] != input_hash:
                 raise Conflict("this idempotency key was used with another input", code="idempotency_conflict")
+            self._require_claimed_run(tenant, export["workflow_id"], claimed, input_json)
             found = self._store.get_external_run(tenant, client_id, claimed["run_id"])
             assert found is not None  # the claim exists
             if not self._needs_handoff(found):
@@ -465,6 +477,14 @@ class ExternalRunService:
             )
 
         run_id = uuid.uuid4() if key is None else uuid.uuid5(uuid.UUID(client_id), f"{export['id']}:{key}")
+        # A claim is always written before its run: a run under this id with no claim was not started here.
+        if (
+            claimed is None
+            and key_hash is not None
+            and self._run_store.get_run(tenant, run_id) is not None
+            and self._store.find_claim(tenant, client_id, export["id"], key_hash) is None  # a concurrent first send
+        ):
+            raise self._taken()
         client = caller.client
         limits = ClaimLimits(
             client_active=self._settings.client_active if client["max_active_runs"] is None else client["max_active_runs"],
@@ -492,7 +512,7 @@ class ExternalRunService:
         try:
             self._runs.start(
                 tenant, uuid.UUID(export["workflow_id"]), input, version=claim.row["workflow_version"], run_id=run_id,
-                actor=RunActor(kind="api_key", subject=caller.key_id),
+                actor=RunActor(kind="api_key", subject=caller.key_id, key_id=caller.key_id),
             )
         except DefinitionError as exc:
             # A refusal (not a crash) with no run row leaves nothing behind: the key can be used again.
@@ -507,6 +527,25 @@ class ExternalRunService:
         found = self._store.get_external_run(tenant, client_id, str(run_id))
         assert found is not None
         return self._view(tenant, found)
+
+    @staticmethod
+    def _taken() -> Conflict:
+        return Conflict("the run id of this request is already used by a different run", code=DERIVED_RUN_MISMATCH)
+
+    def _require_claimed_run(self, tenant_id: str, workflow_id: str, claim: dict[str, Any], input_json: str) -> None:
+        """A claim answers with its run only when that run is the one the claim's start creates."""
+        run = self._run_store.get_run(tenant_id, uuid.UUID(claim["run_id"]))
+        if run is None:
+            return
+        try:
+            require_derived_run(
+                run, kind="workflow", workflow_id=workflow_id, workflow_version=claim["workflow_version"],
+                parent_run_id=None, schedule_id=None, trigger_id=None,
+                # Retention empties a finished run's input; the claim's input hash was compared above.
+                **({} if run["input"] is None else {"input": input_json}),
+            )
+        except DerivedRunMismatch:
+            raise self._taken() from None
 
     @staticmethod
     def _needs_handoff(found: dict[str, Any]) -> bool:

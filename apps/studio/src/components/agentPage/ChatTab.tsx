@@ -3,7 +3,7 @@
 import { refusedMessage } from "@/lib/access";
 import { PermissionNotice } from "@/components/access/PermissionNotice";
 import { useMayChat } from "./useMayChat";
-import { useCan } from "@/lib/permissions";
+import { useCan, usePermissions } from "@/lib/permissions";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AppendMessage } from "@assistant-ui/react";
 import Link from "next/link";
@@ -86,6 +86,7 @@ import { RequestContextPopover } from "@/components/requestContext/RequestContex
 import { StatusPill } from "@/components/runs/StatusPill";
 import { TraceLink } from "@/components/traces/TraceLink";
 import { api, ApiError, type Agent, type AgentVersion } from "@/lib/api";
+import { cancelRun } from "@/lib/workflows";
 import {
   createConversation,
   deleteConversation,
@@ -274,6 +275,13 @@ function useChatAgent(agentId: string): { agent: Agent | undefined; versions: Ag
   return { agent, versions, agentError };
 }
 
+/** What a failed Stop tells the person. */
+function stopErrorMessage(reason: unknown): string {
+  if (reason instanceof ApiError && reason.status === 503) return "The stop is recorded but not finished yet. It finishes automatically; selecting Stop again finishes it now.";
+  if (reason instanceof ApiError && reason.status === 404) return "The turn has not started yet. Try Stop again.";
+  return `Could not stop the turn${reason instanceof Error && reason.message ? `: ${reason.message}` : "."}`;
+}
+
 /** The body of a refused send, as the AG-UI client kept it. */
 function payloadOf(failure: unknown): unknown {
   return (failure as { payload?: unknown } | null)?.payload;
@@ -316,6 +324,11 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
   const pathname = usePathname();
   const { agent: selectedAgent, versions, agentError } = useChatAgent(agentId);
   const chat = useMayChat(selectedAgent);
+  // The draft, a model or settings override and "Act as user" need `edit` on the agent.
+  const authoring = usePermissions("agent", selectedAgent?.id, ["edit"]);
+  const mayAuthor = authoring.can("edit");
+  // Known to lack it: options a link carries are dropped (not while loading, so an editor's survive).
+  const restricted = !authoring.loading && !mayAuthor;
   // Known to be refused: no composer. While not known, it is there and disabled.
   const chatRefused = Boolean(selectedAgent) && !chat.loading && !chat.can("run");
   const mayAttach = useCan("tenant", null, "write");
@@ -358,12 +371,12 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
   // Per-chat model settings (empty = unset), sent with every turn's run options.
   const [modelSettingsText, setModelSettingsText] = useState<ModelSettingsText>(EMPTY_MODEL_SETTINGS_TEXT);
   const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
-  const modelSettingsBad = modelSettingsInvalid(modelSettingsText);
+  const modelSettingsBad = !restricted && modelSettingsInvalid(modelSettingsText);
   // The settings that are set, as the options' `model_settings` (left out entirely when none is).
   const modelSettingsBody = useMemo(() => {
-    const body = modelSettingsBad ? {} : settingsBody(modelSettingsText);
+    const body = modelSettingsBad || restricted ? {} : settingsBody(modelSettingsText);
     return Object.keys(body).length > 0 ? { model_settings: body } : {};
-  }, [modelSettingsBad, modelSettingsText]);
+  }, [modelSettingsBad, modelSettingsText, restricted]);
   const [contextInfo, setContextInfo] = useState<RequestContextInfo | null>(null);
   const [contextLoading, setContextLoading] = useState(false);
   const [contextLoadError, setContextLoadError] = useState<string | null>(null);
@@ -423,14 +436,15 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
   const conversationIdRef = useRef<string | null>(null);
 
   const latestVersion = selectedAgent?.latest_version ?? null;
+  const allowedVersion = restricted && requestedVersion === "draft" ? null : requestedVersion;
   const versionRef = selectedAgent
-    ? effectiveVersionRef(requestedVersion, latestVersion, versions)
+    ? effectiveVersionRef(allowedVersion, latestVersion, versions)
     : requestedVersion;
   const spec = selectedAgent ? targetSpec(versionRef, selectedAgent.draft_spec, latestVersion, versions) : null;
   const defaultModelId = specModelId(spec);
   const resolvedModel = resolveModelChoice(modelChoice);
-  const chosenModelId = "modelId" in resolvedModel ? resolvedModel.modelId : null;
-  const modelChoiceError = "error" in resolvedModel ? resolvedModel.error : null;
+  const chosenModelId = !restricted && "modelId" in resolvedModel ? resolvedModel.modelId : null;
+  const modelChoiceError = !restricted && "error" in resolvedModel ? resolvedModel.error : null;
   // What the model of the next turn takes (the chosen one, else the version's), for the attach button.
   const attachmentCapabilities = useMemo(() => {
     const id = chosenModelId ?? defaultModelId;
@@ -444,6 +458,7 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
   }, [conversationId]);
   // The Memory tab and "Act as user" show only for an agent with memory (draft or latest version).
   const memoryChip = agentHasMemory(selectedAgent, versions);
+  const actingAs = memoryChip && !restricted ? actAs : "";
 
   /** Writes the chat's state to the address bar (replaceState: no history entry, no navigation). */
   const writeUrl = useCallback(
@@ -672,7 +687,7 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
   }, [defaultModelId, models, modelsLoaded, pendingModelId, specKnown]);
 
   // Keep the options in the URL so a reload restores them.
-  const urlModel = pendingModelId ?? chosenModelId;
+  const urlModel = restricted ? null : pendingModelId ?? chosenModelId;
   useEffect(() => {
     if (!urlReady) return;
     // An agent without a published version always runs its draft; the URL keeps what was asked for
@@ -940,7 +955,7 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
       ]);
 
       // Read once per send: the chip may change while the request is in flight.
-      const newConversationUser = memoryChip ? actAs : "";
+      const newConversationUser = actingAs;
       let createdResourceId: string | null = null;
       // The conversation this send created (or reused), for the failure path below.
       let sendConversation: string | null = null;
@@ -1041,14 +1056,13 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
       }
     },
     [
-      actAs,
+      actingAs,
       chosenModelId,
       contextInfo,
       contextValue,
       conversationId,
       defaultModelId,
       followRun,
-      memoryChip,
       modelChoiceError,
       modelSettingsBad,
       modelSettingsBody,
@@ -1079,7 +1093,7 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
   sendOptionsRef.current = sendOptions;
   // "Act as user" for a new thread (its conversation is created by the API with this resource).
   const newThreadUserRef = useRef("");
-  newThreadUserRef.current = memoryChip ? actAs : "";
+  newThreadUserRef.current = actingAs;
   const lastSentOptionsRef = useRef<TurnOptions | null>(null);
   // AG-UI runId (of a POST or an attach) → the native run id its `CUSTOM pydanticos.run` named.
   const aguiRunsRef = useRef(new Map<string, string>());
@@ -1106,6 +1120,43 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
     [updateTurn],
   );
   const refreshTurnAction = useCallback((runId: string) => refreshTurn(runId), [refreshTurn]);
+
+  // Stop: cancel the turn's run on the server (closing the stream would leave it running). The
+  // conversation takes the next message once the run has ended.
+  const [stopping, setStopping] = useState(false);
+  const handleStop = useCallback(
+    async (runId: string) => {
+      const generation = generationRef.current;
+      const current = () => generation === generationRef.current;
+      setStopping(true);
+      setError(null);
+      try {
+        try {
+          await cancelRun(runId);
+        } catch (reason) {
+          // 409: it ended by itself meanwhile; the re-read below shows how.
+          if (!(reason instanceof ApiError && reason.status === 409)) {
+            if (current()) setError(stopErrorMessage(reason));
+            return;
+          }
+        }
+        if (!current()) return;
+        await refreshTurn(runId, true);
+        if (!current()) return;
+        const id = conversationIdRef.current;
+        if (!aguiRef.current) setRunActive(false);
+        else if (aguiInterrupts > 0 && id) {
+          // The runtime still holds the stopped turn's approval interrupts: reopen the thread.
+          setAguiInterrupts(0);
+          setAguiSession({ key: `${id}#stopped-${runId}`, threadId: id });
+        }
+        refreshRail();
+      } finally {
+        setStopping(false);
+      }
+    },
+    [aguiInterrupts, refreshRail, refreshTurn],
+  );
 
   /** Ties an AG-UI runId (and the user message it sent) to a native run, for the message mapping. */
   const mapRun = useCallback((aguiRunId: string, runId: string, userMessageId: string | null) => {
@@ -1492,6 +1543,9 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
 
   const latest = turns.length > 0 ? turns[turns.length - 1] : null;
   const status = latest ? effectiveTurnStatus(latest.displayStatus, latest.events) : undefined;
+  // Only the latest turn can be in flight: the one Stop cancels.
+  const stopRunId = latest && status && !TERMINAL_STATUSES.has(status) ? latest.runId : null;
+  const stop = stopRunId === null ? null : () => void handleStop(stopRunId);
   // The Config panel's header pill (AC.14) follows the open conversation's latest turn.
   useEffect(() => {
     setChatStatus?.(status ?? null);
@@ -1621,35 +1675,40 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
         versions={versions}
         latestVersion={latestVersion}
         versionRef={versionRef}
+        allowDraft={mayAuthor}
         onChange={handleVersionChange}
         draftDiffers={draftDiffersFromLatest(selectedAgent?.draft_spec, latestVersion, versions)}
         error={optionErrors.version}
         disabled={optionsDisabled}
       />
-      <ComposerModelChip
-        defaultModelId={defaultModelId}
-        models={models}
-        choice={modelChoice}
-        onChange={handleModelChoiceChange}
-        error={modelError}
-        disabled={optionsDisabled}
-      />
-      {memoryChip ? (
-        <ComposerActAsChip
-          value={actAs}
-          onChange={handleActAsChange}
-          conversationUser={conversationId ? (conversationResourceId ?? null) : undefined}
-          disabled={optionsDisabled}
-        />
+      {mayAuthor ? (
+        <>
+          <ComposerModelChip
+            defaultModelId={defaultModelId}
+            models={models}
+            choice={modelChoice}
+            onChange={handleModelChoiceChange}
+            error={modelError}
+            disabled={optionsDisabled}
+          />
+          {memoryChip ? (
+            <ComposerActAsChip
+              value={actAs}
+              onChange={handleActAsChange}
+              conversationUser={conversationId ? (conversationResourceId ?? null) : undefined}
+              disabled={optionsDisabled}
+            />
+          ) : null}
+          <ModelSettingsPopover
+            value={modelSettingsText}
+            onChange={handleModelSettingsChange}
+            turnErrors={optionErrors.modelSettings}
+            open={modelSettingsOpen && !optionsDisabled}
+            onOpenChange={setModelSettingsOpen}
+            disabled={optionsDisabled}
+          />
+        </>
       ) : null}
-      <ModelSettingsPopover
-        value={modelSettingsText}
-        onChange={handleModelSettingsChange}
-        turnErrors={optionErrors.modelSettings}
-        open={modelSettingsOpen && !optionsDisabled}
-        onOpenChange={setModelSettingsOpen}
-        disabled={optionsDisabled}
-      />
       <RequestContextPopover
         agentId={selectedAgentId}
         versionRef={versionRef}
@@ -1793,6 +1852,8 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
                       chips={chips}
                       outputChecked={hasOutputProcessors(spec)}
                       notices={hasNotices ? notices : null}
+                      onStop={stop}
+                      stopping={stopping}
                     />
                   )
                 }
@@ -1819,6 +1880,8 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
                     chips={chips}
                     outputChecked={hasOutputProcessors(spec)}
                     notices={hasNotices ? notices : null}
+                    onStop={stop}
+                    stopping={stopping}
                   />
                 )
               }

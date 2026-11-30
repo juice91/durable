@@ -23,6 +23,9 @@ class FakeStore:
         self.deleted.append(kb_id)
         return True
 
+    def image_hashes(self, tenant, kb_id):
+        return ["s1"]
+
     def list_documents(self, tenant, kb_id, limit=50, after=None):
         return self.docs[:limit]
 
@@ -60,8 +63,9 @@ def test_delete_is_refused_with_the_agents_unless_forced(monkeypatch):
     err = refusal_of(lambda: make(store).delete_knowledge_base(TENANT, KB["id"]))
     assert err.status_code == 409 and err.body["agents"] == agents and "Bot" in err.body["detail"]
     assert store.deleted == []
-    make(store).delete_knowledge_base(TENANT, KB["id"], force=True)
+    images = make(store).delete_knowledge_base(TENANT, KB["id"], force=True)
     assert store.deleted == [KB["id"]]
+    assert images == [f"kb-images/{TENANT}/{KB['id']}/s1"]  # the blobs the caller then purges
 
 
 def test_a_cursor_this_api_did_not_issue_is_a_422():

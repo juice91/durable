@@ -22,6 +22,7 @@ from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
     ModelHTTPError,
+    ModelRequestTimeout,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
     UserError,
@@ -33,6 +34,7 @@ from eap_schemas.evals import EvalSuiteInvalid
 from eap_schemas.limits import USAGE_LIMIT_KWARGS, RunBudgetExceeded
 from eap_schemas.models_policy import ModelNotAllowed
 from eap_schemas.output import OutputInvalid
+from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
 from eap_schemas.workflow_scope import LOOP_WORKFLOW_FAILURES
 from eap_worker.attachments import AttachmentGone, AttachmentTooLarge, AttachmentUnsupported
 from eap_worker.client_tools import ClientToolArgsInvalid
@@ -53,6 +55,8 @@ class ToolInputInvalid(Exception):
         return f"input does not match tool {self.tool_id!r}"
 
 
+MODEL_TIMEOUT = "model_timeout"
+MODEL_TIMEOUT_MESSAGE = "the model did not respond in time"
 REQUEST_CONTEXT_INVALID_MESSAGE = "the request context does not match the agent's context fields"
 
 
@@ -261,6 +265,9 @@ WORKFLOW_FAILURES: dict[str, tuple[str, str]] = {
     # code: (status, message)
     "approval_rejected": ("failed", "the approval was rejected"),
     "approval_timeout": ("failed", "the approval was not decided before its timeout"),
+    "child_run_timeout": ("failed", "the sub-workflow did not finish before the step's deadline and was cancelled"),
+    "timeout_invalid": ("failed", "a waiting step's timeout or deadline is not a valid duration or time"),
+    "timeout_too_long": ("failed", "a waiting step's timeout or deadline is more than 90 days ahead"),
     "cancelled_by_user": ("failed", "the run was stopped at a step-by-step pause"),
     "pause_timed_out": ("failed", "the step-by-step pause was not continued before its timeout"),
     "agent_not_found": ("failed", "the agent was not found or has no published version"),
@@ -275,6 +282,20 @@ WORKFLOW_FAILURES: dict[str, tuple[str, str]] = {
     "workflow_version_not_found": ("failed", "the workflow version was not found"),
     "step_limit_exceeded": ("failed", "the workflow exceeded its step execution limit"),
     "workflow_deadline_exceeded": ("failed", "the workflow exceeded its maximum run time"),
+    "sleep_invalid": (
+        "failed", "the sleep step's value is not a duration or an ISO 8601 timestamp with an offset",
+    ),
+    "sleep_too_long": ("failed", "the sleep step would wait longer than 30 days"),
+    # `workflow` steps (docs/workflows/sub-workflows.md).
+    "workflow_not_found": ("failed", "the step's workflow was not found"),
+    "workflow_not_published": ("failed", "the step's workflow had no published version when the run started"),
+    "workflow_archived": ("failed", "the step's workflow is archived; unarchive it to run this workflow"),
+    "workflow_depth_exceeded": ("failed", "sub-workflows are nested deeper than the platform allows"),
+    "child_input_invalid": ("failed", "the step input does not match the sub-workflow's input schema"),
+    "child_run_failed": ("failed", "the sub-workflow run failed"),
+    "child_run_cancelled": ("failed", "the sub-workflow run was cancelled"),
+    # A run found under a step's derived child id that is not the child the step would have created.
+    DERIVED_RUN_MISMATCH: ("failed", "the step's run id is already used by a different run"),
     # Workflow loops (LP.2's registered codes and messages, eap_schemas.workflow_scope).
     **LOOP_WORKFLOW_FAILURES,
 }
@@ -325,6 +346,7 @@ EVAL_FAILURES: dict[str, tuple[str, str]] = {
     "eval_workflow_archived": (
         "failed", "the workflow was archived during the eval run; its remaining cases were stopped"
     ),
+    DERIVED_RUN_MISMATCH: ("failed", "a case's run id is already used by a different run"),
 }
 
 
@@ -418,6 +440,7 @@ _KNOWN: tuple[tuple[type[BaseException], str, str, Callable[[BaseException], str
     (EvalSuiteInvalid, "failed", "eval_suite_invalid", lambda e: EVAL_SUITE_INVALID_MESSAGE),
     # AC.5: every model of a fallback chain failed. Before ModelHTTPError, its members.
     (FallbackExceptionGroup, "failed", "fallback_exhausted", lambda e: FALLBACK_EXHAUSTED_MESSAGE),
+    (ModelRequestTimeout, "failed", MODEL_TIMEOUT, lambda e: MODEL_TIMEOUT_MESSAGE),
     (ModelHTTPError, "failed", "model_http_error", _http_message),
     (ModelAPIError, "failed", "model_api_error", lambda e: "the model provider request failed"),
     (UsageLimitExceeded, "failed", "usage_limit_exceeded", lambda e: USAGE_LIMIT_MESSAGE),
@@ -445,6 +468,16 @@ def _chain(exc: BaseException) -> Iterator[BaseException]:
                 stack.append(linked)
 
 
+# The provider client's own timeouts (EAP_MODEL_REQUEST_TIMEOUT_S between chunks): raised bare while a stream is
+# read, or wrapped in a ModelAPIError. By name: no client library is imported for it.
+_CLIENT_TIMEOUTS = frozenset({"APITimeoutError", "ReadTimeout"})
+
+
+def is_model_timeout(exc: BaseException) -> bool:
+    """Whether a model request failed because the provider was silent for too long."""
+    return any(isinstance(c, ModelRequestTimeout) or type(c).__name__ in _CLIENT_TIMEOUTS for c in _chain(exc))
+
+
 def classify(exc: BaseException) -> RunFailure:
     if isinstance(exc, LoopTickFailed):
         # Only the exception itself (raised in workflow code, never inside a step): an unrelated
@@ -465,6 +498,9 @@ def classify(exc: BaseException) -> RunFailure:
             code = str(getattr(cur, "code", "internal_error"))[:_MAX_FIELD]
             status, message = EVAL_FAILURES.get(code, ("failed", "the eval run failed"))
             return RunFailure(status, code, "EvalRunError", message)
+    if is_model_timeout(exc) and not any(isinstance(c, FallbackExceptionGroup) for c in chain):
+        timed_out = next(c for c in chain if isinstance(c, ModelRequestTimeout) or type(c).__name__ in _CLIENT_TIMEOUTS)
+        return RunFailure("failed", MODEL_TIMEOUT, exception_type(timed_out), MODEL_TIMEOUT_MESSAGE)
     for cls, status, code, message in _KNOWN:
         for cur in chain:
             # By name too: a step's recorded exception may come back as a re-created class.

@@ -44,7 +44,7 @@ def _decl(name: str = "t", **kw) -> ClientToolDecl:
 
 
 def test_reserved_set_is_exactly_the_platform_names():
-    assert set(RESERVED_TOOL_NAMES) == {"final_result", "retrieve", "update_working_memory"}
+    assert set(RESERVED_TOOL_NAMES) == {"final_result", "retrieve", "update_working_memory", "view_knowledge_image"}
 
 
 @pytest.mark.parametrize("name", sorted(RESERVED_TOOL_NAMES))

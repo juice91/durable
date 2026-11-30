@@ -58,6 +58,7 @@ export function InboxApprovalCard({ approval, onConflict, onDecided }: InboxAppr
           args: approval.args,
           deadline: approval.deadline,
           summary: approval.summary ?? null,
+          askedBy: approval.asked_by ?? null,
         }
       : {
           kind: "step" as const,
@@ -67,6 +68,10 @@ export function InboxApprovalCard({ approval, onConflict, onDecided }: InboxAppr
           deadline: approval.deadline,
           resumeSchema: approval.resume_schema ?? null,
           pause: approval.pause === true,
+          onTimeout: approval.on_timeout ?? null,
+          timeoutNext: approval.timeout_next ?? null,
+          deadlineReason: approval.deadline_reason ?? null,
+          remindedAt: approval.reminded_at ?? null,
         };
   const showLink = approval.kind === "tool" && namesArchitectDefinition(approval.tool_name, approval.args);
   return (

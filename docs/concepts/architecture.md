@@ -26,6 +26,10 @@ are expressions over recorded values, so a published workflow cannot run arbitra
 A **run** is one execution of an agent, a workflow, a tool test, a knowledge ingest or an evaluation.
 
 - The run id is the durable workflow id. Starting a run with the same id and the same input again returns the same run.
+- A run id you choose (`run_id` in the REST API and the control plane) is a random, version 4 UUID; any other version
+  is refused with 422. Ids the platform derives (child runs, scheduled runs, subscription and follow-up turns, protocol
+  adapters) are version 5. A run found under a derived id is used only when it is the run that would have been created
+  (kind, parent, target, version and input, or the schedule); otherwise it is refused with `derived_run_mismatch`.
 - A run has a **gap-free event log**. Every event has a sequence number, so a client that lost its connection resumes the
   stream from the last number it saw.
 - Model requests record token usage and cost.

@@ -68,7 +68,7 @@ def test_wildcard_is_expanded_with_the_discovered_models(client, tenant, litellm
     found = items[1]
     assert found == {"id": "litellm:gpt-x", "provider": "litellm", "name": "gpt-x", "wildcard": False,
                      "source": "discovered", "description": None,
-                     "capabilities": {"image": True, "pdf": True, "source": "assumed"}}
+                     "capabilities": {"image": True, "pdf": True, "source": "assumed"}, "function_calling": None}
     assert items[0]["source"] == "allowlist"
     url, headers = stub.calls[0]
     assert url == "https://user:pw@gateway.example.test:4000/v1/models"  # a base ending in /v1 is not doubled

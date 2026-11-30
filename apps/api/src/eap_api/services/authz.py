@@ -11,6 +11,7 @@ from typing import Any
 
 from eap_iam import (
     AccessRequirement,
+    All,
     Decision,
     ExplainingPolicyEngine,
     Grant,
@@ -22,6 +23,7 @@ from eap_iam import (
     Principal,
     ResourceRef,
     UseGrant,
+    acting_key,
     permits,
     supports_grants,
 )
@@ -73,11 +75,23 @@ class AuthzService:
     async def filter_ids(
         self, principal: Principal, action: str, kind: str, candidate_ids: Sequence[str] | None = None
     ) -> IdFilter:
-        if principal.kind == "api_key" and kind in ("agent", "workflow"):
-            # A key's allowlists are constraints (permits), not engine data: a restricted key sees only its own ids.
+        if acting_key(principal) is not None and kind in ("agent", "workflow"):
+            # A key's allowlists are constraints (permits), not engine data: a restricted key sees only its own ids,
+            # and of those only what the engine lets it see.
             own, other = (principal.agent_ids, principal.workflow_ids) if kind == "agent" else (principal.workflow_ids, principal.agent_ids)
             if own is not None or other is not None:
-                return Only(tuple(own or ()))
+                listed = tuple(own or ())
+                if candidate_ids is not None:
+                    wanted = set(candidate_ids)
+                    listed = tuple(i for i in listed if i in wanted)
+                if not listed:
+                    return Only(())
+                found = await self._engine.filter_ids(principal, action, kind, listed)
+                if isinstance(found, All):
+                    return Only(listed)
+                if isinstance(found, Only):
+                    return Only(tuple(i for i in listed if i in set(found.ids)))
+                return Only(tuple(i for i in listed if i not in set(found.ids)))
         return await self._engine.filter_ids(principal, action, kind, candidate_ids)
 
     async def register(self, resource: ResourceRef, creator: str | None, parent: ResourceRef | None = None) -> None:

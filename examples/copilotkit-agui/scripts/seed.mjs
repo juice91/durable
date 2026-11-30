@@ -70,6 +70,14 @@ const gated = await publishAgent({
   tools: ["tickets.create"],
   approvals: { tools: ["tickets.create"] },
 });
+// A context field the page fills with a readable (app/chat.tsx, PageContext). The scripted
+// test:context model answers with its instructions, so the rendered value is visible.
+const pageAware = await publishAgent({
+  name: "Demo page context",
+  instructions: "The user is on the {{context.page}} page of the shop. Answer about that page.",
+  model: model("context"),
+  context_fields: [{ name: "page", type: "enum", values: ["orders", "billing", "settings"], description: "The open page" }],
+});
 const echo = await publishAgent({ name: "Demo echo", instructions: "Echo.", model: model("echo") });
 const workflow = await call("POST", "/workflows", {
   spec: {
@@ -95,11 +103,11 @@ writeFileSync(
     `PYDANTICOS_API_KEY=${created.key}`,
     `PYDANTICOS_AGENT_ID=${assistant}`,
     `PYDANTICOS_WORKFLOW_ID=${workflow.id}`,
-    `PYDANTICOS_AGENTS=browserTools=${browserTools},gatedTickets=${gated}`,
+    `PYDANTICOS_AGENTS=browserTools=${browserTools},gatedTickets=${gated},pageAware=${pageAware}`,
     "COPILOTKIT_TELEMETRY_DISABLED=true",
     "",
   ].join("\n"),
   { mode: 0o600 },
 );
 console.log(`Seeded tenant ${tenant}; wrote ${envFile} (the key is in that file only).`);
-console.log(`  pydanticosAgent=${assistant}  browserTools=${browserTools}  gatedTickets=${gated}  pydanticosWorkflow=${workflow.id}`);
+console.log(`  pydanticosAgent=${assistant}  browserTools=${browserTools}  gatedTickets=${gated}  pageAware=${pageAware}  pydanticosWorkflow=${workflow.id}`);

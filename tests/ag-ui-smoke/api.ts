@@ -54,9 +54,13 @@ export class Api {
     return server.id;
   }
 
-  /** A tenant-wide `agui:run` key; returns the plaintext `pos_...`. */
+  /** A tenant-wide key that runs over AG-UI and answers the approvals of its own runs; returns the plaintext
+   * `pos_...`. */
   async createApiKey(name: string): Promise<string> {
-    const created = await this.request<{ key: string }>("POST", "/api-keys", { name });
+    const created = await this.request<{ key: string }>("POST", "/api-keys", {
+      name,
+      scopes: ["agui:run", "approvals:own"],
+    });
     return created.key;
   }
 
@@ -66,6 +70,11 @@ export class Api {
 
   workflowUrl(workflowId: string): string {
     return `${this.base}/ag-ui/workflows/${workflowId}`;
+  }
+
+  /** `GET /ag-ui/agents/{id}` with the API key: what a client should send. */
+  async agentInfo(agentId: string, key: string): Promise<Record<string, unknown>> {
+    return this.request("GET", `/ag-ui/agents/${agentId}`, undefined, { Authorization: `Bearer ${key}` });
   }
 
   /** `GET /ag-ui/agents/{id}/threads/{threadId}` with the API key. */

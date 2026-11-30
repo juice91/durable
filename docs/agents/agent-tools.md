@@ -22,6 +22,7 @@ tool per entry and can hand a task to that agent, the way a supervisor hands wor
 | `name` | derived | The tool name the model sees: `^[a-z][a-z0-9_]{0,40}$`. Default: the target agent's name in lower case with runs of other characters turned into `_` (`Research Helper` → `research_helper`). It may not equal a built-in, MCP or platform tool name. |
 | `description` | derived | What the model is told the tool is for. Default: "Delegate a task to the agent '<name>'", plus the first 300 characters of the target's instructions. Agents have no description field of their own, so set one when the instructions do not say what the agent is good for. |
 | `version` | `latest` | `latest` is resolved **once per call**, inside a recorded step, to the newest published version; an integer pins that version. |
+| `mode` | `wait` | `wait` returns the child's answer; `background` queues the child and returns `{"run_id", "status": "started"}` at once ([talking to child runs](communication.md)). |
 | `timeout_seconds` | 300 | 1 to 3600. After this long the child is cancelled and the model reads an error. |
 | `max_calls_per_run` | 5 | 1 to 20 calls of this tool in one run. |
 
@@ -44,7 +45,14 @@ A call that cannot give an answer is a **tool error** the model can read, never 
 | `agent_tool_depth_exceeded` | the call would nest deeper than `EAP_AGENT_TOOL_MAX_DEPTH` (default 3) |
 | `agent_tool_timeout` | the child did not finish in `timeout_seconds`; it was cancelled |
 | `agent_tool_failed` | the child run failed (its own error code is in the message) |
+| `derived_run_mismatch` | the call's child run id already names a different run (for example a tool call id the model used twice with other input) |
 | `agent_tool_unknown_agent`, `agent_tool_agent_archived`, `agent_tool_not_published`, `agent_tool_version_not_found` | the target changed after publish |
+
+## Background children
+
+With `mode: "background"` the caller does not wait: the child is queued on the run queue (its own slot), outlives the
+caller's turn, and `timeout_seconds` does not apply. The caller gets the `send_to_child` tool to message it; see
+[Talking to child runs](communication.md). The rest of this page describes `wait` calls.
 
 ## How it runs, and why it is durable
 
@@ -93,15 +101,17 @@ each call with an "Open child run trace" link.
 
 ## Studio
 
-Agent editor → **Tools** step → **Agents as tools** section: pick published agents (the agent being edited is not offered), set the tool name and description, choose `latest` or a
-pinned version, the timeout and the call limit. Publish refusals (cycle, archived target, name conflict) open the Tools step.
+Agent editor → **Tools** step → **Agents as tools** section: tick published agents (the agent being edited is not
+offered), then set in the agent's row the tool name and description, `latest` or a pinned version, the timeout and the
+call limit. Publish refusals (cycle, archived target, name conflict) open the Tools step.
 
 ## When to use a workflow instead
 
 Use agent tools when the **model should decide** whether, when and how often to ask a specialist. Use a
 [workflow](../workflows/) when the steps are known: it is cheaper (no supervisor tokens), its path is visible and
 testable, it has loops, branches, parallel steps and approval steps of its own, and every run takes the same path.
-Agent tools add a model decision at each hop and a nesting depth; keep chains short.
+Agent tools add a model decision at each hop and a nesting depth; keep chains short. An agent can also call a published
+workflow itself ([workflows as tools](workflow-tools.md)).
 
 ## Not (yet) covered
 

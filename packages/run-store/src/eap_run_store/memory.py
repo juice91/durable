@@ -108,7 +108,8 @@ working memory key names). An int `redacted` count is replaced by the `true` mar
 rows and run totals are untouched.
 
 What each deletion removes:
-- `delete_conversation`: the runs' `input`, `output`, `messages`, `request_context` and `error`
+- `delete_conversation`: the runs' `input`, `output`, `messages`, `request_context`,
+  `client_context` and `error`
   (NULL; error codes survive in the scrubbed `run_failed` data); every event scrubbed; every
   `side_effects` row of those runs (`{run_id}:...` tool results and `wm:{run_id}:...` ledger rows);
   the conversation's working memory, observations and message embeddings.
@@ -2548,7 +2549,7 @@ class MemoryStore:
         Deletes its conversation-scoped working memory, observations and message embeddings (and,
         by cascade, any
         other row that references the conversation), keeps its runs as the audit and cost record
-        with `input`, `output`, `messages`, `request_context` and `error` set to NULL and detached
+        with `input`, `output`, `messages`, `request_context`, `client_context` and `error` set to NULL and detached
         from the conversation (`conversation_id` and `turn` NULL), scrubs every event of those runs
         (`scrub_event_data`) and deletes all their side_effects rows (tool results and ledger), then
         deletes the conversation row. Usage rows and run totals are untouched. Resource-scoped
@@ -2587,7 +2588,8 @@ class MemoryStore:
             )
             run_ids = session.execute(
                 text(
-                    "UPDATE runs SET input = NULL, output = NULL, messages = NULL, request_context = NULL, error = NULL,"
+                    "UPDATE runs SET input = NULL, output = NULL, messages = NULL, request_context = NULL, client_context = NULL,"
+                    " error = NULL,"
                     " conversation_id = NULL, turn = NULL WHERE tenant_id = :t AND conversation_id = :c RETURNING id"
                 ),
                 params,

@@ -40,6 +40,8 @@ from eap_processors import (
 from eap_processors.engine import CHAIN_TIME_BUDGET_SECONDS
 from eap_schemas.processors import PII_KINDS, PROCESSOR_SPEC_ADAPTER
 
+from .scaling import assert_scales_linearly, count_matches
+
 SECRET = "ZQSECRET9931"  # stands in for matched text: it must never appear in an outcome or event
 
 
@@ -113,36 +115,38 @@ def test_re2_memory_limit_and_pattern_cache_constants():
 # --- the quadratic pattern and other pathological input ------------------------------------------
 
 @pytest.mark.parametrize("action", ["block", "redact"])
-def test_quadratic_pattern_on_32_kib_finishes_under_one_second(action):
+def test_quadratic_pattern_on_32_kib_does_bounded_work(action):
     chain = blocklist("a+b|a", action=action)
-    text = "a" * (32 * 1024)
-    started = time.perf_counter()
-    result = apply_deterministic(chain, text)
-    assert time.perf_counter() - started < 1.0
+    (counted,) = count_matches(chain)
+    result = apply_deterministic(chain, "a" * (32 * 1024), MatchBudget(600.0, MAX_REDACTED_MATCHES))
     assert result.blocked and result.text is None
     outcome = result.outcomes[0]
     if action == "block":
+        assert counted.matches == 1
         assert outcome.action == "block" and dict(outcome.match_counts) == {"pattern_0": 1} and outcome.reason is None
     else:
+        assert counted.matches == MAX_REDACTED_MATCHES + 1
         assert outcome.reason == TOO_MANY_MATCHES and dict(outcome.match_counts) == {}
 
 
 @pytest.mark.parametrize("pattern", [r"(a+)+$", r"(a|a)*b", r"(.*a){20}x", r"(x+x+)+y", r"(\w+\s?)+$", r"(a*)*b"])
 @pytest.mark.parametrize("action", ["block", "redact"])
-def test_classic_redos_patterns_are_linear_and_fast(pattern, action):
+def test_classic_redos_patterns_are_linear(pattern, action):
+    # A backtracking engine would not finish these at all; RE2 must cost in proportion to the text.
     chain = blocklist(pattern, action=action)
-    for text in ("a" * 40 + "!", "a" * 5000 + "!", "a " * 8000 + "!"):
-        started = time.perf_counter()
-        apply_deterministic(chain, text)
-        assert time.perf_counter() - started < 0.05, (pattern, action, len(text))
+    for unit in ("a", "a "):
+        assert_scales_linearly(
+            lambda text: apply_deterministic(chain, text, MatchBudget(600.0, MAX_REDACTED_MATCHES)), unit, tail="!"
+        )
 
 
-def test_twenty_patterns_each_quadratic_stay_bounded_in_both_actions():
+def test_twenty_patterns_each_quadratic_do_bounded_work_in_both_actions():
     patterns = [f"a+b{i}|a" for i in range(20)]
-    for action in ("block", "redact"):
-        started = time.perf_counter()
-        result = apply_deterministic(blocklist(*patterns, action=action), "a" * (32 * 1024))
-        assert time.perf_counter() - started < 2.0 and result.blocked
+    for action, expected in (("block", [1] * 20), ("redact", [MAX_REDACTED_MATCHES + 1] + [0] * 19)):
+        chain = blocklist(*patterns, action=action)
+        counted = count_matches(chain)
+        result = apply_deterministic(chain, "a" * (32 * 1024), MatchBudget(600.0, MAX_REDACTED_MATCHES))
+        assert result.blocked and [c.matches for c in counted] == expected, action
 
 
 # --- block action: one linear search per pattern -------------------------------------------------

@@ -7,6 +7,8 @@ so importing `eap_db` from an app never pulls another app's code in.
 
 from __future__ import annotations
 
+import logging
+
 from pathlib import Path
 
 from alembic.config import Config
@@ -45,14 +47,31 @@ def current_revisions(engine: Engine) -> set[str]:
         return set(MigrationContext.configure(conn).get_current_heads())
 
 
-def require_schema_at_head(engine: Engine) -> None:
+def schema_is_ahead(current: set[str]) -> bool:
+    """Whether the database is at revisions this build does not have: a later release migrated it."""
+    script = ScriptDirectory.from_config(alembic_config())
+    known = {revision.revision for revision in script.walk_revisions()}
+    return bool(current) and not current & known
+
+
+def require_schema_at_head(engine: Engine, *, allow_newer: bool = False) -> None:
     """Fail fast unless the database is exactly at the latest migration.
+
+    `allow_newer` also accepts a database a later release has migrated: a worker of an older application version that
+    runs beside the new one (deploy/scripts/up.sh does that only across migrations that expand, README.md "Compatible
+    migrations"). A database behind this build is refused either way.
 
     Raises SchemaNotAtHead naming the command that fixes it. Connection errors propagate as-is.
     """
     current = current_revisions(engine)
     heads = head_revisions()
     if current != heads:
+        if allow_newer and schema_is_ahead(current):
+            logging.getLogger("eap_db").warning(
+                "the database is at a later revision (%s) than this build (%s); serving it as an older release",
+                ", ".join(sorted(current)), ", ".join(sorted(heads)),
+            )
+            return
         found = ", ".join(sorted(current)) or "none (not under Alembic)"
         raise SchemaNotAtHead(f"{NOT_AT_HEAD_MESSAGE} (database revision: {found}; latest: {', '.join(sorted(heads))})")
 
@@ -66,4 +85,5 @@ __all__ = [
     "current_revisions",
     "head_revisions",
     "require_schema_at_head",
+    "schema_is_ahead",
 ]

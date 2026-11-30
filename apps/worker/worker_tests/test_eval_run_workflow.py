@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import text
 
 from eap_run_store.evals import EvalStore
+from eap_schemas.run_queue import run_queue_target
 from eap_worker.eval_run import eval_child_run_id
 from worker_tests.conftest import APP_VERSION, event_rows, wait_terminal
 from worker_tests.eval_run_helpers import cleanup_evals, results
@@ -52,7 +53,7 @@ def start_workflow_eval(worker, client, tenant, workflow_id, cases, evaluators, 
     stored = snapshot.canonical_json()
     worker.run_store.create_workflow_eval_run(tenant, workflow_id, 1, suite.id, stored, run_id)
     client.enqueue(
-        {"queue_name": "eap-agent-runs", "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
+        {**run_queue_target(tenant), "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
          "app_version": APP_VERSION},
         str(run_id), tenant, stored,
     )
@@ -193,7 +194,7 @@ def test_a_missing_workflow_version_fails_the_eval_run(worker, client, tenant, d
     run_id = uuid.uuid4()
     worker.run_store.create_workflow_eval_run(tenant, workflow_id, 7, suite.id, stored, run_id)  # no version 7
     client.enqueue(
-        {"queue_name": "eap-agent-runs", "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
+        {**run_queue_target(tenant), "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
          "app_version": APP_VERSION},
         str(run_id), tenant, stored,
     )

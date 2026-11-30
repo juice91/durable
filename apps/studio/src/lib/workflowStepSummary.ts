@@ -1,12 +1,14 @@
 import type { WorkflowStep } from "./workflows";
 
-/** What a step does and how, in one line: a tool id or an agent name, then a compact input summary. */
+/** What a step does and how, in one line: a tool id or an agent or workflow name, then a compact input summary. */
 export interface StepSummary {
-  kind: "tool" | "agent";
-  /** The tool id, or the agent's name (the id when the agents list is not loaded). */
+  kind: "tool" | "agent" | "workflow";
+  /** The tool id, or the agent's or workflow's name (the id when the list is not loaded). */
   lead: string;
   /** The agent's id, for the link to its page. */
   agentId?: string;
+  /** A sub-workflow's id, for the link to its page. */
+  workflowId?: string;
   /** The input summary: `GET host/path · extract_html links`, `v3 · input: query`. May be empty. */
   detail: string;
   /** The tool's or agent's name and the detail as one string (the canvas node's subtitle). */
@@ -117,6 +119,12 @@ export function stepSummary(step: WorkflowStep, agentNames?: Readonly<Record<str
     const inputKeys = keys(step.input);
     const detail = [step.version ? `v${step.version}` : "latest", inputKeys.length > 0 ? `input: ${inputKeys.join(", ")}` : ""].filter(Boolean).join(" · ");
     return { kind: "agent", lead, agentId: step.agent_id, detail, text: `${lead} ${detail}` };
+  }
+  if (step.type === "workflow") {
+    const lead = agentNames?.[step.workflow_id] ?? step.workflow_id;
+    const inputKeys = keys(step.input);
+    const detail = [step.version ? `v${step.version}` : "latest", inputKeys.length > 0 ? `input: ${inputKeys.join(", ")}` : ""].filter(Boolean).join(" · ");
+    return { kind: "workflow", lead, workflowId: step.workflow_id, detail, text: `${lead} ${detail}` };
   }
   return null;
 }

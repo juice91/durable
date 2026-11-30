@@ -8,14 +8,31 @@ from eap_run_store.iam_catalog import RunStoreCatalog
 from fastapi import Depends, Request
 from sqlalchemy.orm import Session
 
-from eap_api.auth import AgUiPrincipal, Principal, core_principal, current_principal, otlp_principal
-from eap_api.deps import ApiKeyStoreDep, AuditStoreDep, EngineDep, IamDep, SessionDep, iam_of
+from eap_api.auth import (
+    AgUiPrincipal,
+    Principal,
+    agui_principal,
+    core_principal,
+    current_principal,
+    otlp_principal,
+)
+from eap_api.deps import (
+    ApiKeyStoreDep,
+    AuditStoreDep,
+    EngineDep,
+    IamDep,
+    MemberAdminRemovalsDep,
+    MemberWriteLockDep,
+    SessionDep,
+    iam_of,
+)
 from eap_api.services.access import Access
 from eap_api.services.authz import AuthzService
 from eap_api.services.converse import require_converse
 from eap_api.services.iam_explain import IamExplainService
 from eap_api.services.resource_access import ResourceAccessService
 from eap_api.services.iam_capabilities import IamCapabilitiesService
+from eap_api.services.member_lock import MemberWriteGate
 from eap_api.services.members import MembersService
 from eap_api.services.personal_api_keys import PersonalApiKeyService
 from eap_api.services.permissions_report import PermissionsReportService
@@ -42,6 +59,14 @@ def get_key_access(request: Request, principal: Annotated[AgUiPrincipal, Depends
 
 
 KeyAccessDep = Annotated[Access, Depends(get_key_access)]
+
+
+def get_agui_access(request: Request, principal: Annotated[AgUiPrincipal, Depends(agui_principal)]) -> Access:
+    """The access of an AG-UI caller (a key or the dev bearer), for a service an AG-UI route is given."""
+    return build_access(request.app, principal)
+
+
+AgUiAccessDep = Annotated[Access, Depends(get_agui_access)]
 
 
 def build_access(app: Any, principal: Any) -> Access:
@@ -99,8 +124,10 @@ def get_permissions_report_service(db: SessionDep, authz: AuthzServiceDep) -> Pe
 PermissionsReportServiceDep = Annotated[PermissionsReportService, Depends(get_permissions_report_service)]
 
 
-def get_members_service(iam: IamDep, authz: AuthzServiceDep) -> MembersService:
-    return MembersService(iam.membership, authz)
+def get_members_service(
+    iam: IamDep, authz: AuthzServiceDep, locks: MemberWriteLockDep, removals: MemberAdminRemovalsDep
+) -> MembersService:
+    return MembersService(iam.membership, authz, MemberWriteGate(locks), removals)
 
 
 MembersServiceDep = Annotated[MembersService, Depends(get_members_service)]

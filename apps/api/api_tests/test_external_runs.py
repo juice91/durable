@@ -538,3 +538,23 @@ def test_a_forbidden_call_is_audited_as_denied(world: World):
     (row,) = world.sql("SELECT outcome, detail FROM audit_log WHERE tenant_id = :t AND action = 'external.run.start'",
                        t=live.tenant)
     assert row["outcome"] == "denied" and row["detail"]["reason"] == "client_disabled"
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_a_run_recorded_another_way_is_not_answered_as_the_clients(world: World, claimed):
+    """The derived id already names a run: with no claim of this client, or with a claim whose run differs."""
+    live = world.live()
+    run_id = uuid.uuid5(uuid.UUID(live.client["id"]), f"{live.export['id']}:abc")
+    if claimed:
+        view = live.start(key="abc")
+        assert view["run_id"] == str(run_id)
+        world.sql("UPDATE runs SET input = :i WHERE id = :r", i='{"q":"other"}', r=str(run_id))
+    else:
+        stores(world)[0].create_workflow_run(live.tenant, live.workflow, 1, '{"q":"hello"}', run_id)
+    calls = len(world.fake.calls)
+
+    refused(Conflict, "derived_run_mismatch", live.start, key="abc")
+
+    assert len(world.fake.calls) == calls
+    claims = world.sql("SELECT 1 FROM external_runs WHERE tenant_id = :t", t=live.tenant)
+    assert len(claims) == (1 if claimed else 0)

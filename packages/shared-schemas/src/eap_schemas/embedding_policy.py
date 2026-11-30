@@ -53,7 +53,9 @@ __all__ = (
     "EmbeddingModelNotAllowed",
     "EmbeddingModelPolicy",
     "MAX_QUERY_INSTRUCTION_LENGTH",
+    "check_model_list",
     "format_embedding_model_id",
+    "model_listed",
     "parse_embedding_model_id",
 )
 
@@ -109,6 +111,25 @@ def parse_embedding_model_id(model_id: str) -> tuple[str, str]:
 
 def format_embedding_model_id(provider: str, name: str) -> str:
     return f"{provider}:{name}"
+
+
+def model_listed(value: str | None, model_id: str) -> bool:
+    """Whether `model_id` is named by a comma-separated list of `provider:name` or `provider:*`
+    entries (EAP_IMAGE_EMBEDDING_MODELS, EAP_VISION_MODELS). Unset or blank lists nothing."""
+    provider = model_id.partition(":")[0]
+    entries = {entry.strip() for entry in (value or "").split(",")} - {""}
+    return model_id in entries or f"{provider}:*" in entries
+
+
+def check_model_list(name: str, value: str | None) -> None:
+    """ValueError naming the variable for an entry that is not `provider:name` or `provider:*`."""
+    for raw in (value or "").split(","):
+        entry = raw.strip()
+        if not entry:
+            continue
+        provider, sep, model = entry.partition(":")
+        if not sep or not _PROVIDER_RE.fullmatch(provider) or not _NAME_RE.fullmatch(model):
+            raise ValueError(f"invalid {name} entry {entry!r}: expected 'provider:name' or 'provider:*'")
 
 
 @dataclass(frozen=True)

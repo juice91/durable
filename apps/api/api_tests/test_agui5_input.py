@@ -7,15 +7,20 @@ import uuid
 from typing import Any
 
 import pytest
+from eap_iam import EXTRA_DEV_BEARER, Principal
+from eap_iam.testing import FakePolicyEngine
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.testclient import TestClient
 
 from eap_api.ag_ui import input as agui
 from eap_api.ag_ui.input import AgUiInputError, parse_run_agent_input
+from eap_api.services.access import Access
+from eap_api.services.authz import AuthzService
 from eap_schemas import AgentSpec
 from eap_schemas.client_tools import MAX_AGUI_INPUT_BYTES, AgUiRunOptions
 
 from .conftest import get_auth_header
+from .timing import assert_scales_linearly
 
 
 def body(**overrides: Any) -> dict[str, Any]:
@@ -353,12 +358,23 @@ def test_resume_errors(resume: Any, code: str) -> None:
 def test_api_keys_may_not_run_drafts_or_override_the_model() -> None:
     draft = AgUiRunOptions.model_validate({"version": "draft"})
     model = AgUiRunOptions.model_validate({"model": {"provider": "test", "name": "echo"}})
-    agui.check_principal_options(draft, is_api_key=False)
-    agui.check_principal_options(model, is_api_key=False)
-    for options, code in ((draft, "draft_not_allowed"), (model, "model_override_not_allowed")):
+    settings = AgUiRunOptions.model_validate({"modelSettings": {"temperature": 0.5}})
+
+    def access(**principal: Any) -> Access:
+        return Access(AuthzService(FakePolicyEngine()), Principal(tenant_id="t", subject="s", provider="p", **principal))
+
+    dev = access(kind="user", extra={EXTRA_DEV_BEARER: True})
+    key = access(kind="api_key", scopes=frozenset({"agui:run"}))
+    for options, code, field in (
+        (draft, "draft_not_allowed", "version"),
+        (model, "model_override_not_allowed", "model"),
+        (settings, "model_settings_override_not_allowed", "modelSettings"),
+    ):
+        agui.check_principal_options(options, dev, "agent", "a")
         with pytest.raises(AgUiInputError) as exc:
-            agui.check_principal_options(options, is_api_key=True)
+            agui.check_principal_options(options, key, "agent", "a")
         assert (exc.value.status_code, code_of(exc)) == (403, code)
+        assert exc.value.detail[0]["loc"][-1] == field
 
 
 def test_thread_resource_rules() -> None:
@@ -507,33 +523,32 @@ def test_schema_node_budget_is_checked_before_schema_validation(monkeypatch: pyt
     assert err.detail[0]["type"] == "client_tools_schemas_too_complex"
 
 
-def test_worst_case_accepted_input_parses_under_100ms() -> None:
-    # 32 tools sharing the 256-object budget (8 objects each: root, properties, 6 properties).
+def test_worst_case_accepted_input_parses_in_linear_time() -> None:
+    """The whole schema budget and a long history, against an eighth of both: no time cap (a slow runner)."""
     budget = agui.MAX_CLIENT_TOOL_SCHEMA_NODES
-    tools = [{"name": f"t{i}", "description": "d" * 4096, "parameters": _node_schema(budget // 32 - 2)} for i in range(32)]
-    assert sum(agui.schema_node_count(t["parameters"]) for t in tools) == budget
-    history = [{"id": f"h{i}", "role": "user", "content": "x" * 30_000} for i in range(55)]
-    payload = body(
-        tools=tools,
-        messages=[*history, {"id": "a", "role": "assistant", "content": "ok"}, {"id": "u", "role": "user", "content": "y" * 32_000}],
-    )
-    assert len(json.dumps(payload)) < 2 * 1024 * 1024
-    parse_run_agent_input(payload)  # warm-up (imports)
-    best = min(_timed(payload) for _ in range(5))
-    assert best < 0.1, f"parse took {best * 1000:.1f} ms"
+
+    def payload(share: int) -> dict[str, Any]:
+        # 32 tools share the 256-object budget (8 objects each: root, properties, 6 properties).
+        tools = [
+            {"name": f"t{i}", "description": "d" * 4096, "parameters": _node_schema(budget // 32 - 2)}
+            for i in range(32 // share)
+        ]
+        history = [{"id": f"h{i}", "role": "user", "content": "x" * 30_000} for i in range(56 // share)]
+        tail = [{"id": "a", "role": "assistant", "content": "ok"}, {"id": "u", "role": "user", "content": "y" * 32_000}]
+        return body(tools=tools, messages=[*history, *tail])
+
+    large = payload(1)
+    assert sum(agui.schema_node_count(t["parameters"]) for t in large["tools"]) == budget
+    assert len(json.dumps(large)) < 2 * 1024 * 1024
+    assert_scales_linearly(_parse, payload(8), large, growth=8)
     # The whole budget in one tool.
-    one = body(tools=[{"name": "t", "parameters": _node_schema(budget - 2)}])
+    small, one = (body(tools=[{"name": "t", "parameters": _node_schema(n - 2)}]) for n in (budget // 8, budget))
     assert agui.schema_node_count(one["tools"][0]["parameters"]) == budget
-    best = min(_timed(one) for _ in range(5))
-    assert best < 0.1, f"parse took {best * 1000:.1f} ms"
+    assert_scales_linearly(_parse, small, one, growth=8)
 
 
-def _timed(payload: dict[str, Any]) -> float:
-    import time
-
-    start = time.perf_counter()
+def _parse(payload: dict[str, Any]) -> None:
     parse_run_agent_input(payload).fingerprint()
-    return time.perf_counter() - start
 
 
 def test_async_parse_runs_in_the_threadpool() -> None:

@@ -80,6 +80,8 @@ OTHER_EXAMPLES = {
     "bluesky-post.json",  # Bluesky post (test_bluesky_post_workflow_acceptance.py)
     "best-effort-fetch.json",  # on_error: continue (test_best_effort_fetch_example_loads)
     "skip-rejected.json",  # workflow.history (test_skip_rejected_example_loads)
+    "scheduled-follow-up.json",  # sleep steps (test_workflow_sleep_api.py)
+    "approval-escalation.json",  # deadlines and on_timeout (test_workflow_deadlines_api.py)
 }
 
 

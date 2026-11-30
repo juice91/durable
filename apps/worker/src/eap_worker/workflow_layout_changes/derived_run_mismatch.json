@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "a new refusal code only a newly executed resolve step returns; recorded results carry no code and take the same branches"
+}

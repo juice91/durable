@@ -57,6 +57,7 @@ jobs:
               - 'pyproject.toml'
               - 'uv.lock'
               - 'scripts/ci/**'
+              - 'tests/ci/**'
               - '.github/workflows/ci.yml'
               - 'packages/**'
               - 'plugins/**'
@@ -64,6 +65,13 @@ jobs:
               - 'apps/worker/**'
               - 'config/**'
               - 'docs/platform/**'
+              # Generated from the settings registry (scripts/ci/settings_registry.py).
+              - 'docs/configuration.md'
+              - 'docs/configuration-tuning.md'
+              - '.env.example'
+              - '.dev.env.example'
+              - 'compose.yaml'
+              - 'deploy/k8s/configmap.yaml'
             studio:
               - 'package.json'
               - 'pnpm-lock.yaml'
@@ -179,6 +187,21 @@ jobs:
       - name: System manifest is in step with the code
         # Pure Python, no database; it runs whatever the affected-test selection chose (scripts/ci/system_manifest.py).
         run: uv run python scripts/ci/system_manifest.py --check
+      - name: Settings registry, configuration docs and undeclared variables are in step
+        # Pure Python, no database (scripts/ci/settings_registry.py).
+        run: uv run python scripts/ci/settings_registry.py --check
+      - name: Workflow layout changes are declared
+        # A deploy resumes in-flight runs on the new workers when the layout allows it (apps/worker/README.md,
+        # "Changing a workflow"). No database; on main the base is HEAD itself, so only the record is checked.
+        run: uv run python -m eap_worker.layout --check --base origin/main
+      - name: Layout and migration compatibility tests
+        # packages/db/README.md, "Compatible migrations". Run here because no DB-free suite of the selection holds them.
+        run: >-
+          uv run pytest -p no:eap_db -q packages/db/db_tests/test_migration_compatibility.py
+          apps/worker/worker_tests/test_workflow_layout.py
+      - name: CI script tests
+        # No suite list of affected.py covers tests/ci (it belongs to no workspace member), so it runs like the check above.
+        run: uv run pytest -p no:eap_db -q tests/ci
       - name: DB-free unit tests
         if: steps.select.outputs.unit_run == 'true'
         env:
@@ -274,6 +297,31 @@ jobs:
         run: |
           read -ra args <<<"$VITEST_ARGS"
           pnpm -C apps/studio exec vitest run --shard="${SHARD}/5" "${args[@]}"
+
+  studio-guards:
+    # The Studio tests that read the source tree (scripts/ci/studio-guards.sh). `vitest --changed` does not select
+    # them, and what they read is not only under apps/studio, so every pull request runs them, with no path filter.
+    # Pushes to main run them within the full `studio-test` shards. The condition is false for any event that is
+    # not a pull request (there is no head repository), and for forks.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          # Per-job install dir: two Mac Studio runners share one HOME, and the default ~/setup-pnpm races.
+          dest: ${{ runner.temp }}/setup-pnpm
+          version: 9.15.9
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Studio guard tests
+        run: bash scripts/ci/studio-guards.sh
 
   deploy-checks:
     needs: changes

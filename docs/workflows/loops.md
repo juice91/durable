@@ -37,7 +37,7 @@ A `foreach` or `loop` step has a `body: {start, steps}`. The body is a small gra
 a top-level one.
 
 - **Step ids** are unique across the whole spec, bodies included.
-- **Allowed in a body:** `agent`, `tool`, `branch` and `evaluate` steps, and nested loops up to
+- **Allowed in a body:** `agent`, `tool`, [`workflow`](sub-workflows.md), `branch`, `evaluate` and [`sleep`](sleep.md) steps, and nested loops up to
   2 deep.
 - **Not allowed in a body:** `approval` and `parallel` steps (422 `loop_body_step_not_allowed`).
 - **Not allowed in a parallel branch:** a loop step (422 `loop_in_parallel_not_allowed`).
@@ -385,8 +385,12 @@ warn the same way for their own `limits.max_cost_usd`.
 
 ## Cancel
 
-`POST /api/v1/runs/{run_id}/cancel` cancels a workflow run and its whole tree: iterations,
-branches and child agent runs.
+`POST /api/v1/runs/{run_id}/cancel` cancels a run and its whole tree: for a workflow run its
+iterations, branches and child agent runs. It also cancels agent runs (a chat turn: the **Stop**
+button of the Studio chat), tool runs, eval runs and knowledge base source syncs. Cancel is `run`
+on what the run belongs to (a tool run: `run` on the tenant); a person who may only chat with the
+built-in Architect can stop the turns of their own conversations. A model request already in
+flight is left to end by itself; its answer is dropped.
 
 The responses:
 
@@ -395,7 +399,7 @@ The responses:
 | 202 | The cancel succeeded, or is retried | `{status, error_code, cancelled, approvals_closed, ...}` |
 | 404 | The run is unknown, or belongs to another tenant | |
 | 409 | The run already ended before the cancel was requested | `{detail}` |
-| 409 | The run is not a workflow run | `{detail, code: "cancel_not_supported"}` |
+| 409 | A knowledge base ingest run, or a child agent, tool or eval run (cancelled with its parent) | `{detail, code: "cancel_not_supported"}` |
 | 503 | The cancel was recorded but not finished | |
 
 A 202 with `cancelled: true` means the run ends `failed` with `run_cancelled`, or `needs_attention`

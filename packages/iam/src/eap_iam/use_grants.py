@@ -8,9 +8,9 @@ which servers and secrets may S use (`used_by`), and stores the answer on the ru
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from eap_iam.protocols import GROUP_POLICY, PolicyEngine
 from eap_iam.registry import PluginContext, installed
@@ -47,6 +47,17 @@ class AgentGrantEngine(PolicyEngine, Protocol):
     async def grantees(self, resource: ResourceRef) -> list[ResourceRef]:
         """The agents and workflows granted `resource`."""
         ...
+
+
+def grant_set_document(
+    subject_kind: str, subject_id: str, subject_name: str, mcp_servers: Iterable[str], secrets: Iterable[str],
+    unavailable: bool = False,
+) -> dict[str, Any]:
+    """A run's start-time grant set as stored on the run (`runs.grant_set`): what its gates let it use."""
+    return {
+        "enforced": True, "subject": {"kind": subject_kind, "id": subject_id, "name": subject_name},
+        "mcp_servers": sorted(set(mcp_servers)), "secrets": sorted(set(secrets)), "unavailable": unavailable,
+    }
 
 
 def supports_grants(engine: object) -> bool:

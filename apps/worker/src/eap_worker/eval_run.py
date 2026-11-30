@@ -3,7 +3,7 @@
 Hand-off (apps/api/src/eap_api/launcher.py `launch_eval`): the API inserts the `runs` row of kind
 'eval' (RunStore.create_eval_run: `agent_id` with `agent_version` OR `draft_spec`, `eval_suite_id`,
 `eval_suite_hash`, `input` = the suite snapshot's canonical JSON) and enqueues `eap.eval_run` on
-queue `eap-agent-runs` with workflow_id = run_id and positional args `(run_id, tenant_id,
+the run queue (tenant partition) with workflow_id = run_id and positional args `(run_id, tenant_id,
 input_json)`.
 
 **The snapshot comes from `input_json`** (the decision AC.12's launcher note left to AC.11). DBOS
@@ -92,8 +92,12 @@ from pydantic_ai.settings import ModelSettings
 from sqlalchemy import text
 
 from eap_observability import log_context, log_failure, run_span, set_run_outcome
+from eap_run_store import DerivedRunMismatch
 from eap_run_store.evals import CaseResultWrite, EvalStore, judge_request_key
 from eap_schemas.evals import EvalSuiteSnapshot, JudgeVerdict
+from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
+from eap_worker.db_retry import DB_STEP_RETRY
+from eap_worker import run_queue
 from eap_worker.crash import crash_point
 from eap_worker.errors import EvalRunError, RunFailure, classify
 from eap_worker.evaluators import (
@@ -194,7 +198,7 @@ async def run_judge(
 # --------------------------------------------------------------------------- steps
 
 
-@DBOS.step(name="eap.start_eval_run")
+@DBOS.step(name="eap.start_eval_run", **DB_STEP_RETRY)
 async def start_eval_run_step(run_id: str, tenant_id: str) -> dict[str, Any]:
     """Marks the run running. Returns {"found", "agent_id", "agent_version", "is_draft", "spec",
     "traceparent", "suite_hash"}; "found" is False when the run row, or its agent version, is not
@@ -250,7 +254,7 @@ async def start_eval_run_step(run_id: str, tenant_id: str) -> dict[str, Any]:
     return await asyncio.to_thread(work)
 
 
-@DBOS.step(name="eap.eval_create_children")
+@DBOS.step(name="eap.eval_create_children", **DB_STEP_RETRY)
 async def create_children_step(
     run_id: str,
     tenant_id: str,
@@ -268,17 +272,20 @@ async def create_children_step(
         ids: list[str] = []
         for case in cases:
             child = eval_child_run_id(run_id, case["id"])
-            rt.run_store.create_eval_child_run(
-                tenant_id, run_id, case["id"], agent_id, agent_version, case["input"], uuid.UUID(child),
-                draft_spec=draft_spec, traceparent=traceparent,
-            )
+            try:
+                rt.run_store.create_eval_child_run(
+                    tenant_id, run_id, case["id"], agent_id, agent_version, case["input"], uuid.UUID(child),
+                    draft_spec=draft_spec, traceparent=traceparent,
+                )
+            except DerivedRunMismatch:
+                raise EvalRunError(DERIVED_RUN_MISMATCH) from None
             ids.append(child)
         return ids
 
     return await asyncio.to_thread(work)
 
 
-@DBOS.step(name="eap.eval_create_workflow_children")
+@DBOS.step(name="eap.eval_create_workflow_children", **DB_STEP_RETRY)
 async def create_workflow_children_step(
     run_id: str,
     tenant_id: str,
@@ -297,10 +304,13 @@ async def create_workflow_children_step(
         ids: list[str] = []
         for case in cases:
             child = eval_child_run_id(run_id, case["id"])
-            rt.run_store.create_eval_workflow_child_run(
-                tenant_id, run_id, case["id"], workflow_id, workflow_version,
-                canonical_json(json.loads(case["input"])), uuid.UUID(child), traceparent=traceparent,
-            )
+            try:
+                rt.run_store.create_eval_workflow_child_run(
+                    tenant_id, run_id, case["id"], workflow_id, workflow_version,
+                    canonical_json(json.loads(case["input"])), uuid.UUID(child), traceparent=traceparent,
+                )
+            except DerivedRunMismatch:
+                raise EvalRunError(DERIVED_RUN_MISMATCH) from None
             ids.append(child)
         return ids
 
@@ -314,7 +324,7 @@ def _duration_ms(run: dict[str, Any]) -> int | None:
     return max(0, int(round((end - start).total_seconds() * 1000)))
 
 
-@DBOS.step(name="eap.eval_agent_archived")
+@DBOS.step(name="eap.eval_agent_archived", **DB_STEP_RETRY)
 async def eval_agent_archived_step(tenant_id: str, agent_id: str) -> bool:
     """Whether the eval run's agent is archived now (False for an agent row that is gone: the
     child runs then fail on their own, as before)."""
@@ -328,7 +338,7 @@ async def eval_agent_archived_step(tenant_id: str, agent_id: str) -> bool:
     return await asyncio.to_thread(work)
 
 
-@DBOS.step(name="eap.eval_workflow_archived")
+@DBOS.step(name="eap.eval_workflow_archived", **DB_STEP_RETRY)
 async def eval_workflow_archived_step(tenant_id: str, workflow_id: str) -> bool:
     """Whether the eval run's workflow is archived now (False for a row that is gone: the child
     runs then fail on their own)."""
@@ -342,7 +352,7 @@ async def eval_workflow_archived_step(tenant_id: str, workflow_id: str) -> bool:
     return await asyncio.to_thread(work)
 
 
-@DBOS.step(name="eap.eval_stop_cases")
+@DBOS.step(name="eap.eval_stop_cases", **DB_STEP_RETRY)
 async def eval_stop_cases_step(
     run_id: str, tenant_id: str, cases: list[dict[str, Any]], error_code: str = CASE_AGENT_ARCHIVED
 ) -> int:
@@ -361,7 +371,7 @@ async def eval_stop_cases_step(
     return await asyncio.to_thread(work)
 
 
-@DBOS.step(name="eap.eval_score")
+@DBOS.step(name="eap.eval_score", **DB_STEP_RETRY)
 async def eval_score_step(
     tenant_id: str,
     child_run_id: str,
@@ -394,7 +404,7 @@ async def eval_score_step(
     return {"duration_ms": duration_ms, "outcome": outcome.as_json()}
 
 
-@DBOS.step(name="eap.eval_record_case")
+@DBOS.step(name="eap.eval_record_case", **DB_STEP_RETRY)
 async def eval_record_case_step(
     run_id: str, tenant_id: str, result: dict[str, Any], judge_usage: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -414,7 +424,7 @@ async def eval_record_case_step(
     return await asyncio.to_thread(work)
 
 
-@DBOS.step(name="eap.eval_aggregates")
+@DBOS.step(name="eap.eval_aggregates", **DB_STEP_RETRY)
 async def eval_aggregates_step(run_id: str, tenant_id: str) -> dict[str, Any]:
     return await asyncio.to_thread(_eval_store().aggregates, tenant_id, run_id)
 
@@ -535,6 +545,7 @@ async def _run_workflow_cases(
         )
         handles = []
         for case, child in zip(batch, children):
+            run_queue.link_child(child, run_id)
             with SetWorkflowID(child):
                 handles.append(
                     await DBOS.start_workflow_async(
@@ -571,6 +582,7 @@ async def _run_cases(
         )
         handles = []
         for case, child in zip(batch, children):
+            run_queue.link_child(child, run_id)
             with SetWorkflowID(child):
                 handles.append(
                     await DBOS.start_workflow_async(

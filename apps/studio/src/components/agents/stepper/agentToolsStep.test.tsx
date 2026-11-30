@@ -26,6 +26,11 @@ vi.mock("@/lib/api", async (importOriginal) => {
   return { ...actual, api: { ...actual.api, agents: { ...actual.api.agents, list: vi.fn() } } };
 });
 
+vi.mock("@/lib/workflows", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/workflows")>();
+  return { ...actual, listWorkflows: vi.fn(() => Promise.resolve([])) };
+});
+
 import { api, type Agent, type AgentSpec } from "@/lib/api";
 import { fetchModels, fetchProcessorCatalog } from "@/components/agents/specSections";
 import { modelsFixture, processorCatalogFixture } from "@/components/agents/specSections.fixtures";
@@ -87,10 +92,9 @@ const save = async () => {
 };
 const toolsOf = (spec: AgentSpec) => (spec as unknown as { agent_tools?: unknown[] }).agent_tools;
 
-/** Picks an agent in the "Add an agent" combobox by its name. */
+/** Ticks an agent's row by its name. */
 async function addAgent(name: string) {
-  fireEvent.click(await screen.findByRole("combobox", { name: "Add an agent" }));
-  fireEvent.click(await screen.findByRole("option", { name: new RegExp(name) }));
+  fireEvent.click(await screen.findByRole("checkbox", { name: `Use agent ${name} as a tool` }));
 }
 
 describe("Agents as tools section of the Tools step", () => {
@@ -104,14 +108,13 @@ describe("Agents as tools section of the Tools step", () => {
 
   it("offers only published, non-archived agents, adds one in the default shape and removing it restores the JSON", async () => {
     const { saved } = setup(PLAIN);
-    fireEvent.click(await screen.findByRole("combobox", { name: "Add an agent" }));
-    const options = (await screen.findAllByRole("option")).map((o) => o.textContent ?? "");
-    expect(options.some((t) => t.includes("Research Helper"))).toBe(true);
-    expect(options.some((t) => t.includes("Support"))).toBe(true);
-    expect(options.some((t) => t.includes("Draft only"))).toBe(false);
-    expect(options.some((t) => t.includes("Old one"))).toBe(false);
-    expect(options.some((t) => t.includes("Boss itself"))).toBe(false); // an agent cannot call itself
-    fireEvent.click(screen.getByRole("option", { name: /Research Helper/ }));
+    await screen.findByRole("checkbox", { name: "Use agent Research Helper as a tool" });
+    // An agent cannot call itself ("Boss itself"), and only published, non-archived agents are offered.
+    expect(screen.getAllByRole("checkbox", { name: /^Use agent / }).map((box) => box.getAttribute("aria-label"))).toEqual([
+      "Use agent Research Helper as a tool",
+      "Use agent Support as a tool",
+    ]);
+    await addAgent("Research Helper");
 
     expect(navButton(/^Tools/)).toHaveTextContent("1 tool");
     expect(screen.getByTestId("agent-tools-count")).toHaveTextContent("1 added (max 8)");

@@ -5,12 +5,14 @@ Plan: an internal design note (D2-D5, D7, D9, D13, D16, D18 and "### AGUI.6").
 - `POST /api/v1/ag-ui/agents/{agent_id}`: a `RunAgentInput` body, an AG-UI SSE answer. The API
   records the turn and hands it to the worker, then streams the translation of the run's durable
   events (it never runs the agent itself, D1).
+- `GET  /api/v1/ag-ui/agents/{agent_id}`: a published version's context fields and whether it
+  accepts other `context` entries (what a client should send).
 - `GET  /api/v1/ag-ui/agents/{agent_id}/threads/{threadId}`: the thread's messages as AG-UI
   messages (history loading) and its turns, with the AG-UI runId of an unfinished turn.
 - `GET  /api/v1/ag-ui/agents/{agent_id}/threads/{threadId}/runs/{runId}/stream`: attach to a
   recorded run, from the start or after `Last-Event-ID: {runId}:{seq}` (or `?after=<seq>`).
 
-Auth (D16, the AGUI.3 hand-off): `agui_principal` (an API key or the dev bearer), never
+Auth (D16, the AGUI.3 hand-off): `agui_principal` (an API key or a user), never
 `current_principal`; `require_agui_agent` and a tenant-scoped agent lookup give one 404 `Agent not
 found` for an unknown agent, another tenant's and one outside the key's allowlist. Every request
 re-authenticates; an API key's open stream re-checks its key at most every `key_recheck_s` (60 s)
@@ -20,7 +22,8 @@ The POST, in order, everything before the stream opens:
 1. 404 for the agent; the body guard (D18): 413 past EAP_AGUI_MAX_BODY_BYTES, 415, 422 deeper than
    64, then the unstorable-string check (422) after authentication;
 2. `parse_run_agent_input_async` (AGUI.5: 422/413 for the input) and `check_principal_options`
-   (403: a key may not run the draft or override the model);
+   (403: the draft and a model override need the dev bearer or, for a signed-in user, `edit` on the
+   agent; such a user's `resourceId` other than their own does too);
 3. a stream slot (429 when the limiter is full);
 4. a known runId (`ag_ui_runs`, keyed on the canonical `AgUiInput.thread_id`): the D7 table via
    `plan_stream` (409 for another fingerprint, 400 for a malformed `Last-Event-ID`, the run's
@@ -38,7 +41,7 @@ The POST, in order, everything before the stream opens:
    `record_and_launch_turn` with `create_turn(ag_ui_run=AgUiRunWrite(...))`;
 5a. (AGUI.8, D15) a `resume[]` (its payloads checked first: 422 `edited_args_unsupported`,
    `resume_payload_invalid`; new user text or tool results beside it are 422
-   `resume_with_input`) decides the latest turn's interrupts through `eap_api.approvals.decide`
+   `resume_with_input`) decides the latest turn's interrupts through the approval service
    (an earlier decision wins and is shown), then records the AG-UI run on that same turn with
    `from_seq` = the latest answered `tool_approval_waiting` seq, and streams the turn from there
    (no new turn, no hand-off);
@@ -63,7 +66,7 @@ import re
 import time
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Annotated, Any
@@ -74,7 +77,7 @@ from starlette.concurrency import run_in_threadpool
 
 from eap_observability import log_failure
 
-from eap_api.deps import get_delta_source, get_stream_limiter
+from eap_api.deps import get_delta_source, get_stream_limiter, get_wake_source
 from eap_api.ag_ui.frames import (
     KEEP_ALIVE,
     custom_frame,
@@ -128,7 +131,9 @@ from eap_api.attachments_shared import (
     read_upload,
     store_upload,
 )
-from eap_api.service_deps.iam import require_access, require_converse_access
+from eap_api.service_deps.approvals import AgUiApprovalServiceDep
+from eap_api.service_deps.iam import build_access, require_access, require_converse_access
+from eap_api.services.approvals import ApprovalService
 from eap_api.auth import AgUiPrincipal, AgUiPrincipalDep, feedback_viewer, require_agui_agent
 from eap_api.request_guard import guarded_json_route, unstorable_params, unstorable_strings
 from eap_api.schemas import ErrorDetail
@@ -154,7 +159,7 @@ from eap_api.sse import (
     release_stream_slot,
 )
 from eap_api.streams.formatter import format_stream
-from eap_api.streams.native import run_items
+from eap_api.streams.native import WakeSource, run_items
 from eap_api.streams.resume import LastEventIdError, StreamPlan, parse_last_event_id, plan_stream
 from eap_schemas import RunEvent
 
@@ -216,6 +221,8 @@ class _Ctx:
     agent_id: str
     # Set when only the viewer's Architect exception allows this caller: they continue their own threads only.
     own_threads: Access | None = None
+    # The approval service of this caller: set by the POST handlers, the only ones that decide anything.
+    approvals: ApprovalService | None = None
 
     @property
     def tenant_id(self) -> str:
@@ -293,8 +300,8 @@ def _limiter_key(principal: AgUiPrincipal) -> str:
     return f"{principal.tenant_id}:{principal.user_id}"
 
 
-def _acquire(limiter: StreamLimiter, principal: AgUiPrincipal) -> StreamLease:
-    lease = limiter.acquire(_limiter_key(principal))
+async def _acquire(limiter: StreamLimiter, principal: AgUiPrincipal) -> StreamLease:
+    lease = await limiter.acquire_async(_limiter_key(principal))
     if lease is None:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=STREAM_LIMIT_DETAIL)
     return lease
@@ -502,7 +509,8 @@ def _resume_turn(c: _Ctx, mapped: AgUiInput, fp: str, turn_id: str, decisions: l
     heals while the turn still waits on that batch (the ids are decided, check_resume_covers
     accepts them, `decide` answers `exists`); once the woken turn has opened a new batch, it is 422
     resume_missing_interrupt, and the client recovers through Q5 (a new runId without resume)."""
-    apply_decisions(c.svc, c.tenant_id, decisions, c.principal.default_resource_id)
+    assert c.approvals is not None  # the POST handler set it
+    apply_decisions(c.approvals, c.tenant_id, decisions, c.principal.default_resource_id)
     events = c.svc.list_events(c.tenant_id, uuid.UUID(turn_id))
     seqs = [s for d in decisions if (s := waiting_seq(events, "tool", d.ref.key)) is not None]
     from_seq = max(seqs) if seqs else (events[-1].seq if events else -1)
@@ -592,7 +600,7 @@ def _record(c: _Ctx, new: _NewTurn) -> _Prepared:
         input_text=effective.input_text, version=effective.options.version,
         request_context=effective.options.request_context, model=effective.options.model,
         model_settings=effective.options.model_settings, attachment_capabilities=new.attachment_capabilities,
-        client_tools=tools, client_tool_results=results,
+        client_tools=tools, client_tool_results=results, context_entries=effective.context,
     )
     record = c.svc.get_ag_ui_run(c.tenant_id, **key)
     assert record is not None  # written with the turn, or by same_fingerprint
@@ -614,6 +622,12 @@ def _prepare_post(
     if record is None and c.svc.get_run(c.tenant_id, uuid.UUID(native_run_id)) is not None:
         # The turn exists without its AG-UI row (recorded by a path that did not write it):
         # record it now, first writer wins, then treat the runId as known.
+        thread = resolve_agent_thread(c.svc, c.tenant_id, c.agent_id, mapped.thread_id)
+        seen = c.svc.thread_message_ids(c.tenant_id, c.agent_id, mapped.thread_id)
+        c.svc.require_own_turn(
+            c.tenant_id, native_run_id, agent_id=c.agent_id, conversation_id=thread.conversation_id,
+            input_text=_deduped(body, mapped, seen).input_text,
+        )
         record = c.svc.adopt_turn(
             c.tenant_id, key, run_id=native_run_id, fingerprint=fp, input_message_ids=mapped.input_message_ids
         )
@@ -645,6 +659,7 @@ def _prepare_post(
             model=effective.options.model,
             model_settings=effective.options.model_settings,
             input_text=effective.input_text,
+            context_entries=effective.context,
         )
         check_client_tool_clashes(effective.client_tools, options.target.spec)
         attachment_capabilities = _check_attachments(c, effective, options.model_id)
@@ -717,6 +732,7 @@ class _StreamDeps:
     settings: StreamSettings
     delta_source: DeltaSource
     agui: AgUiRouteSettings
+    wake_source: WakeSource
 
 
 async def static_stream(frames: list[str]) -> AsyncIterator[str]:
@@ -738,6 +754,7 @@ def _frames(d: _StreamDeps, p: _Prepared, *, after_wait: bool = False) -> AsyncI
         settings=d.settings,
         load_summary=lambda: c.svc.model_requests(c.tenant_id, p.record.run_id),
         load_feedback=lambda: _viewer_feedback(c, p.record.run_id),
+        wake_source=d.wake_source,
     )
     formatter = AgUiFormatter(
         AgUiStreamContext(
@@ -769,25 +786,32 @@ async def _wait_then_stream(d: _StreamDeps, wait: _Wait) -> AsyncIterator[str]:
     deadline = time.monotonic() + d.agui.previous_turn_wait_s
     next_keep_alive = time.monotonic() + d.settings.heartbeat_interval
     while True:
-        previous = await asyncio.to_thread(c.svc.get_run, c.tenant_id, uuid.UUID(busy))
-        if previous is None or previous["status"] in TERMINAL_STATUSES:
-            try:
-                prepared = await run_in_threadpool(_record, c, new)
-            except TurnBusy as again:  # yet another turn started meanwhile: wait for it too
-                busy = again.run_id
-                continue
-            except (HTTPException, ServiceError) as exc:
-                yield _http_error_frame(exc)
-                return
-            break
-        now = time.monotonic()
-        if now >= deadline:
-            yield previous_turn_timeout_frame()
+        # Woken by the busy run's status write; the fallback poll covers a lost notification.
+        async with d.wake_source(busy) as wake:
+            while True:
+                wake.clear()
+                previous = await asyncio.to_thread(c.svc.get_run, c.tenant_id, uuid.UUID(busy))
+                if previous is None or previous["status"] in TERMINAL_STATUSES:
+                    break
+                now = time.monotonic()
+                if now >= deadline:
+                    yield previous_turn_timeout_frame()
+                    return
+                if now >= next_keep_alive:
+                    yield KEEP_ALIVE
+                    next_keep_alive = now + d.settings.heartbeat_interval
+                pause = min(d.settings.poll_interval, deadline - now, next_keep_alive - now)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(wake.wait(), max(0.0, pause))
+        try:
+            prepared = await run_in_threadpool(_record, c, new)
+        except TurnBusy as again:  # yet another turn started meanwhile: wait for it too
+            busy = again.run_id
+            continue
+        except (HTTPException, ServiceError) as exc:
+            yield _http_error_frame(exc)
             return
-        if now >= next_keep_alive:
-            yield KEEP_ALIVE
-            next_keep_alive = now + d.settings.heartbeat_interval
-        await asyncio.sleep(max(0.0, min(d.settings.poll_interval, deadline - now)))
+        break
     async with aclosing(_frames(d, prepared, after_wait=True)) as frames:
         async for frame in frames:
             yield frame
@@ -845,9 +869,11 @@ async def run_agent(
     request: Request,
     principal: AgUiPrincipalDep,
     svc: AgUiServiceDep,
+    approvals: AgUiApprovalServiceDep,
     settings: Annotated[StreamSettings, Depends(get_stream_settings)],
     limiter: Annotated[StreamLimiter, Depends(get_stream_limiter)],
     delta_source: Annotated[DeltaSource, Depends(get_delta_source)],
+    wake_source: Annotated[WakeSource, Depends(get_wake_source)],
     agui: Annotated[AgUiRouteSettings, Depends(get_agui_settings)],
     last_event_id: Annotated[str | None, Header()] = None,
 ) -> StreamingResponse:
@@ -857,21 +883,21 @@ async def run_agent(
     body = await _checked_json_body(request)
     mapped = await parse_run_agent_input_async(body)
     check_agent_input(mapped)
-    check_principal_options(mapped.options, is_api_key=principal.is_api_key)
+    await run_in_threadpool(
+        check_principal_options, mapped.options, build_access(request.app, principal), "agent", agent
+    )
     decisions = resume_decisions(mapped.resume)  # the D15 payload rules: 422 before anything else
-    if decisions:
-        # A resume decides the thread's open approvals (approve or reject a tool call): the same right as the approvals
-        # route, `approve` on the agent (design 2.1), on top of `run`.
-        await require_access(request, principal, "approve", "agent", agent)
-    c = replace(_ctx(svc, principal, agent), own_threads=own_threads)
-    lease = _acquire(limiter, principal)
+    # A resume decides the thread's open approvals: the approval service refuses what this caller may not decide, on
+    # top of `run`.
+    c = replace(_ctx(svc, principal, agent), own_threads=own_threads, approvals=approvals)
+    lease = await _acquire(limiter, principal)
     try:
         prepared = await run_in_threadpool(_prepare_post, c, body, mapped, last_event_id, decisions)
     except BaseException:
         lease.release()
         raise
     d = _StreamDeps(c=c, thread_id=mapped.client_thread_id or mapped.thread_id, settings=settings,
-                    delta_source=delta_source, agui=agui)
+                    delta_source=delta_source, wake_source=wake_source, agui=agui)
     if isinstance(prepared, _Wait):
         return _response(d, _wait_then_stream(d, prepared), lease)
     return _response(d, _frames(d, prepared), lease)
@@ -906,6 +932,23 @@ def _thread_json(c: _Ctx, thread_id: str) -> dict[str, Any]:
         # The caller's thumbs on this thread's assistant messages: {messageId: {rating, comment, updated_at}}.
         "feedback": _thread_feedback(c, thread.conversation_id) if thread.exists else {},
     }
+
+
+@router.get("/agents/{agent_id}", responses={409: {"model": ErrorDetail}, 422: {"model": ErrorDetail}})
+async def get_agent_info(
+    agent_id: str,
+    request: Request,
+    principal: AgUiPrincipalDep,
+    svc: AgUiServiceDep,
+    version: Annotated[int | None, Query(ge=1, le=2**31 - 1)] = None,
+) -> JSONResponse:
+    """`{agentId, name, version, contextFields, acceptClientContext, clientContextMaxBytes}` of a
+    published version (the latest without `version`): what to send in `context` or
+    `forwardedProps.pydanticos.requestContext`."""
+    agent = _agent_id_or_404(principal, agent_id)
+    await require_access(request, principal, "read", "agent", agent)
+    _check_params(request)
+    return JSONResponse(content=await run_in_threadpool(svc.agent_info, principal.tenant_id, agent, version))
 
 
 @router.get("/agents/{agent_id}/threads/{thread_id}")
@@ -946,6 +989,7 @@ async def attach_run(
     settings: Annotated[StreamSettings, Depends(get_stream_settings)],
     limiter: Annotated[StreamLimiter, Depends(get_stream_limiter)],
     delta_source: Annotated[DeltaSource, Depends(get_delta_source)],
+    wake_source: Annotated[WakeSource, Depends(get_wake_source)],
     agui: Annotated[AgUiRouteSettings, Depends(get_agui_settings)],
     after: Annotated[int | None, Query()] = None,
     last_event_id: Annotated[str | None, Header()] = None,
@@ -961,13 +1005,14 @@ async def attach_run(
         f"{run_id}:{after}" if after is not None else None
     )
     c = _ctx(svc, principal, agent)
-    lease = _acquire(limiter, principal)
+    lease = await _acquire(limiter, principal)
     try:
         prepared = await run_in_threadpool(_prepare_attach, c, thread_id, run_id, header)
     except BaseException:
         lease.release()
         raise
-    d = _StreamDeps(c=c, thread_id=thread_id, settings=settings, delta_source=delta_source, agui=agui)
+    d = _StreamDeps(c=c, thread_id=thread_id, settings=settings, delta_source=delta_source,
+                    wake_source=wake_source, agui=agui)
     return _response(d, _frames(d, prepared), lease)
 
 

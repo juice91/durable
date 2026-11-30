@@ -17,19 +17,25 @@ from typing import Annotated, Any, TypeVar
 from eap_blob_store import BlobStore
 from eap_iam import IamRuntime, load_iam
 from eap_run_store import (
+    AgentMessageStore,
     AgUiStore,
     ApiKeyStore,
     AuditStore,
     ApprovalStore,
     EventLog,
     MetricsStore,
+    RestoreQuiesceStore,
     RunStore,
+    RunSubscriptionStore,
     ScheduleStore,
 )
 from eap_run_store.chat_attachments import ChatAttachmentStore, MessageFeedbackStore
 from eap_run_store.evals import EvalStore
 from eap_run_store.external_access import ExternalAccessStore
 from eap_run_store.knowledge import KnowledgeStore
+from eap_run_store.limits import ConcurrencyLeaseStore, RateBucketStore, limiter_engine
+from eap_run_store.member_lock import MemberWriteLock
+from eap_run_store.member_removals import MemberAdminRemovals
 from eap_run_store.memory import MemoryStore
 from eap_run_store.scorers import ScorerStore
 from eap_run_store.spans import SpanStore
@@ -42,11 +48,14 @@ from sqlalchemy.orm import Session
 from eap_api.launcher import RunLauncher
 from eap_api.inbound_guard import InboundGuard, ip_rate_from_env
 from eap_api.otlp_limits import TokenBucketLimiter, rate_limit_from_env
+from eap_api.shared_limits import SharedLimits, SharedRates, SharedSlots, backend_from_env
 from eap_api.sse import DeltaSource, StreamLimiter
+from eap_api.streams.native import WakeSource, no_wakeups
 
 T = TypeVar("T")
 
 _LIMITER_INIT_LOCK = threading.Lock()
+_SHARED_LIMITS_LOCK = threading.Lock()
 
 
 # --- app-level accessors (an app, no request) -------------------------------------------------------
@@ -78,6 +87,11 @@ def _lazy(app: Any, name: str, factory: Callable[[], T]) -> T:
     return value
 
 
+def restore_quiesce_store_of(app: Any) -> RestoreQuiesceStore:
+    """The RestoreQuiesceStore on the app's database engine, made once per app."""
+    return _lazy(app, "restore_quiesce_store", lambda: RestoreQuiesceStore(database_engine_of(app)))
+
+
 def audit_store_of(app: Any) -> AuditStore:
     """The AuditStore on the app's database engine, made once per app."""
     return _lazy(app, "audit_store", lambda: AuditStore(database_engine_of(app)))
@@ -94,8 +108,44 @@ def iam_of(app: Any) -> IamRuntime:
     return _lazy(app, "iam", lambda: load_iam(getattr(app.state, "database_engine", None)))
 
 
+# --- limiters (per process, or shared across processes with EAP_RATE_LIMIT_BACKEND=shared) ----------
+
+
+def shared_limits_of(app: Any) -> SharedLimits | None:
+    """This process's handle on the shared limits, made once per app; None with the per-process backend. It has a
+    small connection pool of its own on the app's database."""
+    if backend_from_env() != "shared":
+        return None
+    with _SHARED_LIMITS_LOCK:
+        def make() -> SharedLimits:
+            # Postgres itself, not the pooler the request engine may use; an app assembled without create_app (a test's)
+            # has only the engine.
+            url = getattr(app.state, "database_url", None) or database_engine_of(app).url
+            engine = limiter_engine(url)
+            return SharedLimits(RateBucketStore(engine), ConcurrencyLeaseStore(engine), close=engine.dispose)
+
+        return _lazy(app, "shared_limits", make)
+
+
+def close_limiters(app: Any) -> None:
+    """Give this process's shared concurrency slots back (at shutdown)."""
+    shared = getattr(app.state, "shared_limits", None)
+    if shared is not None:
+        shared.close()
+
+
+def _rates(app: Any, scope: str) -> SharedRates | None:
+    shared = shared_limits_of(app)
+    return None if shared is None else shared.rates(scope)
+
+
+def _slots(app: Any, scope: str, *, fail_open: bool = True) -> SharedSlots | None:
+    shared = shared_limits_of(app)
+    return None if shared is None else shared.slots(scope, fail_open=fail_open)
+
+
 def mcp_limiter_of(app: Any) -> StreamLimiter:
-    """The MCP control endpoint's stream limiter (EAP_MCP_MAX_CONCURRENT_*), made once per app."""
+    """The MCP control endpoint's calls-in-flight limiter (EAP_MCP_MAX_CONCURRENT_*), made once per app."""
     import os
 
     return _lazy(
@@ -104,18 +154,47 @@ def mcp_limiter_of(app: Any) -> StreamLimiter:
         lambda: StreamLimiter(
             max_global=int(os.environ.get("EAP_MCP_MAX_CONCURRENT_GLOBAL", "200")),
             max_per_principal=int(os.environ.get("EAP_MCP_MAX_CONCURRENT_PER_KEY", "10")),
+            shared=_slots(app, "mcp_control"),
         ),
     )
 
 
 def external_guard_of(app: Any, ip_per_minute: int) -> InboundGuard:
-    """The external surface's request limiter (per address and per key; in memory, per process), made once per app."""
-    return _lazy(app, "external_guard", lambda: InboundGuard(ip_per_minute))
+    """The external surface's request limiter (per address and per key), made once per app."""
+    return _lazy(app, "external_guard", lambda: InboundGuard(ip_per_minute, shared=_rates(app, "external")))
 
 
 def external_limiter_of(app: Any, max_global: int, max_per_key: int) -> StreamLimiter:
-    """The external surface's calls-in-flight limiter, made once per app."""
-    return _lazy(app, "external_limiter", lambda: StreamLimiter(max_global=max_global, max_per_principal=max_per_key))
+    """The external surface's calls-in-flight limiter, made once per app. Alone in failing closed: see
+    `eap_api.shared_limits`."""
+    return _lazy(
+        app,
+        "external_limiter",
+        lambda: StreamLimiter(
+            max_global=max_global, max_per_principal=max_per_key,
+            shared=_slots(app, "external_calls", fail_open=False),
+        ),
+    )
+
+
+def stream_limiter_of(app: Any) -> StreamLimiter:
+    """The SSE streams' limiter (EAP_SSE_MAX_STREAMS_*), made once per app."""
+    limiter = getattr(app.state, "stream_limiter", None)
+    if limiter is None:
+        with _LIMITER_INIT_LOCK:
+            limiter = getattr(app.state, "stream_limiter", None)
+            if limiter is None:
+                limiter = app.state.stream_limiter = StreamLimiter.from_env(shared=_slots(app, "sse"))
+    return limiter
+
+
+def otlp_limiter_of(app: Any) -> TokenBucketLimiter:
+    return _lazy(app, "otlp_limiter", lambda: TokenBucketLimiter(rate_limit_from_env(), shared=_rates(app, "otlp")))
+
+
+def webhook_guard_of(app: Any) -> InboundGuard:
+    """The inbound webhook limiter and its refusal counters (the counters are always this process's)."""
+    return _lazy(app, "webhook_guard", lambda: InboundGuard(ip_rate_from_env(), shared=_rates(app, "webhook")))
 
 
 def mcp_control_app_of(app: Any) -> Any | None:
@@ -169,15 +248,13 @@ def get_delta_source(request: Request) -> DeltaSource:
 DeltaSourceDep = Annotated[DeltaSource, Depends(get_delta_source)]
 
 
+def get_wake_source(request: Request) -> WakeSource:
+    """The streams' wake source; an app without one (built without run storage) only polls."""
+    return getattr(request.app.state, "wake_source", no_wakeups)
+
+
 def get_stream_limiter(request: Request) -> StreamLimiter:
-    app = request.app
-    limiter = getattr(app.state, "stream_limiter", None)
-    if limiter is None:
-        with _LIMITER_INIT_LOCK:
-            limiter = getattr(app.state, "stream_limiter", None)
-            if limiter is None:
-                limiter = app.state.stream_limiter = StreamLimiter.from_env()
-    return limiter
+    return stream_limiter_of(request.app)
 
 
 StreamLimiterDep = Annotated[StreamLimiter, Depends(get_stream_limiter)]
@@ -227,6 +304,30 @@ def get_schedule_store(request: Request) -> ScheduleStore:
 
 
 ScheduleStoreDep = Annotated[ScheduleStore, Depends(get_schedule_store)]
+
+
+def run_subscription_store_of(app: Any) -> RunSubscriptionStore:
+    return _lazy(app, "run_subscription_store", lambda: RunSubscriptionStore(run_stores_of(app)[0].engine))
+
+
+def get_run_subscription_store(request: Request) -> RunSubscriptionStore:
+    require_run_storage(request)
+    return run_subscription_store_of(request.app)
+
+
+RunSubscriptionStoreDep = Annotated[RunSubscriptionStore, Depends(get_run_subscription_store)]
+
+
+def agent_message_store_of(app: Any) -> AgentMessageStore:
+    return _lazy(app, "agent_message_store", lambda: AgentMessageStore(run_stores_of(app)[0].engine))
+
+
+def get_agent_message_store(request: Request) -> AgentMessageStore:
+    require_run_storage(request)
+    return agent_message_store_of(request.app)
+
+
+AgentMessageStoreDep = Annotated[AgentMessageStore, Depends(get_agent_message_store)]
 
 
 def scorer_store_of(app: Any) -> ScorerStore:
@@ -323,7 +424,27 @@ def get_audit_store(request: Request) -> AuditStore:
 AuditStoreDep = Annotated[AuditStore, Depends(get_audit_store)]
 
 
+def get_member_write_lock(request: Request) -> MemberWriteLock:
+    """The cross-replica lock of member writes, made once per app (it caps the connections this process holds)."""
+    return _lazy(request.app, "member_write_lock", lambda: MemberWriteLock(get_database_engine(request)))
+
+
+MemberWriteLockDep = Annotated[MemberWriteLock, Depends(get_member_write_lock)]
+
+
+def get_member_admin_removals(request: Request) -> MemberAdminRemovals:
+    return _lazy(request.app, "member_admin_removals", lambda: MemberAdminRemovals(get_database_engine(request)))
+
+
+MemberAdminRemovalsDep = Annotated[MemberAdminRemovals, Depends(get_member_admin_removals)]
+
+
 # --- blobs and limiters -----------------------------------------------------------------------------
+
+
+def blob_store_of(app: Any) -> BlobStore | None:
+    """The app's BlobStore, None for an app assembled without one."""
+    return getattr(app.state, "blob_store", None)
 
 
 def get_blob_store(request: Request) -> BlobStore:
@@ -334,15 +455,14 @@ BlobStoreDep = Annotated[BlobStore, Depends(get_blob_store)]
 
 
 def get_otlp_limiter(request: Request) -> TokenBucketLimiter:
-    return _lazy(request.app, "otlp_limiter", lambda: TokenBucketLimiter(rate_limit_from_env()))
+    return otlp_limiter_of(request.app)
 
 
 OtlpLimiterDep = Annotated[TokenBucketLimiter, Depends(get_otlp_limiter)]
 
 
 def get_webhook_guard(request: Request) -> InboundGuard:
-    """The inbound webhook limiter and refusal counters (in memory, per process)."""
-    return _lazy(request.app, "webhook_guard", lambda: InboundGuard(ip_rate_from_env()))
+    return webhook_guard_of(request.app)
 
 
 WebhookGuardDep = Annotated[InboundGuard, Depends(get_webhook_guard)]

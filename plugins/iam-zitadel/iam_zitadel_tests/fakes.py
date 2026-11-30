@@ -107,6 +107,11 @@ class FakeZitadel:
         self.org_policies: dict[str, dict[str, Any]] = {}  # custom login policies
         self.org_factors: dict[str, list[str]] = {}
         self.restrictions: dict[str, Any] = {}
+        self.oidc_settings: dict[str, str] = {  # ZITADEL's defaults (cmd/defaults.yaml)
+            "accessTokenLifetime": "43200s", "idTokenLifetime": "43200s",
+            "refreshTokenIdleExpiration": "2592000s", "refreshTokenExpiration": "7776000s",
+        }
+        self.issue_no_secret = False  # answer the creation of a confidential application without a client secret
         self.invited: list[dict[str, Any]] = []
         self.down = False
         self.refuse_token = False
@@ -118,7 +123,8 @@ class FakeZitadel:
         return [(m, p) for m, p in self.requests if m != "GET" and not p.endswith("/_search") and p != "/oauth/v2/token"]
 
     def add_member(self, user_id: str, email: str, *roles: str, name: str | None = None) -> None:
-        self.users[user_id] = {"id": user_id, "userName": email, "human": {"email": {"email": email}}}
+        self.users[user_id] = {"id": user_id, "userName": email, "state": "USER_STATE_ACTIVE",
+                               "human": {"email": {"email": email}}}
         self.grants.append(self._grant(user_id, list(roles), name or email))
 
     def _grant(self, user_id: str, roles: list[str], name: str, org: str = ORG) -> dict[str, Any]:
@@ -126,6 +132,14 @@ class FakeZitadel:
         email = user["human"]["email"]["email"]
         return {"id": f"g{next(self.ids)}", "userId": user_id, "projectId": PROJECT, "roleKeys": roles,
                 "state": "USER_GRANT_STATE_ACTIVE", "email": email, "displayName": name, "orgId": org}
+
+    def deactivate_grants(self, user_id: str) -> None:
+        for grant in self.grants:
+            if grant["userId"] == user_id:
+                grant["state"] = "USER_GRANT_STATE_INACTIVE"
+
+    def set_user_state(self, user_id: str, state: str) -> None:
+        self.users[user_id]["state"] = state
 
     def add_org(self, org_id: str, name: str) -> None:
         self.orgs[org_id] = {"name": name, "primaryDomain": f"{name.lower()}.auth.example.test"}
@@ -187,6 +201,14 @@ class FakeZitadel:
             if method == "GET":
                 return ok(zero({"details": {"sequence": "1"}, **self.restrictions}))
             self.restrictions.update(body)
+            return ok()
+        if path == "/admin/v1/settings/oidc":
+            if method == "GET":
+                return ok({"settings": {"details": {"sequence": "1"}, **self.oidc_settings}})
+            wanted = {k: body[k] for k in self.oidc_settings}
+            if wanted == self.oidc_settings:
+                return httpx2.Response(400, json={"message": "No changes (COMMAND-398uF)"})
+            self.oidc_settings = wanted
             return ok()
         if path == "/management/v1/policies/login":
             if method == "GET":
@@ -274,7 +296,8 @@ class FakeZitadel:
                 n = next(self.ids)
                 app = {"id": f"app-{n}", "name": body["name"], "oidcConfig": {**{k: v for k, v in body.items() if k != "name"}, "clientId": f"client-{n}"}}
                 self.apps.setdefault(pid, []).append(app)
-                secret = {"clientSecret": f"secret-{n}"} if body.get("authMethodType") != "OIDC_AUTH_METHOD_TYPE_NONE" else {}
+                confidential = body.get("authMethodType") != "OIDC_AUTH_METHOD_TYPE_NONE"
+                secret = {"clientSecret": f"secret-{n}"} if confidential and not self.issue_no_secret else {}
                 return ok({"appId": app["id"], "clientId": f"client-{n}", **secret})
             if tail.endswith("/oidc_config") and method == "PUT":
                 app = next(a for a in self.apps[pid] if a["id"] == tail.split("/")[1])
@@ -288,6 +311,9 @@ class FakeZitadel:
             queries = body.get("queries", [])
             users = list(self.users.values())
             for q in queries:
+                if "inUserIdsQuery" in q:  # the caller's organisation's users only, with their state (ACTIVE unless set)
+                    wanted_ids = set(q["inUserIdsQuery"]["userIds"])
+                    users = [u for u in users if u["id"] in wanted_ids and u.get("org", ORG) == here]
                 if "emailQuery" in q:
                     want = q["emailQuery"]["emailAddress"].lower()
                     users = [u for u in users if "human" in u and u["human"]["email"]["email"].lower() == want]
@@ -295,7 +321,7 @@ class FakeZitadel:
                     want = q["userNameQuery"]["userName"].lower()
                     exact = q["userNameQuery"].get("method") == "TEXT_QUERY_METHOD_EQUALS"
                     users = [u for u in users if (u["userName"].lower() == want if exact else u["userName"].lower().startswith(want))]
-            return ok({"result": users})
+            return ok({"result": [{"state": "USER_STATE_ACTIVE", **u} for u in users]})  # a real user always has a state
         if path == "/management/v1/users/grants/_search":
             grants = self.grants
             for q in body.get("queries", []):
@@ -308,12 +334,22 @@ class FakeZitadel:
             if "user.write" not in self.permissions.get(body["organization"]["orgId"], ["user.write"]):
                 return httpx2.Response(403, json={"message": "No matching permissions found (AUTH-5mWD2)"})
             uid = f"u-new{next(self.ids)}"
-            self.users[uid] = {"id": uid, "userName": body["username"], "human": {"email": {"email": body["email"]["email"]}}}
+            self.users[uid] = {"id": uid, "userName": body["username"], "state": "USER_STATE_ACTIVE",
+                               "org": body["organization"]["orgId"], "human": {"email": {"email": body["email"]["email"]}}}
             self.invited.append(body)
             return ok({"userId": uid})
         if path.startswith("/management/v1/users/"):
             parts = path.split("/")
             uid, tail = parts[4], parts[5:]
+            if tail in (["_deactivate"], ["_reactivate"]) and method == "POST":
+                self.set_user_state(uid, "USER_STATE_INACTIVE" if tail == ["_deactivate"] else "USER_STATE_ACTIVE")
+                return ok()
+            if len(tail) == 3 and tail[0] == "grants" and tail[2] in ("_deactivate", "_reactivate") and method == "POST":
+                grant = next((g for g in self.grants if g["id"] == tail[1] and g["userId"] == uid), None)
+                if grant is None:
+                    return httpx2.Response(404, json={"message": "grant not found"})
+                grant["state"] = "USER_GRANT_STATE_INACTIVE" if tail[2] == "_deactivate" else "USER_GRANT_STATE_ACTIVE"
+                return ok()
             if tail == ["grants"] and method == "POST":
                 self.grants.append(self._grant(uid, body["roleKeys"], self.users[uid]["human"]["email"]["email"], org=here))
                 return ok()

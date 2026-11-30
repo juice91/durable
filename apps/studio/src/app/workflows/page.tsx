@@ -12,8 +12,8 @@ import { Button } from "@/components/ui/Button";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { navCrumb } from "@/lib/nav";
 
-/** A run that is still executing. `waiting_approval` is pending input, not running. */
-const RUNNING: ReadonlySet<RunStatus> = new Set(["queued", "running", "recovering"]);
+/** A run that is still going (a sleeping one too). `waiting_approval` is pending input, not running. */
+const RUNNING: ReadonlySet<RunStatus> = new Set(["queued", "running", "recovering", "sleeping"]);
 
 interface Row extends Workflow {
   /** The latest published spec, once loaded (the step count comes from it, else the draft). */

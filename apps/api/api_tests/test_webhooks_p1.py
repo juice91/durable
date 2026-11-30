@@ -17,7 +17,8 @@ from eap_inbound import CustomConfig
 from eap_inbound.signing import custom_headers, github_headers, standard_webhooks_headers
 from eap_secrets import generate_key
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import column, literal_column, select, text
+from sqlalchemy import table as sql_table
 
 from eap_api.app import create_app
 from eap_api.launcher import DBOSRunLauncher, LauncherSettings, get_run_launcher
@@ -739,7 +740,9 @@ def test_no_secret_in_logs_audit_events_deliveries_runs_or_responses(world, capl
     text_blobs = [r.text for r in responses] + [caplog.text]
     with world.app.state.database_engine.connect() as conn:
         for table in ("webhook_trigger_events", "webhook_deliveries", "audit_log", "runs", "execution_events", "webhook_triggers"):
-            rows = conn.execute(text(f"SELECT * FROM {table} WHERE tenant_id = :t"), {"t": tenant}).mappings().all()
+            source = sql_table(table, column("tenant_id"))
+            query = select(literal_column("*")).select_from(source).where(source.c.tenant_id == tenant)
+            rows = conn.execute(query).mappings().all()
             text_blobs.append(json.dumps([dict(r) for r in rows], default=str))
     sig_value = sig["x-hub-signature-256"]
     blob = "\n".join(text_blobs)
@@ -789,13 +792,17 @@ def test_path_tricks_never_reach_another_route(world):
     assert raw_request(world.app, "HEAD", f"/api/v1/hooks/{trig['id']}", sig)[0] == 405
 
 
-# The routes that answer without `current_principal` / `agui_principal` / `otlp_principal` / `iam_principal` (design 3, layer 2):
+# The routes that answer without `current_principal` / `agui_principal` / `otlp_principal` / `iam_principal` /
+# `agent_run_principal` (a live agent run's token: agent workflow management) (design 3, layer 2):
 # a new public route must be added here on purpose. Public by design: the hook route (its signature is its gate) and the
 # external agents' surfaces (off by default): the MCP run surface (`run` keys only, test_external_mcp), the A2A
 # JSON-RPC interface (`run` keys only) and the A2A public Agent Card, which lists no workflow (test_external_a2a). And the
 # built-in admin's setup and sign-in, which come before any principal and answer 404 without the `localadmin` provider:
-# the setup code, password or refresh token in the body is the credential (test_local_auth_api).
+# the setup code, password or refresh token in the body is the credential (test_local_auth_api). And the worker's check
+# before a run subscription delivery or a turn a message needs: no principal, only the worker's two-minute token for that
+# one subscription or message (test_run_subscription_authorization_api, test_agent_messages_api).
 PUBLIC_ROUTES = {
+    "/api/v1/internal/run-subscriptions/authorization", "/api/v1/internal/agent-messages/authorization",
     "/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc", "/healthz", "/api/v1/hooks/{trigger_id}", "/api/v1/mcp",
     "/api/v1/external/mcp",
     *(f"/api/v1/external/a2a/{{endpoint_id}}{base}{leaf}" for base in ("", "/skills/{skill}")
@@ -806,8 +813,9 @@ PUBLIC_ROUTES = {
 
 def test_the_route_table_allowlist_of_routes_without_a_principal(world):
     from eap_api import auth
+    from eap_api.service_deps.agent_workflows import agent_run_principal
 
-    principals = {auth.current_principal, auth.agui_principal, auth.otlp_principal, auth.iam_principal}
+    principals = {auth.current_principal, auth.agui_principal, auth.otlp_principal, auth.iam_principal, agent_run_principal}
     unguarded = {path for path, _m, route in flat_routes(world.app) if not dependency_calls(route) & principals}
     assert "/api/v1/hooks/{trigger_id}" in unguarded
     assert not any(p.startswith("/api/v1/webhook-") for p in unguarded)

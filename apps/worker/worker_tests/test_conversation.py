@@ -30,7 +30,8 @@ def start_turn(client, store, tenant: str, conversation_id: str, input_text: str
 
 
 def step_names(schema: str, run_id, *, with_spans: bool = False) -> list[str]:
-    """The run's DBOS step names in order. `eap.record_spans`, the last step of every top-level agent
+    """The run's DBOS step names in order. `DBOS.patch-*` markers are left out: they record which build's rule a
+    run follows, not an operation (the marker itself: test_guarded_calls_run). `eap.record_spans`, the last step of every top-level agent
     run (it can still be pending when the run's status turns terminal), is left out unless
     `with_spans`: the layout tests pin the steps a feature adds, and only the exact-sequence test of
     test_processors_runtime pins this one."""
@@ -42,6 +43,7 @@ def step_names(schema: str, run_id, *, with_spans: bool = False) -> list[str]:
                 (str(run_id),),
             )
         ]
+    names = [n for n in names if not n.startswith("DBOS.patch-")]
     return names if with_spans else [n for n in names if n != "eap.record_spans"]
 
 

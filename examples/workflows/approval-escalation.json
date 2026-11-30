@@ -1,0 +1,41 @@
+{
+  "description": "Ask for an approval for a week, remind a day before, then escalate to a second approval that rejects by itself. A missing category is filled in with a default.",
+  "agents": {},
+  "input": {"topic": "Renew the certificate"},
+  "spec": {
+    "name": "Approval with escalation",
+    "input_schema": {
+      "type": "object",
+      "properties": {"topic": {"type": "string"}},
+      "required": ["topic"],
+      "additionalProperties": false
+    },
+    "limits": {"max_run_duration": "P45D"},
+    "start": "category",
+    "steps": [
+      {
+        "id": "category", "type": "input", "prompt": "Which category is this?",
+        "resume_schema": {
+          "type": "object", "properties": {"category": {"type": "string"}}, "required": ["category"],
+          "additionalProperties": false
+        },
+        "timeout": "P2D", "on_timeout": "default", "default_data": {"category": "operations"}, "next": "review"
+      },
+      {
+        "id": "review", "type": "approval", "prompt": "Open this ticket?", "timeout": "P7D", "remind_before": "P1D",
+        "on_timeout": "continue", "timeout_next": "escalate", "next": "open_ticket"
+      },
+      {
+        "id": "escalate", "type": "approval", "prompt": "Nobody answered in a week. Open this ticket?",
+        "timeout": "P14D", "on_timeout": "reject", "next": "open_ticket"
+      },
+      {
+        "id": "open_ticket", "type": "tool", "tool_id": "tickets.create",
+        "input": {
+          "title": {"$ref": "input.topic"},
+          "body": {"$template": "Category: {{ steps.category.output.data.category }}"}
+        }
+      }
+    ]
+  }
+}

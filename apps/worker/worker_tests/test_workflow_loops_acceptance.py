@@ -13,6 +13,7 @@ import pytest
 from dbos import DBOSClient
 from sqlalchemy import text
 
+from eap_schemas.run_queue import run_queue_target
 from eap_schemas.workflow_scope import iteration_workflow_id, make_scope, scoped_child_run_id
 from worker_tests.conftest import APP_VERSION, DBOS_DB_URL, event_rows, wait_terminal
 from worker_tests.test_crash_recovery import APP_VERSION as CRASH_APP_VERSION
@@ -172,7 +173,7 @@ def test_identifiers_follow_the_scope_helpers_and_a_duplicate_enqueue_adds_nothi
     before = (event_rows(worker.engine, run_id), children)
     # A duplicate enqueue of the same workflow id: DBOS dedups it, so the finished run starts
     # nothing again. (This is not a recovery replay; the crash tests below cover that.)
-    client.enqueue({"queue_name": "eap-agent-runs", "workflow_name": "eap.workflow_run",
+    client.enqueue({**run_queue_target(tenant), "workflow_name": "eap.workflow_run",
                     "workflow_id": str(run_id), "app_version": APP_VERSION}, str(run_id), tenant, version_id, "{}")
     time.sleep(1.0)
     after = (event_rows(worker.engine, run_id),

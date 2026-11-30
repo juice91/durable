@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -20,6 +21,7 @@ from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.errors import Conflict, InvalidInput, NotFound, Unavailable
 from eap_processors import Re2PatternError, compile_re2
+from eap_run_store.score_budget import JudgeBudgetStore, day_start
 from eap_run_store.scorers import (  # noqa: F401 - the limits are re-exported for the routes' request models
     SCORER_DESCRIPTION_MAX_CHARS,
     SCORER_NAME_MAX_CHARS,
@@ -28,7 +30,8 @@ from eap_run_store.scorers import (  # noqa: F401 - the limits are re-exported f
     ScorerNotFound,
     ScorerStore,
 )
-from eap_schemas.scorers import ScorerInvalid, validate_scorer_evaluator
+from eap_schemas.models_policy import ModelNotAllowed, ModelPolicy
+from eap_schemas.scorers import ScorerInvalid, judge_budget_from_env, validate_scorer_evaluator
 
 SCORER_NOT_FOUND = "Scorer not found"
 AGENT_NOT_FOUND = "Agent not found"
@@ -48,12 +51,21 @@ def validate_evaluator(evaluator: Any) -> dict[str, Any]:
         spec = validate_scorer_evaluator(evaluator)
     except ScorerInvalid as exc:
         raise InvalidInput(f"{exc.path}: {exc.reason}") from None
+    if spec["kind"] == "llm_judge":
+        model = spec["model"]
+        if not ModelPolicy.from_env().allows(model["provider"], model["name"]):
+            raise InvalidInput(f"evaluator.model: {ModelNotAllowed(model['provider'], model['name'])}")
     if spec["kind"] == "regex":
         try:
             compile_re2(spec["pattern"], allow_empty_match=True)
         except Re2PatternError:
             raise InvalidInput(f"evaluator.pattern: {REGEX_INVALID}") from None
     return spec
+
+
+def _usd(value: Decimal) -> str:
+    """An amount without the column's trailing zeros ("0", "0.0125")."""
+    return format(value.normalize(), "f")
 
 
 @dataclass(frozen=True)
@@ -135,6 +147,21 @@ class ScorerService(AccessBound):
             self.store.delete(tenant_id, scorer_id)
         except ScorerNotFound:
             raise NotFound(SCORER_NOT_FOUND) from None
+
+    def judge_budget(self, tenant_id: str) -> dict[str, Any]:
+        """The daily limit on live LLM-judge calls and cost (the deployment's, per tenant) and the
+        tenant's use since UTC midnight."""
+        acl.require(self._access, "read", "tenant", None)
+        budget = judge_budget_from_env()
+        used = JudgeBudgetStore(self.store.engine).today(tenant_id)
+        cost = budget.daily_cost_usd
+        return {
+            "daily_call_limit": budget.daily_calls,
+            "daily_cost_limit_usd": None if cost is None else format(cost, "f"),
+            "calls_today": used.calls,
+            "cost_today_usd": _usd(used.cost_usd),
+            "resets_at": (day_start() + timedelta(days=1)).isoformat(),
+        }
 
     # ------------------------------------------------------------------------ attachments
 

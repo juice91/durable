@@ -1,0 +1,38 @@
+# Not part of the kustomization: restore.sh applies it for a physical restore, while the postgres StatefulSet is at 0
+# replicas, to write the data volume (cluster-restore.sh), and deletes it afterwards. No network, no secrets.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: postgres-restore
+  labels:
+    app.kubernetes.io/name: postgres-restore
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 86400
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 999
+    runAsGroup: 999
+    fsGroup: 999
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: postgres-restore
+      image: pgvector/pgvector:0.8.2-pg17-trixie
+      imagePullPolicy: IfNotPresent
+      command: [sleep, "86400"]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+        readOnlyRootFilesystem: true
+      resources:
+        requests: {cpu: "100m", memory: 256Mi}
+        limits: {cpu: "2", memory: 1Gi}
+      volumeMounts:
+        - {name: data, mountPath: /var/lib/postgresql/data}
+  volumes:
+    - name: data
+      persistentVolumeClaim: {claimName: data-postgres-0}

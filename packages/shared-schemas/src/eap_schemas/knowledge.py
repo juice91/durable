@@ -17,6 +17,7 @@ No I/O here.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import uuid
@@ -264,7 +265,7 @@ class ExtractConfig(OmitNoneModel):
       string, number or boolean values; names are Python-identifier-like.
     - `rst_tags`: tags for `only` conditions.
     - `pdf_headings`: `outline` (default; falls back to `font`), `font` or `pages`.
-    - `pdf_images`: `off`, `embedded` or `pages` (part 2, P1.B2).
+    - `pdf_images`: `off` (or unset), `embedded` or `pages` (docs/knowledge/images.md).
     - `markdown_flavor`: `doxygen` sends Markdown through the worker's Doxygen pre-pass; `plain` (or
       unset) keeps the API-extracted Markdown path.
     """
@@ -419,6 +420,67 @@ class ExtractedEventData(OmitNoneModel):
     empty_reason: Literal["no_extractable_text"] | None = None
 
 
+# ------------------------------------------------------------------------------------- images
+#
+# Images of a knowledge base's PDFs (docs/knowledge/images.md). An image is a chunk of kind
+# "image": `content` is its caption, `image` the `ChunkImage` record, the bytes are in the blob store.
+
+CHUNK_KIND_TEXT = "text"
+CHUNK_KIND_IMAGE = "image"
+# Bumped when the image extractor changes what it takes: documents are then outdated for re-extract.
+IMAGE_EXTRACTOR_VERSION = 1
+IMAGE_MEDIA_TYPES: tuple[str, ...] = ("image/png", "image/jpeg")
+MAX_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_CAPTION_CHARS = 500
+# Image chunks take their ordinals from here, so they never collide with a version's text chunks.
+IMAGE_ORDINAL_BASE = 1_000_000
+IMAGE_SHA256_PATTERN = r"^[0-9a-f]{64}$"
+
+
+class ChunkImage(OmitNoneModel):
+    """An image chunk's stored record (`kb_chunks.image`). `page` is 1-based, `bbox` is
+    (x0, y0, x1, y1) in PDF points (origin bottom left) when known, `source` is a raster image of
+    the file (`embedded`) or a rendered page (`page`)."""
+
+    sha256: str = Field(pattern=IMAGE_SHA256_PATTERN)
+    media_type: Literal["image/png", "image/jpeg"]
+    size: int = Field(ge=1, le=MAX_IMAGE_BYTES)
+    width: int = Field(ge=1)
+    height: int = Field(ge=1)
+    page: int = Field(ge=1)
+    bbox: tuple[float, float, float, float] | None = None
+    source: Literal["embedded", "page"] = "embedded"
+    caption: str | None = Field(default=None, max_length=MAX_CAPTION_CHARS)
+
+
+def image_extraction_stamp(config: "ExtractConfig | None") -> str | None:
+    """`<mode>:<extractor version>` for a knowledge base that wants images, else None. A document
+    whose recorded stamp differs is outdated for a re-extract."""
+    mode = config.pdf_images if config is not None else None
+    return None if mode in (None, "off") else f"{mode}:{IMAGE_EXTRACTOR_VERSION}"
+
+
+def image_embed_hash(sha256: str) -> str:
+    """The embedding cache key of an image: the picture alone (never its caption), so one image is
+    embedded once per knowledge base and generation."""
+    return hashlib.sha256(f"eap-image:{sha256}".encode("ascii")).hexdigest()
+
+
+def image_approx_tokens(width: int, height: int) -> int:
+    """The ingest budget's estimate of an image's embedding tokens: pixels / 1024, 1 to 4,096."""
+    return max(1, min(4096, math.ceil(width * height / 1024)))
+
+
+def image_blob_key(tenant_id: str, knowledge_base_id: str, sha256: str) -> str:
+    """The content-addressed blob key of a knowledge base's image."""
+    return f"kb-images/{tenant_id}/{knowledge_base_id}/{sha256}"
+
+
+def image_path(knowledge_base_id: str, sha256: str) -> str:
+    """The authorised API path that serves an image (stable across re-ingest and reindex)."""
+    return f"/api/v1/knowledge-bases/{knowledge_base_id}/images/{sha256}"
+
+
 class KnowledgeBaseNotFound(LookupError):
     """A knowledge base id does not exist in the tenant (deleted, or never there)."""
 
@@ -450,6 +512,20 @@ class IngestBudgetExceeded(RuntimeError):
 
 
 __all__ = [
+    "image_path",
+    "image_extraction_stamp",
+    "image_embed_hash",
+    "image_blob_key",
+    "image_approx_tokens",
+    "MAX_IMAGE_BYTES",
+    "MAX_CAPTION_CHARS",
+    "IMAGE_SHA256_PATTERN",
+    "IMAGE_ORDINAL_BASE",
+    "IMAGE_MEDIA_TYPES",
+    "IMAGE_EXTRACTOR_VERSION",
+    "ChunkImage",
+    "CHUNK_KIND_TEXT",
+    "CHUNK_KIND_IMAGE",
     "CHUNKER_V2_MIN_TOKENS",
     "CHUNKER_VERSION",
     "CHUNKER_VERSIONS",

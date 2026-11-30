@@ -29,8 +29,8 @@ Agents are not exported. To make one callable, wrap it in a one-step workflow an
 | Create or change clients, keys, exports and the A2A endpoint; enable; cancel a client's runs | `tenant.manage_external_access` (admin); making a key also needs `create` on API keys |
 | Start, follow and cancel a run | a `run` key: client enabled, key active, export enabled for the protocol and its workflow in the key's allowlist |
 
-A call goes through `eap_api.services.authz` (`run.external`, scope `run`). The OpenFGA engine abstains for keys: the
-scope and the allowlist decide.
+A call goes through `eap_api.services.authz` (`run.external`, scope `run`). For a key the scope and the allowlist
+decide ([API keys in the policy path](iam.md#api-keys-in-the-policy-path)).
 
 ## Enabling an export
 
@@ -97,11 +97,13 @@ error?: {code, message}, retry_safe?, deadline, poll_after_seconds}`.
   therefore changes when an admin enables or disables an export; a client that keeps its list may need to reconnect.
 - Errors are tool results `{error: {code, message, details?, retry_after_seconds?}}` with `isError`: for example
   `export_not_found`, `run_not_found`, `input_invalid` (locations and keywords only), `invalid_arguments`,
-  `idempotency_key_required`, `idempotency_conflict`, `quota_exceeded`, `rate_limited`, `start_unavailable` and
+  `idempotency_key_required`, `idempotency_conflict`, `derived_run_mismatch`, `quota_exceeded`, `rate_limited`, `start_unavailable` and
   `cancel_unavailable` (repeat the same call), `grants_not_enforced`, `client_disabled`, `key_inactive`.
 - Before the protocol: switch off 404; no `run` key 401; another scope, a foreign `Origin` or a disabled client 403;
   a request over 64 KiB 413; over a rate limit 429 with `Retry-After` (a `tools/call` over the per-key rate answers the
-  `rate_limited` tool error instead). Unauthenticated requests are limited per address and write nothing to the database.
+  `rate_limited` tool error instead). Unauthenticated requests are limited per address and write no records; with `EAP_RATE_LIMIT_BACKEND=shared` the only
+  thing written is that address's rate bucket (a digest, dropped after ten idle minutes), at most the limit per minute
+  and API process.
 - Audit rows (`external.run.start`, `external.run.cancel`, refusals) name the key and the external client, plus the name
   the caller declared for itself (MCP `clientInfo`, else its user agent) as an untrusted label. Reads that succeed write
   none.
@@ -295,12 +297,15 @@ of starting another.
 | `EAP_EXTERNAL_MAX_ACTIVE_RUNS_PER_TENANT` | 20 | Unended external runs of a tenant |
 | `EAP_EXTERNAL_MAX_RUNS_PER_DAY` | 500 | Per client, rolling 24 hours; a client record may set its own, up to 10000 |
 | `EAP_EXTERNAL_SWEEP_SCHEDULE` | `0 * * * * *` | Worker: the sweep's DBOS cron (seconds first); `off` removes it |
-| `EAP_EXTERNAL_REQUESTS_PER_KEY_PER_MINUTE` | 120 | Per key and API process; `0` turns it off |
-| `EAP_EXTERNAL_IP_RATE_PER_MINUTE` | 300 | Per client address and API process, before the key is read; `0` turns it off |
-| `EAP_EXTERNAL_CARD_REQUESTS_PER_IP_PER_MINUTE` | 60 | Unauthenticated A2A card requests per client address and API process; `0` turns it off |
+| `EAP_EXTERNAL_REQUESTS_PER_KEY_PER_MINUTE` | 120 | Per key; `0` turns it off |
+| `EAP_EXTERNAL_IP_RATE_PER_MINUTE` | 300 | Per client address, before the key is read; `0` turns it off |
+| `EAP_EXTERNAL_CARD_REQUESTS_PER_IP_PER_MINUTE` | 60 | Unauthenticated A2A card requests per client address; `0` turns it off |
 | `EAP_EXTERNAL_MAX_CONCURRENT_PER_KEY` | 10 | MCP tool calls and A2A requests in flight per key (a wait counts) |
 | `EAP_EXTERNAL_MAX_CONCURRENT_GLOBAL` | 200 | The same, all keys |
 | `EAP_TRUSTED_PROXY_CIDRS` | unset | Peers whose `CF-Connecting-IP` names the caller's address (shared with webhooks) |
+
+These limits are per API process unless `EAP_RATE_LIMIT_BACKEND=shared` ([Expose Studio and the API](expose.md),
+"Limits with more than one API process").
 
 ## API (people only)
 

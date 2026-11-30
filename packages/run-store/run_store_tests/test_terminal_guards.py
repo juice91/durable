@@ -394,7 +394,8 @@ def test_child_creation_is_refused_after_cancel_or_end(run_store, event_log, ten
     assert pickle.loads(pickle.dumps(caught.value)).parent_run_id == str(root)
     assert run_store.get_run(tenant, late) is None
     # A replayed step finds its existing child row as before.
-    assert run_store.create_child_agent_run(tenant, uuid4(), 1, "x", early, root, "s1") == (early, False)
+    agent_id = run_store.get_run(tenant, early)["agent_id"]
+    assert run_store.create_child_agent_run(tenant, agent_id, 1, "x", early, root, "s1") == (early, False)
 
     ended = _workflow(run_store, tenant)
     event_log.append(tenant, ended, "end", "run_completed", {"output": "x"})

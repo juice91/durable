@@ -447,11 +447,13 @@ describe("lists load lazily", () => {
   it("a spec that uses them loads them at once, so names show on every step", async () => {
     seedStored(FULL);
     await renderEditor("identity");
-    await waitFor(() => expect(listKnowledgeBases).toHaveBeenCalledTimes(1));
+    // Two steps list knowledge bases: Tools (which ones) and Knowledge (their settings).
+    await waitFor(() => expect(listKnowledgeBases).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(listEmbeddingModels).toHaveBeenCalledTimes(1));
     goTo(/^Knowledge/);
     expect(await screen.findByRole("heading", { name: "Product docs" })).toBeInTheDocument();
-    expect(listKnowledgeBases).toHaveBeenCalledTimes(1);
+    goTo(/^Tools/);
+    expect(listKnowledgeBases).toHaveBeenCalledTimes(2);
   });
 
   it("the Config panel asks for names only when the spec attaches a knowledge base", async () => {

@@ -233,7 +233,12 @@ class ScheduleStore:
 
     def mark_fired(self, schedule_id: str, fired_at: datetime, next_fire_at: datetime, *, session: Any = None) -> None:
         self._worker_update(
-            schedule_id, session, last_fired_at=fired_at, next_fire_at=next_fire_at, updated_at=_now())
+            schedule_id, session, last_fired_at=fired_at, next_fire_at=next_fire_at, last_error=None, updated_at=_now())
+
+    def skip_fire(self, schedule_id: str, next_fire_at: datetime, last_error: str, *, session: Any = None) -> None:
+        """Pass over one fire that cannot create its run: the schedule stays active and records why."""
+        self._worker_update(
+            schedule_id, session, bump=True, next_fire_at=next_fire_at, last_error=last_error, updated_at=_now())
 
     def stop(self, schedule_id: str, last_error: str, *, session: Any = None) -> None:
         """Deactivate with a reason (the tick found the input or workflow no longer runnable)."""

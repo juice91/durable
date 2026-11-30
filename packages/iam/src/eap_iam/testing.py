@@ -10,7 +10,17 @@ from collections.abc import Sequence
 
 from eap_iam.protocols import GROUP_IDENTITY, GROUP_POLICY
 from eap_iam.registry import PluginContext, register_local
-from eap_iam.types import AuthError, Decision, IdFilter, All, PolicyUnavailable, Principal, RequestView, ResourceRef
+from eap_iam.types import (
+    EXTRA_DEV_BEARER,
+    All,
+    AuthError,
+    Decision,
+    IdFilter,
+    PolicyUnavailable,
+    Principal,
+    RequestView,
+    ResourceRef,
+)
 from eap_iam.use_grants import UseGrant
 
 _SAFE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -38,7 +48,9 @@ class FakeIdentityProvider:
             raise AuthError("Invalid tenant ID format", www_authenticate=False)
         if not _SAFE.match(user):
             raise AuthError("Invalid user ID format", www_authenticate=False)
-        return Principal(tenant_id=tenant.strip(), kind="user", subject=user.strip(), provider="fake")
+        return Principal(
+            tenant_id=tenant.strip(), kind="user", subject=user.strip(), provider="fake", extra={EXTRA_DEV_BEARER: True}
+        )
 
 
 class FakePolicyEngine:

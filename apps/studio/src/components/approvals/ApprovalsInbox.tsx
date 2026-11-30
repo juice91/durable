@@ -37,6 +37,8 @@ import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { useUrlSheet } from "@/components/ui/useUrlSheet";
 import { TraceSheetHost } from "@/components/traces/TraceSheetHost";
 import { ApprovalSheet } from "./ApprovalSheet";
+import { Badge } from "@/components/ui/Badge";
+import { deadlineCountdown } from "@/lib/workflowDeadlines";
 import { ApprovalStatusBadge } from "./ApprovalStatusBadge";
 import { Select } from "@/components/ui/Select";
 
@@ -61,6 +63,18 @@ interface Lookup {
   approval: Approval | null;
   /** The lookup failed (not a 404): the Sheet says so instead of "not found". */
   error: string | null;
+}
+
+/** The deadline and the time left; "Reminded" once the wait's reminder was recorded. */
+function DeadlineCell({ approval }: { approval: Approval }) {
+  const left = deadlineCountdown(approval.deadline, Date.now());
+  return (
+    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">
+      <time dateTime={approval.deadline ?? undefined}>{formatWhen(approval.deadline)}</time>
+      {left ? <span data-testid={`approval-row-left-${approvalId(approval)}`} className="text-caption tabular-nums text-muted-foreground">{left}</span> : null}
+      {approval.reminded_at ? <Badge variant="warning" data-testid={`approval-row-reminded-${approvalId(approval)}`}>Reminded</Badge> : null}
+    </span>
+  );
 }
 
 /**
@@ -403,7 +417,7 @@ export function ApprovalsInbox() {
       : {
           id: "deadline",
           header: "Deadline",
-          cell: (row) => <time dateTime={row.deadline ?? undefined}>{formatWhen(row.deadline)}</time>,
+          cell: (row) => <DeadlineCell approval={row} />,
           sortable: true,
           sortValue: (row) => row.deadline ?? "",
           className: "whitespace-nowrap",

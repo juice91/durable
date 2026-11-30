@@ -6,6 +6,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from eap_db.testing import delete_tenant_rows
 from eap_secrets import KEY_ENV, generate_key
 from sqlalchemy import text
 
@@ -22,8 +23,7 @@ def world(_wave1_world):  # noqa: F811
     """Wave 1's world (admin ann, editor eve, viewer vic), with the secrets and servers these tests leave removed."""
     yield _wave1_world
     with _wave1_world.app.state.database_engine.begin() as conn:
-        for table in ("tenant_secrets", "mcp_server_secrets", "mcp_servers"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": _wave1_world.tenant})
+        delete_tenant_rows(conn, _wave1_world.tenant, "tenant_secrets", "mcp_server_secrets", "mcp_servers")
 
 
 @pytest.fixture(autouse=True)
@@ -216,7 +216,7 @@ def _approval_service(world: World, user: str, monkeypatch, outcome: str = "reco
         seen.append(bool(tuples))
         return SimpleNamespace(outcome=outcome, notified=True, waiting=True, recorded_decision=lambda: None)
 
-    monkeypatch.setattr(module, "decide", fake_decide)
+    monkeypatch.setattr(module, "decide_approval", fake_decide)
     principal = Principal(tenant_id=world.tenant, kind="user", subject=user, provider="t", roles=frozenset({"admin"} if user == "ann" else {"editor"}))
     session = Session(world.app.state.database_engine)
     access = Access(AuthzService(world.engine), principal)

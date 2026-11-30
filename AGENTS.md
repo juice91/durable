@@ -51,7 +51,9 @@ pnpm install --frozen-lockfile         # Studio
 | Studio lint / types | `pnpm -C apps/studio lint` (warnings exist, exit 0); `pnpm -C apps/studio exec tsc --noEmit` |
 | Studio accessibility | `pnpm -C apps/studio exec vitest run src/test/a11y.pages.test.tsx`; the page list is `PAGES` in that file and must cover every route under `src/app` |
 | System manifest drift | `uv run python scripts/ci/system_manifest.py --check`; after changing a source constant run it with `--write` |
+| Settings registry and config docs | `uv run python scripts/ci/settings_registry.py --check`; declare a new `EAP_*` variable in `eap_schemas/settings/catalog.py`, then `--write` |
 | Version agreement | `python3 scripts/release/bump.py --check` |
+| Workflow layout (CI gate) | `uv run python -m eap_worker.layout --check --base origin/main`; after a change `--write` (see "Workflow layout" below) |
 | Website build and link check | `bash site/build-pages.sh` (CI job `site`) |
 | What a PR would run | `python3 scripts/ci/affected.py --format table` |
 | Everything | `bash scripts/test.sh` (over an hour; Docker needed for part of it; run it in parts, see "Do not") |
@@ -78,6 +80,15 @@ contracts and `apps/api/api_tests/test_architecture_app_state.py`. The old excep
 are absolute, so do not add `ignore_imports`. New business logic and every store call go into a service. Details:
 [docs/api-layering.md](docs/api-layering.md).
 
+**Settings.** A variable is declared once in `packages/shared-schemas/src/eap_schemas/settings/catalog.py` (type, default,
+bounds, readers, tier, secret) and read with `eap_schemas.settings.get`; the API and the worker check what they read at
+start. Do not write another parser, and do not add a name to `scripts/ci/settings-undeclared.txt`.
+
+**Database sessions.** The API's and the worker's application engines may run behind PgBouncer in transaction mode
+(`eap_run_store.pools`): keep settings and locks inside one transaction (`SET LOCAL`, `pg_advisory_xact_lock`).
+What needs a server session (LISTEN, session `SET`) connects with the database URL itself. See
+[docs/configuration.md](docs/configuration.md), "Database connections".
+
 **IAM.** Core `eap_iam` ships interfaces only. Every implementation is a plugin distribution under `plugins/`; the
 core never imports an `eap_iam_*` package (import-linter), and plugins never import `eap_api`, `eap_worker`, a web
 framework or each other. Authorisation goes through `services/authz.py`, never a direct policy call. See
@@ -95,9 +106,15 @@ imports `eap_worker` or `eap_runtime`; only `eap_observability` imports OpenTele
 `eap_mcp_runtime` import no platform code; the official `a2a-sdk` is test-only. Read the contract before working around it.
 
 **Migrations** live in `packages/db/src/eap_db/migrations/versions/`, named `NNNN_short_name.py` (latest is
-`0043_external_access.py`; take the next number). Never edit a migration that is on `main`: add a new one.
+`0051_agent_supervision.py`; take the next number). Never edit a migration that is on `main`: add a new one.
 Only `eap_db` creates or alters tables; no `create_all`. Plugin tables go in the plugin's own branch, never with a
 foreign key into a core table. See `packages/db/README.md`.
+
+**Workflow layout.** A deploy resumes in-flight runs on the new workers, so a change to what a DBOS workflow replays
+must be declared: `uv run python -m eap_worker.layout --write` behind a `DBOS.patch` marker, or with
+`--compatible <name>` / `--breaking <name>` and `--reason`. CI checks it. See
+[apps/worker/README.md](apps/worker/README.md), "Changing a workflow". Migrations expand only; a contract step declares
+`CONTRACT = "why"` ([packages/db/README.md](packages/db/README.md), "Compatible migrations").
 
 **Workflow step ids.** A `branch` step is `<subject>_gate` (`check_gate`), a `workflow.return` step is
 `ret_<reason>` (`ret_posted`); other steps are a snake_case noun or verb; at most 40 characters, at every depth.
@@ -115,7 +132,8 @@ credential or a response body that may carry one. Use obviously fake values in t
   workspace members plus their dependents; Studio uses `vitest run --changed`. Root `pyproject.toml`, `uv.lock`,
   `conftest.py`, `scripts/ci/`, `packages/db`, unknown paths and most of `tests/` force a full run; docs-only
   changes run no tests. Add the `ci:full` label and re-run to force a full PR run. Details: [docs/ci.md](docs/ci.md).
-- Jobs: `changes` decides which of `python`, `studio`, `studio-test` (5 vitest shards) and `deploy-checks` apply. A
+- Jobs: `changes` decides which of `python`, `studio`, `studio-test` (5 vitest shards) and `deploy-checks` apply.
+  `studio-guards` runs on every PR (`bash scripts/ci/studio-guards.sh`: the Studio tests that scan the source tree). A
   skipped job is normal. A red `changes` job is the path filter failing, not your tests: read its log and rerun.
   The `labeler.yml` workflow (job `label`) only sets the release-notes label; if it fails, set the label by hand.
   `ci-heavy.yml` runs the Postgres-backed package, run-store and API suites on a self-hosted runner for

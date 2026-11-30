@@ -20,6 +20,7 @@ import {
 import { knowledgeBasesOf } from "@/components/agents/knowledgeMemory";
 import { KnowledgeNote, MemoryNote, WarningIcon, alertClass, fieldClass, hintClass, labelClass, warningClass } from "./evalsUi";
 import { Select } from "@/components/ui/Select";
+import { useCan } from "@/lib/permissions";
 
 /** A published version to run against: an agent's (with its spec) or a workflow's. */
 export type RunVersion = Pick<AgentVersion, "version"> & Partial<Pick<AgentVersion, "spec">>;
@@ -57,6 +58,8 @@ export function RunDialog({ target: subject, agent = null, versions, suite, hasM
   const isWorkflow = subject.kind === "workflow";
   const id = useId();
   const published = [...versions].sort((a, b) => b.version - a.version);
+  // Running the draft needs `edit` on the agent; a workflow has no draft target.
+  const mayDraft = useCan("agent", isWorkflow ? undefined : subject.id, "edit") && !isWorkflow;
   const [target, setTarget] = useState<EvalTarget>(published.length > 0 ? published[0].version : isWorkflow ? null : "draft");
   const [concurrency, setConcurrency] = useState(DEFAULT_MAX_CONCURRENCY);
   const [warnings, setWarnings] = useState<SideEffectWarning[] | null>(null);
@@ -110,8 +113,9 @@ export function RunDialog({ target: subject, agent = null, versions, suite, hasM
   const hasKnowledge = knowledgeBasesOf(targetSpec).length > 0;
   const hasWarnings = (warnings?.length ?? 0) > 0;
   const noCases = suite.case_count === 0;
-  // A workflow runs only a published version: with none there is nothing to run against.
-  const noVersion = isWorkflow && published.length === 0;
+  // A workflow runs only a published version, and so does someone who may not run an agent's draft.
+  const noVersion = published.length === 0 ? isWorkflow || !mayDraft : false;
+  const draftRefused = target === "draft" && !mayDraft;
 
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !starting) onClose(); }}>
@@ -134,7 +138,7 @@ export function RunDialog({ target: subject, agent = null, versions, suite, hasM
                   {i === 0 ? " (latest)" : ""}
                 </option>
               ))}
-              {isWorkflow ? null : <option value="draft">Draft</option>}
+              {mayDraft ? <option value="draft">Draft</option> : null}
             </Select>
             <p className={hintClass}>
               {target === "draft"
@@ -188,7 +192,7 @@ export function RunDialog({ target: subject, agent = null, versions, suite, hasM
               type="submit"
               // Side-effect tools: destructive. An unchecked target: not the primary (safe-looking) style.
               variant={hasWarnings ? "destructive" : warningsError ? "secondary" : "primary"}
-              disabled={starting || noCases || noVersion || warnings === null}
+              disabled={starting || noCases || noVersion || draftRefused || warnings === null}
               data-testid="eval-run-start"
             >
               {starting ? "Starting…" : hasWarnings ? "Run anyway" : "Run"}

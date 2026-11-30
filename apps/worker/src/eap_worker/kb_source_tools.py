@@ -8,7 +8,8 @@
                                names the same run
     workflow.run.wait          cooperative polling of the run row (asyncio.sleep, 3 s apart), at most 300 s; answers
                                `{status: "cancelled", terminal: true}` at once when the calling workflow run has
-                               a `cancel` event (the parent was cancelled: the sync is being cancelled with it)
+                               a `cancel` event (the parent was cancelled: the sync is being cancelled with it). The waiting run holds no
+                               run queue slot (the sync it waits for is queued there)
     workflow.run.result        the bounded report of a sync run, with stable error codes for `require_success`
                                (`run_cancelled` also when the calling workflow run was cancelled)
 
@@ -42,10 +43,11 @@ from eap_run_store.kb_source_launch import (
 from eap_run_store.kb_sources import SourceStore, SyncStore
 from eap_run_store.store import TERMINAL_RUN_STATUSES
 from eap_runtime import RunDeps, ToolRegistry, run_side_effect
+from eap_schemas.run_queue import run_queue_target
 from eap_schemas.tools import TOOL_DECLARATIONS
 from eap_secrets import SecretsError
 
-from eap_worker.config import QUEUE_NAME
+from eap_worker import run_queue
 
 log = logging.getLogger("eap_worker.kb_source_tools")
 
@@ -91,7 +93,7 @@ def _launch_kb_source_sync(
     from eap_worker.runtime import get_runtime
 
     options: dict[str, Any] = {
-        "queue_name": QUEUE_NAME,
+        **run_queue_target(tenant_id),
         "workflow_name": WORKFLOW_NAME,
         "workflow_id": str(run_id),
         "app_version": get_runtime().settings.app_version,
@@ -246,14 +248,17 @@ async def workflow_run_wait(
         return _error(RUN_NOT_FOUND, "run not found")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + int(wait_seconds)
-    while True:
-        view = await asyncio.to_thread(_poll, _engine(), ctx.deps.tenant_id, ctx.deps.run_id, rid)
-        if view is None:
-            return _error(RUN_NOT_FOUND, "run not found")
-        remaining = deadline - loop.time()
-        if view["terminal"] or remaining <= 0:
-            return view
-        await asyncio.sleep(min(POLL_SECONDS, remaining))
+    # The awaited run is queued on the same queue: the waiting run gives its slot back, or runs that
+    # all wait for queued syncs could leave no slot to run them in.
+    with run_queue.parked(None if ctx.deps.run_id is None else str(ctx.deps.run_id)):
+        while True:
+            view = await asyncio.to_thread(_poll, _engine(), ctx.deps.tenant_id, ctx.deps.run_id, rid)
+            if view is None:
+                return _error(RUN_NOT_FOUND, "run not found")
+            remaining = deadline - loop.time()
+            if view["terminal"] or remaining <= 0:
+                return view
+            await asyncio.sleep(min(POLL_SECONDS, remaining))
 
 
 def _cancelled(run: dict[str, Any], sync: Any, report: dict[str, Any]) -> bool:

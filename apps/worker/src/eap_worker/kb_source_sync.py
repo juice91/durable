@@ -43,7 +43,6 @@ import base64
 import hashlib
 import json
 import logging
-import os
 import re
 import threading
 import uuid
@@ -93,10 +92,11 @@ from eap_run_store import kb_ingest_handoff as handoff
 from eap_run_store.kb_sources import ConnectionStore, EntityStore, RecordStore, SourceStore, SyncStore
 from eap_run_store.knowledge import KnowledgeBaseLimitExceeded, KnowledgeStore
 from eap_run_store.store import CANCEL_EVENT_KEY
+from eap_schemas import settings as platform_settings
 from eap_schemas import KnowledgeBaseNotFound
 from eap_schemas.knowledge import kb_ingest_partition_key
 from eap_secrets.redaction import redact, secret_variants
-from eap_worker.config import KB_INGEST_QUEUE_NAME
+from eap_worker.config import KB_INGEST_QUEUE_NAME, dbos_client_pool_size
 from eap_worker.crash import crash_point
 from eap_worker.kb_ingest import STEP_RETRY, _transient
 from eap_worker.runtime import get_runtime
@@ -119,7 +119,6 @@ TARGETED_SEGMENT_PARTS = 20
 DEFAULT_LIMITS = {"max_segments": 400, "max_seconds": 6 * 3600, "page_budget": 10, "call_budget": 200}
 LIMIT_CAPS = {"max_segments": 2_000, "max_seconds": 24 * 3600, "page_budget": 25, "call_budget": 1_000}
 PART_NUMBER = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
-DEFAULT_TEXT_BYTES = 5 * 1024 * 1024  # EAP_KB_MAX_DOCUMENT_BYTES, the API's text cap
 SYNC_ID_NAMESPACE = uuid.UUID("6f1c2f7e-5e0b-4f7a-9d56-3a2f5b0c9d11")
 
 _EXTENSION_MIME = {
@@ -251,10 +250,7 @@ def _mime_for(url: str, data: bytes) -> str:
 
 
 def _text_cap() -> int:
-    try:
-        return int(os.environ.get("EAP_KB_MAX_DOCUMENT_BYTES") or DEFAULT_TEXT_BYTES)
-    except ValueError:
-        return DEFAULT_TEXT_BYTES
+    return platform_settings.get("EAP_KB_MAX_DOCUMENT_BYTES")
 
 
 def prepare_document(data: bytes, url: str, mime_type: str | None, max_bytes: int) -> tuple[str, str, str | None]:
@@ -447,6 +443,7 @@ def _dbos_client() -> Any:
                 dbos_system_schema=settings.dbos_system_schema,
                 lazy=True,
                 retry_connection_errors=False,
+                system_database_pool_size=dbos_client_pool_size(),
             )
         return _client
 

@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Adds the new workflow eap.run_subscriptions and its step; no existing workflow's operations or recorded values change, and no older run can be one of it."
+}

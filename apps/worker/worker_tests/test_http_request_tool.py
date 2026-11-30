@@ -17,11 +17,13 @@ from pydantic import ValidationError
 from eap_schemas.http_request import http_request_secret_names, http_request_summary
 from eap_schemas.tools import TOOL_DECLARATIONS, HttpRequestInput
 from eap_secrets.outbound import OutboundPolicy
-from eap_worker import http_tool
+from eap_worker import guarded_call, http_tool
+from eap_worker.guarded_call import guarded_agent_call
 from eap_worker.http_tool import http_request
 
 PASSWORD = "FAKE-app-password-4d9e1b7c"
 CTX = SimpleNamespace(deps=SimpleNamespace(tenant_id="t1"))
+POLICY = guarded_call.ToolPolicy(secrets=TOOL_DECLARATIONS["http.request"].secret_args)
 SECRETS = {"pwd-main": PASSWORD, "api-key": "FAKE-api-key-92ab33f0"}
 
 
@@ -57,12 +59,16 @@ def wire(monkeypatch) -> Wire:
         http_tool, "new_client",
         lambda policy, timeout_s: httpx2.AsyncClient(transport=httpx2.MockTransport(wire.handler)),
     )
-    monkeypatch.setattr(http_tool, "secret_lookup", lambda ctx: SECRETS.get)
+    monkeypatch.setattr(guarded_call, "secret_lookup", lambda engine, tenant_id: SECRETS.get)
     return wire
 
 
 async def call(**kw: Any) -> dict[str, Any]:
-    return await http_request(CTX, **{"method": "GET", "url": "https://api.example.com/v1/x", **kw})
+    """`http_request` through the guarded call, as every caller reaches it (no ledger here)."""
+    return await guarded_agent_call(
+        CTX, POLICY, {"method": "GET", "url": "https://api.example.com/v1/x", **kw},
+        lambda args: http_request(CTX, **args),
+    )
 
 
 # ------------------------------------------------------------------------------- the arguments

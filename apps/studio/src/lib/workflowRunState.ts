@@ -16,14 +16,18 @@ import type { RunEvent, RunStatus } from "./runs";
 import { stepEdges } from "./workflowGraph";
 import { isLoopStep, type LoopKindStep, type StepType, type WorkflowSpec, type WorkflowStep } from "./workflows";
 
-export type NodeState = "pending" | "running" | "waiting" | "completed" | "failed" | "skipped" | "needs_attention";
+export type NodeState = "pending" | "running" | "waiting" | "sleeping" | "completed" | "failed" | "skipped" | "needs_attention";
 
-export const NODE_STATES: NodeState[] = ["pending", "running", "waiting", "completed", "failed", "skipped", "needs_attention"];
+export const NODE_STATES: NodeState[] = ["pending", "running", "waiting", "sleeping", "completed", "failed", "skipped", "needs_attention"];
 
 export interface StepDecision {
   kind: "approved" | "rejected" | "timed_out";
   decidedBy: string | null;
   comment: string | null;
+  /** What the platform did at the deadline (nobody decided): the step's action, or "run_deadline"; absent when a
+   * person decided. */
+  timeoutAction?: "fail" | "continue" | "approve" | "reject" | "default" | "run_deadline";
+  timeoutNext?: string | null;
 }
 
 export interface StepDetail {
@@ -42,11 +46,22 @@ export interface StepDetail {
   prompt: string | null;
   deadline: string | null;
   timeoutHours: number | null;
+  /** From the waiting event: what happens at the deadline, where `continue` goes, and "run" when the run's own
+   * deadline is the one that counts. */
+  onTimeout?: string | null;
+  timeoutNext?: string | null;
+  deadlineReason?: string | null;
+  /** When the wait's reminder was recorded (step_reminder). */
+  remindedAt?: string | null;
+  /** Where the run went because the step's deadline passed (step_completed `timeout_next`). */
+  timedOutTo?: string | null;
   /** An input step's JSON Schema (from its waiting event); null otherwise. */
   resumeSchema?: Record<string, unknown> | null;
   /** A step-by-step pause (`<step>_pause`, from the waiting event's `pause: true`). */
   pause?: boolean;
   decision: StepDecision | null;
+  /** A sleep step's wake-up time (from its step_sleeping event). */
+  wakeAt?: string | null;
   /** Why a `skipped` step was skipped: an untaken branch arm, the run completed before reaching it
    * (the completion sweep), or (a loop body step) its iteration ended without it. Null unless
    * state is `skipped`. */
@@ -117,6 +132,10 @@ export interface WorkflowRunView {
   /** The run's status: the terminal event wins over a lagging status frame or run row. */
   status: RunStatus;
   terminal: RunEvent | null;
+  /** The earliest wake-up of the steps asleep right now (any depth); null when none or the run ended. */
+  wakeAt: string | null;
+  /** The run's own deadline (run_started), absent for a run recorded without one. */
+  deadline?: string | null;
   /** Steps waiting for an approval decision, in the order they started waiting. */
   waiting: string[];
   /** Edge ids (workflowGraph edge ids) that can no longer be taken. */
@@ -124,6 +143,11 @@ export interface WorkflowRunView {
   /** Run-level failure without a step (or for a step the spec does not have). */
   runError: { error: string | null; errorCode: string | null; stepId: string | null } | null;
   output: unknown;
+}
+
+/** A step state that is still going on (an ended run interrupts it). */
+export function isOpen(state: NodeState): boolean {
+  return state === "running" || state === "waiting" || state === "sleeping";
 }
 
 const TERMINAL: ReadonlySet<string> = new Set(["completed", "skipped", "failed", "needs_attention"]);
@@ -229,8 +253,28 @@ export function loopStepsById(spec: WorkflowSpec | null): Map<string, LoopKindSt
   return out;
 }
 
+/** A decision the platform took at a deadline, from its event (and what the waiting event said it would do). */
+function timeoutFacts(event: RunEvent, d: StepDetail): Pick<StepDecision, "timeoutAction" | "timeoutNext"> {
+  const data = event.data ?? {};
+  if (event.type === "step_timed_out") {
+    if (data.reason === "run_deadline") return { timeoutAction: "run_deadline" };
+    if (data.on_timeout === "continue") return { timeoutAction: "continue", timeoutNext: str(data.timeout_next) ?? d.timeoutNext };
+    return { timeoutAction: "fail" };
+  }
+  if (data.timed_out !== true) return {};
+  if (event.type === "step_rejected") return { timeoutAction: "reject" };
+  return { timeoutAction: "resume_data" in data ? "default" : "approve" };
+}
+
 /** Apply one step_* event to a step's detail (top-level or one body instance). */
-function applyStepEvent(d: StepDetail, event: RunEvent, chosen: Map<string, string>, waitingOrder: string[] | null): void {
+function applyStepEvent(
+  d: StepDetail,
+  event: RunEvent,
+  chosen: Map<string, string>,
+  waitingOrder: string[] | null,
+  /** The step's `timeout_next`: with one, completing picks the normal path or the timeout path. */
+  paths?: { next: string | null; timeoutNext: string },
+): void {
   const data = event.data ?? {};
   switch (event.type) {
     case "step_started": {
@@ -244,6 +288,12 @@ function applyStepEvent(d: StepDetail, event: RunEvent, chosen: Map<string, stri
       d.startedAt = event.ts ?? d.startedAt;
       break;
     }
+    case "step_sleeping": {
+      d.started = true;
+      if (d.state === "pending" || d.state === "running") d.state = "sleeping";
+      d.wakeAt = str(data.wake_at) ?? d.wakeAt;
+      break;
+    }
     case "step_waiting": {
       d.started = true;
       if (d.state === "pending" || d.state === "running") d.state = "waiting";
@@ -254,7 +304,21 @@ function applyStepEvent(d: StepDetail, event: RunEvent, chosen: Map<string, stri
       }
       d.timeoutHours = typeof data.timeout_hours === "number" ? data.timeout_hours : d.timeoutHours;
       if (data.pause === true) d.pause = true;
+      d.onTimeout = str(data.on_timeout) ?? d.onTimeout;
+      d.timeoutNext = str(data.timeout_next) ?? d.timeoutNext;
+      d.deadlineReason = str(data.deadline_reason) ?? d.deadlineReason;
       if (waitingOrder && !waitingOrder.includes(d.stepId)) waitingOrder.push(d.stepId);
+      break;
+    }
+    case "step_deadline": {
+      d.deadline = str(data.deadline) ?? d.deadline;
+      d.onTimeout = str(data.on_timeout) ?? d.onTimeout;
+      d.timeoutNext = str(data.timeout_next) ?? d.timeoutNext;
+      d.deadlineReason = str(data.deadline_reason) ?? d.deadlineReason;
+      break;
+    }
+    case "step_reminder": {
+      d.remindedAt = event.ts ?? d.remindedAt;
       break;
     }
     case "step_approved":
@@ -264,6 +328,7 @@ function applyStepEvent(d: StepDetail, event: RunEvent, chosen: Map<string, stri
         kind: event.type === "step_approved" ? "approved" : event.type === "step_rejected" ? "rejected" : "timed_out",
         decidedBy: str(data.decided_by),
         comment: str(data.comment),
+        ...timeoutFacts(event, d),
       };
       // Decided: the step is finishing (completed or failed follows).
       if (d.state === "waiting") d.state = "running";
@@ -290,6 +355,8 @@ function applyStepEvent(d: StepDetail, event: RunEvent, chosen: Map<string, stri
       if (d.stepType === "branch" && out && typeof out === "object" && typeof out.next === "string") {
         chosen.set(d.stepId, out.next);
       }
+      d.timedOutTo = str(data.timeout_next) ?? d.timedOutTo;
+      if (paths) chosen.set(d.stepId, str(data.timeout_next) ?? paths.next ?? "");
       if (d.stepType === "approval" && out && typeof out === "object" && !d.decision) {
         d.decision = {
           kind: out.approved === false ? "rejected" : "approved",
@@ -324,6 +391,8 @@ function sweepSkipped(
 ): Set<string> {
   const deadEdges = new Set<string>();
   const edges = levelSteps.flatMap(stepEdges).filter((e) => details[e.target]);
+  const choices: Record<string, true> = {};
+  for (const e of edges) if (e.kind === "timeout") choices[e.source] = true;
   const incoming = new Map<string, typeof edges>();
   for (const e of edges) {
     if (!incoming.has(e.target)) incoming.set(e.target, []);
@@ -337,7 +406,8 @@ function sweepSkipped(
     for (const e of edges) {
       if (deadEdges.has(e.id)) continue;
       const pick = chosen.get(e.source);
-      if (skipped.has(e.source) || (pick !== undefined && e.target !== pick && (e.kind === "case" || e.kind === "default"))) {
+      // A branch's pick closes its other arms; a waiting step's closes the normal or the timeout path.
+      if (skipped.has(e.source) || (pick !== undefined && e.target !== pick && (e.kind === "case" || e.kind === "default" || e.source in choices))) {
         deadEdges.add(e.id);
         changed = true;
       }
@@ -361,6 +431,13 @@ function untilOutcome(value: unknown): IterationDetail["until"] {
   if (value === true || value === "true") return "true";
   if (value === false || value === "false") return "false";
   return value === "unknown" ? "unknown" : null;
+}
+
+/** The two paths of a waiting step that has a `timeout_next`, else undefined. */
+function timeoutPaths(spec: WorkflowSpec | null, stepId: string): { next: string | null; timeoutNext: string } | undefined {
+  const step = spec?.steps.find((s) => s.id === stepId);
+  if (!step || (step.type !== "approval" && step.type !== "input" && step.type !== "workflow") || !step.timeout_next) return undefined;
+  return { next: step.next ?? null, timeoutNext: step.timeout_next };
 }
 
 export function deriveRunView(
@@ -412,6 +489,7 @@ export function deriveRunView(
   let output: unknown = undefined;
   let cancelRequested = false;
   let cancelRequestedBy: string | null = null;
+  let runDeadline: string | null = null;
 
   const ordered = mergeEvents([], events);
   for (const event of ordered) {
@@ -456,13 +534,19 @@ export function deriveRunView(
     }
     switch (event.type) {
       case "step_started":
+      case "step_sleeping":
       case "step_waiting":
+      case "step_reminder":
+      case "step_deadline":
       case "step_approved":
       case "step_rejected":
       case "step_timed_out":
       case "step_completed":
       case "step_failed":
-        if (stepId) applyStepEvent(get(stepId), event, chosen, waitingOrder);
+        if (stepId) applyStepEvent(get(stepId), event, chosen, waitingOrder, timeoutPaths(spec, stepId));
+        break;
+      case "run_started":
+        runDeadline = str(data.deadline);
         break;
       case "run_completed":
         terminal = event;
@@ -487,20 +571,20 @@ export function deriveRunView(
     }
   }
 
-  const effective: RunStatus = terminalStatus(terminal) ?? status;
+  let effective: RunStatus = terminalStatus(terminal) ?? status;
   const interrupted: NodeState = effective === "needs_attention" ? "needs_attention" : "failed";
   const endedBadly = isTerminal(effective) && effective !== "completed";
 
   // A run that ended interrupts whatever was still running or waiting, in every iteration too.
   if (endedBadly) {
     for (const d of Object.values(steps)) {
-      if (d.state === "running" || d.state === "waiting") d.state = interrupted;
+      if (isOpen(d.state)) d.state = interrupted;
     }
   }
   for (const it of Object.values(iterations)) {
     if (endedBadly) {
       if (it.state === "running") it.state = interrupted;
-      for (const d of Object.values(it.steps)) if (d.state === "running" || d.state === "waiting") d.state = interrupted;
+      for (const d of Object.values(it.steps)) if (isOpen(d.state)) d.state = interrupted;
     }
     if (!it.startedAt) {
       const starts = Object.values(it.steps).map((d) => d.startedAt).filter((t): t is string => Boolean(t)).sort();
@@ -530,8 +614,18 @@ export function deriveRunView(
   }
 
   const waiting = waitingOrder.filter((id) => steps[id]?.state === "waiting");
+  const wakes = [steps, ...Object.values(iterations).map((it) => it.steps)]
+    .flatMap((level) => Object.values(level))
+    .filter((d) => d.state === "sleeping" && d.wakeAt)
+    .map((d) => d.wakeAt as string)
+    .sort((a, b) => Date.parse(a) - Date.parse(b));
+  const wakeAt = isTerminal(effective) ? null : (wakes[0] ?? null);
+  // The events are ahead of (or behind) the status frames: a running run is `sleeping` exactly while a step
+  // sleeps and nothing waits for a person. `recovering` and `waiting_approval` keep their own word.
+  if (effective === "running" && wakeAt && waiting.length === 0) effective = "sleeping";
+  else if (effective === "sleeping" && !wakeAt && ordered.some((e) => e.type === "step_sleeping")) effective = "running";
   const cancelled = terminal?.type === "run_failed" && str(terminal.data?.error_code) === RUN_CANCELLED;
-  return { steps, iterations, cancelRequested, cancelRequestedBy, cancelled, status: effective, terminal, waiting, deadEdges, runError, output };
+  return { steps, iterations, cancelRequested, cancelRequestedBy, cancelled, status: effective, terminal, waiting, wakeAt, deadline: runDeadline, deadEdges, runError, output };
 }
 
 // --------------------------------------------------------------------------- iterations shown

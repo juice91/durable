@@ -29,7 +29,15 @@ from eap_api import control_catalog
 from eap_api.audit import record_mcp_change
 from eap_api.auth import bind_agui_actor
 from eap_api.mcp_control.audit import audit_call
-from eap_api.mcp_control.auth import PRINCIPAL_SCOPE_KEY, McpAuthError, actor_id, authenticate, has_manage
+from eap_api.mcp_control.auth import (
+    MCP_SCOPE,
+    MISSING_MCP_SCOPE,
+    PRINCIPAL_SCOPE_KEY,
+    McpAuthError,
+    actor_id,
+    authenticate,
+    has_manage,
+)
 from eap_api.mcp_control.routing import Ctx, McpToolError
 from eap_api.deps import mcp_limiter_of
 
@@ -68,7 +76,7 @@ class _Guard:
     def __init__(self, name: str, manage: bool, human_only: bool = False) -> None:
         self.name, self.manage, self.human_only = name, manage, human_only
 
-    def enter(self) -> tuple[Ctx, Any, str]:
+    async def enter(self) -> tuple[Ctx, Any, str]:
         request = get_http_request()
         principal = request.scope[PRINCIPAL_SCOPE_KEY]
         app = request.scope["eap.app"]
@@ -78,10 +86,14 @@ class _Guard:
             # A tool that would let the Architect approve its own cards or drive itself.
             audit_call(tool=self.name, tenant_id=ctx.tenant_id, principal_id=who, outcome="denied", code="human_only")
             raise McpToolError("human_only", f"{self.name} is for a person or an external agent, not for the Architect")
+        if principal.kind == "architect_run" and not (has_manage(principal) or MCP_SCOPE in principal.scopes):
+            # A run a key started acts with the key's rights: a key that may not call this endpoint cannot through it.
+            audit_call(tool=self.name, tenant_id=ctx.tenant_id, principal_id=who, outcome="denied", code="scope_required")
+            raise McpToolError("scope_required", MISSING_MCP_SCOPE)
         if self.manage and not has_manage(principal):
             audit_call(tool=self.name, tenant_id=ctx.tenant_id, principal_id=who, outcome="denied", code="scope_required")
             raise McpToolError("scope_required", f"{self.name} needs an API key with the manage scope")
-        lease = mcp_limiter_of(app).acquire(f"{ctx.tenant_id}:{who}")
+        lease = await mcp_limiter_of(app).acquire_async(f"{ctx.tenant_id}:{who}")
         if lease is None:
             audit_call(tool=self.name, tenant_id=ctx.tenant_id, principal_id=who, outcome="rate_limited", code="rate_limited")
             raise McpToolError("rate_limited", "too many concurrent calls for this key; retry shortly")
@@ -109,7 +121,7 @@ def register(mcp: FastMCP) -> Callable[..., Callable[[Callable[..., Any]], Calla
             async def wrapper(*args: Any, **kwargs: Any) -> ToolResult:
                 lease = None
                 try:
-                    ctx, lease, who = guard.enter()
+                    ctx, lease, who = await guard.enter()
                 except McpToolError as exc:
                     return ToolResult(structured_content=exc.body, is_error=True)
                 token = _ctx.set(ctx)
@@ -157,7 +169,7 @@ def register(mcp: FastMCP) -> Callable[..., Callable[[Callable[..., Any]], Calla
             @functools.wraps(fn)
             async def wrapper(*args: Any, **kwargs: Any) -> str:
                 try:
-                    ctx, lease, who = guard.enter()
+                    ctx, lease, who = await guard.enter()
                 except McpToolError as exc:
                     raise ResourceError(json.dumps(exc.body)) from None
                 token = _ctx.set(ctx)
@@ -215,7 +227,9 @@ class McpControlASGI:
 
 
 def build_server() -> FastMCP:
-    from eap_api.mcp_control import resources, tools_evals, tools_manage, tools_read, tools_webhooks
+    from eap_api.mcp_control import (
+        resources, tools_evals, tools_manage, tools_read, tools_run_subscriptions, tools_webhooks,
+    )
 
     mcp = FastMCP("PydanticOS", instructions=INSTRUCTIONS)
     tool, resource = register(mcp)
@@ -223,6 +237,7 @@ def build_server() -> FastMCP:
     tools_manage.register_tools(tool)
     tools_evals.register_tools(tool)
     tools_webhooks.register_tools(tool)
+    tools_run_subscriptions.register_tools(tool)
     resources.register_resources(resource)
     return mcp
 

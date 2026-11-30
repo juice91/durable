@@ -6,7 +6,7 @@ import os
 import re
 from collections.abc import Mapping
 
-from eap_iam import AuthError, PluginContext, Principal, RequestView
+from eap_iam import EXTRA_DEV_BEARER, AuthError, PluginContext, Principal, RequestView
 
 TENANT_USER_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 PROVIDER = "loopback-dev"
@@ -51,7 +51,10 @@ class DevLoopbackProvider:
             raise AuthError("Invalid user ID format", www_authenticate=False)
         if not self._from_loopback(request):
             raise AuthError(NOT_LOOPBACK_DETAIL, www_authenticate=bearer)
-        return Principal(tenant_id=tenant_id.strip(), kind="user", subject=user_id.strip(), provider=PROVIDER)
+        return Principal(
+            tenant_id=tenant_id.strip(), kind="user", subject=user_id.strip(), provider=PROVIDER,
+            extra={EXTRA_DEV_BEARER: True},
+        )
 
 
 def create(ctx: PluginContext) -> DevLoopbackProvider:

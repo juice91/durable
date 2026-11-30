@@ -41,7 +41,7 @@ A retried export is harmless: a span already stored (same trace id and span id) 
 | Attributes per span | 64 (the rest are dropped); 32 resource attributes |
 | Attribute key / value | 128 / 2000 characters (cut, with a marker); lists keep 32 items, nesting 3 levels |
 | Span name | 256 characters |
-| Rate | `EAP_OTLP_RATE_LIMIT_PER_MINUTE` requests per key per API replica (default 600, also the burst; 0 turns it off) |
+| Rate | `EAP_OTLP_RATE_LIMIT_PER_MINUTE` requests per key (default 600, also the burst; 0 turns it off). Across API processes with `EAP_RATE_LIMIT_BACKEND=shared`, else per process |
 
 A span is dropped (and counted in `rejectedSpans`) when its trace id is not 16 bytes or is all zero, its span id
 is not 8 bytes or is all zero, its parent id is neither empty nor 8 bytes, its start time is missing, before

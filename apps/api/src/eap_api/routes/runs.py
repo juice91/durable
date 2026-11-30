@@ -9,7 +9,7 @@ from __future__ import annotations
 import inspect
 import uuid
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -21,6 +21,7 @@ from eap_api.deps import (  # noqa: F401  (re-exported: other routes import thes
     StoresDep,
     get_delta_source,
     get_stream_limiter,
+    get_wake_source,
     require_run_storage,
 )
 from eap_api.request_guard import GuardedJsonRoute
@@ -39,6 +40,8 @@ from eap_api.sse import (
     release_stream_slot,
     run_event_stream,
 )
+from eap_api.streams.native import WakeSource
+from eap_schemas import RunKind
 
 PrincipalDep = Annotated[Principal, Depends(current_principal)]
 
@@ -129,7 +132,7 @@ def list_runs(
     ] = None,
     agent_id: uuid.UUID | None = None,
     run_status: Annotated[list[str] | None, Query(alias="status")] = None,
-    kind: Annotated[Literal["agent", "tool", "workflow", "kb_ingest", "eval", "kb_source_sync"] | None, Query()] = None,
+    kind: Annotated[RunKind | None, Query()] = None,
     tool_id: Annotated[str | None, Query(max_length=64)] = None,
     workflow_id: uuid.UUID | None = None,
     knowledge_base_id: uuid.UUID | None = None,
@@ -158,7 +161,7 @@ def runs_histogram(
     service: SpanServiceDep,
     agent_id: uuid.UUID | None = None,
     run_status: Annotated[list[str] | None, Query(alias="status")] = None,
-    kind: Annotated[Literal["agent", "tool", "workflow", "kb_ingest", "eval", "kb_source_sync"] | None, Query()] = None,
+    kind: Annotated[RunKind | None, Query()] = None,
     tool_id: Annotated[str | None, Query(max_length=64)] = None,
     workflow_id: uuid.UUID | None = None,
     knowledge_base_id: uuid.UUID | None = None,
@@ -204,6 +207,7 @@ def stream_run(
     settings: Annotated[StreamSettings, Depends(get_stream_settings)],
     limiter: Annotated[StreamLimiter, Depends(get_stream_limiter)],
     delta_source: Annotated[DeltaSource, Depends(get_delta_source)],
+    wake_source: Annotated[WakeSource, Depends(get_wake_source)],
     after_seq: int = -1,
     last_event_id: Annotated[str | None, Header()] = None,
 ) -> StreamingResponse:
@@ -231,6 +235,7 @@ def stream_run(
                 load_events=lambda after: service.events_after(tenant_id, run_id, after),
                 load_run=lambda: service.get_run(tenant_id, run_id),
                 delta_source=delta_source,
+                wake_source=wake_source,
                 settings=settings,
             ),
             lease,

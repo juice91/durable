@@ -23,5 +23,15 @@
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "typescript": "5.9.3"
+  },
+  "//": "pnpm.overrides close advisories in transitive pins: next>postcss (next 15.5.x pins 8.4.31); undici 5 (ai-sdk provider-utils 3); graphql-scalars 1.24.1-2.0.0 (GHSA-x8rm-f576-gq67; 1.24.0 predates the vulnerable pattern and satisfies the declared ranges); katex < 0.18.2 (GHSA-238p-pmpm-9mq7); @hono/node-server < 2.1.6 (GHSA-rmxm-3fg6-px4f and later). Drop each once upstream allows a fixed version. zod stays on 3: CopilotKit's A2UI packages do not build with zod 4.",
+  "pnpm": {
+    "overrides": {
+      "next>postcss": "8.5.23",
+      "undici@5": "6.29.1",
+      "graphql-scalars": "1.24.0",
+      "katex": "0.18.2",
+      "@hono/node-server": "2.1.8"
+    }
   }
 }

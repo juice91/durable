@@ -5,7 +5,7 @@ out. It yields, in order:
 - `Status` first (the run row), again whenever `display_status` changes, and right after every
   `Heartbeat` (durability rule 6);
 - `DurableEvent` for each durable event after the resume point, read from `execution_events`
-  (replay, then polling every `poll_interval`);
+  (replay, then again on each wake-up of the run, and every `poll_interval` at the latest);
 - `Delta` for each live token delta from `LISTEN eap_run_deltas` of this run (transient,
   durability rule 4; never stored, no seq);
 - `Heartbeat` every `heartbeat_interval`;
@@ -20,6 +20,12 @@ run disappears, or at `max_lifetime`.
 Each output format is a `StreamFormatter` (eap_api.streams.formatter) that turns these items into
 frames: the native SSE (eap_api.streams.native_sse) and AG-UI (eap_api.ag_ui). Nothing here knows
 any output format.
+
+**Wake-ups.** Postgres stays the source of truth: a wake-up (`LISTEN eap_run_events`, sent by every
+event append and status write) only says "read now". Reads that wake-ups cause are at least
+`wake_min_interval` apart, so a busy run tree coalesces its notifications. A notification can be
+lost (the listener reconnecting, a writer of an older release), and `recovering` / `sleeping` change
+with time alone, so the stream also reads every `poll_interval` (the fallback).
 """
 
 from __future__ import annotations
@@ -28,7 +34,7 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, suppress
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -46,14 +52,50 @@ MAX_PENDING_DELTAS = 1000
 DeltaSource = Callable[[str], AbstractAsyncContextManager[AsyncIterator[dict[str, Any]]]]
 
 
+# A wake source opens a subscription for one run: entering it must start listening and yields an event
+# that is set whenever the run, or a child run of it, may have something new. The reader clears it.
+WakeSource = Callable[[str], AbstractAsyncContextManager[asyncio.Event]]
+
+
+@asynccontextmanager
+async def no_wakeups(run_id: str) -> AsyncIterator[asyncio.Event]:
+    """A wake source that never wakes: the stream polls every `poll_interval`."""
+    yield asyncio.Event()
+
+
+class WakeMarker:
+    """Puts itself into a stream's queue when the run's wake event is set, at most once until the
+    reader takes it: a wake-up during a read leads to exactly one more read."""
+
+    def __init__(self) -> None:
+        self.queued = False
+
+    async def pump(self, wake: asyncio.Event, queue: asyncio.Queue[Any]) -> None:
+        while True:
+            await wake.wait()
+            wake.clear()
+            if not self.queued:
+                self.queued = True
+                queue.put_nowait(self)
+
+    def take(self, last_read: float, settings: StreamSettings, poll_at: float) -> float:
+        """The next read time, after the reader took the marker from its queue."""
+        self.queued = False
+        return min(poll_at, last_read + settings.wake_min_interval)
+
+
 @dataclass(frozen=True)
 class StreamSettings:
+    # The longest a stream goes without reading Postgres. With a wake source this is only the
+    # fallback (the API sets it from EAP_SSE_FALLBACK_POLL_S).
     poll_interval: float = 0.5
     heartbeat_interval: float = 10.0
     max_lifetime: float = 3600.0
     # How long a terminal event may wait for the terminal run status before it is sent anyway
     # (a worker that died between the two commits). Normally the status follows within ms.
     terminal_status_grace: float = 30.0
+    # The shortest time between two reads that wake-ups cause.
+    wake_min_interval: float = 0.1
 
 
 @dataclass(frozen=True)
@@ -158,7 +200,9 @@ class ItemStream:
         settings: StreamSettings,
         load_summary: Callable[[], dict[str, Any]] | None = None,
         load_feedback: Callable[[], list[dict[str, Any]]] | None = None,
+        wake_source: WakeSource = no_wakeups,
     ) -> None:
+        self.wake_source = wake_source
         self.run_id = run_id
         self.after_seq = after_seq
         self.load_events = load_events
@@ -180,13 +224,15 @@ class ItemStream:
     async def __aiter__(self) -> AsyncIterator[StreamItem]:  # noqa: C901 - one loop, kept as in sse.py
         run_id = self.run_id
         settings = self.settings
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=MAX_PENDING_DELTAS)
+        # Live deltas (bounded: dropped when full) and the one wake marker.
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        marker = WakeMarker()
         expires_at = time.monotonic() + settings.max_lifetime
 
         async def pump(deltas: AsyncIterator[dict[str, Any]]) -> None:
             try:
                 async for delta in deltas:
-                    if delta.get("run_id") == run_id and not queue.full():
+                    if delta.get("run_id") == run_id and queue.qsize() < MAX_PENDING_DELTAS:
                         queue.put_nowait(delta)
             except Exception as exc:  # noqa: BLE001 - losing live deltas must not end the durable stream
                 log_failure(log, "delta subscription ended", exc, code="delta_subscription_failed", run_id=run_id)
@@ -196,8 +242,10 @@ class ItemStream:
                 return None
             return RunSummary(dict(await asyncio.to_thread(self.load_summary)))
 
-        async with self.delta_source(run_id) as deltas:
+        # Both subscriptions start before the first read, so nothing committed after it is missed.
+        async with self.wake_source(run_id) as wake, self.delta_source(run_id) as deltas:
             pump_task = asyncio.create_task(pump(deltas))
+            wake_task = asyncio.create_task(marker.pump(wake, queue))
             try:
                 run = await asyncio.to_thread(self.load_run)
                 if run is None:
@@ -214,6 +262,7 @@ class ItemStream:
                     if time.monotonic() >= expires_at:
                         self.end_reason = "expired"
                         return
+                    last_read = time.monotonic()
                     if pending_terminal is None:
                         for event in await asyncio.to_thread(self.load_events, last_seq):
                             if time.monotonic() >= expires_at:
@@ -267,7 +316,8 @@ class ItemStream:
                         self.end_reason = "terminal"
                         return
 
-                    # Until the next poll: forward deltas as they arrive, heartbeat when due.
+                    # Until a wake-up or the fallback poll: forward deltas as they arrive, heartbeat
+                    # when due.
                     poll_at = time.monotonic() + settings.poll_interval
                     while (now := time.monotonic()) < poll_at:
                         if now >= expires_at:
@@ -283,15 +333,20 @@ class ItemStream:
                             )
                         except TimeoutError:
                             continue
+                        if delta is marker:
+                            poll_at = marker.take(last_read, settings, poll_at)
+                            continue
                         # A held terminal event is the next durable frame. Live deltas that arrive
                         # while waiting for the status commit stay out of the stream, so they cannot
                         # land ahead of that event.
                         if pending_terminal is None:
                             yield Delta(delta)
             finally:
-                pump_task.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await pump_task
+                for task in (pump_task, wake_task):
+                    task.cancel()
+                for task in (pump_task, wake_task):
+                    with suppress(asyncio.CancelledError, Exception):
+                        await task
 
 
 def run_items(
@@ -304,6 +359,7 @@ def run_items(
     settings: StreamSettings,
     load_summary: Callable[[], dict[str, Any]] | None = None,
     load_feedback: Callable[[], list[dict[str, Any]]] | None = None,
+    wake_source: WakeSource = no_wakeups,
 ) -> ItemStream:
     """The typed items of one run. `load_events` / `load_run` / `load_summary` are blocking and
     run in a thread. Iterate it with `async for`; afterwards `end_reason` says why it ended."""
@@ -316,4 +372,5 @@ def run_items(
         settings=settings,
         load_summary=load_summary,
         load_feedback=load_feedback,
+        wake_source=wake_source,
     )

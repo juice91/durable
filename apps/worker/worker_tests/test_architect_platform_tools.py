@@ -380,7 +380,7 @@ def test_step_does_is_bounded():
 
 
 def test_run_data_masks_credentials_at_any_depth():
-    masked = platform_reads._mask_run_data({"json": {"accessJwt": "eyJ…", "did": "did:plc:x", "nested": [{"refreshJwt": "r", "api_key": "k", "fine": 1}]}, "headers": {"Authorization": "Bearer t", "content-type": "json"}})
+    masked = platform_reads._shown_run_data({"json": {"accessJwt": "eyJ…", "did": "did:plc:x", "nested": [{"refreshJwt": "r", "api_key": "k", "fine": 1}]}, "headers": {"Authorization": "Bearer t", "content-type": "json"}})
     assert masked["json"]["accessJwt"] == "<REDACTED>" and masked["json"]["did"] == "did:plc:x"
     assert masked["json"]["nested"][0]["refreshJwt"] == "<REDACTED>" and masked["json"]["nested"][0]["api_key"] == "<REDACTED>"
     assert masked["json"]["nested"][0]["fine"] == 1

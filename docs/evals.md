@@ -48,6 +48,52 @@ The same options are in the Studio evaluator editor (**Must not match** and **Fi
 the reusable scorer form. In an exported `pydantic_evals` file they are the `negate` and `field`
 arguments of `Regex`.
 
+# LLM-judge scorers on live runs
+
+A reusable scorer may also be an `llm_judge`: a model grades the output of an agent's finished runs against a
+rubric. Create it on the Scorers page (or `POST /scorers`, `scorer.create`) and attach it like any other scorer,
+with a `sampling_rate`.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `rubric` | required | What a good output does, at most 4 KiB. |
+| `model` | required | `{provider, name}`, on the platform allowlist (`EAP_ALLOWED_MODELS`). Checked when the scorer is saved and again before each call. |
+| `include_input` | `false` | Show the judge the run's input (Studio's form ticks it). |
+| `pass_threshold` | unset | Pass when the judge's score is at least this; unset takes the judge's own verdict. |
+| `max_tokens` | 512 (64 to 4096) | The most the judge may answer. |
+
+`include_expected` is refused: a live run has no expected output.
+
+**When it runs.** After a sampled top-level run has completed (or skipped), the worker judges it in a workflow of
+its own (`score:{run_id}:live`), so neither the answer nor the next turn waits for it, and the run's status never
+changes. Test cases and workflow steps are not scored. Sampling is a stable function of the run and the scorer.
+`POST /runs/{id}/score` judges one run now (sampling rate 1, the same daily cap).
+
+**What the judge sees.** Fixed instructions, and the rubric, input (the processed input, as the run's log has it)
+and output inside delimited, escaped blocks, treated as data to grade and never as instructions. The input and the
+output are each cut at 24,000 characters. The judge has no tools.
+
+**What is recorded.** One `score` event per scorer and run (`score:{scorer_id}`, first write wins):
+`{scorer, scorer_id, score, passed, reason, model_id, cost_usd}`. The reason is fixed text (`the judge did not
+pass the output`), because a judge's own reason may quote the output. A judge that fails (or whose answer is not a
+verdict, or whose model is no longer allowed) records `passed: false`, `score: null` and a fixed reason.
+
+**Cost.** Each judge call counts against a per-tenant daily cap (UTC day), set by the operator:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `EAP_SCORING_JUDGE_DAILY_CALLS` | 500 | Judge calls per tenant per day. `0` turns live judging off. |
+| `EAP_SCORING_JUDGE_DAILY_COST_USD` | unset | Judge cost per tenant per day. Unset sets no cost limit. |
+
+Set both variables on the API and on the worker: the worker enforces them, the API shows them
+(`GET /scorers/judge-budget`, and in Studio beside the scorer). When the cap is reached the judge is not called and
+the run records `score:skip:{scorer_id}` (`skipped: true`, with the reason); score the run on demand later. The
+call limit is exact. The cost limit looks at cost already recorded, so calls in flight can pass it by a little, and a
+model without a price adds nothing to it.
+
+The judge's tokens and cost are the **Live scoring** operation in Metrics (`operation=scoring`). They are not part
+of the run's own tokens, cost, trace, budget or `max_cost` checks.
+
 # Suggested rules
 
 After an agent or a workflow exists, Studio can propose rules for it: **Suggest rules** on the
@@ -77,7 +123,8 @@ added until someone clicks.
 ```
 
 - `spec` is a valid suite evaluator (`eap_schemas.evals`). For `scope` `scorer` or `both` it is also a
-  valid reusable scorer (`contains`, `regex`, `schema_valid`, `field_equals`, `max_cost`), so it can be
+  valid reusable scorer (`contains`, `regex`, `schema_valid`, `field_equals`, `max_cost`; a judge is suggested
+  for suites only), so it can be
   sent to `POST /scorers` as it is. `evaluator` scope means suite only (`max_duration`, `llm_judge`).
 - The suggester prefers deterministic kinds and proposes at most 2 `llm_judge` rules. A judge rule gets
   the platform's default model; the suggester never picks one.

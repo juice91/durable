@@ -58,7 +58,7 @@ export function ScoreTraceDialog({ runId, agentId, open, onOpenChange, onRequest
           listRunScores(runId, controller.signal),
         ]);
         if (controller.signal.aborted) return;
-        const done = new Set(scores.map((s) => s.scorer_id));
+        const done = new Set(scores.filter((s) => !s.skipped).map((s) => s.scorer_id));
         setScorers(all);
         setScoredIds(done);
         setBaseline(scores.length);

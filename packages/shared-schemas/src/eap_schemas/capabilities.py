@@ -280,12 +280,17 @@ def architect_step_kinds() -> tuple[str, ...]:
 
 def _step_entries() -> list[CapabilityEntry]:
     from eap_schemas import workflows as wf
+    from eap_schemas.workflow_deadlines import MAX_WAIT_SECONDS
+    from eap_schemas.workflow_sleep import MAX_SLEEP_SECONDS, MIN_SLEEP_SECONDS
 
     writable = set(architect_step_kinds())
     limits: dict[str, dict[str, int | str]] = {
         "foreach": {"max_concurrency": wf.MAX_FOREACH_CONCURRENCY, "max_iterations": wf.MAX_LOOP_ITERATIONS},
         "loop": {"max_iterations": wf.MAX_LOOP_ITERATIONS, "max_depth": wf.MAX_LOOP_DEPTH},
         "evaluate": {"max_evaluators": wf.MAX_EVALUATE_EVALUATORS},
+        "workflow": {"default_max_depth": 5, "max_timeout_seconds": MAX_WAIT_SECONDS},
+        "sleep": {"min_seconds": MIN_SLEEP_SECONDS, "max_seconds": MAX_SLEEP_SECONDS},
+        **{kind: {"max_timeout_seconds": MAX_WAIT_SECONDS, "max_timeout_hours": 168} for kind in ("approval", "input")},
         "branch": {"max_operands": wf.MAX_CONDITION_OPERANDS, "max_condition_depth": wf.MAX_CONDITION_DEPTH},
     }
     from eap_schemas.architect import MAX_BRANCHES
@@ -306,7 +311,11 @@ def _step_entries() -> list[CapabilityEntry]:
 # -------------------------------------------------------------------------------- triggers and features
 
 def _trigger_and_feature_entries() -> list[CapabilityEntry]:
+    from eap_schemas.workflow_deadlines import MAX_RUN_DURATION_SECONDS
+
+    from eap_schemas import agent_messages as am
     from eap_schemas import agent_tools as at
+    from eap_schemas import workflow_tools as wt
     from eap_schemas.limits import MAX_REQUESTS, MAX_TOKENS, MAX_TOOL_CALLS
 
     return [
@@ -331,12 +340,67 @@ def _trigger_and_feature_entries() -> list[CapabilityEntry]:
         ),
         CapabilityEntry(
             id="feature.agent_tools", kind="agent_tool", title="Agents as tools",
-            description="An agent may call other published agents of its tenant as tools; each call is a child run with its own events and approvals.",
+            description=(
+                "An agent may call other published agents of its tenant as tools; each call is a child run with its own "
+                "events and approvals, awaited for its answer or started in the background (its end, success or failure, "
+                "is then reported to the caller)."
+            ),
             limits={
                 "max_per_agent": at.MAX_AGENT_TOOLS_PER_AGENT, "default_max_calls_per_run": at.DEFAULT_MAX_CALLS_PER_RUN,
                 "max_calls_per_run": at.MAX_CALLS_PER_RUN_LIMIT, "max_timeout_seconds": at.MAX_TIMEOUT_SECONDS,
             },
             writable_by_architect=False,
+        ),
+        CapabilityEntry(
+            id="feature.send_to_child", kind="agent_tool", title="send_to_child",
+            description=(
+                "An agent with a background agent tool sends a message to a child run it started: a running child reads "
+                "it before its next model request, a finished one is woken with it in a new turn."
+            ),
+            side_effect=True, needs=("feature.agent_tools",), writable_by_architect=False,
+            docs_ref="docs/agents/communication.md",
+            limits={
+                "max_message_bytes": am.MAX_MESSAGE_BYTES, "max_queued": am.MAX_QUEUED_PER_THREAD,
+                "max_sends_per_run": am.MAX_SENDS_PER_RUN, "message_ttl_hours": am.MESSAGE_TTL_HOURS,
+            },
+        ),
+        CapabilityEntry(
+            id="feature.reply_to_child", kind="agent_tool", title="reply_to_child",
+            description=(
+                "An agent with a background agent tool answers a question a child run it started is waiting on; the "
+                "answer approves nothing by itself."
+            ),
+            side_effect=True, needs=("feature.agent_tools",), writable_by_architect=False,
+            docs_ref="docs/agents/communication.md", limits={"max_message_bytes": am.MAX_MESSAGE_BYTES},
+        ),
+        CapabilityEntry(
+            id="feature.ask_parent", kind="agent_tool", title="ask_parent",
+            description=(
+                "A background child asks the run that started it a question and waits; a person answers in the "
+                "approvals inbox when the parent cannot, or when the question needs one."
+            ),
+            side_effect=True, needs=("feature.agent_tools", "feature.approvals"), writable_by_architect=False,
+            docs_ref="docs/agents/communication.md",
+            limits={
+                "max_questions_per_run": am.MAX_QUESTIONS_PER_RUN,
+                "default_reply_timeout_seconds": am.DEFAULT_REPLY_TIMEOUT_SECONDS,
+            },
+        ),
+        CapabilityEntry(
+            id="feature.workflow_tools", kind="agent_tool", title="Workflows as tools",
+            description=(
+                "An agent may call published workflows of its tenant as tools; the workflow's input schema is the tool's "
+                "parameters, each call is a child run, and it either waits for the output (approvals included) or returns "
+                "a run reference at once and reports the end later."
+            ),
+            limits={
+                "max_per_agent": wt.MAX_WORKFLOW_TOOLS_PER_AGENT,
+                "default_max_calls_per_run": wt.DEFAULT_WORKFLOW_MAX_CALLS_PER_RUN,
+                "max_calls_per_run": wt.MAX_WORKFLOW_CALLS_PER_RUN_LIMIT,
+                "default_timeout_seconds": wt.DEFAULT_WORKFLOW_TIMEOUT_SECONDS,
+                "max_timeout_seconds": wt.MAX_WORKFLOW_TIMEOUT_SECONDS,
+            },
+            writable_by_architect=True, docs_ref="docs/agents/workflow-tools.md",
         ),
         CapabilityEntry(
             id="feature.kb.retrieve", kind="feature", title="Knowledge base retrieval",
@@ -356,6 +420,11 @@ def _trigger_and_feature_entries() -> list[CapabilityEntry]:
             id="feature.approvals", kind="feature", title="Approvals",
             description="A person approves a gated tool call before it runs; the always-gated tools cannot run without it.",
             docs_ref="docs/architect.md",
+        ),
+        CapabilityEntry(
+            id="feature.workflow_run_deadline", kind="feature", title="Workflow run deadline",
+            description="A workflow sets how long one run may live (limits.max_run_duration); no wait outlives it.",
+            limits={"max_run_duration_seconds": MAX_RUN_DURATION_SECONDS}, docs_ref="docs/workflows/deadlines.md",
         ),
         CapabilityEntry(
             id="feature.output_schema", kind="feature", title="Structured output",

@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import text
 
 from eap_run_store.evals import EvalStore
+from eap_schemas.run_queue import run_queue_target
 
 JUDGE = {"provider": "test", "name": "judge"}
 
@@ -30,7 +31,7 @@ def start_eval(engine, run_store, client, *, tenant_id: str, agent_id: str, suit
     stored = snapshot.canonical_json()
     run_store.create_eval_run(tenant_id, agent_id, version, suite_id, stored, run_id, draft_spec=draft_spec)
     client.enqueue(
-        {"queue_name": "eap-agent-runs", "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
+        {**run_queue_target(tenant_id), "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
          "app_version": app_version},
         str(run_id), tenant_id, input_json if input_json is not None else stored,
     )

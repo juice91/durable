@@ -65,7 +65,7 @@ def test_dot_keys_never_reach_the_knowledge_base(pg, tenant_of, fake_dbos, kb_cl
 
 @requires_pg
 def test_kb_ingest_is_enqueued_on_its_own_queue(pg, tenant_of, fake_dbos, kb_cleanup):
-    assert KB_INGEST_QUEUE_NAME == "eap-kb-ingest-fair" and QUEUE_NAME == "eap-agent-runs"
+    assert KB_INGEST_QUEUE_NAME == "eap-kb-ingest-fair" and QUEUE_NAME == "eap-agent-runs-fair"
     assert LEGACY_KB_INGEST_QUEUE_NAME == "eap-kb-ingest"
     client, _ = pg
     tenant, h = tenant_of()

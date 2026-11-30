@@ -3,9 +3,11 @@
 import React from "react";
 import { ModelPicker, useModelList } from "@/components/shared/ModelPicker";
 import { fallbackProblems, limitsProblems } from "../agentCapabilities";
+import { botProblems } from "../bot";
 import { stepForErrorMessage, stepStatus } from "../specSections";
 import { ModelSettingsFields } from "@/components/shared/ModelSettingsFields";
 import { EXTRA_SETTING_KEYS, type ModelSettingKey } from "@/lib/modelSettings";
+import { BotSection, botFieldId } from "./BotSection";
 import { extraSettingProblems, numberProblems, TEMPERATURE_MAX, TEMPERATURE_MIN, type EditorDraft } from "./editorDraft";
 import { fieldClass, labelClass } from "./fieldStyles";
 import { LimitsFields, limitsFieldId } from "./LimitsFields";
@@ -27,7 +29,8 @@ export const EXTRA_SETTING_IDS: Record<(typeof EXTRA_SETTING_KEYS)[number], stri
 
 /**
  * Step 1: the agent's name, model and model settings, then the collapsible "Limits and fallback
- * models" group (AC.13: `spec.limits` and `spec.fallback_models`, edited through `onSpecChange`).
+ * models" group (AC.13: `spec.limits` and `spec.fallback_models`) and the Bot section (`spec.bot`),
+ * both edited through `onSpecChange`.
  */
 export function IdentityStep({ draft, spec, onChange, onSpecChange }: StepProps) {
   const problems = numberProblems(draft);
@@ -49,6 +52,7 @@ export function IdentityStep({ draft, spec, onChange, onSpecChange }: StepProps)
         models={catalog.models}
         loadError={catalog.error}
         required
+        toolHint
         onChange={({ provider, name }) => onChange({ provider, modelName: name })}
       />
 
@@ -111,6 +115,8 @@ export function IdentityStep({ draft, spec, onChange, onSpecChange }: StepProps)
       </fieldset>
 
       <LimitsFields spec={spec} onSpecChange={onSpecChange} />
+
+      <BotSection spec={spec} onSpecChange={onSpecChange} />
     </div>
   );
 }
@@ -135,6 +141,7 @@ export const identityStep: EditorStepDefinition = {
     for (const problem of limitsProblems(spec)) out.push({ step: "identity", fieldId: limitsFieldId(problem.field), message: problem.message });
     // The problem fields are the element ids already: `fallback-<i>` (fallbackFieldId) or `fallback-add`.
     for (const problem of fallbackProblems(spec)) out.push({ step: "identity", fieldId: problem.field, message: problem.message });
+    for (const problem of botProblems(spec)) out.push({ step: "identity", fieldId: botFieldId(problem.field), message: problem.message });
     return out;
   },
 };

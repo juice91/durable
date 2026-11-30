@@ -156,8 +156,9 @@ def register_tools(tool: Any) -> None:
                 lambda s: s.list(ctx.tenant_id, status="pending", kind=None, agent_id=str(aid), cursor=None, limit=100))
             for item in listed["items"]:
                 if str(item["run_id"]) == str(run_id):
-                    pending.append({k: item[k] for k in ("kind", "approval_key", "tool_name", "prompt", "args", "deadline")}
-                                   | {"run_id": run_id})
+                    fields = ("kind", "approval_key", "tool_name", "prompt", "args", "deadline", "on_timeout",
+                              "timeout_next", "deadline_reason", "reminded_at")
+                    pending.append({k: item[k] for k in fields} | {"run_id": run_id})
         return {
             "text": text, "text_truncated": truncated, "run_id": run_id, "conversation_id": conversation_id,
             "status": run["status"], "display_status": run["display_status"], "done": terminal,
@@ -440,11 +441,11 @@ def register_tools(tool: Any) -> None:
             guard_json(resume_data, "resume_data", max_bytes=32 * 1024)
             answer = _model(ResumeSubmission, data=resume_data, comment=comment)
             return await call_service(
-                ctx, workflow_runs(ctx),
+                ctx, approvals(ctx),
                 lambda s: s.resume_step(ctx.tenant_id, ctx.actor.user_id, rid, key, answer.data, answer.comment))
         answer = _model(ApprovalDecision, comment=comment)
         return await call_service(
-            ctx, workflow_runs(ctx), lambda s: s.decide_step(
+            ctx, approvals(ctx), lambda s: s.decide_step(
                 ctx.tenant_id, ctx.actor.user_id, rid, key, "approved" if decision == "approve" else "rejected",
                 answer.comment))
 

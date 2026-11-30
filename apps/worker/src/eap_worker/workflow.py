@@ -1,7 +1,7 @@
 """The durable agent run: one generic DBOSDurability agent driven by one DBOS workflow per run.
 
 Hand-off contract (an internal design note): the API enqueues
-`eap.agent_run` on queue `eap-agent-runs` with workflow_id = run_id and positional args
+`eap.agent_run` on the run queue with workflow_id = run_id and positional args
 `(run_id, tenant_id, agent_id, version, spec_json, input_text)`.
 
 Conversation turns (milestone 2) use exactly the same six arguments. Whether a run is a turn, and
@@ -54,6 +54,17 @@ instructions (`eap_schemas.render_instructions`, `{{context.<name>}}`) and given
 read-only `RunDeps.request_context`; its values never go to spans or logs. A draft run is handed off
 with version 0 and its snapshot as spec_json, so the spec it runs is fixed at enqueue time.
 
+AG-UI client context (eap_worker.client_context): an AG-UI turn of a spec with
+`accept_client_context` may carry free-form page data (`runs.client_context`), also returned by
+`eap.start_run` (a key only such a run has, so no step layout or other output changes). It is put
+before the turn's text in the user prompt, never in the instructions, and removed from the messages
+the run stores; its values never go to events, spans or logs. A spec's input processors run on it
+too, as one text, after the message's chain (not run at all when that one refused the turn) and
+before `start`; their events and moderation usage keys end `:context`
+(`processor:input:{i}:context`). A block or failure ends the run exactly like the message's. As for
+the message (`runs.input`), the row keeps what the client sent, and the processed text is what the
+step checkpoints, a replay and the model get.
+
 Processors (milestone P0, P0.17; eap_worker.processors): only for a spec with processors, so a spec
 without them keeps the exact step layout above. Input processors run on the turn's input after
 `eap.start_run` and BEFORE `start` (their steps write no events), so run_started, the model, the
@@ -76,6 +87,7 @@ events `processor:step:{i}:tool:{n}:args|result`); `stream_processors` filter li
 
     eap.start_run
     eap.input_processors | eap-moderator__model.request ...   (input chain, list order)
+    eap.input_processors | eap-moderator__model.request ...   (again on page context, when a turn has it)
     eap.append_event   start                   run_started (input = the processed text)
     eap.append_event   processor:input:{i}     processor_result, one per processor that ran
     ... (history, model request n) ...
@@ -305,7 +317,6 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 import json
 import logging
-import os
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -341,16 +352,19 @@ from pydantic_core import to_jsonable_python
 
 from eap_observability import log_context, log_failure, run_span, set_run_outcome
 from eap_runtime import RunDeps, SideEffectOutcomeUnknown, ToolNotAllowedError, check_spec_tools, toolset_for_spec
-from eap_run_store import ENQUEUE_FAILED_ERROR, AgUiStore, ConversationNotFound, KnowledgeStore, MemoryEvent, MemoryStore, ScorerStore
+from eap_run_store import ENQUEUE_FAILED_ERROR, AgentMessageStore, AgUiStore, ConversationNotFound, KnowledgeStore, MemoryEvent, MemoryStore, ScorerStore
+from eap_schemas import settings as platform_settings
 from eap_schemas import AgentSpec, approval_required_tool_names
 from eap_schemas import ModelSettings as ModelSettingsSpec
 from eap_schemas.architect import ARCHITECT_READ_TOOL_IDS
 from eap_schemas.tools import ungated_always_gated_tools
-from eap_worker.secret_refs import with_secret_refs
+from eap_worker.db_retry import DB_STEP_RETRY
+from eap_worker.guarded_call import guarded_toolset
 from eap_worker.grants import ensure_grant_set
 from eap_schemas.limits import RunBudgetExceeded, UsageLimitsSpec
 from eap_schemas.output import OUTPUT_TOOL_NAME, OutputInvalid
 from eap_schemas.tools import RETRIEVE_TOOL_NAME
+from eap_schemas.client_context import client_context_text, render_client_context
 from eap_schemas.request_context import RequestContextError, render_instructions, validate_request_context
 from eap_worker.capabilities import (
     LOOP_BODY_DENY_REASON,
@@ -401,6 +415,7 @@ from eap_worker.errors import (
     OutputModeUnsupported,
     RequestContextInvalid,
     classify,
+    is_model_timeout,
     native_output_unsupported,
 )
 from eap_worker.mcp import RunToolset, mcp_toolset_for_run
@@ -416,14 +431,22 @@ from eap_worker.memory import (
 )
 from eap_worker.observational import observe_after_turn
 from eap_worker.post_turn import finish_post_turn, has_post_turn_steps
-from eap_worker.scoring import score_run_step
+from eap_worker.scoring import is_judge, score_run_step, start_live_judges
 from eap_worker.spans_step import record_spans
 from eap_worker.read_only import READ_ONLY_NOTE, is_read_only, run_is_read_only
 from eap_worker.recall import index_after_turn, recall_before_turn
 from eap_worker.step_processors import StepProcessorCapability
+from eap_worker.agent_messages import AgentQuestionsCapability, deliver_inbox
 from eap_worker.agent_tools import AgentToolsCapability, agent_toolset_for_run
+from eap_worker.workflow_tools import WorkflowToolsCapability, workflow_toolset_for_run
 from eap_worker.control_bridge import control_toolset_for_run
-from eap_worker.platform_tools import RetrieveNumbering, check_no_hidden_tools, platform_toolset_for_run
+from eap_worker.workflow_management import management_toolset_for_run
+from eap_worker.platform_tools import (
+    RetrieveNumbering,
+    check_no_hidden_tools,
+    platform_toolset_for_run,
+    strip_knowledge_images,
+)
 from eap_worker.models import PLACEHOLDER_MODEL, fallback_chain, make_resolver, model_id_for
 from eap_worker.pricing import (
     USAGE_OUTPUT_BELOW_REASONING,
@@ -447,6 +470,7 @@ from eap_worker.processors import (
     scrub_retry_inputs,
     strip_thinking,
 )
+from eap_worker.client_context import CONTEXT_KEY_SUFFIX, strip_client_context, with_client_context
 from eap_worker.runtime import WorkerDeps, declared_context, get_runtime
 from eap_worker.system_context import (
     EVENT_KEY as SYSTEM_CONTEXT_EVENT_KEY,
@@ -507,13 +531,14 @@ async def _toolset_for_run(ctx: RunContext[WorkerDeps]) -> AbstractToolset[Any]:
     check_no_hidden_tools(spec)
     read_only = is_read_only(ctx.deps)
     if read_only:
-        # Read tools only (eap_worker.read_only): an allowlist over the spec, no MCP server, client tool or agent.
+        # Read tools only (eap_worker.read_only): an allowlist over the spec, no MCP server, client tool, agent or workflow.
         spec = spec.model_copy(update={
             "tools": tuple(t for t in spec.tools if t in ARCHITECT_READ_TOOL_IDS), "mcp_tools": (), "agent_tools": (),
+            "workflow_tools": (),
         })
     builtin: FunctionToolset[RunDeps] = toolset_for_spec(spec, rt.registry, ctx.deps.allowed_tools)
-    if spec.tools:  # secret references in arguments are resolved inside the call step (eap_worker.secret_refs)
-        builtin = with_secret_refs(builtin, rt.engine)
+    if spec.tools:  # every call goes through the guard inside its call step (eap_worker.guarded_call)
+        builtin = guarded_toolset(builtin, rt.registry, rt.engine)
     mcp = mcp_toolset_for_run(rt.engine, ctx.deps.tenant_id, spec.mcp_tools) if spec.mcp_tools else None
     platform = platform_toolset_for_run(ctx.deps, knowledge=_knowledge_store, memory=_memory_store)
     # AGUI.7: an AG-UI turn's client tools (`external`: never called here), from the run's recorded
@@ -524,9 +549,13 @@ async def _toolset_for_run(ctx: RunContext[WorkerDeps]) -> AbstractToolset[Any]:
     control = control_toolset_for_run(spec)
     # Agents as tools: other published agents the model may call as child runs (eap_worker.agent_tools).
     agents = agent_toolset_for_run(spec)
-    if mcp is None and platform is None and client is None and control is None and agents is None:
+    # Workflows as tools: published workflows the model may call as child runs (eap_worker.workflow_tools).
+    workflows = workflow_toolset_for_run(spec)
+    # Workflow management (`workflows.manage`): the `workflows__*` tools over the API, as the run's principal.
+    management = management_toolset_for_run(spec)
+    if all(t is None for t in (mcp, platform, client, control, agents, workflows, management)):
         return builtin
-    return RunToolset(builtin, mcp, platform, client, control, agents)
+    return RunToolset(builtin, mcp, platform, client, control, agents, workflows, management)
 
 
 def _text_of(event: Any) -> str | None:
@@ -818,10 +847,20 @@ agent: Agent[WorkerDeps, str] = Agent(
         # Agents as tools: an agent-tool call is a child agent run started and awaited workflow-side
         # (a pass-through for every other tool; steps only for a spec with `agent_tools`).
         AgentToolsCapability(),
+        # Workflows as tools: a workflow-tool call is a child workflow run started and awaited workflow-side
+        # (a pass-through for every other tool; steps only for a spec with `workflow_tools`).
+        WorkflowToolsCapability(),
+        # Agent messages: `ask_parent` waits workflow-side, and a `reply_to_child` wakes the asking run (a
+        # pass-through for every other tool).
+        AgentQuestionsCapability(),
         DBOSDurability(
             parallel_execution_mode="sequential",
             event_stream_handler=_publish_deltas,
-            model_step_config={"retries_allowed": True, "max_attempts": 2, "interval_seconds": 1.0, "backoff_rate": 2.0},
+            # A request that ran out of time is not retried: the turn fails at once, not after a second full wait.
+            model_step_config={
+                "retries_allowed": True, "max_attempts": 2, "interval_seconds": 1.0, "backoff_rate": 2.0,
+                "should_retry": lambda exc: not is_model_timeout(exc),  # type: ignore[typeddict-unknown-key]
+            },
             # Tool calls (dynamic toolset steps): no automatic retry; idempotency comes from side_effects.
             mcp_step_config={"retries_allowed": False},
             event_stream_handler_step_config={"retries_allowed": False},
@@ -838,7 +877,7 @@ DRAFT_VERSION = 0  # the hand-off `version` of a draft test run (published versi
 WITHHELD_INPUT = "[withheld: blocked by the agent's input processors]"
 
 
-@DBOS.step(name="eap.start_run")
+@DBOS.step(name="eap.start_run", **DB_STEP_RETRY)
 async def start_run_step(
     run_id: str,
     tenant_id: str,
@@ -913,11 +952,17 @@ async def start_run_step(
             # An agent-tool child (its parent is an agent run) never waits for a person where its
             # caller would not: the mode of the nearest ancestor that is not an agent run applies.
             owner_step_id = run.get("parent_step_id")
+            # So does an agent step of a workflow an agent called as a tool (eap_worker.workflow_tools).
             for _ in range(16):
-                if parent.get("kind") != "agent" or parent.get("parent_run_id") is None:
+                if parent.get("parent_run_id") is None or parent.get("kind") not in ("agent", "workflow"):
+                    break
+                above = rt.run_store.get_run(tenant_id, UUID(str(parent["parent_run_id"]))) or {}
+                if parent.get("kind") == "workflow" and (
+                    above.get("kind") != "agent" or "/" in str(owner_step_id or "")
+                ):
                     break
                 owner_step_id = parent.get("parent_step_id")
-                parent = rt.run_store.get_run(tenant_id, UUID(str(parent["parent_run_id"]))) or {}
+                parent = above
             if parent.get("kind") == "eval":
                 approval_mode = "deny"
             elif parent.get("kind") == "workflow" and "/" in str(owner_step_id or ""):
@@ -930,6 +975,13 @@ async def start_run_step(
         scorers: list[dict[str, Any]] = []
         if run.get("parent_run_id") is None and not draft_run:
             scorers = ScorerStore(rt.engine).attached_to_agent(tenant_id, agent_id)
+        # Agent messages: only a run of a linked child's thread, or one that may start background children, has safe
+        # points; others keep their recorded link. A linked child is also offered `ask_parent`.
+        child = (run.get("parent_run_id") is not None or run.get("conversation_id") is not None) and (
+            AgentMessageStore(rt.engine).has_inbox(tenant_id, run_id)
+        )
+        message_spec = _spec_or_none(spec_json) if spec_json is not None else None
+        inbox = child or (message_spec is not None and message_spec.has_background_children())
         return {
             "conversation_id": run.get("conversation_id"),
             "turn": run.get("turn"),
@@ -938,6 +990,9 @@ async def start_run_step(
             "superseded": not started,
             "model_id": run.get("model_id"),
             "request_context": run.get("request_context") or {},
+            # An AG-UI turn's free-form client context (eap_worker.client_context); only runs with one
+            # have the key, so other recorded outputs are unchanged.
+            **({"client_context": run["client_context"]} if run.get("client_context") else {}),
             "model_settings": run.get("model_settings") or {},
             "is_draft": run.get("draft_spec") is not None,
             "approval_mode": approval_mode,
@@ -948,6 +1003,8 @@ async def start_run_step(
             "client_tool_pending": client_pending,
             "client_turn_chain": client_chain,
             **({"scorers": scorers} if scorers else {}),
+            **({"inbox": True} if inbox else {}),
+            **({"ask_parent": True} if child and approval_mode == "interactive" else {}),
             # Architect: whether the agent row is built in (only those may use `architect.*` tools).
             # Recorded here, not a step of its own (a new step would renumber every later step);
             # a checkpoint without the key (recorded before the Architect) reads as not built in.
@@ -1041,7 +1098,7 @@ def _client_turn_chain(
 
 def max_history_bytes() -> int:
     # DBOS checkpoints the step output; keep it well under the 2 MB guidance.
-    return int(os.environ.get("EAP_MAX_HISTORY_BYTES", str(1_000_000)))
+    return platform_settings.get("EAP_MAX_HISTORY_BYTES")
 
 
 def _turn_messages(turn: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1056,7 +1113,7 @@ def _turn_messages(turn: dict[str, Any]) -> list[dict[str, Any]]:
     return ModelMessagesTypeAdapter.dump_python(fallback, mode="json")
 
 
-@DBOS.step(name="eap.load_history")
+@DBOS.step(name="eap.load_history", **DB_STEP_RETRY)
 async def load_history_step(run_id: str, tenant_id: str, conversation_id: str, turn: int) -> list[dict[str, Any]]:
     """The message history for turn `turn`: the conversation's earlier COMPLETED turns, oldest first.
 
@@ -1080,7 +1137,7 @@ async def load_history_step(run_id: str, tenant_id: str, conversation_id: str, t
     return [m for messages in reversed(kept) for m in messages]
 
 
-@DBOS.step(name="eap.append_event")
+@DBOS.step(name="eap.append_event", **DB_STEP_RETRY)
 async def append_event_step(
     run_id: str,
     tenant_id: str,
@@ -1159,7 +1216,7 @@ async def append_event_step(
     return result[0].seq
 
 
-@DBOS.step(name="eap.finish_run")
+@DBOS.step(name="eap.finish_run", **DB_STEP_RETRY)
 async def finish_run_step(
     run_id: str,
     tenant_id: str,
@@ -1194,7 +1251,7 @@ async def finish_run_step(
     return None
 
 
-@DBOS.step(name="eap.check_budget")
+@DBOS.step(name="eap.check_budget", **DB_STEP_RETRY)
 async def check_budget_step(run_id: str, tenant_id: str, n: int, cap_usd: str) -> str:
     """AC.5: before model request n >= 1 of a spec with `limits.max_cost_usd`. Reads the run's
     recorded cost (every run_model_requests row of THIS run so far: chat, failed fallback attempts,
@@ -1733,6 +1790,8 @@ async def _drive_agent(
     client: ClientToolsRun | None = None,
     resume: ClientResume | None = None,
     prompt: Any = None,
+    context_block: str = "",
+    inbox: bool = False,
 ) -> tuple[str | None, list[dict[str, Any]], Any, list[str]]:
     """Run the agent on `model_id` (default: the spec's model); returns (output, this run's new
     messages as JSON, output_json, pending client call ids). `approvals` (AC.6): the run's recorded approval options, for
@@ -1741,7 +1800,9 @@ async def _drive_agent(
     AGUI.7: `client` (the run's client tools) adds the ClientToolset and DeferredToolRequests to the
     output type; a run that ends on client calls returns (None, messages, None, their ids).
     `resume` (the previous turn's pending client calls, answered) continues the history's last
-    response with its deferred results; then `input_text` "" means no new user message."""
+    response with its deferred results; then `input_text` "" means no new user message.
+    `context_block`: the client context `prompt` starts with, left out of the returned messages.
+    `inbox`: messages may reach this run, so each model request is preceded by its safe point."""
     spec = deps.spec
     tenant_id = deps.tenant_id
     settings = ModelSettings(max_retries=0)
@@ -1807,7 +1868,7 @@ async def _drive_agent(
     client_token = set_client_tools(client)
     try:
         async with agent.iter(
-            None if resume is not None and not input_text else (prompt if prompt is not None else input_text),
+            prompt if prompt is not None else (None if resume is not None and not input_text else input_text),
             message_history=history or None,
             deps=deps,
             model=model_id,
@@ -1833,6 +1894,9 @@ async def _drive_agent(
                     # AC.5: before model request n (the node runs when the loop advances).
                     await check_budget_step(run_id, tenant_id, n, format(cap_usd, "f"))
                     crash_point("after_check_budget", event_key=f"budget:{n}")
+                if inbox and Agent.is_model_request_node(node):
+                    # Agent messages: the safe point (no tool call in progress). The node runs when the loop advances.
+                    await deliver_inbox(run_id, tenant_id, spec, n, node.request)
                 if Agent.is_call_tools_node(node) and skip_resumed:
                     skip_resumed = False  # AGUI.7: the previous turn's response; its calls were recorded then
                     continue
@@ -1952,6 +2016,8 @@ async def _drive_agent(
             )
             if deps.system_context is not None:  # the platform-facts block is rebuilt each run, never stored
                 new_messages = strip_system_context_messages(new_messages)
+            new_messages = strip_client_context(new_messages, context_block)  # this turn's only, never history
+            new_messages = strip_knowledge_images(new_messages)  # the bytes stay in the blob store
             # The stored messages keep the logged arguments too; what the tool really ran with (the
             # capability's decision on the validated arguments) wins over the pre-run recomputation.
             new_messages = _patch_logged_args(new_messages, logged_all, deps.step_decisions)
@@ -2038,10 +2104,15 @@ async def agent_run(
 
 
 async def _score_run(run_id: str, tenant_id: str, scorers: list[dict[str, Any]], spec: AgentSpec) -> None:
-    """Apply the attached scorers (step `eap.score_run`); never fails the completed run."""
+    """Apply the attached scorers (step `eap.score_run`; LLM judges start a workflow of their own);
+    never fails the completed run."""
     from eap_worker.observational import is_dbos_control_flow
     try:
-        await score_run_step(run_id, tenant_id, scorers, spec.output.json_schema if spec.output is not None else None)
+        if any(not is_judge(s) for s in scorers):
+            await score_run_step(
+                run_id, tenant_id, scorers, spec.output.json_schema if spec.output is not None else None
+            )
+        await start_live_judges(run_id, tenant_id, scorers)
     except Exception as exc:  # noqa: BLE001 - the run is completed; scoring is best effort
         if is_dbos_control_flow(exc):
             raise
@@ -2086,23 +2157,36 @@ async def _run_body(
             pre = await run_chain(run_id, tenant_id, "input", pre_spec.input_processors, input_text)
             started["input"] = pre.text if pre.text is not None else WITHHELD_INPUT
             started["input_processed"] = True
+        # An AG-UI turn's page context is untrusted input too: the same chain, on its own text, unless the
+        # message was already refused. Like the message's, its processed text is what the checkpoint holds.
+        context_text = ""
+        if pre_spec is not None and pre_spec.accept_client_context:
+            context_text = client_context_text(link.get("client_context"))
+        context_pre: ChainRun | None = None
+        if context_text and pre_spec is not None and pre_spec.input_processors and (pre is None or pre.text is not None):
+            context_pre = await run_chain(run_id, tenant_id, "input", pre_spec.input_processors, context_text)
         await append_event_step(run_id, tenant_id, "start", "run_started", started)
         if pre is not None:
             await _record_processor_results(run_id, tenant_id, pre)
             if pre.text is not None:
                 input_text = pre.text
+        if context_pre is not None:
+            await _record_processor_results(run_id, tenant_id, context_pre, CONTEXT_KEY_SUFFIX)
+            context_text = context_pre.text or ""
+        # The chain that refused the turn (blocked or failed), the message's or the page context's.
+        refused = next((c for c in (pre, context_pre) if c is not None and c.text is None), None)
         history: list[ModelMessage] | None = None
         # A memory turn loads its history in eap.load_memory instead (below, after the checks).
         memory_turn = pre_spec is not None and pre_spec.memory is not None and link.get("conversation_id") is not None
-        if link.get("conversation_id") is not None and (pre is None or pre.text is not None) and not memory_turn:
+        if link.get("conversation_id") is not None and refused is None and not memory_turn:
             history_json = await load_history_step(run_id, tenant_id, link["conversation_id"], link["turn"])
             history = ModelMessagesTypeAdapter.validate_python(history_json)
     except BaseException:
         heartbeat.cancel()
         raise
     try:
-        if pre is not None and pre.text is None:  # blocked or failed: the main model is never called
-            raise pre.error if pre.error is not None else _blocked_error(pre, "input")
+        if refused is not None:  # blocked or failed: the main model is never called
+            raise refused.error if refused.error is not None else _blocked_error(refused, "input")
         rt = get_runtime()
         spec = apply_run_model_settings(_parse_spec(spec_json), link.get("model_settings"))
         # Model governance: the effective model (an override recorded on the run, else the spec's)
@@ -2127,6 +2211,10 @@ async def _run_body(
         deps = rt.deps_for(run_id, tenant_id, spec, request_context, builtin=builtin)
         if link.get("read_only"):
             deps = dataclasses.replace(deps, read_only=True)
+        if spec.knowledge_bases:  # whether the model is offered view_knowledge_image
+            deps = dataclasses.replace(deps, model_id=model_id)
+        if link.get("ask_parent"):
+            deps = dataclasses.replace(deps, ask_parent=True)
         if spec.memory is not None and link.get("conversation_id") is not None:
             # RM.12: the turn's memory snapshot (recorded), then its instructions block and tools.
             loaded = await load_memory_step(
@@ -2176,8 +2264,17 @@ async def _run_body(
                 await append_event_step(run_id, tenant_id, f"tool:{data['tool_call_id']}:result", "tool_result", data)
         # W2.4: the turn's attached files as prompt parts (text files inlined; images and PDFs binary).
         prompt = await resolve_prompt(rt.run_store.engine, tenant_id, run_id, input_text, model_id, link.get("model_settings")) if input_text else None
+        # The processed page context, as user-level reference data of this turn only.
+        context_block = render_client_context(context_text)
+        if context_block:
+            prompt = with_client_context(prompt if prompt is not None else (input_text or None), context_block)
+        if (spec.tools or spec.mcp_tools) and await DBOS.patch_async("guarded-tool-calls"):
+            # Side-effect calls on the ledger and approval of model-chosen secret references; a run already past
+            # this point keeps the calls it recorded (eap_worker.guarded_call).
+            deps = dataclasses.replace(deps, guarded_calls=True)
         output, new_messages, output_json, pending_client = await _drive_agent(
-            run_id, deps, input_text, history, model_id, ApprovalSettings.from_link(link), client, resume, prompt
+            run_id, deps, input_text, history, model_id, ApprovalSettings.from_link(link), client, resume, prompt,
+            context_block, inbox=bool(link.get("inbox")),
         )
     except Exception as exc:  # noqa: BLE001 - every failure ends the run with a durable run_failed
         failure = classify(exc)

@@ -9,7 +9,7 @@ import { api, ApiError, type Agent } from "@/lib/api";
 import { listTools, type ToolDefinition } from "@/lib/tools";
 import { StepDefinitionPanel, type StepAgentInfo } from "@/components/workflows/StepDefinitionPanel";
 import { buildWorkflowGraph } from "@/lib/workflowGraph";
-import { getWorkflow, listWorkflowVersions, type Workflow, type WorkflowStep, type WorkflowVersion } from "@/lib/workflows";
+import { getWorkflow, listWorkflows, listWorkflowVersions, type Workflow, type WorkflowStep, type WorkflowVersion } from "@/lib/workflows";
 import { WorkflowCanvas, WorkflowStepList } from "@/components/workflows/WorkflowGraph";
 import { WorkflowRunPanel } from "@/components/workflows/WorkflowRunPanel";
 import { WorkflowRunHistory } from "@/components/workflows/WorkflowRunHistory";
@@ -95,6 +95,7 @@ function WorkflowDetail() {
 
   const [tools, setTools] = useState<ToolDefinition[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
+  const [otherWorkflows, setOtherWorkflows] = useState<{ id: string; name: string }[]>([]);
   const permissions = usePermissions("workflow", workflow?.id, WORKFLOW_PERMISSIONS);
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const clearStep = useCallback(() => setSelectedStepId(null), []);
@@ -103,9 +104,11 @@ function WorkflowDetail() {
     let cancelled = false;
     listTools().then((t) => { if (!cancelled) setTools(t); }).catch(() => undefined);
     api.agents.list().then((a) => { if (!cancelled) setAgents(a); }).catch(() => undefined);
+    Promise.resolve().then(() => listWorkflows()).then((w) => { if (!cancelled && Array.isArray(w)) setOtherWorkflows(w); }).catch(() => undefined);
     return () => { cancelled = true; };
   }, []);
-  const agentNames = useMemo(() => Object.fromEntries(agents.map((a) => [a.id, a.name])), [agents]);
+  // Step summaries name agents and sub-workflows by id.
+  const agentNames = useMemo(() => Object.fromEntries([...agents, ...otherWorkflows].map((a) => [a.id, a.name])), [agents, otherWorkflows]);
 
   const current = versions.find((v) => v.version === selectedVersion) ?? null;
   const spec = current?.spec ?? null;
