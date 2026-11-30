@@ -1,14 +1,26 @@
 """FastAPI application factory for the control-plane API."""
 
+import asyncio
+import contextlib
+import logging
 from contextlib import AsyncExitStack, asynccontextmanager
 
-from eap_observability import install_access_logging, instrument_fastapi, setup_logging, setup_telemetry
+from eap_observability import (
+    install_access_logging,
+    install_log_url_redaction,
+    instrument_fastapi,
+    log_failure,
+    setup_logging,
+    setup_telemetry,
+)
 from fastapi import FastAPI
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager - the database schema was already checked in create_app."""
+    from eap_api.deps import close_limiters
+
     # Each MCP endpoint's streamable-HTTP session manager (control and external) runs for the life of the app.
     _reconcile_architect_seeds(app)
     async with AsyncExitStack() as running:
@@ -16,8 +28,43 @@ async def lifespan(app: FastAPI):
             mcp_app = getattr(app.state, name, None)
             if mcp_app is not None:
                 await running.enter_async_context(mcp_app.router.lifespan_context(mcp_app))
-        yield
+        maintenance = asyncio.create_task(_account_maintenance(app))
+        try:
+            yield
+        finally:
+            maintenance.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await maintenance
+    close_limiters(app)
     app.state.run_launcher.close()
+
+
+ACCOUNT_MAINTENANCE_SECONDS = 300.0
+ACCOUNT_SWEEP_EVERY = 12  # the membership sweep, every so many rounds (hourly)
+
+
+async def _account_maintenance(app: FastAPI) -> None:
+    """Connected accounts (eap_api.services.connected_accounts.AccountMaintenance): every few minutes retry
+    revocations and drop old connect attempts, hourly look for people who left. Safe in several processes. A failed
+    round is logged and the next one tries again; nothing runs while a restore is quiesced."""
+    from eap_api.service_deps.connected_accounts import build_account_maintenance
+    from eap_api.service_deps.restore_quiesce import restore_gate_of
+
+    log = logging.getLogger(__name__)
+    rounds = 0
+    while True:
+        await asyncio.sleep(ACCOUNT_MAINTENANCE_SECONDS)
+        rounds += 1
+        try:
+            if await asyncio.to_thread(restore_gate_of(app).quiesced):
+                continue
+            maintenance = build_account_maintenance(app)
+            await maintenance.retry_revocations()
+            await maintenance.prune_flows()
+            if rounds % ACCOUNT_SWEEP_EVERY == 0:
+                await maintenance.sweep_memberships()
+        except Exception as exc:  # noqa: BLE001 - the next round tries again
+            log_failure(log, "connected accounts maintenance failed", exc, code="account_maintenance_failed")
 
 
 def _reconcile_architect_seeds(app: FastAPI) -> None:
@@ -25,8 +72,12 @@ def _reconcile_architect_seeds(app: FastAPI) -> None:
     import logging
 
     try:
+        from eap_api.service_deps.restore_quiesce import restore_gate_of
         from eap_api.services.architect import reconcile_all_seeds
 
+        if restore_gate_of(app).quiesced():
+            logging.getLogger(__name__).warning("the platform is quiesced after a restore: the API takes no change")
+            return
         reconcile_all_seeds(app.state.database_engine)
     except Exception:
         logging.getLogger(__name__).warning("architect seed: startup reconcile skipped", exc_info=True)
@@ -63,10 +114,25 @@ def create_app(database_url: str | None = None) -> FastAPI:
     from eap_api.external_settings import check_external_startup
 
     check_external_startup(auth_mode=mode)
+    # A malformed EAP_ACCOUNT_RETURN_URLS fails startup (connected accounts).
+    from eap_api.account_settings import return_urls
+
+    return_urls()
+    # An unknown EAP_RATE_LIMIT_BACKEND fails startup too.
+    from eap_api.shared_limits import backend_from_env
+
+    backend_from_env()
     # A malformed EAP_AGUI_CORS_ORIGINS fails startup here (AGUI.9, D17).
     agui_cors_origins = agui_cors_origins_from_env()
     loopback_cors_origins = loopback_cors_origins_from_env()  # EAP_CORS_LOOPBACK_ORIGINS: loopback hosts only
+    # Every declared setting the API reads (eap_schemas.settings), before anything connects. After the checks above,
+    # which say more about their own settings.
+    from eap_schemas import settings as platform_settings
 
+    platform_settings.validate("api")
+
+    # No library's log line carries a URL's query (a credential can travel there).
+    install_log_url_redaction()
     # Traces and logs over OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is set; otherwise a no-op. The
     # request span's traceparent is stored on each run so the worker joins the same trace.
     tracer_provider = setup_telemetry("eap-api")
@@ -94,6 +160,12 @@ def create_app(database_url: str | None = None) -> FastAPI:
         ),
     )
     
+    # Refuses every change while a restore is quiesced (eap_api.restore_gate); added first, so it is the innermost: its
+    # refusals carry the CORS headers.
+    from eap_api.restore_gate import RestoreGateMiddleware
+
+    app.add_middleware(RestoreGateMiddleware)
+
     # One audit_log row per mutating call (eap_api.audit); inside CORS, so a preflight is never audited.
     from eap_api.audit import AuditMiddleware
 
@@ -162,11 +234,23 @@ def create_app(database_url: str | None = None) -> FastAPI:
 
     app.include_router(tools_router, prefix="/api/v1")
 
+    from eap_api.routes.agent_workflows import router as agent_workflows_router  # an agent's run managing workflows
+
+    app.include_router(agent_workflows_router, prefix="/api/v1")
+
     # A malformed workflow loop cap (EAP_WORKFLOW_MAX_*, LP.5) fails startup here.
     # Schedules first: `/workflows/schedules` must not be read as a workflow id.
     from eap_api.routes.schedules import router as schedules_router
 
     app.include_router(schedules_router, prefix="/api/v1")
+    from eap_api.routes import run_subscriptions  # a finished run wakes an agent; the worker's check before it does
+
+    app.include_router(run_subscriptions.router, prefix="/api/v1")
+    app.include_router(run_subscriptions.internal_router, prefix="/api/v1")
+    from eap_api.routes import agent_messages  # messages between a supervising run and its background children
+
+    app.include_router(agent_messages.router, prefix="/api/v1")
+    app.include_router(agent_messages.internal_router, prefix="/api/v1")
     from eap_api.routes.workflows import check_workflow_configuration, router as workflows_router
 
     check_workflow_configuration()
@@ -264,6 +348,11 @@ def create_app(database_url: str | None = None) -> FastAPI:
     from eap_api.routes.api_keys import router as api_keys_router  # AGUI.3
 
     app.include_router(api_keys_router, prefix="/api/v1")
+    # Connected accounts: apps and OAuth clients, each person's connections, and the provider's redirect.
+    from eap_api.routes import connected_accounts
+
+    app.include_router(connected_accounts.router, prefix="/api/v1")
+    app.include_router(connected_accounts.callback_router, prefix="/api/v1")
     from eap_api.routes.ag_ui import router as ag_ui_router  # AGUI.6: /ag-ui/agents/...
 
     app.include_router(ag_ui_router, prefix="/api/v1")
@@ -302,9 +391,10 @@ def create_app(database_url: str | None = None) -> FastAPI:
         return {"status": "ok"}
     
     # Fail fast unless Alembic has migrated the database to head (packages/db owns the schema).
-    from eap_api.database import get_engine
+    from eap_api.database import database_url_from_env, get_engine, listen_conninfo
     from eap_db import require_schema_at_head
 
+    database_url = database_url if database_url is not None else database_url_from_env()
     engine = get_engine(database_url)
     try:
         require_schema_at_head(engine)
@@ -314,6 +404,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
 
     # Store engine in app state for later use
     app.state.database_engine = engine
+    # Postgres itself, never the pooler: what needs a session of its own connects here.
     app.state.database_url = database_url
 
     # The IAM plug-ins (identity providers, the policy engine, the membership source), built on the engine. A
@@ -346,8 +437,8 @@ def create_app(database_url: str | None = None) -> FastAPI:
     from eap_run_store.knowledge import KnowledgeStore
 
     app.state.knowledge_store = KnowledgeStore(engine)
-    conninfo = engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
-    app.state.delta_source = PostgresDeltaSource(conninfo)
+    app.state.delta_source = PostgresDeltaSource(listen_conninfo(database_url))
+    app.state.wake_source = app.state.delta_source.wakeups  # the same LISTEN connection
 
     instrument_fastapi(app)  # the request server span; no-op when telemetry is off
     # One access line per request with the route template, never a raw path parameter (resource ids

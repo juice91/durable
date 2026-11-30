@@ -9,6 +9,7 @@ import json
 import uuid
 
 import pytest
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import AuditStore
 from eap_secrets import KEY_ENV, generate_key
 from sqlalchemy import text
@@ -28,8 +29,7 @@ SECRET = "fake-not-a-real-credential-0001"
 def world(_wave1_world):  # noqa: F811
     yield _wave1_world
     with _wave1_world.app.state.database_engine.begin() as conn:
-        for table in ("tenant_secrets", "mcp_server_secrets", "mcp_servers"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": _wave1_world.tenant})
+        delete_tenant_rows(conn, _wave1_world.tenant, "tenant_secrets", "mcp_server_secrets", "mcp_servers")
 
 
 @pytest.fixture(autouse=True)

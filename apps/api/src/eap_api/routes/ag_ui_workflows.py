@@ -15,8 +15,8 @@ run (agent step) frames carry none (D7).
 
 The POST, in order, everything before the stream opens:
 1. 404 `Workflow not found` (unknown, another tenant's, outside the key's allowlist); the body
-   guard and `parse_run_agent_input_async` as for agents; a key's draft or model override is 403;
-   then the workflow rules (422 `run_option_unsupported`): no `model`, `requestContext`,
+   guard and `parse_run_agent_input_async` as for agents; a draft or model override without the right to it is 403;
+   then the workflow rules (422 `run_option_unsupported`): no `model`, `modelSettings`, `requestContext`,
    `resourceId` or `"draft"` version, no client `tools` and no tool results; the `resume[]`
    payload rules (422, `resume_entries`); a stream slot (429);
 2. a known runId: the D7 table (409 another fingerprint, 400 a malformed `Last-Event-ID`); the
@@ -31,7 +31,7 @@ The POST, in order, everything before the stream opens:
 5. an existing thread with `resume[]`: every open interrupt must be answered (an approval raised
    after the stream's close point is named by Q5, below), and every entry must name an interrupt of this run or of its agent
    steps' child runs (422); a new workflow input beside it is 422 `resume_with_input` (user
-   messages are ignored). The decisions go through `eap_api.approvals.decide` (an earlier
+   messages are ignored). The decisions go through the approval service (an earlier
    decision wins and is shown), then the AG-UI run is recorded on the workflow run with its
    answered interrupt ids as `input_message_ids` and `from_seq` = the last workflow event at or
    before the earliest answered interrupt's raise point, and streamed from there.
@@ -62,7 +62,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Annotated, Any
 
@@ -91,9 +91,10 @@ from eap_api.ag_ui.resume_entries import (
     thread_interrupts,
 )
 from eap_api.ag_ui.translate import AgUiFormatter, AgUiStreamContext, ChildPrior, OpenApproval, step_interrupt_id, tool_interrupt_id
-from eap_api.service_deps.iam import require_access
+from eap_api.service_deps.approvals import AgUiApprovalServiceDep
+from eap_api.service_deps.iam import build_access, require_access
 from eap_api.auth import AgUiPrincipal, AgUiPrincipalDep, require_agui_workflow
-from eap_api.deps import get_delta_source, get_stream_limiter
+from eap_api.deps import get_delta_source, get_stream_limiter, get_wake_source
 from eap_api.routes.ag_ui import (
     AgUiRoute,
     AgUiRouteSettings,
@@ -126,7 +127,7 @@ from eap_api.sse import (
     get_stream_settings,
 )
 from eap_api.streams.formatter import format_stream
-from eap_api.streams.native import ChildScope
+from eap_api.streams.native import ChildScope, WakeSource
 from eap_api.streams.resume import LastEventIdError, StreamPlan, parse_last_event_id, plan_stream
 from eap_api.streams.native import TERMINAL_EVENT_TYPES
 from eap_api.streams.workflow import Merged, WorkflowItemStream, agent_step_child, merged_events
@@ -222,6 +223,8 @@ def check_workflow_options(mapped: AgUiInput) -> None:
         raise _unsupported([*pydanticos, "version"], "a workflow runs a published version; there is no draft")
     if options.model is not None:
         raise _unsupported([*pydanticos, "model"], "a workflow run cannot override the model")
+    if options.model_settings is not None and options.model_settings.set_values():
+        raise _unsupported([*pydanticos, "modelSettings"], "a workflow run takes no model settings")
     if options.request_context:
         raise _unsupported([*pydanticos, "requestContext"], "a workflow run takes no request context")
     if options.resource_id is not None:
@@ -557,7 +560,8 @@ def _resume(c: _WCtx, run: dict[str, Any], mapped: AgUiInput, fp: str, decisions
     tl = _timeline(c, run_id)
     start = run_start(tl, answered)
     from_seq = _parent_seq_at(tl, start)
-    apply_decisions(c.svc, c.tenant_id, decisions, c.principal.default_resource_id)
+    assert c.approvals is not None  # the POST handler set it
+    apply_decisions(c.approvals, c.tenant_id, decisions, c.principal.default_resource_id)
     record, created = _record(
         c, mapped, fp, run_id, max(from_seq, 0), tuple(d.ref.interrupt_id for d in decisions), from_order=start
     )
@@ -619,7 +623,9 @@ def _prepare_post(
     run_id = derive_workflow_run_id(c.tenant_id, c.workflow_id, mapped.thread_id)
     record = c.svc.get_ag_ui_run(c.tenant_id, **key)
     run = c.svc.get_run(c.tenant_id, uuid.UUID(run_id))
-    if record is None and run is not None and not header and not _thread_rows(c, mapped.thread_id):
+    if run is not None:
+        c.svc.require_thread_run(run, c.workflow_id)
+    if record is None and run is not None and not _thread_rows(c, mapped.thread_id):
         # The run exists without any AG-UI row (a crash between the two writes): this is the
         # thread's first runId again when its input is the run's.
         try:
@@ -628,7 +634,8 @@ def _prepare_post(
             same = False
         if not same:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="threadId is already in use")
-        record, _ = _record(c, mapped, fp, run_id, -1, input_messages=_input_messages(mapped))
+        if not header:
+            record, _ = _record(c, mapped, fp, run_id, -1, input_messages=_input_messages(mapped))
     if record is not None:
         return _prepare_known(c, record, same_fingerprint=record.fingerprint == fp, last_event_id=header, relaunch=True)
     continuation = False
@@ -796,6 +803,7 @@ def _frames(d: _StreamDeps, p: _WPrepared) -> AsyncIterator[str]:
         load_ordered=lambda after: c.svc.list_root_events(tenant, p.record.run_id, after),
         load_run=lambda rid: c.svc.get_run(tenant, uuid.UUID(rid)),
         delta_source=d.delta_source,
+        wake_source=d.wake_source,
         settings=d.settings,
         scopes=p.scopes,
     )
@@ -836,9 +844,11 @@ async def run_workflow(
     request: Request,
     principal: AgUiPrincipalDep,
     svc: AgUiWorkflowServiceDep,
+    approvals: AgUiApprovalServiceDep,
     settings: Annotated[StreamSettings, Depends(get_stream_settings)],
     limiter: Annotated[StreamLimiter, Depends(get_stream_limiter)],
     delta_source: Annotated[DeltaSource, Depends(get_delta_source)],
+    wake_source: Annotated[WakeSource, Depends(get_wake_source)],
     agui: Annotated[AgUiRouteSettings, Depends(get_agui_settings)],
     last_event_id: Annotated[str | None, Header()] = None,
 ) -> StreamingResponse:
@@ -847,21 +857,22 @@ async def run_workflow(
     await require_access(request, principal, "run", "workflow", wid)
     body = await _checked_json_body(request)
     mapped = await parse_run_agent_input_async(body)
-    check_principal_options(mapped.options, is_api_key=principal.is_api_key)
+    await run_in_threadpool(
+        check_principal_options, mapped.options, build_access(request.app, principal), "workflow", wid
+    )
     check_workflow_options(mapped)
     decisions = resume_decisions(mapped.resume)
-    if decisions:
-        # A resume decides the run's open approvals: the same right as the approvals route (`approve`), on top of `run`.
-        await require_access(request, principal, "approve", "workflow", wid)
-    c = _wctx(svc, principal, wid)
-    lease = _acquire(limiter, principal)
+    # A resume decides the run's open approvals: the approval service refuses what this caller may not decide, on top
+    # of `run`.
+    c = replace(_wctx(svc, principal, wid), approvals=approvals)
+    lease = await _acquire(limiter, principal)
     try:
         prepared = await run_in_threadpool(_prepare_post, c, mapped, last_event_id, decisions)
     except BaseException:
         lease.release()
         raise
     d = _StreamDeps(c=c, thread_id=mapped.client_thread_id or mapped.thread_id, settings=settings,
-                    delta_source=delta_source, agui=agui)
+                    delta_source=delta_source, wake_source=wake_source, agui=agui)
     return _response(d, _frames(d, prepared), lease)
 
 
@@ -938,6 +949,7 @@ async def attach_workflow_run(
     settings: Annotated[StreamSettings, Depends(get_stream_settings)],
     limiter: Annotated[StreamLimiter, Depends(get_stream_limiter)],
     delta_source: Annotated[DeltaSource, Depends(get_delta_source)],
+    wake_source: Annotated[WakeSource, Depends(get_wake_source)],
     agui: Annotated[AgUiRouteSettings, Depends(get_agui_settings)],
     after: Annotated[int | None, Query()] = None,
     last_event_id: Annotated[str | None, Header()] = None,
@@ -952,13 +964,14 @@ async def attach_workflow_run(
         f"{run_id}:{after}" if after is not None else None
     )
     c = _wctx(svc, principal, wid)
-    lease = _acquire(limiter, principal)
+    lease = await _acquire(limiter, principal)
     try:
         prepared = await run_in_threadpool(_prepare_attach, c, thread_id, run_id, header)
     except BaseException:
         lease.release()
         raise
-    d = _StreamDeps(c=c, thread_id=thread_id, settings=settings, delta_source=delta_source, agui=agui)
+    d = _StreamDeps(c=c, thread_id=thread_id, settings=settings, delta_source=delta_source,
+                    wake_source=wake_source, agui=agui)
     return _response(d, _frames(d, prepared), lease)
 
 

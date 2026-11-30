@@ -53,28 +53,28 @@ PrincipalDep = Annotated[Principal, Depends(current_principal)]
 
 
 @router.post("/agents/{agent_id}/scorer-suggestions", responses={409: {"description": "no_model"}})
-def suggest_for_agent(
+async def suggest_for_agent(
     agent_id: uuid.UUID, principal: PrincipalDep, service: ScorerSuggestionServiceDep,
     architect: ArchitectServiceDep,
     body: Annotated[SuggestRequest | None, Body()] = None,
 ) -> JSONResponse:
     """Suggest scorers and suite evaluators for an agent (see the module docstring)."""
     body = body or SuggestRequest()
-    return JSONResponse(content=service.suggest(
+    return JSONResponse(content=await service.suggest(
         principal.tenant_id, principal.user_id, "agent", agent_id, max=body.max, include_runs=body.include_runs,
         ports=SuggesterPorts(architect, principal.tenant_id),
     ))
 
 
 @router.post("/workflows/{workflow_id}/scorer-suggestions", responses={409: {"description": "no_model"}})
-def suggest_for_workflow(
+async def suggest_for_workflow(
     workflow_id: uuid.UUID, principal: PrincipalDep, service: ScorerSuggestionServiceDep,
     architect: ArchitectServiceDep,
     body: Annotated[SuggestRequest | None, Body()] = None,
 ) -> JSONResponse:
     """Suggest suite evaluators for a workflow (every suggestion is `evaluator` scope)."""
     body = body or SuggestRequest()
-    return JSONResponse(content=service.suggest(
+    return JSONResponse(content=await service.suggest(
         principal.tenant_id, principal.user_id, "workflow", workflow_id, max=body.max,
         include_runs=body.include_runs, ports=SuggesterPorts(architect, principal.tenant_id),
     ))

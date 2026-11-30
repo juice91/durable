@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import func
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
+from eap_api import model_discovery
 from eap_api.models import AgentModel, AgentVersionModel
 from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
@@ -24,6 +25,7 @@ from eap_api.services.agent_grants import AgentGrantService, PublishGrants
 from eap_api.services.errors import InvalidInput, NotFound
 from eap_api.services.revision_conflict import stale_revision
 from eap_api.services.run_filters import plain_refusals
+from eap_api.services.workflow_tool_access import require_workflow_tool_run
 from eap_api.version_diff import compare_specs
 from eap_run_store.agent_checks import (  # noqa: F401 - re-exported: the API's users and tests import them from here
     PRICE_UNUSABLE,
@@ -39,10 +41,12 @@ from eap_run_store.agent_checks import (  # noqa: F401 - re-exported: the API's 
     validate_stored_draft,
 )
 from eap_run_store import AuditStore
+from eap_run_store.agents import bot_agent_ids
 from eap_run_store.definitions import publish_agent, restore_agent_version, set_agent_archived
 from eap_run_store.revisions import RevisionMismatch, bump_row
 from eap_schemas import AgentSpec
 from eap_schemas.architect import BUILTIN_ONLY_TOOL_PREFIXES
+from eap_schemas.supervision import effective_supervision
 from eap_schemas.tools import ungated_always_gated_tools
 
 # Tool ids of the Architect's management tools: valid registry ids, but only an agent whose row is
@@ -94,28 +98,43 @@ def builtin_role(agent: AgentModel) -> str | None:
     return None
 
 
+def bot_section(spec: dict | None) -> dict | None:
+    """The `bot` section of a stored spec (eap_schemas.bot); None: not a Bot."""
+    section = (spec or {}).get("bot")
+    return section if isinstance(section, dict) else None
+
+
 def latest_spec_summary(latest: AgentVersionModel | None) -> dict | None:
-    """What the latest published version runs: version, model, tool count and spec hash (None: draft-only)."""
+    """What the latest published version runs: version, model, tool count and spec hash (None: draft-only). A Bot's
+    also has its `bot` section, `supervision` (every default filled in) and `capabilities` (its built-in tool ids)."""
     if latest is None:
         return None
     spec = latest.spec or {}
     model = spec.get("model") or {}
-    return {
+    summary = {
         "version": latest.version,
         "model": {"provider": model.get("provider"), "name": model.get("name")},
         "tool_count": len(spec.get("tools") or []) + len(spec.get("mcp_tools") or []),
         "spec_hash": latest.spec_hash,
     }
+    bot = bot_section(spec)
+    if bot is not None:
+        summary["bot"] = bot
+        summary["supervision"] = effective_supervision(spec).model_dump(mode="json")
+        summary["capabilities"] = list(spec.get("tools") or [])
+    return summary
 
 
 def agent_to_response(agent: AgentModel, latest: AgentVersionModel | None) -> dict:
     """The agent as the API shows it. `latest` is the newest published version (None: draft-only);
-    `draft_dirty` is true only when a version exists and the draft's canonical hash differs from it."""
+    `draft_dirty` is true only when a version exists and the draft's canonical hash differs from it. `bot` is the
+    section of the spec that runs (the draft's while there is no version), None for an agent that is no Bot."""
     return {
         "builtin_role": builtin_role(agent),
         "id": str(agent.id),
         "name": agent.name,
         "draft_spec": agent.draft_spec,
+        "bot": bot_section(agent.draft_spec if latest is None else latest.spec),
         "latest_version": latest.version if latest is not None else None,
         "latest_spec_summary": latest_spec_summary(latest),
         "draft_dirty": latest is not None and draft_hash(agent.draft_spec) != latest.spec_hash,
@@ -248,15 +267,21 @@ class AgentService(AccessBound):
         acl.register(self._access, "agent", str(agent.id))  # before the response: the creator owns what it made
         return {**agent_to_response(agent, None), "builtin_role": None}, agent.revision
 
-    def list(self, tenant_id: str, *, archived: bool, include_system: bool) -> list[dict]:
+    def list(
+        self, tenant_id: str, *, archived: bool, include_system: bool, kind: Literal["bot"] | None = None
+    ) -> list[dict]:
         """The tenant's agents: the active ones, or with `archived` the archived ones only. The Architect's
-        drafter helpers are left out unless `include_system`; they stay reachable by id."""
+        drafter helpers are left out unless `include_system`; they stay reachable by id. `kind="bot"` keeps the
+        Bots only (eap_run_store.agents)."""
         agents = (
             self.db.query(AgentModel)
             .filter(AgentModel.tenant_id == tenant_id, AgentModel.archived.is_(archived))
             .all()
         )
         agents = [a for a in agents if include_system or builtin_role(a) != "drafter"]
+        if kind == "bot":
+            bots = bot_agent_ids(self.db.connection(), tenant_id, archived=archived)
+            agents = [a for a in agents if str(a.id) in bots]
         shown = set(acl.keep(acl.visible(self._access, "agent"), [str(a.id) for a in agents]))  # one engine call
         agents = [a for a in agents if str(a.id) in shown]
         # One query for every agent's newest version (spec included), not one per agent.
@@ -324,12 +349,15 @@ class AgentService(AccessBound):
         block). The work is eap_run_store.definitions.publish_agent, shared with the Architect's publish tool."""
         self._require("publish", agent_id)
         grants = self._grants()
-        plan = grants.plan("agent", str(agent_id), self.tenant_agent(tenant_id, agent_id).draft_spec)
+        draft = self.tenant_agent(tenant_id, agent_id).draft_spec
+        require_workflow_tool_run(self._access, draft)  # a workflow the agent may call: the publisher must run it
+        plan = grants.plan("agent", str(agent_id), draft)
         grants.require_approvable(plan)  # newly used servers and secrets: an admin approves, and approving grants them
+        tool_calling = model_discovery.tool_calling_reports()
         result = self._run_definition_op(
             lambda conn: publish_agent(
                 conn, tenant_id, str(agent_id), created_by=user_id,
-                after_lock=lambda: _latest_version(self.db, str(agent_id)),
+                after_lock=lambda: _latest_version(self.db, str(agent_id)), tool_calling=tool_calling,
             )
         )
         grants.apply(plan, f"published version {result.version['version']}")
@@ -346,12 +374,15 @@ class AgentService(AccessBound):
             self.db.query(AgentVersionModel)
             .filter(AgentVersionModel.agent_id == str(agent_id), AgentVersionModel.version == version_num).first()
         )
+        require_workflow_tool_run(self._access, None if old is None else old.spec)
         plan = grants.plan("agent", str(agent_id), None if old is None else old.spec)
         grants.require_approvable(plan)
+        tool_calling = model_discovery.tool_calling_reports()
         result = self._run_definition_op(
             lambda conn: restore_agent_version(
                 conn, tenant_id, str(agent_id), version_num, created_by=user_id,
                 discard_draft=discard_draft, after_lock=lambda: _latest_version(self.db, str(agent_id)),
+                tool_calling=tool_calling,
             )
         )
         grants.apply(plan, f"restored version {version_num} as version {result.version['version']}")

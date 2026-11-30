@@ -107,6 +107,8 @@ export function ApiKeyCreateDialog({ onCreated, onClose }: ApiKeyCreateDialogPro
   const [mcp, setMcp] = useState(false);
   const [manage, setManage] = useState(false);
   const [otlp, setOtlp] = useState(false);
+  const [publish, setPublish] = useState(false);
+  const [approvals, setApprovals] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Only here, only while the dialog is open.
@@ -127,7 +129,7 @@ export function ApiKeyCreateDialog({ onCreated, onClose }: ApiKeyCreateDialogPro
       setError("The expiry is not a valid date and time.");
       return;
     }
-    const built = buildApiKeyCreate({ name, access, agentIds, workflowIds, origins, expiresAt, mcp: mcp || manage, manage, otlp });
+    const built = buildApiKeyCreate({ name, access, agentIds, workflowIds, origins, expiresAt, mcp: mcp || manage, manage, otlp, publish: publish && manage, approvals });
     if (!built.ok) {
       setError(built.message);
       return;
@@ -263,7 +265,24 @@ export function ApiKeyCreateDialog({ onCreated, onClose }: ApiKeyCreateDialogPro
                   Allow changes (MCP)
                 </label>
                 <p id={`${id}-manage-hint`} className={hintClass}>
-                  Also lets it publish and archive agents and workflows, start and cancel runs, sync knowledge sources and decide approvals. Includes read access.
+                  Also lets it edit agents and workflows, start and cancel runs and sync knowledge sources. Includes read access.
+                </p>
+                <label className="flex items-center gap-2 text-label text-foreground">
+                  <input type="checkbox" checked={publish && manage} disabled={!manage} onChange={(event) => setPublish(event.target.checked)} data-testid="api-key-publish-scope" aria-describedby={`${id}-publish-hint`} />
+                  Allow publishing
+                </label>
+                <p id={`${id}-publish-hint`} className={hintClass}>
+                  Also lets it publish, restore and archive agents and workflows. Needs &ldquo;Allow changes&rdquo;.
+                </p>
+              </fieldset>
+              <fieldset className="min-w-0 space-y-2">
+                <legend className={labelClass}>Approvals</legend>
+                <label className="flex items-center gap-2 text-label text-foreground">
+                  <input type="checkbox" checked={approvals} onChange={(event) => setApprovals(event.target.checked)} data-testid="api-key-approvals-scope" aria-describedby={`${id}-approvals-hint`} />
+                  Decide approvals of its own runs
+                </label>
+                <p id={`${id}-approvals-hint`} className={hintClass}>
+                  For a frontend where its user answers approvals. Only runs this key started; without it a person decides.
                 </p>
               </fieldset>
               <fieldset className="min-w-0 space-y-2">

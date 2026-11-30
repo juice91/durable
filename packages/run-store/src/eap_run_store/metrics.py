@@ -28,7 +28,9 @@ Filters:
   and index embeddings (`embed:recall:`, `embed:index:`). Usage by the request's operation; a run
   matches when it (or one of its child runs) made such a request (its recorded `model_id` alone
   does not count). AC.17 adds `judge` (`judge:`, an eval run's LLM-judge requests; operation column
-  `chat`), so `chat` no longer counts them. Failed fallback attempts (`model:{n}:failed:{k}`) stay
+  `chat`), so `chat` no longer counts them. `scoring` (`score:judge:`, a live LLM-judge scorer's
+  requests, recorded on the scored run; operation column `chat`) is the cost of scoring: it is in no
+  run's own totals. Failed fallback attempts (`model:{n}:failed:{k}`) stay
   `chat`, attributed to the model that failed; every usage row's `model_id` is the model that
   answered (or failed), so the model breakdown is usage by answering model.
 
@@ -69,7 +71,8 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased, sessionmaker
 from sqlalchemy.orm import join as orm_join
 
-from eap_run_store.store import ExecutionEventModel, RunModel, RunModelRequestModel
+from eap_run_store.store import ExecutionEventModel, RunModel, RunModelRequestModel, not_scoring_usage
+from eap_schemas.scorers import SCORING_USAGE_PREFIX
 
 MAX_RANGE = timedelta(days=90)
 MAX_BUCKETS = 400
@@ -82,7 +85,7 @@ Interval = Literal["hour", "day"]
 INTERVALS: dict[str, timedelta] = {"hour": timedelta(hours=1), "day": timedelta(days=1)}
 BreakdownBy = Literal["agent", "model", "operation"]
 # What a model request was for (RM.19): a partition of run_model_requests (see the module docstring).
-OPERATIONS = ("chat", "moderation", "observer", "reflector", "embedding", "judge")
+OPERATIONS = ("chat", "moderation", "observer", "reflector", "embedding", "judge", "scoring")
 # Values the `operation` filter takes: every operation plus `memory` (observer, reflector, recall
 # and index embeddings), which overlaps the others and is never a breakdown group.
 OPERATION_FILTERS = (*OPERATIONS, "memory")
@@ -178,6 +181,7 @@ def operation_key(req: Any) -> Any:
         (_starts(req.request_key, "memory:observe:"), literal("observer")),
         (_starts(req.request_key, "memory:reflect:"), literal("reflector")),
         (_starts(req.request_key, "judge:"), literal("judge")),
+        (_starts(req.request_key, SCORING_USAGE_PREFIX), literal("scoring")),
         else_=literal("chat"),
     )
 
@@ -213,8 +217,11 @@ def run_model_condition(
     req = aliased(RunModelRequestModel)
     child = aliased(RunModel)
     child_req = aliased(RunModelRequestModel)
+    # Without an operation, a live judge's model is not a model the run used.
+    counted = (lambda r: not_scoring_usage(r)) if operation is None else (lambda r: literal(True))
     own = select(literal(1)).where(
-        req.run_id == run.id, req.tenant_id == tenant_id, _request_match(req, model, provider, operation)
+        req.run_id == run.id, req.tenant_id == tenant_id, _request_match(req, model, provider, operation),
+        counted(req),
     ).exists()
     via_child = (
         select(literal(1))
@@ -224,6 +231,7 @@ def run_model_condition(
             child.parent_run_id == run.id,
             child.tenant_id == tenant_id,
             _request_match(child_req, model, provider, operation),
+            counted(child_req),
         )
         .exists()
     )

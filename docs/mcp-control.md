@@ -21,7 +21,10 @@ an internal design note.
   **read** tools. `manage` implies `mcp` and also allows the **mutation** tools; with `mcp` alone a
   mutation answers `{error: {code: "scope_required"}}`. A key keeps its `agent_ids` / `workflow_ids`
   allowlists (other agents and workflows look like unknown ones, and the key cannot create new ones)
-  and its `allowed_origins`.
+  and its `allowed_origins`. Two scopes are never implied: `publish` (with a policy engine that keeps rights,
+  `agent.publish`, `workflow.publish` and the archive tools need it beside `manage`) and `approvals:own`
+  (`approvals.decide` needs it, and then decides only approvals of runs that key started; otherwise a person decides).
+  What each scope covers: [API keys in the policy path](iam.md#api-keys-in-the-policy-path).
 - Keys are created in Studio (Settings → API keys) or with `POST /api/v1/api-keys`
   (`{"name": "...", "scopes": ["mcp"]}` to read, `["manage"]` to also change). A key can also carry
   `otlp`, which only sends OpenTelemetry traces (see [external traces](observability/external-traces.md)).
@@ -70,7 +73,7 @@ Names are the platform's functional namespace (`agent.*`, `workflow.*`, `kb.*`, 
 
 | Tool | Input | Returns |
 | --- | --- | --- |
-| `agent.list` | `archived?`, `include_system?`, `limit?`, `offset?` | agents (id, name, draft_spec, latest_version, archived) |
+| `agent.list` | `archived?`, `include_system?`, `kind?` (`"bot"`: [Bots](guides/agents.md#bots) only), `limit?`, `offset?` | agents (id, name, draft_spec, bot, latest_version, archived) |
 | `agent.get` | `agent_id` | one agent |
 | `agent.versions` | `agent_id`, `limit?`, `offset?` | published versions, newest first |
 | `workflow.list` | `limit?`, `offset?` | workflows (not archived) |
@@ -80,6 +83,9 @@ Names are the platform's functional namespace (`agent.*`, `workflow.*`, `kb.*`, 
 | `workflow.run.wait` | `run_id`, `timeout_seconds?` (≤ 300) | `{status, done}`; `done` once the run ended or waits for approval |
 | `workflow.run.result` | `run_id` | bounded report: status, usage, input and output (each ≤ 32 KiB) |
 | `workflow.schedule.list` | `workflow_id?`, `limit?` | schedules |
+| `run.messages` | `run_id`, `limit?` | [messages](agents/communication.md) a run sent to or received from the runs it supervises or is supervised by |
+| `run.subscription.list` | `conversation_id?`, `agent_id?`, `workflow_id?`, `limit?` | [run subscriptions](agents/run-subscriptions.md): which conversation a finished run wakes |
+| `run.subscription.get` / `.deliveries` | `subscription_id`, `limit?` | one subscription (with `disabled_reason`) / what it did about each finished run |
 | `kb.list` / `kb.get` | `kb_id` | knowledge bases with counts |
 | `kb.source.list` / `.get` / `.syncs` | `kb_id`, `source_id`, `limit?` | data sources and their sync runs |
 | `settings.connection.list` | – | connections; `credential_refs` are `secret:<name>` references only |
@@ -110,22 +116,24 @@ Names are the platform's functional namespace (`agent.*`, `workflow.*`, `kb.*`, 
 | `workflow.save_draft` | `spec`, `workflow_id?` | create a workflow, or replace its draft |
 | `workflow.publish` | `workflow_id` | publish the draft as the next version |
 | `workflow.archive` | `workflow_id`, `archived?`, `force?` | archive or unarchive any workflow; pauses its schedules, refused (`runs_active`) while runs are queued or running unless `force` |
-| `workflow.run.start` | `workflow_id`, `input`, `version?`, `run_id?` | start a run (`run_id` makes a retry idempotent) |
+| `workflow.run.start` | `workflow_id`, `input`, `version?`, `run_id?` | start a run (`run_id`, a version 4 UUID, makes a retry idempotent) |
 | `workflow.run.cancel` | `run_id` | cancel the run and its tree |
 | `workflow.schedule.set` | `workflow_id`, `name?`, `cron?`, `timezone?`, `input?`, `schedule_id?`, `active?` | create a schedule, or change / pause one |
+| `run.subscription.create` | `conversation_id`, `workflow_id` or `schedule_id`, `on?`, `enabled?` | wake the conversation's agent when a run of the source finishes |
+| `run.subscription.update` / `.delete` | `subscription_id`, `on?`, `enabled?` | change, pause or remove it |
 | `kb.create` | `name`, `embedding_model`, `description?`, `chunking?` | create a knowledge base |
 | `kb.source.create` | `kb_id`, `connection_id`, `name`, `provider`, `config?`, `kind?`, `enabled?` | add a data source |
 | `kb.source.sync` | `kb_id`, `source_id`, `mode`, `part_numbers?`, `restart?`, `run_id?` | start a sync |
 | `settings.connection.create` | `name`, `config`, `credential_refs?`, `base_url?`, `kind?`, `enabled?` | register a connection (references only) |
 | `mcp.server.install` | `catalog_name`, `package_index?`, `remote_index?`, `name?`, `env?` | install a catalog entry |
 | `mcp.server.runtime` | `server_id`, `action` (`start` / `stop` / `restart`) | control a managed server's pod |
-| `approvals.decide` | `run_id`, `kind` (`tool` / `step`), `key`, `decision` (`approve` / `deny`), `comment?`, `resume_data?` | decide an approval |
+| `approvals.decide` | `run_id`, `kind` (`tool` / `step`), `key`, `decision` (`approve` / `deny`), `comment?`, `resume_data?` | decide an approval of a run this key started (scope `approvals:own`) |
 | `webhook.trigger.create` | `name`, `workflow_id`, `version`, `preset`, `secrets`, `actions`, `description?`, `preset_config?`, `tolerance_seconds?`, `limits?` | create a **disabled** trigger; `secrets` are existing `secret:<name>` references, never values (`generate` is Studio-only); a restricted key cannot |
 | `webhook.trigger.update` | `trigger_id`, `changes`, `if_revision?` | change a trigger; a grant change returns it to `disabled` |
 | `webhook.trigger.request_enable` | `trigger_id` | ask for the trigger to be enabled (`pending_enable`); a person enables it in Studio. There is no tool that enables, and `approvals.decide` does not take this kind |
 | `webhook.trigger.disable` / `.archive` | `trigger_id` | stop the URL / retire the trigger |
 | `webhook.trigger.rotate` | `trigger_id`, `add?` or `retire?` | add a second active secret reference, then retire the old one (no downtime, no new approval). Adding to an **enabled** trigger is refused (`human_required`): a person does it in Studio |
-| `scorer.create` | `name`, `evaluator`, `description?` | create a reusable scorer (`contains`, `regex`, `schema_valid`, `field_equals`, `max_cost`); a restricted key cannot |
+| `scorer.create` | `name`, `evaluator`, `description?` | create a reusable scorer (`contains`, `regex`, `schema_valid`, `field_equals`, `max_cost`, `llm_judge`: [live judges](evals.md#llm-judge-scorers-on-live-runs)); a restricted key cannot |
 | `scorer.attach` | `agent_id`, `scorer_id`, `sampling_rate?` (0..1] | attach a scorer to an agent; returns its attached scorers |
 | `scorer.suggest` | `agent_id` or `workflow_id`, `max?` (1..12, default 8), `include_runs?` | AI-suggested rules `{suggestions: [{title, rationale, scope, spec, evidence}], model, dropped}`; runs the built-in suggester (a model run), cached 10 minutes, adds nothing |
 | `eval.suite.create` | `name`, `agent_id` or `workflow_id`, `evaluators?`, `description?`, `suite_id?` | create a test suite |
@@ -142,7 +150,8 @@ gets, with the platform's stable code.
 `agent.chat` with the built-in Architect agent (find it with `agent.list`, `include_system`
 unnecessary) turns an external client into a front end for it. The Architect's own publish,
 archive and schedule tools are gated by approvals: they arrive in `pending_approvals` (also in
-`approvals.list` and Studio) and are decided with `approvals.decide`. After the decision read the
+`approvals.list` and Studio) and are decided by a person in Studio, or with `approvals.decide` by a key with
+`approvals:own` that started the turn (and, for a publish card, may publish the target). After the decision read the
 finished run with the `pydanticos://runs/{run_id}/report` resource, or continue the conversation
 with `agent.chat` and the same `conversation_id` once `done` is true.
 
@@ -176,7 +185,9 @@ read the resource again before saving. See [concurrency.md](concurrency.md).
 
 - Lists are paged at 100; a run's input and output are cut at 32 KiB; a result is cut at 256 KiB.
 - Each key may have 10 calls in flight (`EAP_MCP_MAX_CONCURRENT_PER_KEY`, global
-  `EAP_MCP_MAX_CONCURRENT_GLOBAL`, default 200); beyond that a call answers `rate_limited`.
+  `EAP_MCP_MAX_CONCURRENT_GLOBAL`, default 200); beyond that a call answers `rate_limited`. The caps hold across API
+  processes with `EAP_RATE_LIMIT_BACKEND=shared` ([Expose Studio and the API](expose.md)), else they are per process.
+  A call that waits for a run (`workflow.run.wait`, `agent.chat`, `scorer.suggest`) holds no API thread while it waits.
 - Every call writes one audit record (`eap.audit=mcp_call`) with the tool, tenant, key id, outcome
   and error code; never arguments or results.
 

@@ -9,8 +9,8 @@
    metrics breakdown) with A's ids: a 404 for everything addressed by id, empty pages for B's own
    lists; then A's world is unchanged (both approvals still pending, no wake-up sent, the suite and
    its case intact, no new run).
-3. Comment caps: every decision route refuses a comment one character over its cap (500 for tool
-   calls, the pre-milestone 2000 for workflow steps) with 422, and a huge one with 422 or 413,
+3. Comment caps: every decision route refuses a comment one character over its cap (2000 for tool
+   calls and workflow steps alike) with 422, and a huge one with 422 or 413,
    records nothing and sends no wake-up, and accepts exactly the cap.
 """
 
@@ -319,9 +319,8 @@ def test_another_tenant_reaches_nothing_on_any_new_route(api, fake):
 
 # --------------------------------------------------------------------------- comment caps
 
-# The tool-call comment is capped at 500 characters (plan: "Denial message and timeouts"); the
-# workflow step routes keep their pre-milestone cap of 2000 (AC.8: behaviour unchanged).
-DECISIONS = [("tool", "approve", 500), ("tool", "deny", 500), ("step", "approve", 2000), ("step", "reject", 2000)]
+# Every decision comment has the one cap (docs/iam.md, "Approvals").
+DECISIONS = [("tool", "approve", 2000), ("tool", "deny", 2000), ("step", "approve", 2000), ("step", "reject", 2000)]
 
 
 @pytest.mark.parametrize(("kind", "verb", "cap"), DECISIONS)

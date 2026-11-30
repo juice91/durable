@@ -16,7 +16,6 @@ with a compact error (the API already answers 422 at run start; this is the re-c
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from pydantic_ai import BinaryContent, TextContent
@@ -134,5 +133,8 @@ async def build_prompt(
 async def resolve_prompt(
     engine: Any, tenant_id: str, run_id: str, text: str, model_id: str, model_settings: dict[str, Any] | None = None
 ) -> str | list[Any]:
-    metas = await asyncio.to_thread(ChatAttachmentStore(engine).for_run, tenant_id, run_id)
+    from eap_worker.workflow_run import immutable_read  # workflow_run imports workflow, which imports this module
+
+    # Not a step (a turn's attachments never change), so a transient database error is retried here.
+    metas = await immutable_read(ChatAttachmentStore(engine).for_run, tenant_id, run_id)
     return await build_prompt(text, metas, model_id, blob_store(), recorded_capabilities(model_settings))

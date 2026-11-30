@@ -12,10 +12,10 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import text
 
+from eap_processors.engine import MAX_REDACTED_MATCHES, RegexBlocklist
 from eap_run_store import RunStore
 
 from .conftest import create_agent, get_auth_header
-from .timing import best_of_3, cap
 
 SECRET = "ZQSECRET9931"
 TEST_URL = "/api/v1/processors/test"
@@ -31,11 +31,39 @@ def _blocklist(*patterns, action="block"):
 
 # --- test console --------------------------------------------------------------------------------
 
+class _Counted:
+    """A compiled pattern that counts the matches pulled from it: the number of searches made, whatever the runner."""
+
+    def __init__(self, regexp):
+        self.regexp = regexp
+        self.matches = 0
+
+    def finditer(self, text):
+        for match in self.regexp.finditer(text):
+            self.matches += 1
+            yield match
+
+
+@pytest.fixture
+def searches(monkeypatch):
+    made: list[_Counted] = []
+    original = RegexBlocklist.__init__
+
+    def counted(self, config, patterns):
+        wrapped = [_Counted(p) for p in patterns]
+        made.extend(wrapped)
+        original(self, config, wrapped)
+
+    monkeypatch.setattr(RegexBlocklist, "__init__", counted)
+    return made
+
+
 @pytest.mark.parametrize("action", ["block", "redact"])
-def test_console_quadratic_pattern_on_32_kib_answers_under_one_second(client, tenant, user, action):
+def test_console_quadratic_pattern_on_32_kib_does_bounded_work(client, tenant, user, action, searches):
     headers = get_auth_header(tenant, user)
-    response, elapsed = best_of_3(lambda: _test(client, headers, [_blocklist("a+b|a", action=action)], "a" * (32 * 1024)))
-    assert elapsed < cap(1.0), elapsed
+    response = _test(client, headers, [_blocklist("a+b|a", action=action)], "a" * (32 * 1024))
+    # Finding every match is O(n * matches) for this pattern: block stops at the first, redact at the cap.
+    assert sum(c.matches for c in searches) == (1 if action == "block" else MAX_REDACTED_MATCHES + 1)
     body = response.json()
     assert response.status_code == 200 and body["blocked"] is True and body["text"] is None
     result = body["results"][0]

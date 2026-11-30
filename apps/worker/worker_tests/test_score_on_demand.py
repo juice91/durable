@@ -7,13 +7,14 @@ import uuid
 from sqlalchemy import text
 
 from eap_run_store.scorers import ScorerStore
+from eap_schemas.run_queue import run_queue_target
 from worker_tests.conftest import APP_VERSION, enqueue_run, event_rows, ticket_spec, wait_for, wait_terminal
 
 
 def _enqueue_score(client, run_id, tenant, scorer_ids) -> str:
     workflow_id = f"score:{run_id}:{uuid.uuid4().hex}"
     client.enqueue(
-        {"queue_name": "eap-agent-runs", "workflow_name": "eap.score_run_on_demand", "workflow_id": workflow_id,
+        {**run_queue_target(tenant), "workflow_name": "eap.score_run_on_demand", "workflow_id": workflow_id,
          "app_version": APP_VERSION},
         str(run_id), tenant, scorer_ids,
     )

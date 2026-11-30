@@ -20,15 +20,14 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
 from eap_run_store.agent_checks import WARNING_COST_CAP_UNPRICED, cost_cap_zero_reason
+from eap_run_store.sub_workflows import max_depth, sub_workflow_problems
 from eap_schemas import AgentSpec
+from eap_schemas import settings as platform_settings
 from eap_schemas.models_policy import ModelPolicy
 from eap_schemas.tools import TOOL_DECLARATIONS
 from eap_schemas.workflow_scope import LOOP_ERROR_MESSAGES
 from eap_schemas.workflows import (
     LOOP_STEP_TYPES,
-    MAX_FOREACH_CONCURRENCY,
-    MAX_LOOP_DEPTH,
-    MAX_LOOP_ITERATIONS,
     REF_KEY,
     REF_PATTERN,
     AgentStep,
@@ -55,39 +54,29 @@ def allowed_tool_ids() -> frozenset[str] | None:
     return frozenset(tool_id.strip() for tool_id in configured.split(",") if tool_id.strip())
 
 
-# Environment caps of loop specs (LP.5, D7a, D10): (variable, default). Read at every publish and
-# run start. Unset or blank means the default; any other value must be ASCII digits within the
-# variable's bounds, else ValueError naming the variable. create_app calls
+# Environment caps of loop specs (LP.5, D7a, D10): (variable, default), declared in eap_schemas.settings. Read at every
+# publish and run start; a bad value is a SettingError naming the variable. create_app calls
 # check_workflow_configuration, so a malformed value fails startup rather than the first publish.
-LOOP_ITERATIONS_ENV = ("EAP_WORKFLOW_MAX_LOOP_ITERATIONS", 100)
-STEP_EXECUTIONS_ENV = ("EAP_WORKFLOW_MAX_STEP_EXECUTIONS", 2000)
-RUN_CONCURRENCY_ENV = ("EAP_WORKFLOW_MAX_RUN_CONCURRENCY", 8)
-# Inclusive bounds: the schema's loop ceiling; a generous execution ceiling; the largest product of
-# foreach concurrency the schema allows (8 per foreach, nested 2 deep).
+LOOP_ITERATIONS_ENV = ("EAP_WORKFLOW_MAX_LOOP_ITERATIONS", platform_settings.default("EAP_WORKFLOW_MAX_LOOP_ITERATIONS"))
+STEP_EXECUTIONS_ENV = ("EAP_WORKFLOW_MAX_STEP_EXECUTIONS", platform_settings.default("EAP_WORKFLOW_MAX_STEP_EXECUTIONS"))
+RUN_CONCURRENCY_ENV = ("EAP_WORKFLOW_MAX_RUN_CONCURRENCY", platform_settings.default("EAP_WORKFLOW_MAX_RUN_CONCURRENCY"))
+# Inclusive bounds of each cap.
 CAP_BOUNDS: dict[str, tuple[int, int]] = {
-    LOOP_ITERATIONS_ENV[0]: (1, MAX_LOOP_ITERATIONS),
-    STEP_EXECUTIONS_ENV[0]: (1, 1_000_000),
-    RUN_CONCURRENCY_ENV[0]: (1, MAX_FOREACH_CONCURRENCY**MAX_LOOP_DEPTH),
+    name: (int(platform_settings.declared(name).minimum), int(platform_settings.declared(name).maximum))
+    for name, _ in (LOOP_ITERATIONS_ENV, STEP_EXECUTIONS_ENV, RUN_CONCURRENCY_ENV)
 }
 
 
 def _env_cap(setting: tuple[str, int]) -> int:
-    name, default = setting
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    low, high = CAP_BOUNDS[name]
-    # str.isdigit alone accepts non-ASCII digits (e.g. "٣"); int() would accept signs, "_" and spaces.
-    if not (raw.isascii() and raw.isdigit()) or not low <= int(raw) <= high:
-        raise ValueError(f"{name} must be a whole number from {low} to {high}, got {raw!r}")
-    return int(raw)
+    return platform_settings.get(setting[0])
 
 
 def check_workflow_configuration() -> None:
-    """Fail startup on a malformed EAP_WORKFLOW_MAX_LOOP_ITERATIONS, EAP_WORKFLOW_MAX_STEP_EXECUTIONS
-    or EAP_WORKFLOW_MAX_RUN_CONCURRENCY (ValueError), not at the first publish or run start."""
+    """Fail startup on a malformed EAP_WORKFLOW_MAX_LOOP_ITERATIONS, EAP_WORKFLOW_MAX_STEP_EXECUTIONS,
+    EAP_WORKFLOW_MAX_RUN_CONCURRENCY or EAP_WORKFLOW_MAX_DEPTH (ValueError), not at the first publish or run start."""
     for setting in (LOOP_ITERATIONS_ENV, STEP_EXECUTIONS_ENV, RUN_CONCURRENCY_ENV):
         _env_cap(setting)
+    max_depth()
 
 
 def loop_limit_problems(spec: WorkflowSpec) -> list[str]:
@@ -205,9 +194,12 @@ def tool_input_problems(spec: WorkflowSpec) -> list[str]:
     return problems
 
 
-def reference_problems(conn: Connection, spec: WorkflowSpec, tenant_id: str, *, lock: bool = False) -> list[str]:
+def reference_problems(
+    conn: Connection, spec: WorkflowSpec, tenant_id: str, *, lock: bool = False, workflow_id: str | None = None
+) -> list[str]:
     """What a spec points at that this tenant cannot run, one message per problem, naming the step:
-    agent and tool steps at every depth (loop bodies included), judge models, and the loop caps.
+    agent, tool and workflow steps at every depth (loop bodies included), judge models, and the loop caps.
+    `workflow_id`: the workflow being published, so a `workflow` step cannot lead back to it.
 
     Another tenant's agent reads exactly like a missing one, so nothing about it leaks. With `lock`
     (publish), the referenced agent rows (at every depth) are first locked FOR SHARE until the
@@ -222,6 +214,7 @@ def reference_problems(conn: Connection, spec: WorkflowSpec, tenant_id: str, *, 
                 {"ids": agent_ids, "t": tenant_id},
             ).all()
     problems: list[str] = loop_limit_problems(spec)
+    problems += sub_workflow_problems(conn, spec, tenant_id, workflow_id=workflow_id, lock=lock)
     allowed_tools = allowed_tool_ids()
     for _, step in walk_steps(spec.steps):
         if isinstance(step, AgentStep):

@@ -84,7 +84,7 @@ describe("MetricsFilterBar operation and kind", () => {
     const onChange = vi.fn();
     render(<MetricsFilterBar state={DEFAULT_PAGE_STATE} onChange={onChange} range={RANGE} />);
     const op = screen.getByLabelText("Operation") as HTMLSelectElement;
-    expect(optionsOf(op).map((o) => o.value)).toEqual(["", "chat", "embedding", "memory", "observer", "reflector", "moderation", "judge"]); // AC.17: + judge
+    expect(optionsOf(op).map((o) => o.value)).toEqual(["", "chat", "embedding", "memory", "observer", "reflector", "moderation", "judge", "scoring"]); // AC.17: + judge; live scorers: + scoring
     fireEvent.change(op, { target: { value: "observer" } });
     expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ operation: "observer" }));
     const kind = screen.getByLabelText("Kind") as HTMLSelectElement;

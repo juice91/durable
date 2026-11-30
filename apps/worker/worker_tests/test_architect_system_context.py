@@ -231,7 +231,7 @@ async def test_list_capabilities_reports_snapshot_stale_after_the_registry_chang
 
     answers = iter([{"snapshot_hash": "h1", "entries": []}, {"snapshot_hash": "h2", "entries": []}])
 
-    async def fake(tenant_id, run_id, name, args):
+    async def fake(tenant_id, run_id, name, args, **bounds):
         return next(answers)
 
     monkeypatch.setattr(bridge, "call_control", fake)

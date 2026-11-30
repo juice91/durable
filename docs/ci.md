@@ -4,8 +4,8 @@ The test workflows live in `.github/workflows/`:
 
 | Workflow | Runs on | What it does |
 | --- | --- | --- |
-| `ci.yml` (**CI**) | pull requests, pushes to main, manual | Hosted runners: `python` (import contracts, DB-free unit tests), `studio` (lint, tsc), `studio-test` (five vitest shards), `deploy-checks` (manifests, workflow lint, deploy tests), `site` (the website build and link check). A `changes` job decides which of them apply. |
-| `ci-heavy.yml` (**CI Heavy**) | same-repository pull requests, pushes to main, nightly, manual | The self-hosted Mac Studio: Postgres-backed package suites, run-store suite and API suite. The nightly adds the worker suite and the recovery suite. |
+| `ci.yml` (**CI**) | pull requests, pushes to main, manual | Hosted runners: `python` (import contracts, DB-free unit tests), `studio` (lint, tsc), `studio-test` (five vitest shards), `studio-guards` (every pull request), `deploy-checks` (manifests, workflow lint, deploy tests), `site` (the website build and link check). A `changes` job decides which of them apply. |
+| `ci-heavy.yml` (**CI Heavy**) | same-repository pull requests, pushes to main, nightly, manual | The self-hosted Mac Studio: Postgres-backed package suites, run-store suite and API suite. The nightly adds the worker suite and the recovery suite in jobs of their own ([The nightly](#the-nightly)). |
 | `compose.yml` (**Compose quick start**) | pull requests that touch the quick start, pushes to main that touch what its images carry, nightly, manual | Builds the images, runs `docker compose up` from fresh volumes, creates the admin with the setup code, signs in, starts it again and removes it (`scripts/ci/compose_smoke.py`). Afterwards it removes its images and caps the build cache (`scripts/ci/compose_runner.sh`). Not part of the deploy gate. |
 | `deploy.yml` | manual | The deploy gate needs CI and CI Heavy green on the commit (or on an identical tree). |
 
@@ -26,12 +26,24 @@ A pull request runs **the tests its change affects**; a push to `main` runs ever
   capability registry, a hand-written string that repeats a generated number, a worker or MCP control tool with
   no registry entry, a Platform layer over budget, or hand-written changes without a higher `manifest_version`.
   After changing a source constant, run `uv run python scripts/ci/system_manifest.py --write`.
+- **Settings registry** (the `python` job, always, pure Python): `scripts/ci/settings_registry.py --check` fails
+  when the generated tables of `docs/configuration.md` or `docs/configuration-tuning.md` differ from
+  `eap_schemas.settings`, when the code names an `EAP_*` variable that is neither declared there nor in
+  `scripts/ci/settings-undeclared.txt`, or when that list is longer than it must be or than the base commit's (it
+  may only shrink). After changing a declaration, run `uv run python scripts/ci/settings_registry.py --write`.
+- **CI script tests** (the `python` job, always, DB-free): `tests/ci`, the tests of that check. They belong to no
+  workspace member, so the selection never lists them; a change under `tests/ci/` starts the `python` job.
 - **Studio** (`studio-test`): `vitest run --changed <merge-base>` (vitest's import-graph selection),
   still split into five shards so the check names do not change. A shard with nothing to run passes.
   `lint` and `tsc` run only when a Studio path changed (the `changes` filter), as before.
   On CI each shard runs vitest with `maxWorkers: 3` (override with `VITEST_MAX_WORKERS`): the default of
   cores-1 workers per shard put ~36 jsdom workers on the ten-core Mac when four shards overlapped, and the
   tests timed out. Test and hook timeouts are 15 s everywhere; `findBy`/`waitFor` use 8 s.
+- **Studio guard tests** (`studio-guards`, every pull request, no path filter): the tests that read the source
+  tree (hard-coded colours, accessibility timeouts, layout, route literals, the page list and the like) check files
+  they do not import, so `--changed` misses them. `scripts/ci/studio-guards.sh` runs them: the quick files whole,
+  and in the five files that also render pages only the scanning `describe`. A test that walks a directory
+  (`readdirSync`) and is not listed there fails the job, as does a listed title that was renamed.
 - **Jobs with nothing to run still succeed.** CI Heavy skips the Postgres container, the install and
   the migration when no suite is affected and reports "no affected Python tests" in the step summary.
   Job and check names are the same as before, so branch protection and the deploy gate keep working.
@@ -63,6 +75,27 @@ declared or listed edge, so the graph cannot drift silently.
 CI Heavy only runs the suites it ran before (package suites, run-store, API); a worker-only change
 selects the DB-free tests of the packages it touches and no worker suite, as the worker suite stays
 nightly.
+
+## The nightly
+
+CI Heavy's nightly runs four jobs side by side, one per self-hosted runner, each with a `timeout-minutes` of 90:
+
+| Job | What it runs |
+| --- | --- |
+| `heavy` | The package, run-store and API suites, as on `main`. |
+| `nightly (worker, 1, 2)` and `nightly (worker, 2, 2)` | One half each of the worker suite. `scripts/ci/shard.py` deals the test files out in path order, so every file runs in exactly one shard. |
+| `nightly (recovery, 1, 1)` | `tests/recovery`. |
+
+- Every job has a Postgres of its own (container name unique per run, attempt, suite and shard; port chosen by
+  Docker) and removes it with its data volume when it ends, also after a failure or a cancel. Nothing is shared
+  between jobs. Within a shard the tests run serially: they share that shard's DBOS database.
+- `nightly-record` remembers the commit as green, so an unchanged `main` is skipped the next night, only when
+  all four succeeded.
+- Both nightly suites print their 30 slowest tests (`--durations=30`). When a job nears the limit, first look
+  there for waits that never end early (a fixture polling for a status that does not occur costs its whole
+  timeout on every test), then add a shard to the matrix; heavy plus the matrix should stay within the number
+  of runners, or jobs queue.
+- By hand: **Run workflow** with `nightly` set to `true` (default `false`).
 
 ## Forcing a full run
 
@@ -121,4 +154,4 @@ python3 scripts/ci/affected.py --files-from - <<< 'packages/pricing/src/eap_pric
 ```
 
 The tests for the script and the workflow shapes are `tests/deploy/test_ci_affected.py` and
-`tests/deploy/test_workflows.py`.
+`tests/deploy/test_workflows.py`; the shard script's are `tests/ci/test_shard.py`.

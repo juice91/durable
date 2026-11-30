@@ -12,16 +12,29 @@ import os
 import time
 import uuid
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Any
 
-from eap_iam import ACTION_SCOPES, AuthError, Principal, RequestView, has_required_scope, scopes_for_roles
+from eap_iam import (
+    ACTION_AGENT_WORKFLOWS,
+    ACTION_SCOPES,
+    AuthError,
+    Principal,
+    RequestView,
+    has_required_scope,
+    key_principal,
+    scopes_for_roles,
+)
 from eap_iam.messages import INVALID_API_KEY_DETAIL, ORIGIN_NOT_ALLOWED_DETAIL
-from eap_run_store import TERMINAL_RUN_STATUSES, looks_like_api_key, normalize_origin
+from eap_run_store import TERMINAL_RUN_STATUSES, looks_like_api_key, normalize_origin, starting_key
 from eap_run_store.run_tokens import looks_like_run_token, signing_key, verify_run_token
+from eap_run_store.supervision import AgentSupervisionStore
 from sqlalchemy import text
 
 ARCHITECT_SLUG = "architect"
 ARCHITECT_RUN_PREFIX = "architect-run:"
+AGENT_RUN_PREFIX = "agent-run:"
+PROVIDER_AGENT_RUN_TOKEN = "agent-run-token"
 PROVIDER_KEY = "api-key"
 PROVIDER_RUN_TOKEN = "architect-run-token"
 # How long an owner's roles, as the membership source answered, are reused for their personal keys. A member who is
@@ -76,6 +89,8 @@ class ApiKeyIdentityProvider:
         try:
             roles = frozenset(await self._membership.roles_of(tenant_id, subject))
         except Exception as exc:  # noqa: BLE001 - any failure of the source is "cannot tell"
+            # False positive: only the exception's class name is logged; the words "API key" in the message trip the rule.
+            # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
             log.warning("membership lookup for a personal API key or an Architect run failed: %s", type(exc).__name__)
             raise AuthError(MEMBERSHIP_UNAVAILABLE_DETAIL, 503, www_authenticate=False) from None
         if len(self._owner_roles) >= OWNER_ROLES_CACHE_MAX:
@@ -94,6 +109,8 @@ class ApiKeyIdentityProvider:
         if scheme.lower() != "bearer":
             return None
         if "run" in request.accepts and looks_like_run_token(credential):
+            if request.action == ACTION_AGENT_WORKFLOWS:
+                return await self._agent_run_token(credential)
             return await self._run_token(credential)
         if looks_like_api_key(credential):
             return await self._api_key(request, credential)
@@ -150,12 +167,15 @@ class ApiKeyIdentityProvider:
         run = await asyncio.to_thread(self._architect_run, credential)
         if run is None:
             raise AuthError(INVALID_API_KEY_DETAIL)
-        tenant_id, run_id, requested_by = run
+        tenant_id, run_id, requested_by, key_id = run
+        subject = f"{ARCHITECT_RUN_PREFIX}{run_id}"
+        if key_id is not None:
+            return await self._key_run(tenant_id, subject, key_id)
         roles = await self._roles_of_person(tenant_id, requested_by)
         return Principal(
             tenant_id=tenant_id,
             kind="run",
-            subject=f"{ARCHITECT_RUN_PREFIX}{run_id}",
+            subject=subject,
             provider=PROVIDER_RUN_TOKEN,
             # The person who started the Architect's turn (design 8): the run records its actor when the turn starts, so
             # the token needs no claim for it and cannot be made to name someone else. The policy engine decides for this
@@ -164,6 +184,65 @@ class ApiKeyIdentityProvider:
             roles=roles,
             scopes=frozenset({"mcp", "manage"}),
         )
+
+    async def _key_run(self, tenant_id: str, subject: str, key_id: str) -> Principal:
+        """A run an API key started acts with that key's rights as they are now: its scopes and allowlists, and for a
+        personal key its owner's current roles. Never with the rights of whoever created the key. A key that is gone,
+        revoked or expired, or whose owner is no longer a member, leaves the run no access."""
+        record = await asyncio.to_thread(self._store.get, tenant_id, key_id)
+        if record is None or record.revoked_at is not None or (
+            record.expires_at is not None and record.expires_at <= datetime.now(timezone.utc)
+        ):
+            raise AuthError(INVALID_API_KEY_DETAIL)
+        owner = record.owner_subject
+        roles: frozenset[str] = frozenset()
+        if owner is not None and self._membership is not None:
+            roles = await self._roles_of_owner(tenant_id, owner)
+            if not roles:
+                raise AuthError(INVALID_API_KEY_DETAIL)
+        key = key_principal(
+            tenant_id=tenant_id, key_id=record.id, provider=PROVIDER_RUN_TOKEN, scopes=record.scopes,
+            agent_ids=record.agent_ids, workflow_ids=record.workflow_ids, owner=owner, roles=roles,
+        )
+        return key.model_copy(update={"kind": "run", "subject": subject, "extra": {**key.extra, "key_id": record.id}})
+
+    async def _agent_run_token(self, credential: str) -> Principal:
+        """A live run of any agent that has the workflow management capability, for `ACTION_AGENT_WORKFLOWS` only: the
+        same signed token, a run of the tenant that has not ended and whose spec lists the capability. A run an API key
+        started (itself or through a run it started) acts with that key's rights as they are now (`_key_run`);
+        any other acts for the person who started the run at the top of its chain, if a person did. What a run a
+        schedule or a webhook started may do is decided by the service."""
+        run = await asyncio.to_thread(self._managing_run, credential)
+        if run is None:
+            raise AuthError(INVALID_API_KEY_DETAIL)
+        tenant_id, run_id, found = run
+        subject = f"{AGENT_RUN_PREFIX}{run_id}"
+        if found.key_id is not None:
+            key = await self._key_run(tenant_id, subject, found.key_id)
+            return key.model_copy(update={
+                "provider": PROVIDER_AGENT_RUN_TOKEN, "extra": {**key.extra, "run_id": run_id},
+            })
+        root = found.root
+        requested_by = _requested_by(root.started_by_kind, root.principal, root.on_behalf_of)
+        roles = await self._roles_of_person(tenant_id, requested_by)
+        return Principal(
+            tenant_id=tenant_id,
+            kind="run",
+            subject=subject,
+            provider=PROVIDER_AGENT_RUN_TOKEN,
+            on_behalf_of=requested_by,
+            roles=roles,
+            extra={"run_id": run_id},
+        )
+
+    def _managing_run(self, credential: str) -> tuple[str, str, Any] | None:
+        token = _verified(credential)
+        if token is None:
+            return None
+        found = AgentSupervisionStore(self._engine).managing_run(token.tenant_id, token.run_id)
+        if found is None or not found.manages_workflows:
+            return None
+        return token.tenant_id, token.run_id, found
 
     async def _roles_of_person(self, tenant_id: str, subject: str | None) -> frozenset[str]:
         """The CURRENT roles of the person a run acts for, for a policy engine that takes roles from the principal
@@ -176,19 +255,14 @@ class ApiKeyIdentityProvider:
         except AuthError:  # already logged
             return frozenset()
 
-    def _architect_run(self, credential: str) -> tuple[str, str, str | None] | None:
-        secret = os.environ.get("EAP_SECRETS_KEY")  # read per call, as the lookup always did
-        token = verify_run_token(signing_key(secret), credential) if secret else None
+    def _architect_run(self, credential: str) -> tuple[str, str, str | None, str | None] | None:
+        token = _verified(credential)
         if token is None:
-            return None
-        try:
-            uuid.UUID(token.run_id)
-        except ValueError:
             return None
         with self._engine.connect() as conn:
             row = conn.execute(
                 text(
-                    "SELECT r.status, a.slug, a.builtin, r.started_by_kind, r.principal, r.on_behalf_of "
+                    "SELECT r.status, a.slug, a.builtin, r.started_by_kind, r.principal, r.on_behalf_of, r.started_by_key "
                     "FROM runs r JOIN agents a ON a.id = r.agent_id "
                     "WHERE r.id = :r AND r.tenant_id = :t"
                 ),
@@ -196,14 +270,32 @@ class ApiKeyIdentityProvider:
             ).first()
         if row is None or row[0] in TERMINAL_RUN_STATUSES or not row[2] or row[1] != ARCHITECT_SLUG:
             return None
-        return token.tenant_id, token.run_id, _requested_by(row[3], row[4], row[5])
+        key_id = starting_key(row[6], row[3], row[4])
+        person = None if key_id is not None else _requested_by(row[3], row[4], row[5])
+        return token.tenant_id, token.run_id, person, key_id
+
+
+def _verified(credential: str) -> Any:
+    """The claims of a run token that is signed by this platform, unexpired and names a run id; else None."""
+    secret = os.environ.get("EAP_SECRETS_KEY")  # read per call, as the lookup always did
+    token = verify_run_token(signing_key(secret), credential) if secret else None
+    if token is None:
+        return None
+    try:
+        uuid.UUID(token.run_id)
+    except ValueError:
+        return None
+    return token
 
 
 def _requested_by(kind: str | None, principal: str | None, on_behalf_of: str | None) -> str | None:
     """The person an Architect run acts for, from the actor the run recorded: a run started by a user names that user
-    (`user:<subject>`); one started by a key or a schedule names whoever that acted for (`on_behalf_of`). None: unknown
-    (a legacy run), which the policy engine treats as nobody."""
+    (`user:<subject>`); one started by a schedule or a service names whoever that acted for (`on_behalf_of`). None:
+    unknown (a legacy run), which the policy engine treats as nobody. A run a key started acts for the key, not for a
+    person (`_key_run`): `on_behalf_of` of a tenant key only says who made it."""
     if kind == "user" and principal and principal.startswith("user:"):
         return principal[len("user:"):]
+    if kind == "api_key":
+        return None
     return on_behalf_of or None
 

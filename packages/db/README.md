@@ -66,6 +66,20 @@ DBOS's own system database (`eap_dbos`) is managed by DBOS and is not covered he
   `0013_semantic_recall.py` adds `message_embeddings` (one row per indexed turn text and role,
   partial HNSW per dimension, cascades from its conversation and its run) and
   `memory_forget_watermarks` (a late index step after a forget skips). Downgrade drops both.
+  `0044_member_admin_removals.py` adds `member_admin_removals` (admins the API has just demoted or removed, one row per
+  tenant and member, expired by age). Downgrade drops it; no member data is lost.
+  `0046_shared_limits.py` adds the unlogged tables `rate_limit_buckets` and `concurrency_leases` and the function
+  `eap_acquire_lease` (the limits the API processes share). Downgrade drops them; their contents live minutes.
+  `0047_run_client_context.py` adds `runs.client_context` (an AG-UI turn's free-form client context). Downgrade drops
+  the column.
+  `0050_run_started_by_key.py` adds `runs.started_by_key` (the API key a run was started by; the run acts with its
+  rights). Downgrade drops the column.
+  `0051_agent_supervision.py` adds `agent_workflows` (per agent and workflow: whether the agent created it, the draft
+  it last saved, its first approved publish) and `agent_action_assessments` (what an approval card of a management call
+  was for). Downgrade drops both: agents with `change_approval: first_publish` ask again until a new approved publish.
+  `0057_connected_accounts.py` adds `integration_oauth_clients`, `integration_apps`, `connected_accounts`
+  (credential and account address sealed), `app_connections` and `oauth_flows`. Downgrade drops them: every
+  connection is forgotten here, and no provider is told.
 - `src/eap_db/metadata.py` — the target metadata: the union of `eap_api.models.Base.metadata` (which
   also holds `eap_api.mcp_servers.models` and `eap_api.workflows.models`),
   `eap_run_store.Base.metadata` and `eap_worker.tickets.metadata`. Tables are defined only in those
@@ -227,6 +241,48 @@ container.
    model/migration mismatch fails `packages/db/db_tests`.
 
 Hand-written migrations (`revision -m ...` without `--autogenerate`) follow the same steps 3–5.
+
+## Compatible migrations
+
+A deploy keeps the API of the previous release serving while the database already has the new schema; its new workers
+resume runs that release started, or the previous workers keep running them. So a migration **expands**: the previous release must keep working on the result. Add
+tables, columns that are nullable or have a server default, indexes; relax constraints. Anything that removes or
+tightens what a running release uses (drop or rename a table or column, change a type, require a column, add a unique,
+check or foreign-key constraint to an existing table) is a **contract** step. Ship it in a later release, after the code
+that no longer needs the old shape: expand, move the code and backfill, then contract.
+
+`eap_db.compatibility` finds such operations in every migration after `0046`, and
+`db_tests/test_migration_compatibility.py` (run in CI) fails unless the migration says why the previous release cannot
+run beside it:
+
+```python
+CONTRACT = "drops runs.legacy_kind, which releases before 0050 still write"
+```
+
+A deploy that crosses a `CONTRACT` migration cannot keep older code running: it is refused unless it drains (the API
+down while it migrates), and refused either way while workers of an older release still hold runs. After an
+incompatible release those workers run on the newer schema for as long as their runs last (they start with
+`EAP_WORKER_NEWER_SCHEMA=allow`; `require_schema_at_head` refuses anything else). The check
+reads source and knows common operations only: an `UPDATE` that rewrites values the old code relies on, a new trigger or
+a changed SQL function passes it, and the rule still applies.
+
+## Indexes on busy tables
+
+A plain `CREATE INDEX` blocks writes to its table while it builds, and the migrate Job runs while the API serves. Build
+an index on a large, busy table (`runs`, `execution_events`) `CONCURRENTLY`, as `0048_subscription_source_index` does:
+
+- in a revision of its own, **before** the revisions that need it, so that a failed build leaves the database at the
+  revision it started from (the deploy then puts the previous release back);
+- inside `op.get_context().autocommit_block()`, **only** when Alembic owns the transaction (the CLI and the migrate
+  Job) and it has written nothing yet (`pg_current_xact_id_if_assigned() IS NULL`): leaving it commits what ran
+  before, and the deploy relies on a failed upgrade leaving no trace. Otherwise (a caller's transaction, earlier
+  revisions in the same upgrade, a new database) build the index inside the transaction;
+- safe to run again: drop an index left invalid by an interrupted build, then `CREATE INDEX CONCURRENTLY IF NOT EXISTS`;
+- with its own `lock_timeout` (0048: `EAP_MIGRATE_INDEX_LOCK_TIMEOUT`, 60s): it waits for older transactions without
+  blocking anyone, and `LockNotAvailable` is retried by the deploy.
+
+Add the file to `CONCURRENT_INDEX_REVISIONS` in `tests/deploy/test_failed_deploy.py`. Migrations connect to Postgres
+itself, never through a transaction pooler.
 
 ## Tests
 

@@ -87,7 +87,7 @@ async def receive_webhook(
     trigger_id: str, request: Request, guard: WebhookGuardDep, service: WebhookIngestServiceDep
 ) -> JSONResponse:
     peer = client_ip(request.client.host if request.client else None, request.headers, trusted_proxies_from_env())
-    wait = guard.acquire_ip(peer)
+    wait = await run_in_threadpool(guard.acquire_ip, peer)
     if wait is not None:
         guard.count(None, "rate_limited_ip")
         return _uniform(429, {"detail": "rate limit exceeded"}, _retry_after(wait))
@@ -97,7 +97,7 @@ async def receive_webhook(
         guard.count(None, "not_enabled")
         await run_in_threadpool(dummy_work)
         return _uniform(404, NOT_FOUND_BODY)
-    wait = guard.acquire_trigger(gate.trigger_id, gate.rate_per_minute)
+    wait = await run_in_threadpool(guard.acquire_trigger, gate.trigger_id, gate.rate_per_minute)
     if wait is not None:
         guard.count(gate.trigger_id, "rate_limited")
         return _uniform(429, {"detail": "rate limit exceeded"}, _retry_after(wait))

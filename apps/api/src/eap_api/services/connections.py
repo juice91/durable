@@ -123,12 +123,20 @@ class ConnectionService(AccessBound):
     tenant's `manage_connections` (admin, as for secrets)."""
 
     def __init__(
-        self, engine: Engine, secret_store: Callable[[Engine], SecretStore], access: Access | None = None
+        self, engine: Engine, secret_store: Callable[[Engine], SecretStore], access: Access | None = None,
+        reserved_secrets: Callable[[str, list[str]], set[str]] | None = None,
     ) -> None:
+        # Which of some secret names the platform keeps for itself (SecretStore.reserved; names only, no key).
+        self._reserved = reserved_secrets or (lambda tenant_id, names: SecretStore(engine, None).reserved(tenant_id, names))
         self._access = access  # None: no caller to check
         self._engine = engine
         self._store = ConnectionStore(engine)
         self._secret_store = secret_store  # raises Unavailable while the platform key is unset
+
+    def _check_reserved(self, tenant_id: str, refs: dict[str, Any] | None) -> None:
+        names = [is_secret_ref(ref) for ref in (refs or {}).values()]
+        if self._reserved(tenant_id, [n for n in names if n]):
+            raise _invalid("secret_reserved", "a referenced secret is the client secret of an OAuth client")
 
     def create(self, tenant_id: str, payload: Any) -> dict[str, Any]:
         acl.require(self._access, "manage_connections", "tenant", None)
@@ -138,6 +146,7 @@ class ConnectionService(AccessBound):
         if body.kind == "api_token" and not set(body.credential_refs) <= API_TOKEN_REF_KEYS:
             raise _invalid("invalid_request", "an api_token connection takes only the 'token' reference")
         _check_refs(body.credential_refs)
+        self._check_reserved(tenant_id, body.credential_refs)
         _check_url(body.base_url)
         _check_provider(body.config)
         try:
@@ -169,6 +178,7 @@ class ConnectionService(AccessBound):
         if cid is None:
             raise _not_found()
         _check_refs(body.credential_refs)
+        self._check_reserved(tenant_id, body.credential_refs)
         _check_url(body.base_url)
         _check_provider(body.config)
 

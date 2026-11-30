@@ -14,14 +14,18 @@ import uuid
 from datetime import datetime
 from typing import Any
 
+import anyio
+import anyio.to_thread
 from sqlalchemy.orm import Session
 
 from eap_api.models import AgentModel
 from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.run_access import authorize_run
+from eap_api.services.run_cancel import RunCancelService
 from eap_api.ports import RunLauncher, RunWaitTimeout, StartedRun
 from eap_api.services.agent_archive import refuse_if_archived
+from eap_api.services.run_authoring import require_run_options
 from eap_api.services.run_filters import plain_refusals
 from eap_api.services.errors import Conflict, InvalidInput, NotFound, Unavailable
 from eap_api.services.run_filters import (
@@ -40,6 +44,7 @@ from eap_api.services.run_options import (
     same_options,
     version_row,
 )
+from eap_api.services.workflow_tool_access import require_workflow_tool_run
 from eap_observability.context import current_trace_context
 from eap_observability.redaction import log_failure
 from eap_run_store import (
@@ -114,6 +119,8 @@ def run_json(
         "restarts": restarts,
         "status": run["status"],
         "display_status": run["display_status"],
+        # A sleeping run's next wake-up (a `sleep` step); null otherwise.
+        "wake_at": iso(run.get("wake_at")),
         "input": run["input"],
         "output": run["output"],
         **output_json(run),
@@ -219,6 +226,7 @@ def launch_recorded_run(
     its start step (mark_running) clears that error. A conversation turn is only re-queued while it
     is the latest turn: once a later turn has started, the retry is a `Conflict`.
     """
+    db.commit()  # the run is recorded: the row is visible to the worker, and its locks and connection are released
     run_id = uuid.UUID(str(run["id"]))
     owns_handoff = created or run_store.requeue_after_enqueue_failure(tenant_id, run_id)
     if not owns_handoff and run["conversation_id"] is not None:
@@ -232,6 +240,7 @@ def launch_recorded_run(
         row = version_row(db, run["agent_id"], run["agent_version"])
         assert row is not None  # versions are immutable and never deleted
         spec, handoff_version = row.spec, run["agent_version"]
+    db.commit()  # the hand-off and the store calls after it must not wait for the pool while holding a connection
     try:
         launcher.launch(
             run_id=run_id,
@@ -303,10 +312,14 @@ class RunService(AccessBound):
         enqueue is attempted in both cases, so a crash between insert and enqueue heals when the client
         retries. The request's trace id and traceparent are stored on the run."""
         acl.require(self._access, "run", "agent", str(agent_id))
+        require_run_options(
+            self._access, "agent", str(agent_id), version=version, model=model, model_settings=model_settings
+        )
         agent = lock_agent(self.db, tenant_id, agent_id)
+        recording = self.run_store.within(self.db)  # the lock's connection: no second one from the pool
         # A retry of a recorded run is compared with the row (below) and relaunched as recorded; only a
         # new run validates its options (a draft run against the live draft, then snapshotted).
-        run = self.run_store.get_run(tenant_id, run_id)
+        run = recording.get_run(tenant_id, run_id)
         created = False
         if run is None:
             refuse_if_archived(agent)  # a new run only; a recorded one is replayed (eap_api.agent_archive)
@@ -314,16 +327,18 @@ class RunService(AccessBound):
                 self.db, tenant_id, agent, version=version, request_context=request_context, model=model,
                 input_text=input_text, model_settings=model_settings,
             )
+            if options.target.is_draft:  # a draft was never published, so its caller needs `run` on its workflows
+                require_workflow_tool_run(self._access, options.target.spec_dict)
             # The request span (FastAPI instrumentation) is current here; (None, None) when telemetry is off.
             trace_id, traceparent = current_trace_context()
             try:
-                stored_id, created = self.run_store.create_run(
+                stored_id, created = recording.create_run(
                     tenant_id, agent_id, options.target.version, input_text, run_id,
                     trace_id=trace_id, traceparent=traceparent, **options.store_kwargs(),
                 )
             except RunIdConflict:
                 raise Conflict(RUN_ID_IN_USE) from None
-            run = get_run_or_404(self.run_store, tenant_id, stored_id)
+            run = get_run_or_404(recording, tenant_id, stored_id)
 
         if not created and (
             run["agent_id"] != str(agent_id)
@@ -349,10 +364,13 @@ class RunService(AccessBound):
         version: int | None = None,
         request_context: dict[str, Any] | None = None,
     ) -> StartedRun:
-        run, created = self.start_run(
-            tenant_id, agent_id, run_id=run_id or uuid.uuid4(), input_text=input_text, version=version,
-            request_context=request_context,
-        )
+        try:
+            run, created = self.start_run(
+                tenant_id, agent_id, run_id=run_id or uuid.uuid4(), input_text=input_text, version=version,
+                request_context=request_context,
+            )
+        finally:
+            self.db.close()  # the caller waits for the run next: no connection is held meanwhile
         return StartedRun(run=run, created=created)
 
     # -- read ----------------------------------------------------------------------------------
@@ -379,21 +397,30 @@ class RunService(AccessBound):
         recovery = recovery_for(self.launcher, [str(run["id"])])
         return run_json(run, chat.get(str(run["id"])), recovery.get(str(run["id"]), 0))
 
-    def wait_for_run(
+    async def wait_for_run(
         self, tenant_id: str, run_id: uuid.UUID, *, timeout: float, poll_interval: float = 0.5
     ) -> dict[str, Any]:
+        """Poll until the run ends. A worker thread (and a database connection) is taken only for each read; between
+        reads the wait holds neither. On timeout, or when the waiting call itself is cancelled, the run's tree is
+        cancelled: nobody will read its answer."""
         deadline = time.monotonic() + timeout
-        while True:
-            run = self.run_store.get_run(tenant_id, run_id)
-            if run is not None and run["status"] in TERMINAL_RUN_STATUSES:
-                return run
-            if time.monotonic() >= deadline:
-                try:
-                    self.run_store.cancel_run_tree(tenant_id, run_id)
-                except Exception:  # noqa: BLE001 - the timeout below is the answer either way
-                    log.warning("wait for run: could not cancel run %s", run_id)
-                raise RunWaitTimeout(f"run {run_id} did not finish in {timeout} seconds")
-            time.sleep(poll_interval)
+        try:
+            while True:
+                run = await anyio.to_thread.run_sync(self.run_store.get_run, tenant_id, run_id)
+                if run is not None and run["status"] in TERMINAL_RUN_STATUSES:
+                    return run
+                if time.monotonic() >= deadline:
+                    break
+                await anyio.sleep(poll_interval)
+        except anyio.get_cancelled_exc_class():
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(self._abandon_run, tenant_id, run_id)
+            raise
+        await anyio.to_thread.run_sync(self._abandon_run, tenant_id, run_id)
+        raise RunWaitTimeout(f"run {run_id} did not finish in {timeout} seconds")
+
+    def _abandon_run(self, tenant_id: str, run_id: uuid.UUID) -> None:
+        RunCancelService(self.db, self.run_store, self.event_log, self.launcher).abandon(tenant_id, run_id)
 
     def list_events(self, tenant_id: str, run_id: uuid.UUID, after_seq: int) -> list[dict[str, Any]]:
         self.require_run(tenant_id, run_id)

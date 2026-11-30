@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "worker settings gain the current application version and the newer-schema switch; schedules move behind a helper; no operation or recorded value changes"
+}

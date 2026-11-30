@@ -20,8 +20,9 @@ from typing import Any
 
 from eap_iam import USE_RESOURCE_KINDS, USE_SUBJECT_KINDS, enforcement_requested
 from eap_run_store import AuditEntry, AuditStore
-from eap_run_store.secrets import TenantSecretModel
-from eap_schemas.permissions import grant_uses
+from eap_run_store.secrets import SecretStore, TenantSecretModel
+from eap_run_store.sub_workflows import referenced_specs, tool_workflow_specs
+from eap_schemas.permissions import GrantUses, grant_uses
 from eap_schemas.secrets import is_secret_name
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -100,6 +101,21 @@ class AgentGrantService(AccessBound):
 
     def _secret_names(self) -> set[str]:
         return set(self.db.scalars(select(TenantSecretModel.name).where(TenantSecretModel.tenant_id == self._tenant())).all())
+
+    def _uses(self, subject_kind: str, spec: dict[str, Any]) -> GrantUses:
+        """What a spec uses. A workflow also uses what the workflows it runs use, and an agent what its workflow tools
+        use: a child workflow run gets the parent's grants intersected with its own (docs/iam.md, "Sub-workflows"), so
+        the parent needs them too."""
+        found = [grant_uses(spec, subject_kind)]  # type: ignore[arg-type]
+        if subject_kind == "workflow":
+            found += [grant_uses(child, "workflow") for child in referenced_specs(self.db.connection(), self._tenant(), spec)]
+        else:  # workflows as tools: each child run gets the agent run's grants intersected with the workflow's own
+            found += [grant_uses(child, "workflow") for child in tool_workflow_specs(self.db.connection(), self._tenant(), spec)]
+        return GrantUses(
+            mcp_servers=tuple(sorted({name for uses in found for name in uses.mcp_servers})),
+            secrets=tuple(sorted({name for uses in found for name in uses.secrets})),
+            dynamic=any(uses.dynamic for uses in found),
+        )
 
     def _bound_credentials(self, server_ids: list[str]) -> dict[str, list[str]]:
         """The names of the credentials each server carries (header and env names, never a value)."""
@@ -182,7 +198,7 @@ class AgentGrantService(AccessBound):
         secret_ids = self._access.used_by(subject_kind, subject_id, "secret")
         servers_by_id = {s["id"]: s["name"] for s in self._servers().values()}
         creds = self._bound_credentials([i for i in server_ids if i in servers_by_id])
-        used = grant_uses(latest_spec, subject_kind) if latest_spec is not None else None  # type: ignore[arg-type]
+        used = self._uses(subject_kind, latest_spec) if latest_spec is not None else None
         when = self._granted_when(subject_kind, subject_id)
         grants: list[dict[str, Any]] = []
         for sid in server_ids:
@@ -220,6 +236,10 @@ class AgentGrantService(AccessBound):
         self._check_subject(subject_kind, subject_id)
         resource_id, display = self._resolve(kind, name)
         access.require("grant_use", kind, resource_id)  # NotFound / Forbidden: only an admin grants
+        if kind == "secret" and SecretStore(self.db.get_bind(), None).reserved(access.tenant_id, [resource_id]):
+            raise InvalidInput(
+                "this secret is the client secret of an OAuth client; nothing may be granted it", code="secret_reserved"
+            )
         access.grant_use(subject_kind, subject_id, kind, resource_id)
         self._record(ACTION_GRANT, subject_kind, subject_id, kind, display, reason)
         return {"kind": kind, "id": resource_id, "name": display}
@@ -238,7 +258,7 @@ class AgentGrantService(AccessBound):
         """What `spec` newly uses (no grant yet), or None when the engine keeps no grants or there is no caller to check."""
         if not self.supported or self._access is None or spec is None:
             return None
-        uses = grant_uses(spec, subject_kind)  # type: ignore[arg-type]
+        uses = self._uses(subject_kind, spec)
         if not uses:
             return PublishGrants(subject_kind, subject_id, dynamic=uses.dynamic)
         servers = self._servers()

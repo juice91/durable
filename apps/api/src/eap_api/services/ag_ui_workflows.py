@@ -38,8 +38,11 @@ from eap_run_store import (
     AgUiRunModel,
     AgUiRunRecord,
     AgUiScopeMismatch,
+    DerivedRunMismatch,
     RunIdConflict,
+    require_derived_run,
 )
+from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
 from eap_schemas.workflows import WorkflowSpec
 
 log = logging.getLogger("eap_api")
@@ -111,6 +114,16 @@ class AgUiWorkflowService(AgUiService):
                 raise NotFound(WORKFLOW_NOT_FOUND)
             db.expunge(workflow)
             return workflow
+
+    def require_thread_run(self, run: dict[str, Any], workflow_id: str) -> None:
+        """The run found under a thread's derived id is a run of this workflow that a thread can have started (no
+        child, scheduled or webhook run); Conflict otherwise."""
+        try:
+            require_derived_run(
+                run, kind="workflow", workflow_id=workflow_id, parent_run_id=None, schedule_id=None, trigger_id=None
+            )
+        except DerivedRunMismatch:
+            raise Conflict("threadId is already in use", code=DERIVED_RUN_MISMATCH) from None
 
     def thread_rows(self, tenant_id: str, workflow_id: str, thread_id: str) -> list[AgUiRunModel]:
         """The thread's AG-UI runs, in order (the first one started the run)."""

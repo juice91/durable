@@ -3,7 +3,8 @@ a protocol server sees a request, cheapest first. A surface answers its own swit
 
 1. the per-address bucket, before any credential is read -> 429;
 2. a `run` API key through the identity chain, and nothing else (no user token, dev bearer or run token): 401 with one
-   fixed body, 403 for another scope or a foreign origin. Unauthenticated noise writes no database row;
+   fixed body, 403 for another scope or a foreign origin. Unauthenticated noise writes no record (only its
+   address's shared rate bucket, when limits are shared);
 3. the body, read capped at 64 KiB -> 413;
 4. the per-key bucket: anything over it is 429, except a message the surface answers itself (`soft_limited`), which
    goes on flagged;
@@ -86,7 +87,7 @@ async def enter(
     """The refusal, or what entered. `label(message, user_agent)` names the caller for the audit log; `message` is the
     parsed body, or None when it is no JSON (the surface answers that)."""
     guard = external_guard_of(app, settings.ip_rate)
-    wait = guard.acquire_ip(caller_address(request))
+    wait = await run_in_threadpool(guard.acquire_ip, caller_address(request))
     if wait is not None:
         guard.count(None, "rate_limited_ip")
         return rate_limited(wait)
@@ -112,7 +113,9 @@ async def enter(
     principal = principal.model_copy(
         update={"extra": {**principal.extra, "agent": label(message, request.headers.get("user-agent"))}}
     )
-    wait = guard.acquire_key(f"{principal.tenant_id}:{principal.subject}", settings.key_rate)
+    wait = await run_in_threadpool(
+        guard.acquire_key, f"{principal.tenant_id}:{principal.subject}", settings.key_rate
+    )
     if wait is not None:
         if not soft_limited(message):
             return rate_limited(wait)

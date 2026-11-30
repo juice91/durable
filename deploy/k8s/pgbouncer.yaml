@@ -1,0 +1,82 @@
+# PgBouncer in front of Postgres, transaction mode, for the ordinary queries of the API and the worker on the
+# application database (EAP_DATABASE_POOLER in the ConfigMap). LISTEN, session settings, the DBOS system database,
+# migrations and backups connect to Postgres directly.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pgbouncer
+spec:
+  type: ClusterIP
+  selector: {app.kubernetes.io/name: pgbouncer}
+  ports:
+    - {name: pgbouncer, port: 6432, targetPort: pgbouncer}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgbouncer
+spec:
+  replicas: 1
+  # The old pod serves until the new one is ready, so a change that does not start leaves the pooler running.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app.kubernetes.io/name: pgbouncer}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: pgbouncer}
+      # up.sh replaces the placeholder with a hash of the password and of the start script, so a change to either
+      # restarts the pooler.
+      annotations: {pydanticos.dev/secrets-checksum: "@@CHECKSUM_PGBOUNCER@@"}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: pgbouncer
+          # PgBouncer 1.25, pinned by version and index digest (bump both together:
+          #   docker buildx imagetools inspect edoburu/pgbouncer:<version>; the index must include linux/arm64).
+          image: edoburu/pgbouncer:v1.25.1-p0@sha256:4a8371e79d6627e74f553d0aaa8e4c5ace20e30034fb296e569b71c89c99e108
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/scripts/pgbouncer-start.sh"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 70
+            runAsGroup: 70
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            readOnlyRootFilesystem: true
+          ports:
+            - {name: pgbouncer, containerPort: 6432}
+          env:
+            # The full name: PgBouncer's resolver is not relied on for search domains.
+            - {name: PGBOUNCER_UPSTREAM_HOST, value: postgres.pydanticos.svc.cluster.local}
+            - name: EAP_APP_DATABASE_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: pydanticos-secrets, key: EAP_APP_DATABASE_PASSWORD}
+          resources:
+            requests: {cpu: "100m", memory: 64Mi}
+            limits: {cpu: "1", memory: 256Mi}
+          # Only the listening port: a probe that queried through the pool would take the pooler out of service
+          # exactly when it is busy. up.sh runs a query through it at every deploy.
+          readinessProbe:
+            tcpSocket: {port: pgbouncer}
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: pgbouncer}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: script, mountPath: /scripts, readOnly: true}
+      volumes:
+        - name: tmp
+          emptyDir: {medium: Memory, sizeLimit: 8Mi}
+        - name: script
+          configMap: {name: pgbouncer-script, defaultMode: 0444}

@@ -10,8 +10,9 @@ import httpx2
 import pytest
 from eap_iam.testing import FakeGrantEngine
 from eap_run_store import RunActor
+from eap_schemas.run_queue import run_queue_target
 
-from eap_worker import grants, http_tool
+from eap_worker import grants, guarded_call, http_tool
 from worker_tests.conftest import APP_VERSION, event_rows, wait_terminal
 from worker_tests.workflow_run_helpers import canonical, cleanup_definitions, publish_workflow
 
@@ -38,7 +39,7 @@ def sent(monkeypatch):
         requests.append(request)
         return httpx2.Response(200, json={})
 
-    monkeypatch.setattr(http_tool, "secret_lookup", lambda ctx: {"crm_token": "FAKE-token-1"}.get)
+    monkeypatch.setattr(guarded_call, "secret_lookup", lambda engine, tenant_id: {"crm_token": "FAKE-token-1"}.get)
     monkeypatch.setattr(http_tool, "new_client", lambda policy, t: httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
     return requests
 
@@ -57,7 +58,7 @@ def _webhook_run(worker, client, tenant, published) -> tuple[uuid.UUID, str]:
         tenant, workflow_id, 1, input_json, run_id, trigger_id=trigger_id, actor=RunActor(kind="webhook", subject=trigger_id)
     )
     client.enqueue(
-        {"queue_name": "eap-agent-runs", "workflow_name": "eap.workflow_run", "workflow_id": str(run_id), "app_version": APP_VERSION},
+        {**run_queue_target(tenant), "workflow_name": "eap.workflow_run", "workflow_id": str(run_id), "app_version": APP_VERSION},
         str(run_id), tenant, version_id, input_json,
     )
     return run_id, trigger_id

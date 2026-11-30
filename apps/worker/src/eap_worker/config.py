@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 
+from eap_run_store.pools import PoolSettings, pool_size_from_env, pooler_from_env
+from eap_schemas import settings as platform_settings
 from eap_schemas.embedding_policy import EmbeddingModelPolicy
 from eap_schemas.models_policy import ModelPolicy
 
-QUEUE_NAME = "eap-agent-runs"
+# Runs are queued on eap_schemas.run_queue.RUN_QUEUE_NAME, partitioned by tenant (eap_worker.run_queue).
+RUN_QUEUE_WORKER_CONCURRENCY_ENV = "EAP_RUN_QUEUE_WORKER_CONCURRENCY"
+RUN_QUEUE_TENANT_CONCURRENCY_ENV = "EAP_RUN_QUEUE_TENANT_CONCURRENCY"
+DEFAULT_RUN_QUEUE_WORKER_CONCURRENCY = 32
+DEFAULT_RUN_QUEUE_TENANT_CONCURRENCY = 16
+MAX_RUN_QUEUE_CONCURRENCY = 1000
 WORKFLOW_NAME = "eap.agent_run"
 # Tool test runs (POST /tools/{tool_id}/runs), on the same queue: eap_worker.tool_run.
 TOOL_WORKFLOW_NAME = "eap.tool_run"
@@ -23,6 +31,8 @@ WORKFLOW_ITERATION_NAME = "eap.workflow_iteration"
 # eap.start_workflow_run into the run's `limits`. A run (or branch) started before the loops
 # milestone has a recorded `limits` WITHOUT these keys, so every reader uses
 # `limits.get(key, WORKFLOW_LOOP_LIMIT_DEFAULTS[key][1])` and only on loop paths.
+# The defaults are literals, equal to the declarations of eap_schemas.settings (a test holds them): a recovered run falls
+# back to them, so a change to one is a change of the workflow layout, which does not follow the registry.
 WORKFLOW_LOOP_LIMIT_DEFAULTS: dict[str, tuple[str, int]] = {
     "max_loop_iterations": ("EAP_WORKFLOW_MAX_LOOP_ITERATIONS", 100),
     "max_step_executions": ("EAP_WORKFLOW_MAX_STEP_EXECUTIONS", 2000),
@@ -34,7 +44,7 @@ DELTA_CHANNEL = "eap_run_deltas"
 # Knowledge base ingest and reindex runs (eap.kb_ingest) have their own queue, so a bulk upload never
 # holds agent-run slots and never sends more than EAP_KB_INGEST_CONCURRENCY embedding workloads at
 # once from one worker. The API (apps/api launcher.KB_INGEST_QUEUE_NAME) enqueues on exactly this
-# name. Runs enqueued on QUEUE_NAME before the split still run there.
+# name. Runs enqueued on the run queue before the split still run there.
 #
 # RAG P1 follow-up: the queue is partitioned by tenant and knowledge base
 # (`eap_schemas.knowledge.kb_ingest_partition_key`), so one knowledge base's bulk import cannot
@@ -54,9 +64,43 @@ MEMORY_OBSERVE_QUEUE_NAME = "eap-memory-observe"
 MEMORY_OBSERVE_WORKFLOW_NAME = "eap.memory_observe_run"
 DEFAULT_KB_INGEST_CONCURRENCY = 2
 
+# The worker's database pools (docs/configuration.md, "Database connections"). The heartbeat's pool is not listed: it
+# holds one connection for the heartbeat and one for the takeover sweep (eap_worker.executor_takeover).
+APP_DB_POOL_PREFIX = "EAP_WORKER_DB"
+DEFAULT_APP_DB_POOL = PoolSettings(pool_size=5, max_overflow=10, pool_timeout=30.0)
+SCHEDULE_TICK_POOL_PREFIX = "EAP_SCHEDULE_TICK_DB"
+DEFAULT_SCHEDULE_TICK_POOL = PoolSettings(pool_size=2, max_overflow=2, pool_timeout=30.0)
+DEFAULT_DBOS_SYS_POOL_SIZE = 20  # DBOS's own default; it opens one more connection for LISTEN
+DEFAULT_DBOS_CLIENT_POOL_SIZE = 5
+
+
+def schedule_tick_pool() -> PoolSettings:
+    return PoolSettings.from_env(SCHEDULE_TICK_POOL_PREFIX, DEFAULT_SCHEDULE_TICK_POOL)
+
+
+def dbos_sys_pool_size() -> int:
+    return pool_size_from_env("EAP_DBOS_SYS_POOL_SIZE", DEFAULT_DBOS_SYS_POOL_SIZE)
+
+
+def dbos_client_pool_size() -> int:
+    return pool_size_from_env("EAP_WORKER_DBOS_CLIENT_POOL_SIZE", DEFAULT_DBOS_CLIENT_POOL_SIZE)
+
+
+def check_pool_settings() -> None:
+    """Raise PoolSettingsError (a ValueError) for a pool or pooler variable that cannot be used."""
+    PoolSettings.from_env(APP_DB_POOL_PREFIX, DEFAULT_APP_DB_POOL)
+    schedule_tick_pool()
+    dbos_sys_pool_size()
+    dbos_client_pool_size()
+    pooler_from_env()
+
 _DEFAULT_APP_DB = "postgresql+psycopg://eap_app:eap_app_password@localhost:54329/eap_app"
 _DEFAULT_DBOS_DB = "postgresql://eap_dbos:eap_dbos_password@localhost:54329/eap_dbos"
 
+# Model requests (chat, judges, moderation, memory): the most a provider may be silent. Generous, for slow local
+# models that read a long prompt before their first token.
+MODEL_TIMEOUT_ENV = "EAP_MODEL_REQUEST_TIMEOUT_S"
+DEFAULT_MODEL_TIMEOUT_S = 600.0
 # Embedding requests (RM.6): caps on one provider request; a larger call is split into several.
 DEFAULT_EMBEDDING_MAX_BATCH_INPUTS = 32
 DEFAULT_EMBEDDING_MAX_BATCH_TOKENS = 16_384  # approximate tokens, ceil(len / 4)
@@ -85,6 +129,19 @@ def _positive_float(name: str, default: float) -> float:
     return value
 
 
+def _positive_seconds(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if not (value > 0 and math.isfinite(value)):
+        raise ValueError(f"{name} must be a positive number of seconds, got {raw!r}")
+    return value
+
+
 @dataclass(frozen=True)
 class WorkerSettings:
     app_database_url: str
@@ -104,6 +161,9 @@ class WorkerSettings:
     # each falls back to the chat value (litellm_base_url / litellm_api_key) when unset.
     litellm_embedding_base_url: str | None = None
     litellm_embedding_api_key: str | None = field(default=None, repr=False)  # secret
+    # The most a model request may be silent (EAP_MODEL_REQUEST_TIMEOUT_S): the wait for a streamed response's first
+    # output, and the provider client's wait for each chunk after it (or for a whole non-streamed answer).
+    model_timeout_s: float = DEFAULT_MODEL_TIMEOUT_S
     # `cloudflare:*`: Workers AI, optionally through AI Gateway. The token is a secret.
     cloudflare_api_token: str | None = field(default=None, repr=False)
     cloudflare_account_id: str | None = None
@@ -115,6 +175,15 @@ class WorkerSettings:
     recall_timeout_s: float = DEFAULT_RECALL_TIMEOUT_S
     # The packaged system manifest (the image copies it; EAP_SYSTEM_MANIFEST_PATH). None: the checkout's own file.
     system_manifest_path: str | None = None
+    # The application version new runs go to (EAP_CURRENT_APP_VERSION). None: this worker's own. A worker of another
+    # version only finishes the runs of its version (versioned deploys, apps/worker/README.md).
+    current_app_version: str | None = None
+    # EAP_WORKER_NEWER_SCHEMA=allow: start on a database a later release has migrated.
+    allow_newer_schema: bool = False
+
+    @property
+    def is_current(self) -> bool:
+        return self.current_app_version is None or self.current_app_version == self.app_version
 
     @classmethod
     def from_env(cls) -> "WorkerSettings":
@@ -131,17 +200,18 @@ class WorkerSettings:
             allowed_tools=(
                 frozenset(t.strip() for t in allowed.split(",") if t.strip()) if allowed is not None else None
             ),
-            litellm_base_url=os.environ.get("EAP_LITELLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL"),
+            litellm_base_url=platform_settings.get("EAP_LITELLM_BASE_URL") or platform_settings.get("OPENAI_BASE_URL"),
             # Never logged or printed; see apps/worker/.env.example for how to load it.
-            litellm_api_key=os.environ.get("EAP_LITELLM_API_KEY") or os.environ.get("LITELLM_API_KEY"),
+            litellm_api_key=platform_settings.get("EAP_LITELLM_API_KEY") or platform_settings.get("LITELLM_API_KEY"),
             allowed_models=ModelPolicy.from_env(),
+            model_timeout_s=_positive_seconds(MODEL_TIMEOUT_ENV, DEFAULT_MODEL_TIMEOUT_S),
             allowed_embedding_models=EmbeddingModelPolicy.from_env(),
-            litellm_embedding_base_url=os.environ.get("EAP_LITELLM_EMBEDDING_BASE_URL") or None,
-            litellm_embedding_api_key=os.environ.get("EAP_LITELLM_EMBEDDING_API_KEY") or None,
-            cloudflare_api_token=os.environ.get("CLOUDFLARE_API_TOKEN") or os.environ.get("EAP_CLOUDFLARE_API_TOKEN") or None,
-            cloudflare_account_id=(os.environ.get("EAP_CLOUDFLARE_ACCOUNT_ID") or "").strip() or None,
-            cloudflare_gateway_id=(os.environ.get("EAP_CLOUDFLARE_GATEWAY_ID") or "").strip() or None,
-            cloudflare_base_url=(os.environ.get("EAP_CLOUDFLARE_BASE_URL") or "").strip() or None,
+            litellm_embedding_base_url=platform_settings.get("EAP_LITELLM_EMBEDDING_BASE_URL"),
+            litellm_embedding_api_key=platform_settings.get("EAP_LITELLM_EMBEDDING_API_KEY"),
+            cloudflare_api_token=platform_settings.get("CLOUDFLARE_API_TOKEN") or platform_settings.get("EAP_CLOUDFLARE_API_TOKEN"),
+            cloudflare_account_id=platform_settings.get("EAP_CLOUDFLARE_ACCOUNT_ID"),
+            cloudflare_gateway_id=platform_settings.get("EAP_CLOUDFLARE_GATEWAY_ID"),
+            cloudflare_base_url=platform_settings.get("EAP_CLOUDFLARE_BASE_URL"),
             embedding_max_batch_inputs=_positive_int(
                 "EAP_EMBEDDING_MAX_BATCH_INPUTS", DEFAULT_EMBEDDING_MAX_BATCH_INPUTS
             ),
@@ -151,7 +221,16 @@ class WorkerSettings:
             embedding_timeout_s=_positive_float("EAP_EMBEDDING_TIMEOUT_S", DEFAULT_EMBEDDING_TIMEOUT_S),
             recall_timeout_s=_positive_float("EAP_RECALL_TIMEOUT_S", DEFAULT_RECALL_TIMEOUT_S),
             system_manifest_path=os.environ.get("EAP_SYSTEM_MANIFEST_PATH") or None,
+            current_app_version=(os.environ.get("EAP_CURRENT_APP_VERSION") or "").strip() or None,
+            allow_newer_schema=_newer_schema(os.environ.get("EAP_WORKER_NEWER_SCHEMA")),
         )
+
+
+def _newer_schema(raw: str | None) -> bool:
+    value = (raw or "").strip().lower() or "refuse"
+    if value not in ("allow", "refuse"):
+        raise ValueError(f"EAP_WORKER_NEWER_SCHEMA must be 'allow' or 'refuse', not {raw!r}")
+    return value == "allow"
 
 
 def embedding_endpoint_problem(settings: WorkerSettings) -> str | None:
@@ -168,6 +247,28 @@ def embedding_endpoint_problem(settings: WorkerSettings) -> str | None:
 def kb_ingest_concurrency() -> int:
     """At most this many eap.kb_ingest runs at once per worker process (EAP_KB_INGEST_CONCURRENCY, default 2)."""
     return _positive_int(KB_INGEST_CONCURRENCY_ENV, DEFAULT_KB_INGEST_CONCURRENCY)
+
+
+def run_queue_limits() -> tuple[int, int]:
+    """(runs per worker, runs of one tenant per worker) of the run queue. Both 1 to
+    MAX_RUN_QUEUE_CONCURRENCY, the tenant cap at most the worker cap; the default tenant cap shrinks to a
+    smaller worker cap. ValueError naming the variable."""
+    worker = _bounded_int(RUN_QUEUE_WORKER_CONCURRENCY_ENV, DEFAULT_RUN_QUEUE_WORKER_CONCURRENCY, MAX_RUN_QUEUE_CONCURRENCY)
+    tenant = _bounded_int(RUN_QUEUE_TENANT_CONCURRENCY_ENV, min(DEFAULT_RUN_QUEUE_TENANT_CONCURRENCY, worker), worker)
+    return worker, tenant
+
+
+def _bounded_int(name: str, default: int, maximum: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if not 1 <= value <= maximum:
+        raise ValueError(f"{name} must be an integer from 1 to {maximum}, got {raw!r}")
+    return value
 
 
 # RAG P1 (P1.A3): the extraction sandbox (eap_worker.extract_sandbox). Its limits are the shared

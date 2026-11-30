@@ -8,6 +8,8 @@ from fastapi import Depends
 from sqlalchemy import Engine
 
 from eap_api.deps import (
+    blob_store_of,
+    get_blob_store,
     get_chat_attachment_store,
     get_database_engine,
     get_knowledge_store,
@@ -32,9 +34,9 @@ from eap_run_store.knowledge import KnowledgeStore
 
 def get_knowledge_service(
     access: AccessDep, store=Depends(get_knowledge_store), stores=Depends(require_run_storage),
-    launcher=Depends(get_run_launcher),
+    launcher=Depends(get_run_launcher), blobs=Depends(get_blob_store),
 ) -> KnowledgeService:
-    return KnowledgeService(store, stores[0], launcher, access)
+    return KnowledgeService(store, stores[0], launcher, access, blobs)
 
 
 KnowledgeServiceDep = Annotated[KnowledgeService, Depends(get_knowledge_service)]
@@ -83,7 +85,7 @@ AttachmentServiceDep = Annotated[AttachmentService, Depends(get_attachment_servi
 def knowledge_service_of(app, launcher=None) -> KnowledgeService:
     """The service for `app`; `launcher` is the one the caller resolved (a dependency override included)."""
     return KnowledgeService(
-        knowledge_store_of(app), run_stores_of(app)[0], launcher or run_launcher_of(app),
+        knowledge_store_of(app), run_stores_of(app)[0], launcher or run_launcher_of(app), blobs=blob_store_of(app),
     )
 
 

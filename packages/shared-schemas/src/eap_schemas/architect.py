@@ -14,7 +14,7 @@ No I/O.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 import hashlib
 import re
@@ -24,9 +24,26 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from eap_schemas import AgentSpec, ApprovalPolicy, KnowledgeBaseRef, McpToolRef, MemoryConfig, ModelRef, ModelSettings
+from eap_schemas.bot import BotSpec
 from eap_schemas.output import OutputSpec
+from eap_schemas.supervision import SupervisionSpec
 from eap_schemas.tools import ARCHITECT_GATED_TOOL_IDS, ungated_always_gated_tools
-from eap_schemas.workflows import MAX_STEPS, AgentStep, BranchStep, ParallelStep, ToolStep, WorkflowSpec
+from eap_schemas.agent_tools import AGENT_TOOL_NAME_PATTERN
+from eap_schemas.workflow_tools import (
+    MAX_WORKFLOW_DESCRIPTION_CHARS,
+    MAX_WORKFLOW_TOOLS_PER_AGENT,
+    WorkflowToolRef,
+)
+from eap_schemas.workflows import (
+    MAX_STEPS,
+    AgentStep,
+    BranchStep,
+    ParallelStep,
+    SleepStep,
+    SubWorkflowStep,
+    ToolStep,
+    WorkflowSpec,
+)
 
 AGENT_ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{1,47}$")
 STEP_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
@@ -43,6 +60,7 @@ ARCHITECT_DENIED_TOOL_PREFIXES: tuple[str, ...] = (
     "kb.",
     "settings.",
     "workflow.",
+    "workflows.",  # the workflow management capability: a person grants it, never a created definition
     "webhook.",
     "knowledge_search",
     "retrieve",
@@ -262,6 +280,20 @@ class AllowlistAgent(BaseModel):
     row_id: str | None = Field(default=None, exclude=True)
 
 
+class AllowlistWorkflow(BaseModel):
+    """A published workflow a `workflow` step may run and an agent may call as a tool (`workflow_tools`). `input_schema` is the published version's: it says what the
+    step's params must be."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str  # slug, else the workflow's uuid
+    name: str
+    published_version: int
+    input_schema: dict[str, Any] = Field(default_factory=dict)
+    # The row id, for compile_workflow only. Excluded from every dump.
+    row_id: str | None = Field(default=None, exclude=True)
+
+
 class Allowlist(BaseModel):
     """What a created agent or workflow of this tenant may use. The single source for the read tool,
     the page's pickers and the compile functions."""
@@ -273,6 +305,7 @@ class Allowlist(BaseModel):
     knowledge_bases: tuple[AllowlistKnowledgeBase, ...] = ()
     models: tuple[AllowlistModel, ...] = ()
     agents: tuple[AllowlistAgent, ...] = ()
+    workflows: tuple[AllowlistWorkflow, ...] = ()
     default_model: str | None = None
 
 
@@ -291,6 +324,17 @@ class ArchitectMcpTool(BaseModel):
 
     server: str = Field(min_length=1, max_length=100)
     tool: str = Field(min_length=1, max_length=128)
+
+
+class ArchitectWorkflowTool(BaseModel):
+    """One workflow the agent may call as a tool; `workflow` is an id of the allowlist's workflows."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    workflow: str = Field(min_length=1, max_length=64)
+    name: str | None = Field(default=None, pattern=AGENT_TOOL_NAME_PATTERN)
+    description: str | None = Field(default=None, max_length=MAX_WORKFLOW_DESCRIPTION_CHARS)
+    mode: Literal["wait", "background"] = "wait"  # background: for a long workflow; the agent gets only a run reference
 
 
 def as_uuid(value: str | None) -> str | None:
@@ -330,11 +374,16 @@ class ArchitectAgentSpec(BaseModel):
     tools: tuple[str, ...] = Field(default=(), max_length=MAX_AGENT_TOOLS)
     mcp_tools: tuple[ArchitectMcpTool, ...] = Field(default=(), max_length=MAX_AGENT_TOOLS)
     knowledge_bases: tuple[str, ...] = Field(default=(), max_length=8)
+    workflow_tools: tuple[ArchitectWorkflowTool, ...] = Field(default=(), max_length=MAX_WORKFLOW_TOOLS_PER_AGENT)
     memory: bool = False
     model_settings: ArchitectModelSettings | None = None
     # A JSON Schema object every answer must match (structured output). A workflow step then reads a field as
     # `steps.<id>.output.<field>`.
     output_schema: dict[str, Any] | None = None
+    # The Bot mark and the supervision settings (eap_schemas.bot, eap_schemas.supervision). null: a save keeps what the
+    # draft has. A value replaces the whole section, so state every setting it should keep.
+    bot: BotSpec | None = None
+    supervision: SupervisionSpec | None = None
 
     @field_validator("name")
     @classmethod
@@ -356,8 +405,98 @@ class ArchitectAgentSpec(BaseModel):
         return value
 
 
-def compile_agent(spec: ArchitectAgentSpec, allowlist: Allowlist) -> AgentSpec:
-    """The full `AgentSpec` for a restricted spec. Raises ValueError("tool_not_allowed: <id>") for a
+def offered_workflows(allowlist: Allowlist) -> dict[str, AllowlistWorkflow]:
+    """The offered workflows an agent's `workflow_tools` may name, keyed by their id and by their row id (what a stored
+    agent spec carries, so a definition read back can be saved again)."""
+    found = [w for w in allowlist.workflows if w.row_id]
+    return {**{w.row_id: w for w in found}, **{w.id: w for w in found}}
+
+
+# The AgentSpec sections every save writes from the restricted format: leaving an optional one out clears it. The
+# format states only part of some (`_keep_draft` keeps the rest of them).
+ARCHITECT_WRITTEN_SECTIONS: tuple[str, ...] = (
+    "spec_version", "name", "instructions", "model", "tools", "mcp_tools", "knowledge_bases", "workflow_tools",
+    "memory", "model_settings", "output", "approvals",
+)
+# Written only when the save states them. Every section in neither list is the draft's, a future one included.
+ARCHITECT_STATED_SECTIONS: tuple[str, ...] = ("bot", "supervision")
+
+
+def compile_agent(spec: ArchitectAgentSpec, allowlist: Allowlist, draft: Mapping[str, Any] | None = None) -> AgentSpec:
+    """The full `AgentSpec` a save of a restricted spec writes. `draft` is the stored draft it replaces (None: a new
+    agent): what the format cannot state is kept from it. One rule:
+
+    - a section in `ARCHITECT_WRITTEN_SECTIONS` is written from `spec`; the settings inside it that the format has no
+      field for stay (a knowledge base's `top_k`, the memory configuration, `top_p`, a workflow tool's limits, the
+      output's name);
+    - `bot` and `supervision` are written when `spec` states them, else kept;
+    - every other section is kept;
+    - a tool the Architect may not grant (`is_denied_tool`) that the draft already lists stays, and an approval a
+      person set stays while its tool does.
+
+    Raises ValueError("agent_invalid: ...") when what is kept and what is written do not make a valid spec together,
+    and as `_compile_stated` does for what the allowlist did not offer."""
+    if draft is None:
+        return _compile_stated(spec, allowlist)
+    kept_tools = [t for t in draft.get("tools") or () if is_denied_tool(t)]
+    spec = spec.model_copy(update={"tools": tuple(t for t in spec.tools if t not in kept_tools)})
+    merged = _keep_draft(spec, _compile_stated(spec, allowlist).model_dump(mode="json"), draft, kept_tools)
+    try:
+        return AgentSpec.model_validate(merged)
+    except ValidationError as exc:
+        raise _agent_invalid(exc) from None
+
+
+def _keep_draft(
+    spec: ArchitectAgentSpec, new: dict[str, Any], draft: Mapping[str, Any], kept_tools: list[str]
+) -> dict[str, Any]:
+    """The draft with the written sections of `new` over it (see `compile_agent`)."""
+    written = {*ARCHITECT_WRITTEN_SECTIONS, *(n for n in ARCHITECT_STATED_SECTIONS if getattr(spec, n) is not None)}
+    merged = {**{k: v for k, v in draft.items() if k not in written}, **new}
+
+    tools = list(new["tools"])
+    for position, tool_id in enumerate(draft.get("tools") or ()):
+        if tool_id in kept_tools:
+            tools.insert(min(position, len(tools)), tool_id)
+    merged["tools"] = tools
+
+    settings = draft.get("model_settings") or {}
+    merged["model_settings"] = {
+        **{k: v for k, v in settings.items() if k not in ArchitectModelSettings.model_fields}, **new["model_settings"],
+    }
+    if "memory" in new and draft.get("memory") is not None:
+        merged["memory"] = draft["memory"]
+    if "knowledge_bases" in new:  # the format names a knowledge base only: its retrieval settings are the draft's
+        old = {ref["id"]: ref for ref in draft.get("knowledge_bases") or ()}
+        merged["knowledge_bases"] = [old.get(ref["id"], ref) for ref in new["knowledge_bases"]]
+    if "workflow_tools" in new:
+        stated = {"workflow_id", *ArchitectWorkflowTool.model_fields}
+        old = {ref["workflow_id"]: ref for ref in draft.get("workflow_tools") or ()}
+        merged["workflow_tools"] = [
+            {**{k: v for k, v in old.get(ref["workflow_id"], {}).items() if k not in stated}, **ref}
+            for ref in new["workflow_tools"]
+        ]
+    if "output" in new and draft.get("output"):
+        merged["output"] = {**draft["output"], **new["output"]}
+
+    approvals = draft.get("approvals") or {}
+    gateable = {*tools, *(f"{ref['server']}/{ref['tool']}" for ref in new.get("mcp_tools") or ())}
+    gated = [entry for entry in approvals.get("tools") or () if entry in gateable]
+    gated += [entry for entry in (new.get("approvals") or {}).get("tools") or () if entry not in gated]
+    if gated:
+        merged["approvals"] = {**approvals, "tools": gated}
+    else:
+        merged.pop("approvals", None)
+    return merged
+
+
+def _agent_invalid(exc: ValidationError) -> ValueError:
+    problems = "; ".join(e["msg"].removeprefix("Value error, ") for e in exc.errors())
+    return ValueError(f"agent_invalid: {problems}")
+
+
+def _compile_stated(spec: ArchitectAgentSpec, allowlist: Allowlist) -> AgentSpec:
+    """The full `AgentSpec` for what a restricted spec states. Raises ValueError("tool_not_allowed: <id>") for a
     tool (or MCP tool, as "server/tool") the allowlist did not offer or the code denylist forbids,
     and `model_not_allowed`, `model_required`, `knowledge_base_not_allowed` likewise.
 
@@ -378,6 +517,10 @@ def compile_agent(spec: ArchitectAgentSpec, allowlist: Allowlist) -> AgentSpec:
             raise ValueError(f"knowledge_base_not_allowed: {kb}")
     from eap_schemas.architect_seed import rank_model_ids  # lazy: architect_seed imports this module
 
+    callable_ = offered_workflows(allowlist)
+    for ref in spec.workflow_tools:
+        if ref.workflow not in callable_:
+            raise ValueError(f"workflow_not_allowed: {ref.workflow}")
     ranked = rank_model_ids([m.id for m in allowlist.models])
     # A tenant with no default model has none to give; otherwise the ranked pick, not the first listed.
     model_id = spec.model or ((ranked[0] if ranked else None) if allowlist.default_model else None)
@@ -398,6 +541,12 @@ def compile_agent(spec: ArchitectAgentSpec, allowlist: Allowlist) -> AgentSpec:
             tools=tuple(spec.tools),
             mcp_tools=tuple(McpToolRef(server=r.server, tool=r.tool) for r in spec.mcp_tools),
             knowledge_bases=tuple(KnowledgeBaseRef(id=kb) for kb in spec.knowledge_bases),
+            workflow_tools=tuple(
+                WorkflowToolRef(
+                    workflow_id=callable_[r.workflow].row_id, name=r.name, description=r.description, mode=r.mode
+                )
+                for r in spec.workflow_tools
+            ),
             memory=MemoryConfig() if spec.memory else None,
             model_settings=ModelSettings(
                 temperature=settings.temperature if settings else None,
@@ -405,10 +554,11 @@ def compile_agent(spec: ArchitectAgentSpec, allowlist: Allowlist) -> AgentSpec:
             ),
             approvals=ApprovalPolicy(tools=tuple(dict.fromkeys(gated))) if gated else None,
             output=OutputSpec(json_schema=spec.output_schema) if spec.output_schema is not None else None,
+            bot=spec.bot,
+            supervision=spec.supervision,
         )
     except ValidationError as exc:
-        problems = "; ".join(e["msg"].removeprefix("Value error, ") for e in exc.errors())
-        raise ValueError(f"agent_invalid: {problems}") from None
+        raise _agent_invalid(exc) from None
 
 
 # ------------------------------------------------------------------------------- workflow format
@@ -496,14 +646,53 @@ class ArchitectBranchStep(_Step):
     default: str = Field(min_length=1, max_length=32)
 
 
+class ArchitectSleepStep(_Step):
+    """Wait durably, then continue: exactly one of `duration` (seconds or ISO 8601 such as "P3D", 1 s to 30 days)
+    and `until` (an ISO 8601 time with an offset). Either may be a whole-value `{{...}}` placeholder, a `$ref` or a
+    `$template`. `next` is a step id or "end"; absent means the following step."""
+
+    kind: Literal["sleep"] = "sleep"
+    duration: Any = None
+    until: Any = None
+    next: str | None = None
+
+    @model_validator(mode="after")
+    def _one_of(self) -> "ArchitectSleepStep":
+        if (self.duration is None) == (self.until is None):
+            raise ValueError("a sleep step needs exactly one of duration and until")
+        return self
+
+
+class ArchitectCallStep(_Step):
+    """Run another published workflow as a child run and wait for it; its output is the step's output. `workflow` is
+    an id of list_approved_tools.workflows, `params` its input (values as in a tool step's params), `version` pins a
+    published version (absent: the latest one when the run starts). At most one of `timeout` (seconds or ISO 8601,
+    up to 90 days) and `deadline` bounds the wait; `on_timeout` "continue" then goes to `timeout_next`."""
+
+    kind: Literal["workflow"] = "workflow"
+    workflow: str = Field(min_length=1, max_length=64)
+    version: int | None = Field(default=None, ge=1)
+    params: dict[str, Any] = Field(default_factory=dict)
+    next: str | None = None
+    on_error: Literal["fail", "continue"] = "fail"
+    timeout: Any = None
+    deadline: Any = None
+    on_timeout: Literal["fail", "continue"] = "fail"
+    timeout_next: str | None = None
+
+
 ArchitectStep = Annotated[
-    Union[ArchitectAgentStep, ArchitectParallelStep, ArchitectToolStep, ArchitectBranchStep], Field(discriminator="kind")
+    Union[
+        ArchitectAgentStep, ArchitectParallelStep, ArchitectToolStep, ArchitectBranchStep, ArchitectSleepStep,
+        ArchitectCallStep,
+    ],
+    Field(discriminator="kind"),
 ]
 
 
 class ArchitectWorkflowSpec(BaseModel):
     """The workflow format the Architect may write: 1 up to the platform's step cap (`workflows.MAX_STEPS`; a parallel step and each of its
-    branches count) of kind agent, tool, branch or parallel (2 to 4 agent branches). Steps run in list order unless a step names a `next` (or a branch picks one). No loops or code
+    branches count) of kind agent, tool, workflow, branch, sleep or parallel (2 to 4 agent branches). Steps run in list order unless a step names a `next` (or a branch picks one). No loops or code
     steps. Without `input_schema` the workflow takes `{input: string}` and prompts and tool params may use
     `{{input}}`, `{{previous}}` and `{{steps.<id>}}`; with `input_schema` (an object schema) a step reads
     `input.<field>` through `$ref` / `$template`."""
@@ -516,6 +705,9 @@ class ArchitectWorkflowSpec(BaseModel):
     input_description: str = Field(default="The text to work on.", max_length=300)
     input_schema: dict[str, Any] | None = None
     output_schema: dict[str, Any] | None = None
+    # How long one run may live (`limits.max_run_duration`: seconds or ISO 8601, at most 365 days); the compiled
+    # workflow's own validation bounds it.
+    max_run_duration: int | str | None = None
     steps: tuple[ArchitectStep, ...] = Field(min_length=1, max_length=MAX_STEPS)
 
     @field_validator("steps", mode="before")
@@ -609,6 +801,7 @@ def compile_workflow(spec: ArchitectWorkflowSpec, allowlist: Allowlist) -> Workf
     joins at the step after it, so it cannot be last. Pure: the same input gives the same spec."""
     tools = {t.id for t in allowlist.tools}
     agents = {a.id: a for a in allowlist.agents}
+    workflows = {w.id: w for w in allowlist.workflows}
 
     def agent_uuid(slug: str) -> UUID:
         found = agents.get(slug)
@@ -650,6 +843,37 @@ def compile_workflow(spec: ArchitectWorkflowSpec, allowlist: Allowlist) -> Workf
             ))
             known.add(step.id)
             previous = step.id
+        elif isinstance(step, ArchitectCallStep):
+            found = workflows.get(step.workflow)
+            if found is None or found.row_id is None:
+                raise ValueError(f"workflow_not_allowed: {step.workflow}")
+            if step.timeout_next is not None and step.timeout_next not in ids:
+                raise ValueError(f"unknown_step: timeout_next '{step.timeout_next}' is not a step of this workflow")
+            wait = {k: v for k, v in (("timeout", step.timeout), ("deadline", step.deadline)) if v is not None}
+            try:
+                steps.append(SubWorkflowStep(
+                    id=step.id, workflow_id=UUID(found.row_id), version=step.version,
+                    next=target(step.next, following), input=_params_input(step.params, previous, known),
+                    on_error=step.on_error, on_timeout=step.on_timeout, timeout_next=step.timeout_next,
+                    **_params_input(wait, previous, known),
+                ))
+            except ValidationError as exc:
+                problems = "; ".join(e["msg"].removeprefix("Value error, ") for e in exc.errors())
+                raise ValueError(f"workflow_invalid: {problems}") from None
+            known.add(step.id)
+            previous = step.id
+        elif isinstance(step, ArchitectSleepStep):
+            kind = "duration" if step.duration is not None else "until"
+            value = step.duration if step.duration is not None else step.until
+            try:
+                steps.append(SleepStep(
+                    id=step.id, next=target(step.next, following),
+                    **_params_input({kind: value}, previous, known),
+                ))
+            except ValidationError as exc:
+                problems = "; ".join(e["msg"].removeprefix("Value error, ") for e in exc.errors())
+                raise ValueError(f"workflow_invalid: {problems}") from None
+            known.add(step.id)  # readable as steps.<id>.output.woke_at; {{previous}} stays the answer before it
         elif isinstance(step, ArchitectBranchStep):
             cases = tuple(
                 {**c, "next": target(c.get("next"), None)} if isinstance(c, dict) and c.get("next") is not None else c
@@ -684,6 +908,7 @@ def compile_workflow(spec: ArchitectWorkflowSpec, allowlist: Allowlist) -> Workf
             output_schema=spec.output_schema,
             steps=tuple(steps),
             start=top[0].id,
+            limits=None if spec.max_run_duration is None else {"max_run_duration": spec.max_run_duration},
         )
     except ValidationError as exc:
         problems = "; ".join(e["msg"].removeprefix("Value error, ") for e in exc.errors())
@@ -705,16 +930,22 @@ __all__ = [
     "AllowlistMcpServer",
     "AllowlistModel",
     "AllowlistTool",
+    "AllowlistWorkflow",
     "ArchitectAgentSpec",
     "ArchitectAgentStep",
     "ArchitectBranch",
     "ArchitectBranchStep",
+    "ArchitectCallStep",
     "ArchitectMcpTool",
     "ArchitectModelSettings",
     "ArchitectParallelStep",
+    "ArchitectSleepStep",
     "ArchitectToolStep",
+    "ArchitectWorkflowTool",
     "ArchitectWorkflowSpec",
     "ARCHITECT_GATED_TOOL_IDS",
+    "ARCHITECT_STATED_SECTIONS",
+    "ARCHITECT_WRITTEN_SECTIONS",
     "ARCHITECT_READ_TOOL_IDS",
     "ARCHITECT_TOOL_IDS",
     "GATED_TOOL_IDS",

@@ -1,41 +1,12 @@
 // Typed client for runs API with SSE streaming support
-import { refusedMessage } from "./access";
+import { ApiError, apiErrorFromResponse, apiHeaders, BASE_URL } from "./api";
 import { parseSSE } from "./sse";
 
-import { BASE_URL } from "./base-url";
-import { authorizationHeaders } from "./credentials";
+export { ApiError, BASE_URL };
 
-export { BASE_URL };
-
-export class ApiError extends Error {
-  constructor(public status: number, message: string) {
-    super(message);
-    this.name = "ApiError";
-  }
-}
-
-function apiHeaders(extra: HeadersInit = {}): HeadersInit {
-  return { ...authorizationHeaders(), ...extra };
-}
-
-async function apiErrorFromResponse(response: Response): Promise<ApiError> {
-  let message = `HTTP ${response.status}`;
-  try {
-    const data = await response.json();
-    if (typeof data.detail === "string") {
-      message = data.detail;
-    } else if (Array.isArray(data.detail)) {
-      message = data.detail.map((e: { msg?: unknown }) => String(e.msg ?? "")).join(", ");
-    }
-    message = (await refusedMessage(response.status, data)) ?? message;
-  } catch {
-    // Keep the status fallback for a non-JSON response.
-  }
-  return new ApiError(response.status, message);
-}
-
-/** `waiting_approval` (AC.6) is a display status only: a running run with an open tool approval. */
-export type RunStatus = "queued" | "running" | "recovering" | "waiting_approval" | "completed" | "skipped" | "failed" | "needs_attention";
+/** `waiting_approval` (AC.6) is a display status only: a running run with an open tool approval. `sleeping` too:
+ *  a workflow run waiting in a `sleep` step (`wake_at`). */
+export type RunStatus = "queued" | "running" | "recovering" | "waiting_approval" | "sleeping" | "completed" | "skipped" | "failed" | "needs_attention";
 
 /**
  * What a run executed. `kb_ingest` is a knowledge-base ingestion run (the RAG branch's
@@ -55,6 +26,13 @@ export const RUN_KIND_LABELS: Record<RunKind, string> = {
   // RM.29: a knowledge-base source sync run (0029_kb_sources).
   kb_source_sync: "KB source sync",
 };
+
+/** Every run kind, in filter order: the one list the URL parsers and the Kind filters read. */
+export const RUN_KINDS = Object.keys(RUN_KIND_LABELS) as readonly RunKind[];
+
+export function isRunKind(value: unknown): value is RunKind {
+  return (RUN_KINDS as readonly unknown[]).includes(value);
+}
 
 export interface Run {
   run_id: string;
@@ -79,6 +57,8 @@ export interface Run {
   knowledge_base_id?: string | null;
   status: string;
   display_status: RunStatus;
+  /** A sleeping run's next wake-up (ISO 8601); null otherwise. */
+  wake_at?: string | null;
   /** How often DBOS resumed the run's workflow after a worker crash or a deploy (0 when never); `recovered` is `> 0`. */
   recovery_attempts?: number;
   recovered?: boolean;
@@ -127,7 +107,7 @@ export interface RunEvent {
   type:
     | "run_started" | "model_message" | "tool_call" | "tool_result" | "run_completed" | "run_failed"
     // Workflow runs (task 3.8): one key per step and phase.
-    | "step_started" | "step_waiting" | "step_approved" | "step_rejected" | "step_timed_out"
+    | "step_started" | "step_sleeping" | "step_waiting" | "step_approved" | "step_rejected" | "step_timed_out" | "step_reminder" | "step_deadline"
     | "step_completed" | "step_failed"
     // Processors (P0.17): one per processor that ran, keyed `processor:{phase}:{i}` (or
     // `processor:output:{i}:model:{n}`). Data: phase, index, processor_type, action, match_counts,
@@ -142,11 +122,17 @@ export interface RunEvent {
     | "system_context_loaded"
     // Agent-bound grants: a refused use of an MCP server or a secret (message, reason, resource; names only).
     | "permission_denied"
+    // Run subscriptions: after `end`, what a subscription did about this run ({state, turn_run_id, reason}).
+    | "subscription_delivery"
+    // Messages between a supervising run and its background children: {message_id, kind, direction, peer_run_id, body}.
+    | "agent_message_sent" | "agent_message_received" | "agent_message_undelivered" | "agent_question_escalated"
     // Agent capabilities (AC.4, AC.6): a rejected structured-output candidate, and tool approvals.
     | "output_retry"
     | "tool_approval_waiting" | "tool_approved" | "tool_denied" | "tool_approval_timed_out"
     // Agents as tools: the caller's log, keys `agent_tool:{call}:started|completed`; data has the child run id.
     | "agent_tool_started" | "agent_tool_completed"
+    // Workflows as tools: the caller's log, keys `workflow_tool:{call}:started|completed`; data has the child run id.
+    | "workflow_tool_started" | "workflow_tool_completed"
     // Eval runs (AC.11): one per case, status and counts only.
     | "eval_case_result"
     // Workflow loops (loops D4, D12): one per iteration (`loop:{S}:started|completed|failed`), and
@@ -155,6 +141,8 @@ export interface RunEvent {
     | "cancel_requested"
     // Reusable scorers (W2.3): written by the worker after a run, key `score:{scorer_id}`.
     | "score"
+    // An LLM-judge scorer reserved a judge call of the daily cap, key `score:call:{scorer_id}`.
+    | "score_judge_requested"
     // Message feedback (W2.4): legacy, no longer written (feedback is per user; see docs/ag-ui.md).
     | "message_feedback";
   data: RunEventData;
@@ -288,6 +276,8 @@ export async function listEvents(runId: string, afterSeq?: number, signal?: Abor
  *   seq <= the last received seq is dropped (seq 0 is the first real event, -1 means none yet).
  * - Each attempt resumes from the last received seq with `Last-Event-ID` (omitted on a fresh start).
  * - `delta` and `status` frames are forwarded as-is; partial text is the caller's job (deltaReducer).
+ * - A refused or failed attempt gives `onError` lib/api's ApiError (a policy refusal reaches the refusal notice,
+ *   as for any other call) and is retried.
  * - It stops for good after `run_completed`/`run_failed`, a 404, a clean close right after a
  *   terminal run status (the server's way of saying "you already have the final event"), or when
  *   the returned function is called, which also aborts the in-flight fetch.
@@ -326,6 +316,7 @@ export function subscribeRun(
 
   const loop = async () => {
     let failures = 0;
+    let failure = null as { answer: string; error: ApiError } | null;
     while (!stopped) {
       const ac = new AbortController();
       controller = ac;
@@ -341,9 +332,14 @@ export function subscribeRun(
           end("not_found");
           return;
         }
-        if (!response.ok || !response.body) {
-          throw new Error(`run stream failed: HTTP ${response.status}`);
+        if (!response.ok) {
+          // The same failure again keeps its error: a refusal is reported once, not on every retry.
+          const answer = `${response.status} ${await response.clone().text().catch(() => "")}`;
+          if (failure?.answer !== answer) failure = { answer, error: await apiErrorFromResponse(response) };
+          throw failure.error;
         }
+        if (!response.body) throw new Error("run stream failed: the answer has no body");
+        failure = null;
 
         for await (const frame of parseSSE(response.body)) {
           if (stopped) return;

@@ -77,7 +77,6 @@ export function useStuckIngests(documents: readonly KnowledgeDocument[]): StuckI
         },
         (reason: unknown) => {
           if (!mounted.current) return;
-          // lib/runs throws its own ApiError: read the status, not the class.
           if ((reason as { status?: unknown } | null)?.status === 404) setRuns((current) => ({ ...current, [runId]: null }));
           // Any other failure: try again at the next check.
           else fetchedAt.current.delete(runId);

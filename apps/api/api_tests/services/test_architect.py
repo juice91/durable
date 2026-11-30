@@ -1,5 +1,6 @@
 """ArchitectService with a fake run starter: the drafter run and its failures, the model check."""
 
+import asyncio
 import json
 import uuid
 from types import SimpleNamespace
@@ -32,7 +33,7 @@ class Runs:
         self.started.append((tenant_id, agent_id, input_text))
         return StartedRun(run={"id": str(uuid.uuid4())}, created=True)
 
-    def wait_for_run(self, tenant_id, run_id, *, timeout, poll_interval=0.5):
+    async def wait_for_run(self, tenant_id, run_id, *, timeout, poll_interval=0.5):
         if self.timeout:
             raise RunWaitTimeout()
         return self.finished
@@ -50,7 +51,7 @@ def drafter_answer(output, status="completed", **extra):
 
 
 def run(runs, prompt="p"):
-    return service(runs).run_drafter(TENANT, str(uuid.uuid4()), prompt, "agent")
+    return asyncio.run(service(runs).run_drafter(TENANT, str(uuid.uuid4()), prompt, "agent"))
 
 
 def test_run_drafter_parses_the_answer_and_strips_assumptions():
@@ -88,7 +89,7 @@ def test_run_drafter_waits_with_the_module_timeout(monkeypatch):
     monkeypatch.setattr(architect_module, "DRAFT_TIMEOUT_S", 0.5)
     run(runs)
     assert seen["timeout"] == 0.5
-    service(runs).run_drafter(TENANT, str(uuid.uuid4()), "p", "agent", 7.0)
+    asyncio.run(service(runs).run_drafter(TENANT, str(uuid.uuid4()), "p", "agent", 7.0))
     assert seen["timeout"] == 7.0
 
 

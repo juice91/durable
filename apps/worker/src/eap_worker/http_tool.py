@@ -6,11 +6,12 @@ The platform's general HTTP tool: a workflow can call a JSON API with a credenti
 - Arguments: `eap_schemas.tools.HttpRequestInput`. The tool itself answers the stable codes
   `url_not_https` and `body_conflict` (a result, so an agent run and a workflow step see the same).
 - Secrets: a string equal to `secret:<name>` in headers, query, json or body, or containing one (headers
-  only: `Bearer secret:<name>`), is replaced by the tenant's stored value inside this call, right before the
-  request is sent (the same store the MCP and built-in tool paths read, eap_worker.secret_refs). The recorded
+  only: `Bearer secret:<name>`), is replaced by the tenant's stored value by the guarded call every tool goes
+  through (eap_worker.guarded_call, from this tool's declaration), right before this tool runs. The recorded
   arguments, events, spans and the step output keep the reference only. The response (headers, json, text) is
-  redacted with `secret_variants` of the values used. An unknown reference is the result `secret_not_found`
-  and nothing is sent. The run's SecretFunctionToolset leaves this tool alone (it resolves for itself).
+  redacted here with `secret_variants` of the values used, on every exit and after any redirect, as are the
+  `location` header and `redirected_from`. An unknown reference is the result `secret_not_found`
+  and nothing is sent.
 - Outbound: the tenant `OutboundPolicy` through its `GuardedTransport` (https only, public addresses only,
   checked again at connect, redirects are followed when `max_redirects > 0`; each hop is checked like a new
   request and must stay on the same host or an allowed one).
@@ -19,10 +20,13 @@ The platform's general HTTP tool: a workflow can call a JSON API with a credenti
   `http_connect_failed`, `secret_not_found`, `secret_unreadable`, `response_too_large`. The messages are fixed
   texts: never the URL, a header or an exception text.
 - `max_redirects`: integer 0 to 5, default 0. When > 0, redirects (301/302/303/307/308) are followed up to the
-  limit. Each hop is checked like a new request and must stay on the same host as the original URL or in
-  `allowed_hosts` (when provided). Cross-host hops drop `Authorization` and `Cookie` headers. 303 and 301/302 on
-  POST switch to GET without a body; 307/308 keep the method and body. The result gains `redirected_from` (the
-  chain of URLs) only when at least one hop was followed.
+  limit. Each hop is checked like a new request and must stay on the same host and port as the original URL or go
+  to a host in `redirect_allowed_hosts` (host names, at most 20; no other `allowed_hosts` applies to redirects).
+  Another port counts as another host. Cookies a server set are not carried to another host. A cross-host hop drops the `Authorization` and `Cookie` headers and every header,
+  query parameter and body that holds a secret value, for that hop and all later ones; a location that holds one
+  is not followed to another host (`redirect_refused`). 303 and 301/302 on POST switch to GET without a body;
+  307/308 otherwise keep the method and body (a `body_from_url` body included). The result gains `redirected_from`
+  (the chain of URLs) only when at least one hop was followed.
 - `body_from_url` (`HttpBodySource`: `url`, `max_bytes` default 1,000,000 and at most 5,000,000, `allowed_hosts`): the
   request body is fetched first, by a GET through the same guarded client (https only, public addresses only,
   redirects not followed: a 3xx is refused), from a host in `allowed_hosts` only, and must answer `image/*`; at
@@ -42,9 +46,11 @@ The platform's general HTTP tool: a workflow can call a JSON API with a credenti
   result with `text` cut to 4 KiB. `drop_response_paths` applies before `response_query`.
 - Gating: an agent run's call that names a secret waits for an approval (`SpecCapability`,
   eap_worker.capabilities); a workflow tool step does not (the spec was published by a person).
+- Repeats: a request other than GET goes on the side-effect ledger, in an agent run as in a workflow step: it
+  is not sent again after a crash (`needs_attention`).
 - Architect notes: article pages often answer 301 to a canonical URL (trailing slash, www); set `max_redirects: 3`
   on page fetches to follow these redirects safely, with each hop checked like a new request and constrained to
-  the same host or hosts listed in `allowed_hosts`.
+  the same host or hosts listed in `redirect_allowed_hosts`.
 """
 
 from __future__ import annotations
@@ -52,10 +58,10 @@ from __future__ import annotations
 import asyncio
 import json as jsonlib
 import logging
-import re
 import time
-from urllib.parse import urljoin, urlsplit
-from collections.abc import Callable, Sequence
+from urllib.parse import unquote, unquote_plus, urljoin, urlsplit
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import httpx2
@@ -64,8 +70,7 @@ from pydantic_ai import RunContext
 from pydantic_core import to_jsonable_python
 
 from eap_runtime import RunDeps, ToolRegistry
-from eap_schemas.http_request import EMBEDDED_REF, http_request_secret_names, http_request_summary
-from eap_schemas.secrets import is_secret_ref
+from eap_schemas.http_request import http_request_summary
 from eap_schemas.tools import (
     HTTP_MAX_REDUCED_RESPONSE_BYTES_CAP,
     HTTP_MAX_RESPONSE_BYTES_CAP,
@@ -76,17 +81,15 @@ from eap_schemas.tools import (
     HttpParseFeed,
     HttpResponseQuery,
 )
-from eap_secrets import SecretsError
 from eap_secrets.outbound import OutboundBlocked, OutboundPolicy
 from eap_secrets.outbound_errors import walk_chain
-from eap_secrets.redaction import mask_split_secrets, redact, secret_variants
+from eap_secrets.redaction import cut_redacted, mask_split_secrets, redact, secret_variants
 from typing import Annotated, Literal
 
 from eap_worker.feed_tool import feed_parse
 from eap_worker.html_extract_tool import html_extract
 from eap_worker.json_query_tool import json_query
-from eap_worker.grants import PERMISSION_DENIED, denial_for_secrets, record_denial
-from eap_worker.secret_refs import SecretRefNotFound, secret_store
+from eap_worker.guarded_call import secret_values
 
 log = logging.getLogger("eap_worker.http_tool")
 
@@ -117,60 +120,6 @@ def new_client(policy: OutboundPolicy, timeout_s: float) -> httpx2.AsyncClient:
     return client
 
 
-def secret_lookup(ctx: RunContext[Any]) -> Callable[[str], str | None]:
-    """name -> the tenant's stored value or None (blocking). A seam for tests."""
-    from eap_worker.runtime import get_runtime
-
-    store = secret_store(get_runtime().engine)
-    tenant_id = ctx.deps.tenant_id
-    return lambda name: store.resolve(tenant_id, name)
-
-
-# ------------------------------------------------------------------------------------- secrets
-
-
-def _resolve_header(value: str, lookup: Callable[[str], str | None], used: list[str]) -> str:
-    def sub(match: re.Match[str]) -> str:
-        resolved = lookup(match.group(1))
-        if resolved is None:
-            raise SecretRefNotFound(match.group(0))
-        used.append(resolved)
-        return resolved
-
-    return EMBEDDED_REF.sub(sub, value)
-
-
-def _resolve_exact(value: Any, lookup: Callable[[str], str | None], used: list[str]) -> Any:
-    if isinstance(value, str):
-        name = is_secret_ref(value)
-        if name is None:
-            return value
-        resolved = lookup(name)
-        if resolved is None:
-            raise SecretRefNotFound(value)
-        used.append(resolved)
-        return resolved
-    if isinstance(value, dict):
-        return {k: _resolve_exact(v, lookup, used) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_resolve_exact(v, lookup, used) for v in value]
-    return value
-
-
-def resolve_request(
-    request: dict[str, Any], lookup: Callable[[str], str | None]
-) -> tuple[dict[str, Any], list[str]]:
-    """`request` ({headers, query, json, body}) with every reference replaced, and the values used (blocking)."""
-    used: list[str] = []
-    out = dict(request)
-    if request.get("headers"):
-        out["headers"] = {k: _resolve_header(v, lookup, used) for k, v in request["headers"].items()}
-    for key in ("query", "json", "body"):
-        if request.get(key) is not None:
-            out[key] = _resolve_exact(request[key], lookup, used)
-    return out, used
-
-
 # ------------------------------------------------------------------------------------- response
 
 
@@ -190,12 +139,28 @@ _FAILURES = {
 }
 
 
+def _redact_url(url: str, variants: list[str]) -> str:
+    """`url` redacted; also when a value only shows once the URL is percent- or form-decoded."""
+    red = redact(url, variants)
+    for decoded in (unquote(red), unquote_plus(red)):
+        clean = redact(decoded, variants)
+        if clean != decoded:
+            return clean
+    return red
+
+
+def _header_value(name: str, value: str, variants: list[str]) -> str:
+    """Redacted first, cut second: a cut value could keep a part that no longer matches."""
+    clean = _redact_url(value, variants) if name == "location" else redact(value, variants)
+    return clean[:MAX_HEADER_VALUE_CHARS]
+
+
 def _kept_headers(headers: httpx2.Headers, variants: list[str]) -> dict[str, str]:
     kept: dict[str, str] = {}
     for name, value in headers.items():
         lowered = name.lower()
         if lowered in RESPONSE_HEADERS or lowered.startswith(RESPONSE_HEADER_PREFIXES):
-            kept[lowered] = redact(value[:MAX_HEADER_VALUE_CHARS], variants)
+            kept[lowered] = _header_value(lowered, value, variants)
     return kept
 
 
@@ -217,14 +182,11 @@ def _is_json(content_type: str) -> bool:
 
 
 def _text_window(raw: bytes, cap: int, more: bool, variants: list[str]) -> tuple[str, bool]:
-    """The redacted text of `raw` cut to `cap` bytes: nothing that could be part of a secret straddling the
-    cut is left (the last `width` characters of a longer body are dropped before the cut)."""
-    text = raw.decode("utf-8", errors="replace")
-    red = redact(text, variants)
+    """The redacted text of `raw` cut to `cap` bytes, with nothing that could be part of a secret straddling a
+    cut (`cut_redacted`; `more`: the body goes on after `raw`)."""
+    # One character past the cap, so an overflow still shows in the byte length below.
+    red = cut_redacted(raw.decode("utf-8", errors="replace"), variants, cap + 1, more=more)
     truncated = more or len(raw) > cap
-    if variants and more:
-        width = max(len(v) for v in variants) + 4
-        red = red[: max(0, len(red) - width)]
     cut = red.encode("utf-8")
     if len(cut) > cap:
         cut = cut[:cap]
@@ -415,189 +377,113 @@ def _reducer(ctx: RunContext[RunDeps], url: str, response_query: Any, extract_ht
     return None
 
 
-# ------------------------------------------------------------------------------------- redirect following helper
+# ------------------------------------------------------------------------------------- sending and redirects
+
+REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+CREDENTIAL_HEADERS = ("authorization", "cookie")
 
 
-def _host_matches(base_url: str, allowed_hosts: list[str] | None) -> set[str]:
-    """Return the set of allowed hosts: base URL's host plus any in allowed_hosts."""
-    base_host = (urlsplit(base_url).hostname or "").lower()
-    return {base_host, *(h.strip().lower() for h in allowed_hosts or [])}
+def _origin(url: str) -> tuple[str, int]:
+    """The host and port of an https URL: what "the same host" compares."""
+    parts = urlsplit(url)
+    return (parts.hostname or "").lower(), 443 if parts.port is None else parts.port
 
 
-def _strip_sensitive_headers(headers: dict[str, str] | None, original_host: str, target_host: str) -> dict[str, str] | None:
-    """Strip Authorization and Cookie headers on cross-host hops."""
-    if headers is None:
-        return None
-    if original_host == target_host:
-        return headers
-    return {k: v for k, v in headers.items() if k.lower() not in ("authorization", "cookie")}
+@dataclass
+class _Outgoing:
+    """What the next hop sends."""
+
+    method: str
+    headers: dict[str, str] | None
+    query: dict[str, str] | None
+    json: Any
+    content: bytes | None
+
+    def drop_body(self) -> None:
+        self.json = None
+        self.content = None
+
+    def leave_host(self, variants: list[str]) -> None:
+        """Remove the credential headers and everything that holds a secret value, before another host."""
+
+        def holds(value: Any) -> bool:
+            return redact(value, variants) != value
+
+        if self.headers is not None:
+            self.headers = {
+                k: v for k, v in self.headers.items() if k.lower() not in CREDENTIAL_HEADERS and not holds(v)
+            }
+        if self.query is not None:
+            kept = {k: v for k, v in self.query.items() if not holds(k) and not holds(v)}
+            if len(kept) != len(self.query):
+                self.query = kept or None  # None keeps the location's own query; {} would erase it
+        if self.json is not None and holds(self.json):
+            self.json = None
+        # a text body, or the body source's bytes, read as text
+        if self.content is not None and holds(self.content.decode("utf-8", errors="replace")):
+            self.content = None
 
 
-async def _follow_redirects(
+def _refused(response: httpx2.Response, location: str, variants: list[str], message: str) -> dict[str, Any]:
+    return {
+        "status": response.status_code,
+        "ok": False,
+        "headers": {"location": _header_value("location", location, variants)},
+        "error": {"code": "redirect_refused", "message": message},
+    }
+
+
+async def _send(
     client: httpx2.AsyncClient,
     policy: OutboundPolicy,
-    method: str,
-    url: str,
-    headers: dict[str, str] | None,
-    query: dict[str, str] | None,
-    json: Any,
-    body: str | None,
-    timeout_s: int,
+    outgoing: _Outgoing,
+    chain: list[str],
     max_redirects: int,
-    original_host: str,
     allowed_hosts: list[str] | None,
-    started: float,
-    max_response_bytes: int,
-    drop_response_paths: Sequence[str],
-    reducer: Reducer | None,
+    answer: Callable[[httpx2.Response], Awaitable[dict[str, Any]]],
+    variants: list[str],
 ) -> dict[str, Any]:
-    """Follow redirects up to max_redirects hops."""
-    redirect_chain: list[str] = [url]
-    current_url = url
-    current_method = method
-    current_headers = headers
-    current_query = query
-    current_json = json
-    current_body = body
-    current_host = original_host
-    
+    """Send `outgoing` to `chain[-1]`, follow at most `max_redirects` redirects (each URL is appended to `chain`)
+    and return the result. `variants` stays the same for every hop."""
     for hop in range(max_redirects + 1):
-        try:
-            async with asyncio.timeout(timeout_s):
-                # Prepare request
-                kwargs: dict[str, Any] = {"headers": current_headers, "params": current_query}
-                if current_json is not None:
-                    kwargs["json"] = current_json
-                elif current_body is not None:
-                    kwargs["content"] = current_body.encode("utf-8")
-                
-                async with client.stream(current_method, current_url, **kwargs) as response:
-                    # Check if redirect
-                    if response.status_code not in (301, 302, 303, 307, 308):
-                        # Non-redirect response - final result
-                        variants = list(secret_variants([]))  # empty variants since secrets already used
-                        result = await _answer(response, max_response_bytes, variants, started, drop_response_paths, reducer)
-                        if len(redirect_chain) > 1:
-                            result["redirected_from"] = redirect_chain
-                        return result
-                    
-                    # Get location header
-                    location = response.headers.get("location")
-                    if not location:
-                        # Redirect without location - return the redirect response
-                        variants = list(secret_variants([]))
-                        result = to_jsonable_python(await _answer(response, max_response_bytes, variants, started, drop_response_paths, reducer))
-                        if len(redirect_chain) > 1:
-                            result["redirected_from"] = redirect_chain
-                        return result
-                    
-                    # Resolve location URL
-                    try:
-                        target_url = urljoin(current_url, location)
-                        target_parts = urlsplit(target_url)
-                    except ValueError:
-                        variants = list(secret_variants([]))
-                        result = _error("redirect_refused", "the redirect location is not a valid URL")
-                        if len(redirect_chain) > 1:
-                            result["redirected_from"] = redirect_chain
-                        return result
-                    
-                    # Check scheme
-                    if target_parts.scheme != "https":
-                        variants = list(secret_variants([]))
-                        result = _error("redirect_refused", "redirects must be to https only")
-                        if len(redirect_chain) > 1:
-                            result["redirected_from"] = redirect_chain
-                        return result
-                    
-                    # Get target host
-                    target_host = (target_parts.hostname or "").lower()
-                    if not target_host:
-                        variants = list(secret_variants([]))
-                        result = _error("redirect_refused", "the redirect location has no valid host")
-                        if len(redirect_chain) > 1:
-                            result["redirected_from"] = redirect_chain
-                        return result
-                    
-                    # Check if we've exceeded max redirects
-                    if hop >= max_redirects:
-                        variants = list(secret_variants([]))
-                        result = {
-                            "status": response.status_code,
-                            "ok": False,
-                            "headers": {"location": redact(location, variants)},
-                            "error": {"code": "redirect_refused", "message": "maximum redirects exceeded"},
-                        }
-                        if len(redirect_chain) > 1:
-                            result["redirected_from"] = redirect_chain
-                        return result
-                    
-                    # Resolve and check addresses at connect time for every hop
-                    try:
-                        await policy.resolve_checked(target_host, target_parts.port or 443)
-                    except OutboundBlocked as exc:
-                        variants = list(secret_variants([]))
-                        result = {
-                            "status": response.status_code,
-                            "ok": False,
-                            "headers": {"location": redact(location, variants)},
-                            "error": {"code": "redirect_refused", "message": f"{exc.code}: {exc}"},
-                        }
-                        if len(redirect_chain) > 1:
-                            result["redirected_from"] = redirect_chain
-                        return result
-                    
-                    # Host must be same as original or in allowed_hosts
-                    if target_host != current_host:
-                        # Build allowed hosts set from original URL
-                        allowed_set = _host_matches(redirect_chain[0], allowed_hosts)
-                        if target_host not in allowed_set:
-                            variants = list(secret_variants([]))
-                            result = {
-                                "status": response.status_code,
-                                "ok": False,
-                                "headers": {"location": redact(location, variants)},
-                                "error": {"code": "redirect_refused", "message": "redirect host not allowed"},
-                            }
-                            if len(redirect_chain) > 1:
-                                result["redirected_from"] = redirect_chain
-                            return result
-                    
-                    # Strip sensitive headers on cross-host hop
-                    if current_host != target_host:
-                        current_headers = _strip_sensitive_headers(current_headers, current_host, target_host)
-                    
-                    # Prepare for next hop
-                    redirect_chain.append(target_url)
-                    
-                    # Method handling for redirects
-                    if response.status_code == 303:
-                        # 303 always uses GET without body
-                        current_method = "GET"
-                        current_json = None
-                        current_body = None
-                    elif response.status_code in (301, 302):
-                        # 301/302: POST -> GET without body
-                        if current_method == "POST":
-                            current_method = "GET"
-                            current_json = None
-                            current_body = None
-                    # 307/308: keep method and body (already set)
-                    
-                    current_url = target_url
-                    current_host = target_host
-        
-        except Exception as exc:  # noqa: BLE001
-            code = _failure_code(exc)
-            log.warning("http.request redirect hop failed code=%s error_type=%s", code, type(exc).__name__)
-            variants = list(secret_variants([]))
-            result = _error(code, _FAILURES[code])
-            if len(redirect_chain) > 1:
-                result["redirected_from"] = redirect_chain
-            return result
-    
-    # Should not reach here, but handle the case where max_redirects is 0
-    return _error("redirect_refused", "maximum redirects exceeded")
+        current_url = chain[-1]
+        async with client.stream(
+            outgoing.method, current_url, headers=outgoing.headers, params=outgoing.query, json=outgoing.json,
+            content=outgoing.content,
+        ) as response:
+            location = response.headers.get("location")
+            if max_redirects == 0 or response.status_code not in REDIRECT_STATUSES or not location:
+                return await answer(response)
+            try:
+                target_url = urljoin(current_url, location)
+                target = urlsplit(target_url)
+                target_host, target_port = _origin(target_url)
+            except ValueError:
+                return _error("redirect_refused", "the redirect location is not a valid URL")
+            if target.scheme != "https":
+                return _error("redirect_refused", "redirects must be to https only")
+            if not target_host:
+                return _error("redirect_refused", "the redirect location has no valid host")
+            if hop >= max_redirects:
+                return _refused(response, location, variants, "maximum redirects exceeded")
+            # Resolve and check addresses at connect time for every hop
+            try:
+                await policy.resolve_checked(target_host, target_port)
+            except OutboundBlocked as exc:
+                return _refused(response, location, variants, f"{exc.code}: {exc}")
+            if (target_host, target_port) != _origin(current_url):
+                listed = {h.strip().lower() for h in allowed_hosts or []}
+                if (target_host, target_port) != _origin(chain[0]) and target_host not in listed:
+                    return _refused(response, location, variants, "redirect host not allowed")
+                if _redact_url(target_url, variants) != target_url:
+                    return _refused(response, location, variants, "the redirect location holds a secret value")
+                outgoing.leave_host(variants)
+                client.cookies.clear()  # what a server set is not carried to another host or port
+            if response.status_code == 303 or (response.status_code in (301, 302) and outgoing.method == "POST"):
+                outgoing.method = "GET"
+                outgoing.drop_body()
+            chain.append(target_url)
+    raise AssertionError("unreachable: the last hop always returns")
 
 
 # ------------------------------------------------------------------------------------- the tool
@@ -619,6 +505,9 @@ async def http_request(
     extract_html: HttpExtractHtml | None = None,
     parse_feed: HttpParseFeed | None = None,
     max_redirects: Annotated[int, Field(ge=0, le=5)] = 0,
+    redirect_allowed_hosts: Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=253)]] | None, Field(max_length=20)
+    ] = None,
 ) -> dict[str, Any]:
     """Send one HTTPS request (see the module docstring)."""
     if not url.lower().startswith("https://"):
@@ -631,24 +520,8 @@ async def http_request(
     if reducer is None and max_response_bytes > HTTP_MAX_RESPONSE_BYTES_CAP:
         return _error("max_response_bytes_too_large", "max_response_bytes above 262144 needs a reducer")
     request = {"headers": headers, "query": query, "json": json, "body": body}
-    used: list[str] = []
-    names = http_request_secret_names({"headers": headers, "query": query, "json": json, "body": body})
-    if names:
-        # Agent-bound grants: every name must be in the run's start-time set (the agent's, or the workflow's for a workflow
-        # step), checked before any value is read: a refusal says nothing about whether a secret exists.
-        denial = await asyncio.to_thread(denial_for_secrets, ctx.deps.tenant_id, getattr(ctx.deps, "run_id", None), names)
-        if denial is not None:
-            await asyncio.to_thread(record_denial, ctx.deps.tenant_id, getattr(ctx.deps, "run_id", None), denial)
-            return _error(PERMISSION_DENIED, denial.message)
-        try:
-            lookup = secret_lookup(ctx)
-            request, used = await asyncio.to_thread(resolve_request, request, lookup)
-        except SecretRefNotFound as exc:
-            return _error("secret_not_found", f"{exc.ref} is not a stored secret")
-        except SecretsError:
-            log.warning("http.request secret could not be decrypted tenant=%s", ctx.deps.tenant_id)
-            return _error("secret_unreadable", "a referenced secret could not be read")
-    variants = list(secret_variants(used))
+    # References were resolved by the guarded call (eap_worker.guarded_call); these are the values it put in.
+    variants = list(secret_variants(secret_values()))
     content: bytes | None = request["body"].encode("utf-8") if request["body"] is not None else None
     if body_from_url is not None:
         source = body_from_url if isinstance(body_from_url, HttpBodySource) else HttpBodySource.model_validate(body_from_url)
@@ -658,38 +531,30 @@ async def http_request(
         content, media = fetched
         if not any(k.lower() == "content-type" for k in (request["headers"] or {})):
             request["headers"] = {**(request["headers"] or {}), "Content-Type": media}
+    outgoing = _Outgoing(method, request["headers"], request["query"], request["json"], content)
+    chain = [url]
     started = time.monotonic()
+
+    async def answer(response: httpx2.Response) -> dict[str, Any]:
+        result = await _answer(response, max_response_bytes, variants, started, drop_response_paths or (), reducer)
+        return to_jsonable_python(result)
+
     try:
         policy = outbound_policy()
         async with new_client(policy, float(timeout_s)) as client:
             async with asyncio.timeout(timeout_s):
-                # Get original host
-                original_parts = urlsplit(url)
-                original_host = (original_parts.hostname or "").lower()
-                
-                # Check if redirects are enabled
-                if max_redirects > 0:
-                    return await _follow_redirects(
-                        client, policy, method, url, request["headers"], request["query"],
-                        request["json"], request["body"], timeout_s, max_redirects,
-                        original_host, extract_html.allowed_hosts if extract_html else None,
-                        started, max_response_bytes, drop_response_paths or (), reducer
-                    )
-                
-                # No redirects: single request as before
-                async with client.stream(
-                    method, url, headers=request["headers"], params=request["query"], json=request["json"],
-                    content=content,
-                ) as response:
-                    return to_jsonable_python(await _answer(response, max_response_bytes, variants, started, drop_response_paths or (), reducer))
+                result = await _send(client, policy, outgoing, chain, max_redirects, redirect_allowed_hosts, answer, variants)
     except Exception as exc:  # noqa: BLE001 - classified; the exception text is never returned
         code = _failure_code(exc)
         log.warning("http.request failed code=%s error_type=%s", code, type(exc).__name__)
-        return _error(code, _FAILURES[code])
+        result = _error(code, _FAILURES[code])
+    if len(chain) > 1:
+        result["redirected_from"] = [_redact_url(u, variants) for u in chain]
+    return result
 
 
 def register_http_tool(registry: ToolRegistry) -> None:
     registry.register(TOOL_DECLARATIONS[TOOL_ID], http_request, approval_summary=http_request_summary)
 
 
-__all__ = ["http_request", "register_http_tool", "resolve_request"]
+__all__ = ["http_request", "register_http_tool"]

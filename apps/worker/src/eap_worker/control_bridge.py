@@ -49,6 +49,8 @@ from pydantic_core import SchemaValidator, core_schema
 from eap_observability import log_failure
 from eap_run_store.run_tokens import mint_run_token, signing_key
 from eap_runtime import RunDeps, run_side_effect
+from eap_schemas.secrets import SecretArguments
+from eap_worker.guarded_call import agent_call_key
 from eap_schemas.architect import CONTROL_TOOL_PREFIX, control_tool_name
 from eap_worker.read_only import is_read_only, refusal
 
@@ -170,9 +172,14 @@ def _tags(tool: Any) -> set[str]:
     return set(((meta.get("fastmcp") or {}).get("tags")) or ())
 
 
+# Control tools the Architect has its own form of: the raw capability listing is far over MAX_RESULT_BYTES, and
+# `architect.list_capabilities` pages it.
+REPLACED_TOOLS = frozenset({"capability.list"})
+
+
 def _from_listed(tool: Any) -> ControlTool | None:
     tags = _tags(tool)
-    if "human_only" in tags or "internal" in tags:  # `internal`: the platform's own calls (provenance.record)
+    if tool.name in REPLACED_TOOLS or "human_only" in tags or "internal" in tags:  # `internal`: the platform's own calls (provenance.record)
         return None
     schema = getattr(tool, "input_schema", None) or getattr(tool, "inputSchema", None) or {}
     return ControlTool(
@@ -216,16 +223,20 @@ def _text_of(result: Any) -> Any:
     return None
 
 
-def _bound(data: Any) -> Any:
+def _bound(data: Any, max_bytes: int = MAX_RESULT_BYTES) -> Any:
     text = json.dumps(data, default=str)
-    if len(text.encode("utf-8")) <= MAX_RESULT_BYTES:
+    if len(text.encode("utf-8")) <= max_bytes:
         return data
     return {"truncated": True, "bytes": len(text.encode("utf-8")), "preview": text[:2000]}
 
 
-async def call_control(tenant_id: str, run_id: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+async def call_control(
+    tenant_id: str, run_id: str, name: str, args: dict[str, Any], *, max_bytes: int = MAX_RESULT_BYTES
+) -> dict[str, Any]:
     """One control tool call as the Architect's run: the tool's structured result, or `{"error": {code, message}}`
-    (a refusal of the control plane keeps its own code and message)."""
+    (a refusal of the control plane keeps its own code and message). A result over `max_bytes` is replaced by a
+    `truncated` preview: the default is what a model may be handed; a caller that parses the answer itself passes
+    the size it can take."""
     url, token = api_url(), _token(tenant_id, run_id)
     if url is None or token is None:
         return error("control_unavailable", f"the control plane is not configured for this worker ({API_URL_ENV} and EAP_SECRETS_KEY)")
@@ -245,7 +256,7 @@ async def call_control(tenant_id: str, run_id: str, name: str, args: dict[str, A
         if isinstance(data, dict) and isinstance(data.get("error"), dict):
             return {"error": {"code": str(data["error"].get("code", "error")), "message": str(data["error"].get("message", ""))[:500]}}
         return error("control_error", str(data)[:500] if data else "the call was refused")
-    return _bound(data if isinstance(data, dict) else {"result": data})
+    return _bound(data if isinstance(data, dict) else {"result": data}, max_bytes)
 
 
 # ---------------------------------------------------------------------------------------------- tools
@@ -347,7 +358,7 @@ class ControlToolset(AbstractToolset[Any]):
             return await call_control(tenant_id, run_id, control_name, tool_args)
         if ctx.tool_call_id is None:
             raise ValueError("tool_call_id is required for a gated control call")
-        key = f"control:{run_id}:{ctx.tool_call_id}"
+        key = agent_call_key(ctx, f"control:{run_id}:{ctx.tool_call_id}", "control")
         loop = asyncio.get_running_loop()
 
         def call() -> dict[str, Any]:
@@ -367,7 +378,7 @@ def control_toolset_for_run(spec: Any) -> ControlToolset | None:
 
 def register_control_tools(registry: Any) -> None:
     registry.register("platform.list_capabilities", list_capabilities, description=(list_capabilities.__doc__ or "").strip(),
-                      side_effect=False)
+                      side_effect=False, secret_args=SecretArguments(only=()))
 
 
 __all__ = [

@@ -1,7 +1,11 @@
-"""Scrubbing secret values (MCP server header values) out of what an MCP server sent back: tool
-results in the worker, and the tool listing the API's connection test returns. Shared by both, so a
-server that echoes a header value into a tool name, description, schema or result never gets it
-past either. Pure standard library (the eap_secrets import contract)."""
+"""The platform's redaction path. Pure standard library (the eap_secrets import contract).
+
+- Secret VALUES (MCP server and request header values) scrubbed out of what a server sent back: tool results in
+  the worker and the API (`result_content`, `cut_redacted`), http.request answers, and the tool listing the
+  API's connection test returns. A server that echoes a header value into a tool name, description, schema or
+  result never gets it past any of them.
+- Stored run values read back (`mask_stored_value`): hidden by field name (`eap_secrets.sensitive`) and by
+  secret-reference syntax."""
 
 from __future__ import annotations
 
@@ -15,18 +19,29 @@ from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 from urllib.parse import quote
 
+from eap_secrets.sensitive import is_sensitive_key
+
 __all__ = [
+    "MAX_RESULT_CHARS",
     "MIN_FRAGMENT",
     "REDACTED",
+    "SECRET_REFERENCE",
     "SecretVariants",
+    "cut_redacted",
     "leaves_with_kind",
     "mask_split_secrets",
+    "mask_stored_value",
     "redact",
+    "result_content",
     "secret_variants",
     "variants_pattern",
 ]
 
 REDACTED = "[REDACTED]"
+# An MCP result as stored (side_effects, the DBOS checkpoint, a run's output); keeps each well under 2 MB.
+MAX_RESULT_CHARS = 100_000
+# `secret:<name>` inside a string; the name syntax is eap_schemas.secrets.SECRET_NAME_PATTERN (parity tested there).
+SECRET_REFERENCE = re.compile(r"(?<![A-Za-z0-9_.-])secret:[a-z][a-z0-9_.-]{0,63}")
 # Shorter credential parts are not scrubbed on their own (they would mangle ordinary text).
 MIN_FRAGMENT = 4
 _MAX_DECODE_RUN = 200_000
@@ -115,7 +130,8 @@ def _redact_str(s: str, pattern: re.Pattern[str]) -> str:
 
 def redact(obj: Any, variants: Sequence[str]) -> Any:
     """`obj` (JSON-like) with every variant replaced by REDACTED, case-insensitively, in keys and
-    values, recursively; also any base64/hex run whose decoded text contains a variant."""
+    values, recursively; also any base64/hex run whose decoded text contains a variant. A number (or
+    boolean or null) whose JSON text holds one becomes REDACTED."""
     if not variants:
         return obj
     pattern = variants_pattern(tuple(variants))
@@ -133,6 +149,9 @@ def redact(obj: Any, variants: Sequence[str]) -> Any:
         return out
     if isinstance(obj, (list, tuple)):
         return [redact(v, variants) for v in obj]
+    if obj is None or isinstance(obj, (bool, int, float)):
+        text = json.dumps(obj)
+        return obj if _redact_str(text, pattern) == text else REDACTED
     return obj
 
 
@@ -231,3 +250,83 @@ def mask_split_secrets(content: Any, variants: Sequence[str]) -> Any:
         return obj
 
     return rebuild(content)
+
+
+def cut_redacted(text: str, variants: Sequence[str], limit: int, *, more: bool = False) -> str:
+    """`text` redacted and cut to at most `limit` characters, with no part of a secret left at a cut. `more`:
+    `text` is itself only the beginning of something longer. Bounded work: at most `limit + W` characters
+    are redacted.
+
+    W is the longest scrubbed form + 4 (the hex form, 2x the secret, bounds a secret's base64/hex
+    encoding inside a longer run too). The first `limit + W` characters are redacted, so every secret
+    wholly inside them is gone; the only secret that can survive is one straddling the end of what was
+    looked at, and its visible part lies within the last W characters, which are dropped before the cut."""
+    if not variants:
+        return text[:limit]
+    width = max(len(v) for v in variants) + 4
+    window = text[: limit + width]
+    red = redact(window, variants)
+    if more or len(text) > len(window):
+        red = red[: max(0, len(red) - width)]
+    return red[:limit]
+
+
+def result_content(result: Any, variants: Sequence[str]) -> Any:
+    """The content of a successful MCP CallToolResult as JSON, secrets scrubbed, bounded.
+
+    Structured content wins; text blocks become strings (one block: a bare string), other blocks
+    (images, ...) only their type. A secret split across strings (text blocks, structured fields, list
+    items, a key and its value) is invisible string by string, so each part of it is masked where it lies
+    (`mask_split_secrets`); the structure is kept. An oversized result is stored as text
+    (`{"truncated": True, "text": ...}`), cut by `cut_redacted`."""
+    if result.structured_content is not None:
+        content: Any = json.loads(json.dumps(result.structured_content, default=str))
+    else:
+        parts: list[Any] = [
+            b.text if getattr(b, "type", None) == "text" else {"type": str(getattr(b, "type", "unknown")), "omitted": True}
+            for b in result.content
+        ]
+        content = parts[0] if len(parts) == 1 and isinstance(parts[0], str) else parts
+    content = mask_split_secrets(content, variants)  # linear in the (capped) body
+    encoded = json.dumps(content, default=str)
+    if len(encoded) > MAX_RESULT_CHARS:
+        return {"truncated": True, "text": cut_redacted(encoded, variants, MAX_RESULT_CHARS)}
+    return redact(content, variants)
+
+
+def mask_stored_value(value: Any, mask: str = REDACTED) -> Any:
+    """A stored run value as it may be shown: `mask` replaces every value under a sensitive name
+    (`is_sensitive_key`), at any depth, and every secret reference. A string holding a JSON object or array
+    (run input and output are text columns) is parsed and masked, and stays a string; it is returned as it
+    was when nothing in it is masked. A value too deeply nested to inspect is replaced as a whole. Mask
+    before cutting a value to length: cut JSON cannot be parsed."""
+    try:
+        return _masked_value(value, mask)
+    except RecursionError:
+        return mask
+
+
+def _masked_value(value: Any, mask: str) -> Any:
+    if isinstance(value, str):
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                pass  # not JSON after all: plain text
+            else:
+                masked = _masked_value(parsed, mask)
+                return value if masked == parsed else json.dumps(masked, ensure_ascii=False)
+        return SECRET_REFERENCE.sub(lambda _: mask, value)
+    if isinstance(value, dict):
+        return {
+            k: mask if is_sensitive_key(str(k)) and not _is_token_count(str(k), v) else _masked_value(v, mask)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_masked_value(v, mask) for v in value]
+    return value
+
+
+def _is_token_count(name: str, value: Any) -> bool:
+    """A model's usage figure (`input_tokens: 12`), not a credential."""
+    return name.lower().endswith("tokens") and isinstance(value, (int, float)) and not isinstance(value, bool)

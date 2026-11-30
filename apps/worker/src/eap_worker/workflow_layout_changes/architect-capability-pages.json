@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "the listing tool's live result is summarised and takes an optional offset, and the bridge catalog drops capability.list; no step is added, removed, reordered or renamed, and recorded tool lists and results are reused as they are"
+}

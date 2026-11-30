@@ -4,8 +4,9 @@
     eap.schedule_tick.fire    ONE step: claim_due(session=) FOR UPDATE SKIP LOCKED opens the claim
                               transaction; per schedule validate, create the run, mark_fired/stop;
                               the claim transaction commits once at the end
-    start (workflow body)     DBOS.start_workflow_async(workflow_run, ...) per fired run, workflow id =
-                              run id (a step cannot start a workflow)
+    start (workflow body)     run_queue.start_run(workflow_run, ...) per fired run: queued in the tenant's
+                              partition under the run queue's caps, workflow id = run id (a step cannot
+                              start a workflow)
 
 - Every worker applies the same DBOS schedule (an upsert by name), so DBOS starts one tick workflow
   per minute across workers.
@@ -44,12 +45,16 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from dbos import DBOS, SetWorkflowID
-from sqlalchemy import create_engine, text
+from dbos import DBOS
+from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 
-from eap_run_store import RunActor, ScheduleStore
+from eap_run_store import DerivedRunMismatch, RunActor, ScheduleStore
+from eap_run_store.pools import configured_engine
+from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
+from eap_worker import run_queue
 from eap_worker.cancel_reconcile import valid_cron
+from eap_worker.config import schedule_tick_pool
 from eap_worker.runtime import get_runtime
 from eap_worker.workflow_run import workflow_run
 
@@ -139,6 +144,9 @@ def input_problems(schema: Any, value: Any) -> list[str]:
 
 
 _WORKFLOW = text("SELECT archived FROM workflows WHERE id = :w AND tenant_id = :t")
+_VERSION = text(
+    "SELECT id FROM workflow_versions WHERE workflow_id = :w AND tenant_id = :t AND version = :v"
+)
 _LATEST = text(
     "SELECT id, version, spec FROM workflow_versions WHERE workflow_id = :w AND tenant_id = :t"
     " ORDER BY version DESC LIMIT 1"
@@ -172,11 +180,21 @@ def _fire(session: Any, store: ScheduleStore, schedule: dict[str, Any], now: dat
         return None
     input_json = json.dumps(schedule["input"], sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     run_id = run_id_for(sid, fire_at)
-    rt.run_store.create_workflow_run(
-        tenant, workflow_id, version.version, input_json, run_id, schedule_id=sid,
+    run = rt.run_store.create_scheduled_run(
+        tenant, workflow_id, version.version, input_json, run_id, sid,
         actor=RunActor(kind="service", subject=str(sid)),  # a schedule acts as its own service identity (design 4.4)
     )
-    return {"run_id": str(run_id), "tenant_id": tenant, "version_id": str(version.id), "input_json": input_json,
+    # A fire repeated after an uncommitted claim starts what its first attempt recorded.
+    version_id, input_json = version.id, run["input"]
+    if run["workflow_version"] != version.version:
+        with rt.engine.connect() as conn:
+            recorded = conn.execute(
+                _VERSION, {"w": workflow_id, "t": tenant, "v": run["workflow_version"]}
+            ).fetchone()
+        if recorded is None:
+            raise DerivedRunMismatch(run_id, ("workflow_version",))
+        version_id = recorded.id
+    return {"run_id": str(run_id), "tenant_id": tenant, "version_id": str(version_id), "input_json": input_json,
             "fire_at": fire_at, "cron": schedule["cron"], "timezone": schedule["timezone"], "id": sid}
 
 
@@ -195,7 +213,9 @@ _dbos_engine: Any = None
 def _dbos_engine_for(url: str) -> Any:
     global _dbos_engine
     if _dbos_engine is None:
-        _dbos_engine = create_engine(url.replace("postgresql://", "postgresql+psycopg://", 1), pool_pre_ping=True)
+        _dbos_engine = configured_engine(
+            url.replace("postgresql://", "postgresql+psycopg://", 1), schedule_tick_pool()
+        )
     return _dbos_engine
 
 
@@ -237,6 +257,11 @@ def _orphans(now: datetime) -> list[dict[str, str]]:
             return found[:CLAIM_LIMIT]
         after_at, after_id = rows[-1]["created_at"], str(rows[-1]["run_id"])
     return found
+
+
+def orphaned_scheduled_runs(now: datetime) -> list[dict[str, str]]:
+    """The scheduled runs a coming tick still starts (`_orphans`): not stranded (eap_worker.stranded_runs)."""
+    return _orphans(now)
 
 
 def _is_transient(exc: BaseException | None) -> bool:
@@ -300,6 +325,17 @@ async def schedule_tick_step(now: str) -> dict[str, Any]:
         for schedule in due:
             try:
                 started = await asyncio.to_thread(_fire, session, store, schedule, now_dt)
+            except DerivedRunMismatch as exc:
+                # This fire's run id names another run: nothing starts for it, and the schedule goes on with the next.
+                counts["failed"] += 1
+                _failures.pop(schedule["id"], None)
+                log.warning("schedule %s not fired (%s: %s)", schedule["id"], DERIVED_RUN_MISMATCH,
+                            ",".join(exc.fields))
+                await asyncio.to_thread(
+                    store.skip_fire, schedule["id"], next_fire(schedule["cron"], schedule["timezone"], now_dt),
+                    DERIVED_RUN_MISMATCH, session=session,
+                )
+                continue
             except Exception as exc:  # noqa: BLE001 - one schedule's failure never stops the others
                 counts["failed"] += 1
                 if _is_transient(exc):  # an outage never stops a schedule or counts
@@ -350,10 +386,10 @@ async def schedule_tick(scheduled_at: datetime, context: Any) -> dict[str, int]:
     """The scheduled tick (DBOS passes the tick time and the schedule context)."""
     result = await schedule_tick_step(_utc(scheduled_at).isoformat())  # scheduled_at is for logging; the step reads the real clock
     for item in result["start"]:
-        with SetWorkflowID(item["run_id"]):
-            await DBOS.start_workflow_async(
-                workflow_run, item["run_id"], item["tenant_id"], item["version_id"], item["input_json"]
-            )
+        await run_queue.start_run(
+            workflow_run, item["run_id"], item["tenant_id"],
+            item["run_id"], item["tenant_id"], item["version_id"], item["input_json"],
+        )
     counts = result["counts"]
     if counts["due"] or result["start"]:
         log.info("schedule tick at %s: %s started=%d", scheduled_at.isoformat(), counts, len(result["start"]))

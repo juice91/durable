@@ -57,7 +57,7 @@ from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_core import SchemaValidator, core_schema
 from sqlalchemy import text
 
-from eap_run_store import ParentRunStopped
+from eap_run_store import AgentMessageStore, ParentRunStopped, require_derived_run
 from eap_schemas.agent_tools import (
     AGENT_TOOL_AGENT_ARCHIVED,
     AGENT_TOOL_CANCELLED,
@@ -68,12 +68,17 @@ from eap_schemas.agent_tools import (
     AGENT_TOOL_TIMEOUT,
     AGENT_TOOL_UNKNOWN_AGENT,
     AGENT_TOOL_VERSION_NOT_FOUND,
+    BACKGROUND,
     LATEST,
     AgentToolRef,
     agent_tool_child_run_id,
     agent_tool_default_name,
 )
+from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
+from eap_worker.db_retry import DB_STEP_RETRY
+from eap_worker import run_queue
 from eap_worker.crash import crash_point
+from eap_worker.derived_runs import DERIVED_RUN_MESSAGE, adopting
 from eap_worker.runtime import get_runtime
 
 log = logging.getLogger("eap_worker.agent_tools")
@@ -178,8 +183,15 @@ def tool_definition(index: int, ref: AgentToolRef, target: dict[str, Any]) -> To
         description = "Delegate a task to another agent. That agent is no longer available."
     else:
         description = f"Delegate a task to the agent '{target['name']}' and get its answer."
+        if ref.mode == BACKGROUND:
+            description = f"Delegate a task to the agent '{target['name']}'."
         if snippet := _snippet(target.get("instructions")):
             description += f" What it does: {snippet}"
+    if ref.mode == BACKGROUND:
+        description += (
+            " It starts the agent and returns a run reference at once; you are told how it ended later. Send it messages"
+            " with send_to_child."
+        )
     return ToolDefinition(
         name=name,
         description=description,
@@ -241,6 +253,11 @@ def _depth_of(rt: Any, tenant_id: str, run_id: str) -> int:
     depth = 0
     current = rt.run_store.get_run(tenant_id, uuid.UUID(run_id)) or {}
     for _ in range(MAX_DEPTH_WALK):
+        if current.get("parent_run_id") is None and current.get("conversation_id") is not None:
+            # A follow-up turn of a child a message reopened sits as deep as the child itself.
+            original = AgentMessageStore(rt.engine).original_child(tenant_id, str(current["conversation_id"]))
+            if original is not None and original != str(current.get("id")):
+                current = rt.run_store.get_run(tenant_id, uuid.UUID(original)) or {}
         parent_id = current.get("parent_run_id")
         if parent_id is None:
             break
@@ -256,10 +273,10 @@ def _refusal(code: str, message: str) -> dict[str, Any]:
     return {"ok": False, "code": code, "message": message}
 
 
-@DBOS.step(name="eap.agent_tool_resolve")
+@DBOS.step(name="eap.agent_tool_resolve", **DB_STEP_RETRY)
 async def agent_tool_resolve_step(
     run_id: str, tenant_id: str, tool_call_id: str, tool_name: str, agent_id: str, version: str | int,
-    max_calls: int, input_text: str,
+    max_calls: int, input_text: str, background: bool = False,
 ) -> dict[str, Any]:
     """Guards, version resolution and the child run row. Returns {"ok": False, "code", "message"} or
     {"ok": True, "child_run_id", "version", "spec_json", "depth"}; checkpointed, so a replay never
@@ -280,11 +297,24 @@ async def agent_tool_resolve_step(
             return _refusal(AGENT_TOOL_VERSION_NOT_FOUND, f"The agent has no version {agent_version}.")
         return {"ok": True, "child_run_id": child, "version": row.version, "spec_json": json.dumps(row.spec), "depth": depth}
 
+    def linked(found: dict[str, Any]) -> dict[str, Any]:
+        """A background child the caller may talk to (eap_worker.agent_messages); never one of an eval or loop run,
+        which waits for nobody. Idempotent, and in the step that created the child."""
+        from eap_worker.workflow_tools import _never_waits  # workflow_tools imports this module
+
+        if background and found.get("ok") and not _never_waits(rt, tenant_id, run_id):
+            AgentMessageStore(rt.engine).link_child(tenant_id, run_id, child, agent_id)
+        return found
+
     def work() -> dict[str, Any]:
         depth = _depth_of(rt, tenant_id, run_id) + 1
         existing = rt.run_store.get_run(tenant_id, uuid.UUID(child))
         if existing is not None:
-            return pinned(existing.get("agent_version"), depth)
+            require_derived_run(
+                existing, kind="agent", parent_run_id=run_id, parent_step_id=tool_call_id, agent_id=agent_id,
+                input=input_text, **({} if version == LATEST else {"agent_version": version}),
+            )
+            return linked(pinned(existing.get("agent_version"), depth))
         cap = max_depth()
         if depth > cap:
             return _refusal(
@@ -338,13 +368,17 @@ async def agent_tool_resolve_step(
         if not created:  # lost a race with a concurrent attempt: that row's version wins
             existing = rt.run_store.get_run(tenant_id, uuid.UUID(child)) or {}
             if existing.get("agent_version") != row.version:
-                return pinned(existing.get("agent_version"), depth)
-        return {"ok": True, "child_run_id": child, "version": row.version, "spec_json": json.dumps(row.spec), "depth": depth}
+                return linked(pinned(existing.get("agent_version"), depth))
+        return linked(
+            {"ok": True, "child_run_id": child, "version": row.version, "spec_json": json.dumps(row.spec), "depth": depth}
+        )
 
-    return await asyncio.to_thread(work)
+    return await asyncio.to_thread(
+        adopting, work, run_id, tenant_id, _refusal(DERIVED_RUN_MISMATCH, DERIVED_RUN_MESSAGE)
+    )
 
 
-@DBOS.step(name="eap.agent_tool_cancel")
+@DBOS.step(name="eap.agent_tool_cancel", **DB_STEP_RETRY)
 async def agent_tool_cancel_step(tenant_id: str, child_run: str) -> dict[str, Any]:
     """End the cancelled child's run tree (`end` run_failed `run_cancelled`, status failed, open approvals
     closed): the DBOS cancel left its rows `running`. Idempotent (RunStore.cancel_run_tree)."""
@@ -395,8 +429,9 @@ async def run_agent_tool(
     key = f"agent_tool:{call_id}"
     input_text = str(args.get("input", ""))
 
+    background = ref.mode == BACKGROUND
     found = await agent_tool_resolve_step(
-        run_id, tenant_id, call_id, name, ref.agent_id, ref.version, ref.max_calls_per_run, input_text
+        run_id, tenant_id, call_id, name, ref.agent_id, ref.version, ref.max_calls_per_run, input_text, background
     )
     if not found.get("ok"):
         await append_event_step(
@@ -409,11 +444,25 @@ async def run_agent_tool(
     await append_event_step(
         run_id, tenant_id, f"{key}:started", "agent_tool_started",
         {"tool_call_id": call_id, "tool_name": name, "agent_id": ref.agent_id, "version": found["version"],
-         "child_run_id": child, "depth": found["depth"], "timeout_seconds": ref.timeout_seconds},
+         "child_run_id": child, "depth": found["depth"], "timeout_seconds": ref.timeout_seconds,
+         **({"mode": BACKGROUND} if background else {})},
     )
+    if background:
+        # Queued like any run (its own slot in the tenant's partition): the caller neither waits for it nor lends it one.
+        await run_queue.start_run(
+            agent_run, child, tenant_id, child, tenant_id, ref.agent_id, found["version"], found["spec_json"],
+            input_text,
+        )
+        crash_point("after_agent_tool_start", event_key=f"{key}:started")
+        await append_event_step(
+            run_id, tenant_id, f"{key}:completed", "agent_tool_completed",
+            {"tool_call_id": call_id, "tool_name": name, "child_run_id": child, "status": "started"},
+        )
+        return {"run_id": child, "status": "started"}
     from eap_worker.workflow_run import clock_step  # `eap.workflow_clock`; workflow_run imports workflow
 
     started_at = await clock_step()  # recorded: a recovered caller waits only the time that is left
+    run_queue.link_child(child, run_id)
     with SetWorkflowID(child), SetWorkflowTimeout(ref.timeout_seconds):
         handle = await DBOS.start_workflow_async(
             agent_run, child, tenant_id, ref.agent_id, found["version"], found["spec_json"], input_text

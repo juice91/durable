@@ -18,6 +18,8 @@ export interface ToolDefinition {
   id: string;
   title: string;
   description: string;
+  /** One line for people (at most 120 characters); absent from an older API. */
+  summary?: string;
   side_effect: boolean;
   external_idempotent: boolean;
   input_schema: JsonSchema;

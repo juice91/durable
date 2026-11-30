@@ -569,6 +569,18 @@ async def test_logs_redact_the_secret_values_and_token_like_assignments() -> Non
     assert "plain line" in out and "using" in out
 
 
+async def test_logs_mask_credential_names_and_flags() -> None:
+    rt, api = runtime()
+    h = handle_for(TENANT, SERVER)
+    api.pods[h.namespace] = [f"{h.cr_name}-0"]
+    api.logs[f"{h.cr_name}-0"] = (
+        "x-goog-api-key: fake-value-1\nstart --api-key fake-value-2 --port 80\n"
+        '{"password": "fake-value-3"}\nAuthorization: Bearer fake-value-4'
+    )
+    out = "\n".join(await rt.logs(h))
+    assert "fake-value" not in out and "--port 80" in out and "--api-key ***" in out
+
+
 async def test_logs_redact_values_a_caller_passes_in() -> None:
     rt, api = runtime()
     h = handle_for(TENANT, SERVER)

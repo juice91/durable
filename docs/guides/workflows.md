@@ -10,6 +10,7 @@ reviewed, versioned, compared and drafted by the [Architect](../architect.md). N
 | --- | --- |
 | `tool` | Calls a platform tool with an input mapping. `on_error: "continue"` keeps an error as the step's output. |
 | `agent` | Runs one of your agents (a pinned version, or the latest published one, resolved once per run). |
+| `workflow` | Runs another published workflow as a child run; its output is the step's output. |
 | `branch` | Goes to the first case whose condition holds, else to `default`. |
 | `parallel` | Runs several branches at once and joins them. |
 | `foreach` | Runs a body once per item of a list, with bounded concurrency. |
@@ -17,8 +18,12 @@ reviewed, versioned, compared and drafted by the [Architect](../architect.md). N
 | `evaluate` | Scores a value with evaluators, including a model as judge. |
 | `approval` | Waits for a person to approve or reject. |
 | `input` | Waits for a person to submit data that matches a schema. |
+| `sleep` | Waits durably for a `duration` (1 second to 30 days) or `until` a time. |
 
-Loops are described in detail in [Workflow loops](../workflows/loops.md), and the naming convention for step ids in
+Loops are described in detail in [Workflow loops](../workflows/loops.md), waiting in
+[Sleep steps](../workflows/sleep.md), calling one workflow from another in
+[Sub-workflows](../workflows/sub-workflows.md), long waits and what happens at a timeout in
+[Deadlines and timeouts](../workflows/deadlines.md), and the naming convention for step ids in
 [Authoring conventions](../workflows/authoring.md).
 
 ## A small example

@@ -69,7 +69,7 @@ from pydantic_ai import ModelRetry, RunContext, ToolFailed
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
-from pydantic_core import SchemaValidator, core_schema, to_jsonable_python
+from pydantic_core import SchemaValidator, core_schema
 from sqlalchemy import bindparam, text
 from sqlalchemy.engine import Engine
 
@@ -77,12 +77,13 @@ from eap_mcp_runtime import McpRuntime, RuntimeHandle, RuntimeSpec
 from eap_observability import log_failure, redact as redact_text
 from eap_runtime import SideEffectOutcomeUnknown, run_side_effect
 from eap_schemas import McpToolRef, mcp_tool_name
-from eap_secrets import SecretsError, load_keyring, mcp_env_context, mcp_header_context
+from eap_secrets import SecretsError, load_keyring, mcp_env_context
 from eap_secrets.redaction import (  # shared with the API's connection test
+    MAX_RESULT_CHARS as MAX_RESULT_CHARS,  # re-exported; worker tests import it from here
     REDACTED as REDACTED,  # re-exported; worker tests import it from here
     leaves_with_kind as _leaves_with_kind,  # re-exported; same leaf order the mask uses
-    mask_split_secrets as _mask_split_secrets,
     redact,
+    result_content,
     secret_variants,
 )
 from eap_secrets.outbound import OutboundPolicy
@@ -93,16 +94,24 @@ from eap_secrets.outbound_errors import (  # shared with the API's connection te
     refuse_redirect,
     walk_chain as _chain,
 )
+from eap_run_store.mcp_headers import HeaderSecretMissing, OpenedHeaders, open_headers
 from eap_run_store.secrets import SecretStore
 from eap_worker.crash import crash_point
-from eap_worker.grants import denial_for_secrets, denial_for_server, record_denial, refuse_message, secret_names_in
-from eap_worker.secret_refs import SECRET_NOT_FOUND, SecretRefNotFound, resolve_args, resolve_string
+from eap_worker.grants import PERMISSION_DENIED, denial_for_server, record_denial, refuse_message
+from eap_worker.guarded_call import (
+    MCP_POLICY,
+    Ledger,
+    agent_call_key,
+    guarded_call,
+    refusal,
+    secret_values,
+)
+from eap_worker.secret_refs import SecretRefNotFound, resolve_string
 
 log = logging.getLogger("eap_worker.mcp")
 
 TIMEOUT_ENV = "EAP_MCP_TIMEOUT_SECONDS"
 DEFAULT_TIMEOUT_S = 60.0
-MAX_RESULT_CHARS = 100_000  # stored in side_effects and the DBOS checkpoint; keep well under 2 MB
 _ARGS_VALIDATOR = SchemaValidator(core_schema.dict_schema(core_schema.str_schema(), core_schema.any_schema()))
 
 
@@ -142,6 +151,7 @@ class McpServerConn:
     headers: dict[str, str] = field(repr=False)
     runtime_id: str | None = None
     server_id: str = ""
+    secret_values: tuple[str, ...] = field(default=(), repr=False)  # stored secrets put into the headers
 
 
 START_TIMEOUT_ENV = "EAP_MCP_START_TIMEOUT_SECONDS"
@@ -240,29 +250,34 @@ def load_servers(
         row = runtimes[r.id]
         endpoint = (runtime or get_mcp_runtime()).endpoint(RuntimeHandle(row.namespace, row.cr_name))
         urls[r.id] = (endpoint, str(row.id))
-    headers: dict[str, dict[str, str]] = {r.id: {} for r in rows.values()}
+    opened: dict[str, OpenedHeaders] = {}
     if secrets:
         by_id = {r.id: r.name for r in rows.values()}
         name = by_id[secrets[0].server_id]
         try:
             ring = load_keyring()
             store = SecretStore(engine, ring)
-            for server_id, header, ciphertext, key_id in secrets:
+            for server_id in dict.fromkeys(row.server_id for row in secrets):
                 name = by_id[server_id]
-                context = mcp_header_context(tenant_id, server_id, header)
-                value = ring.decrypt(bytes(ciphertext), key_id, context=context)
-                # A `secret:<name>` value is the tenant's stored secret (eap_worker.secret_refs); the
-                # resolved value then feeds the same header redaction as any other.
-                headers[server_id][header] = resolve_string(value, engine, tenant_id, store)
-        except SecretRefNotFound as exc:
-            log.warning("mcp server header secret reference not found tenant=%s server=%s ref=%s",
-                        tenant_id, name, exc.ref)
+                opened[server_id] = open_headers(  # shared with the API's connection test and tool run
+                    ring, store, tenant_id, server_id,
+                    [(r.header_name, r.ciphertext, r.key_id) for r in secrets if r.server_id == server_id],
+                )
+        except HeaderSecretMissing as exc:
+            log.warning("mcp server header secret reference not found tenant=%s server=%s ref=secret:%s",
+                        tenant_id, name, exc.name)
             raise McpToolUnavailable(name, first_tool[name], "secret_not_found") from None
         except SecretsError as exc:
             log_failure(log, "mcp server secret could not be decrypted", exc, code="secret_unreadable",
                         tenant_id=tenant_id, server=name)
             raise McpToolUnavailable(name, first_tool[name], "secret_unreadable") from None
-    return {r.name: McpServerConn(r.name, urls[r.id][0], headers[r.id], urls[r.id][1], r.id) for r in rows.values()}
+    servers = {}
+    for r in rows.values():
+        found = opened.get(r.id) or OpenedHeaders({})
+        servers[r.name] = McpServerConn(
+            r.name, urls[r.id][0], found.headers, urls[r.id][1], r.id, found.secret_values
+        )
+    return servers
 
 
 # --------------------------------------------------------------------------- start on demand
@@ -313,7 +328,7 @@ def _build_spec(engine: Engine, tenant_id: str, conn: McpServerConn, row: Any) -
     secret_refs = {
         var: resolve_string(
             ring.decrypt(bytes(ciphertext), key_id, context=mcp_env_context(tenant_id, conn.server_id, var)),
-            engine, tenant_id, store,
+            tenant_id, store,
         )
         for var, ciphertext, key_id in sealed
     }
@@ -629,49 +644,15 @@ MAX_ARG_RETRIES = 2  # invalid-argument retries per tool; they happen before any
 # JSON-RPC errors that mean the server rejected the request without executing anything. Timeouts,
 # closed connections and internal errors (-32603, possibly after a partial effect) stay unknown.
 _REJECTION_CODES = frozenset({PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS})
-def _cut_redacted(text: str, limit: int, variants: Sequence[str]) -> str:
-    """`text` (longer than `limit`) cut to at most `limit` characters and redacted, with no part of a
-    secret left at the cut. Bounded work: only `limit + W` characters are ever redacted.
-
-    W is the longest scrubbed form + 4 (the hex form, 2x the secret, bounds a secret's base64/hex
-    encoding inside a longer run too). The first `limit + W` characters are redacted, so every secret
-    wholly inside them is gone; the only secret that can survive is one straddling that window's end,
-    and its visible part lies within the last W characters, which are dropped before the final cut."""
-    width = max((len(v) for v in variants), default=0) + 4 if variants else 0
-    window = text[: limit + width]
-    red = redact(window, variants)
-    if len(text) > len(window) and width:
-        red = red[: max(0, len(red) - width)]
-    return red[:limit]
-
-
 def _result_json(result: Any, variants: Sequence[str]) -> dict[str, Any]:
-    """A CallToolResult as JSON for side_effects: {"is_error", "content"}, secrets scrubbed, bounded.
+    """A CallToolResult as JSON for side_effects: {"is_error", "content"}, secrets scrubbed, bounded
+    (`eap_secrets.redaction.result_content`, shared with the API's direct tool call).
 
     An error result keeps no body at all (content None): its text is the server's and may quote
-    anything, so neither the store nor the model sees it. Otherwise structured content wins; text
-    blocks become strings (one block: a bare string), other blocks (images, ...) only their type.
-
-    A secret split across strings (text blocks, structured fields, list items, a key and its value)
-    is invisible string by string, so each part of it is masked where it lies (`_mask_split_secrets`);
-    the structure is kept. An oversized result is cut BEFORE redaction (bounded work; see `_cut_redacted`:
-    nothing that could be part of a secret straddling the cut survives) and stored as text."""
+    anything, so neither the store nor the model sees it."""
     if result.is_error:
         return {"is_error": True, "content": None}
-    if result.structured_content is not None:
-        content: Any = to_jsonable_python(result.structured_content, fallback=str)
-    else:
-        parts: list[Any] = [
-            b.text if getattr(b, "type", None) == "text" else {"type": str(getattr(b, "type", "unknown")), "omitted": True}
-            for b in result.content
-        ]
-        content = parts[0] if len(parts) == 1 and isinstance(parts[0], str) else parts
-    content = _mask_split_secrets(content, variants)  # linear in the (capped) body
-    encoded = json.dumps(content, default=str)
-    if len(encoded) > MAX_RESULT_CHARS:
-        text = _cut_redacted(encoded, MAX_RESULT_CHARS, variants)
-        return {"is_error": False, "content": {"truncated": True, "text": text}}
-    return {"is_error": False, "content": redact(content, variants)}
+    return {"is_error": False, "content": result_content(result, variants)}
 
 
 Loader = Callable[[Sequence[McpToolRef]], dict[str, McpServerConn]]
@@ -690,10 +671,10 @@ class McpToolset(AbstractToolset[Any]):
         load: Loader,
         timeout: float,
         ensure: Ensure | None = None,
-        resolve: Callable[[dict[str, Any]], tuple[dict[str, Any], list[str]]] | None = None,
+        engine: Engine | None = None,
     ) -> None:
         self._ensure = ensure
-        self._resolve = resolve  # secret references in a call's arguments -> (arguments, values used)
+        self._engine = engine  # where a call's secret references are read from (eap_worker.guarded_call)
         self.refs = {mcp_tool_name(r.server, r.tool): r for r in refs}
         self._load = load
         self._timeout = timeout
@@ -757,7 +738,8 @@ class McpToolset(AbstractToolset[Any]):
             found = listed[ref.server].get(ref.tool)
             if found is None:
                 raise McpToolUnavailable(ref.server, ref.tool, "tool_not_found")
-            variants = secret_variants(servers[ref.server].headers.values())
+            conn = servers[ref.server]
+            variants = secret_variants([*conn.headers.values(), *conn.secret_values])
             schema = found.input_schema if isinstance(found.input_schema, dict) else {}
             tools[name] = self._tool(ToolDefinition(
                 name=name,
@@ -779,52 +761,50 @@ class McpToolset(AbstractToolset[Any]):
         ref = self.refs[name]
         if ctx.tool_call_id is None:
             raise ValueError("tool_call_id is required for an MCP tool call")
-        key = f"{ctx.deps.run_id}:{ctx.tool_call_id}"
+        key = agent_call_key(ctx, f"{ctx.deps.run_id}:{ctx.tool_call_id}")
         loop = asyncio.get_running_loop()
+        conns: dict[str, McpServerConn] = {}
 
-        def call() -> dict[str, Any]:
-            # Runs only for a key run_side_effect has just reserved (never for one found reserved or
-            # completed), so the server row and secrets are read only when a call will really be
-            # made. It runs in a thread (the store is synchronous) and drives the MCP call on the loop.
-            conn = self._load([ref])[ref.server]
-            # Agent-bound grants: the server (and with it the credentials it carries) and every `secret:<name>` the call
-            # names must be in the run's start-time set; checked before any secret is read.
-            denial = denial_for_server(ctx.deps.tenant_id, ctx.deps.run_id, conn.server_id, ref.server) or (
-                denial_for_secrets(ctx.deps.tenant_id, ctx.deps.run_id, secret_names_in(tool_args))
-            )
-            if denial is not None:
-                record_denial(ctx.deps.tenant_id, ctx.deps.run_id, denial)
-                return {"is_error": True, "content": None, "error": refuse_message(denial)}
-            args, values = tool_args, []
-            if self._resolve is not None:
-                # `secret:<name>` strings in the arguments become the tenant's values only here, after
-                # the arguments were recorded and approved; the values join the redaction variants.
-                try:
-                    args, values = self._resolve(tool_args)
-                except SecretRefNotFound as exc:
-                    return {"is_error": True, "content": None,
-                            "error": f"{SECRET_NOT_FOUND}: {exc.ref} is not a stored secret"}
-                except SecretsError:
-                    log.warning("mcp argument secret could not be decrypted tenant=%s", ctx.deps.tenant_id)
-                    return {"is_error": True, "content": None,
-                            "error": "secret_unreadable: a referenced secret could not be read"}
-            result = asyncio.run_coroutine_threadsafe(
-                self._invoke(conn, ref, args, key, ctx, values), loop
+        def refused_server() -> dict[str, Any] | None:
+            # Runs only for a key just reserved (never for one found reserved or completed), so the server row
+            # and secrets are read only when a call will really be made.
+            conns[ref.server] = conn = self._load([ref])[ref.server]
+            # Agent-bound grants: the server, and with it the credentials it carries, must be in the run's
+            # start-time set.
+            denial = denial_for_server(ctx.deps.tenant_id, ctx.deps.run_id, conn.server_id, ref.server)
+            if denial is None:
+                return None
+            record_denial(ctx.deps.tenant_id, ctx.deps.run_id, denial)
+            return refusal(PERMISSION_DENIED, denial.message)
+
+        def invoke(args: dict[str, Any]) -> dict[str, Any]:
+            # In a thread (the store is synchronous), driving the MCP call on the loop. The values resolved into
+            # the arguments join the redaction variants of the answer.
+            return asyncio.run_coroutine_threadsafe(
+                self._invoke(conns[ref.server], ref, args, key, ctx, secret_values()), loop
             ).result()
-            crash_point("after_tool_call")  # the server answered; side_effects.complete has not run
-            return result
+
+        def call() -> Any:
+            return guarded_call(
+                tenant_id=ctx.deps.tenant_id, run_id=ctx.deps.run_id, policy=MCP_POLICY, args=tool_args,
+                engine=self._engine, precheck=refused_server, invoke=invoke,
+                ledger=Ledger(
+                    ctx.deps.side_effects, key, wrap=False,
+                    # the server answered; side_effects.complete has not run
+                    called=lambda: crash_point("after_tool_call"),
+                ),
+            )
 
         try:
-            stored, _performed = await asyncio.to_thread(
-                run_side_effect, ctx.deps.side_effects, key, call, external_idempotent=False
-            )
+            stored = await asyncio.to_thread(call)
         except (ModelRetry, ValidationError):  # never a retry once a call may have been attempted
             raise SideEffectOutcomeUnknown(key) from None
-        if stored.get("is_error") and stored.get("error"):
-            raise ToolFailed(str(stored["error"]))  # a refused secret reference: names the reference only
-        if stored.get("is_error"):
-            # A final result, not a retry: the model sees a fixed message, never the server's text.
-            raise ToolFailed(TOOL_ERROR_MESSAGE)
+        if "is_error" not in stored:
+            return stored  # refused by the guard: {"error": {code, message}}, nothing was sent
+        if stored["is_error"]:
+            # A final result, not a retry: the model sees a fixed message, never the server's text. (A row
+            # written before the guard's one refusal shape carries its own message.)
+            raise ToolFailed(str(stored.get("error") or TOOL_ERROR_MESSAGE))
         return stored.get("content")
 
     async def _invoke(
@@ -844,7 +824,7 @@ class McpToolset(AbstractToolset[Any]):
         statuses: list[int] = []
         if self._ensure is not None:  # nothing is sent yet: a failure here is McpToolUnavailable
             await self._ensure(ctx.deps.tenant_id, conn, ref.tool)
-        variants = secret_variants([*conn.headers.values(), *secret_values])
+        variants = secret_variants([*conn.headers.values(), *conn.secret_values, *secret_values])
         try:
             with anyio.fail_after(self._timeout):
                 async with _session(conn, OutboundPolicy.from_env(), self._timeout, statuses) as client:
@@ -883,7 +863,7 @@ def mcp_toolset_for_run(engine: Engine, tenant_id: str, refs: Sequence[McpToolRe
         functools.partial(load_servers, engine, tenant_id),
         timeout_s(),
         functools.partial(_ensure_for, engine),
-        functools.partial(resolve_args, engine, tenant_id),
+        engine,
     )
 
 
@@ -907,6 +887,8 @@ class RunToolset(AbstractToolset[Any]):
         client: Any | None = None,  # eap_worker.client_tools.ClientToolset (AGUI.7; imported lazily)
         control: Any | None = None,  # eap_worker.control_bridge.ControlToolset (the Architect's `control__*` tools)
         agent_tools: Any | None = None,  # eap_worker.agent_tools.AgentToolsToolset (agents as tools)
+        workflow_tools: Any | None = None,  # eap_worker.workflow_tools.WorkflowToolsToolset (workflows as tools)
+        management: Any | None = None,  # eap_worker.workflow_management.WorkflowManagementToolset (`workflows__*`)
     ) -> None:
         self.builtin = builtin
         self.mcp = mcp
@@ -914,6 +896,8 @@ class RunToolset(AbstractToolset[Any]):
         self.client = client
         self.control = control
         self.agent_tools = agent_tools
+        self.workflow_tools = workflow_tools
+        self.management = management
 
     @property
     def id(self) -> str | None:
@@ -921,7 +905,10 @@ class RunToolset(AbstractToolset[Any]):
 
     def _members(self) -> list[AbstractToolset[Any]]:
         return [
-            t for t in (self.builtin, self.mcp, self.platform, self.client, self.control, self.agent_tools)
+            t for t in (
+                self.builtin, self.mcp, self.platform, self.client, self.control, self.agent_tools, self.workflow_tools,
+                self.management,
+            )
             if t is not None
         ]
 
@@ -953,6 +940,10 @@ class RunToolset(AbstractToolset[Any]):
             return await self.control.get_tool_for_tool_def(tool_def, ctx)
         if self.agent_tools is not None and self.agent_tools.owns(tool_def):
             return await self.agent_tools.get_tool_for_tool_def(tool_def, ctx)
+        if self.management is not None and self.management.owns(tool_def.name):
+            return await self.management.get_tool_for_tool_def(tool_def, ctx)
+        if self.workflow_tools is not None and self.workflow_tools.owns(tool_def):
+            return await self.workflow_tools.get_tool_for_tool_def(tool_def, ctx)
         return await self.builtin.get_tool_for_tool_def(tool_def, ctx)
 
     async def call_tool(

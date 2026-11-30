@@ -74,8 +74,10 @@ class ExplainerPorts:
         """The tenant's explainer agent id (seeded when missing)."""
         return self.architect.ensure_explainer(tenant_id, user_id)
 
-    def run_drafter(self, explainer_id: str, prompt: str) -> tuple[dict[str, Any], list[str], str, str, str | None]:
-        return self.architect.run_drafter(self.tenant_id, explainer_id, prompt, "explanation", EXPLAIN_TIMEOUT_S)
+    async def run_drafter(
+        self, explainer_id: str, prompt: str
+    ) -> tuple[dict[str, Any], list[str], str, str, str | None]:
+        return await self.architect.run_drafter(self.tenant_id, explainer_id, prompt, "explanation", EXPLAIN_TIMEOUT_S)
 
 
 @router.get("/workflows/{workflow_id}/explanation")
@@ -88,13 +90,13 @@ def get_explanation(
 
 
 @router.post("/workflows/{workflow_id}/explanation", responses={409: {"description": "no_model"}})
-def explain(
+async def explain(
     workflow_id: uuid.UUID, principal: PrincipalDep, service: WorkflowExplanationServiceDep,
     architect: ArchitectServiceDep, body: ExplainRequest | None = None,
 ) -> JSONResponse:
     """Generate (or, with a stored one and `refresh` false, return) the explanation of a published version."""
     body = body or ExplainRequest()
-    return JSONResponse(content=service.explain(
+    return JSONResponse(content=await service.explain(
         principal.tenant_id, principal.user_id, workflow_id, version=body.version, locale=body.locale,
         refresh=body.refresh, ports=ExplainerPorts(architect, principal.tenant_id),
     ))

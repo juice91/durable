@@ -374,3 +374,16 @@ docker_for_profile() {
 kubectl_for_profile() {
   kubectl --context "$EXPECTED_CONTEXT" "$@"
 }
+
+# The nightly physical backup (backup-job.sh, pg_basebackup) connects over the replication protocol from another pod,
+# which the image's pg_hba.conf does not allow. Adds that one line (password, the superuser only) and reloads. Safe to
+# repeat; used by up.sh and restore.sh.
+allow_replication_connections() {
+  # Single quotes are deliberate: the postgres container expands its own variables.
+  # shellcheck disable=SC2016
+  kubectl_for_profile -n "$NAMESPACE" exec postgres-0 -- sh -ec '
+    line="host replication $POSTGRES_USER all scram-sha-256"
+    grep -qxF "$line" "$PGDATA/pg_hba.conf" || printf "%s\n" "$line" >>"$PGDATA/pg_hba.conf"
+    PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1 -tAc "SELECT pg_reload_conf()" >/dev/null
+  '
+}

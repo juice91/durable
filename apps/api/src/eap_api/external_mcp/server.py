@@ -164,7 +164,7 @@ class RunSurface(Middleware):
             return _error("rate_limited", "rate limit exceeded", retry_after_seconds=call.retry_after)
         settings = ExternalSettings.from_env()
         limiter = external_limiter_of(call.app, settings.concurrent, settings.key_concurrent)
-        lease = limiter.acquire(f"{call.principal.tenant_id}:{who}")
+        lease = await limiter.acquire_async(f"{call.principal.tenant_id}:{who}")
         if lease is None:
             log.info("external mcp call tool=%s outcome=rate_limited key=%s", label, who)
             return _error("rate_limited", "too many concurrent calls for this key; retry shortly", retry_after_seconds=1)

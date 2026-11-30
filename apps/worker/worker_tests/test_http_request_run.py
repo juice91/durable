@@ -9,6 +9,7 @@ All secret values are obviously fake; nothing leaves the process (a mock transpo
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import httpx2
@@ -131,5 +132,54 @@ def test_a_workflow_tool_step_runs_without_approval(worker, client, tenant, stor
         assert completed["json"]["echo"] == {"password": "[REDACTED]"}
         recorded = everything_recorded(worker, tenant, run_id)
         assert FAKE not in recorded and "secret:pwd-test" in recorded  # the spec's reference is recorded, never the value
+    finally:
+        cleanup_definitions(worker.engine, tenant)
+
+
+def test_a_tool_steps_credential_headers_are_masked_in_its_records(worker, client, tenant, store):
+    """The request is sent as written; what the run records of its input hides credential headers."""
+    headers = {"api-key": "fake-header-one", "x-goog-api-key": "fake-header-two", "X-Password": "fake-header-three",
+               "Accept": "application/json"}
+    workflow = {
+        "name": "Keys", "input_schema": {"type": "object"}, "start": "call",
+        "steps": [{"id": "call", "type": "tool", "tool_id": "http.request",
+                   "input": {"method": "GET", "url": URL, "headers": {"$ref": "input.headers"}}}],
+    }
+    workflow_id, version_id = publish_workflow(worker.engine, tenant, workflow)
+    try:
+        run_id = enqueue_workflow_run(client, worker.run_store, tenant_id=tenant, workflow_id=workflow_id,
+                                      version_id=version_id, input_value={"headers": headers}, app_version=APP_VERSION)
+        run = wait_terminal(worker.run_store, tenant, run_id)
+        assert run["status"] == "completed", run["error"]
+        (request,) = SENT
+        assert request.headers["api-key"] == "fake-header-one"
+        started = wait_event(worker.engine, run_id, "step:call:started")["data"]["input"]
+        assert started["headers"] == {"api-key": "[REDACTED]", "x-goog-api-key": "[REDACTED]",
+                                      "X-Password": "[REDACTED]", "Accept": "application/json"}
+    finally:
+        cleanup_definitions(worker.engine, tenant)
+
+
+def test_the_worker_logs_a_request_without_its_query(worker, client, tenant, store, caplog):
+    """The running worker installed the log redaction: the client's request line has no query."""
+    caplog.set_level(logging.INFO)
+    workflow = {
+        "name": "Search", "input_schema": {"type": "object"}, "start": "search",
+        "steps": [{
+            "id": "search", "type": "tool", "tool_id": "http.request",
+            "input": {"method": "GET", "url": URL, "query": {"key": "secret:pwd-test"}},
+        }],
+    }
+    workflow_id, version_id = publish_workflow(worker.engine, tenant, workflow)
+    try:
+        run_id = enqueue_workflow_run(client, worker.run_store, tenant_id=tenant, workflow_id=workflow_id,
+                                      version_id=version_id, input_value={}, app_version=APP_VERSION)
+        run = wait_terminal(worker.run_store, tenant, run_id)
+        assert run["status"] == "completed", run["error"]
+        (request,) = SENT
+        assert request.url.params["key"] == FAKE
+        lines = [record.getMessage() for record in caplog.records]
+        assert any(f"HTTP Request: GET {URL}?[REDACTED]" in line for line in lines)
+        assert not any(FAKE in line for line in lines)
     finally:
         cleanup_definitions(worker.engine, tenant)

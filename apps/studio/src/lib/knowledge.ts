@@ -273,6 +273,20 @@ export interface SearchHit {
   metadata?: Record<string, MetadataValue> | null;
   content?: string | null;
   content_truncated?: boolean;
+  /** "image" for an image of a PDF (then `content` is its caption and `image` says where it is). */
+  kind?: "image";
+  page?: number;
+  image?: SearchImage | null;
+}
+
+export interface SearchImage {
+  sha256: string;
+  /** The authorised API path of the bytes. */
+  url: string;
+  media_type: string;
+  width: number;
+  height: number;
+  caption?: string | null;
 }
 
 export interface SearchResult {
@@ -308,6 +322,17 @@ export class KnowledgeBaseInUseError extends Error {
 // Requests
 
 const V1 = "/api/v1";
+
+/** The only paths an image is fetched from: the bearer is never sent anywhere else. */
+const IMAGE_PATH = /^\/api\/v1\/knowledge-bases\/[A-Za-z0-9-]{1,64}\/images\/[0-9a-f]{64}$/;
+
+/** A knowledge base image's bytes (the route needs the bearer, so an <img src> cannot fetch it). */
+export async function fetchKnowledgeImage(path: string, signal?: AbortSignal): Promise<Blob> {
+  if (!IMAGE_PATH.test(path)) throw new Error("Not a knowledge base image");
+  const response = await fetch(`${BASE_URL}${path}`, { headers: apiHeaders(), signal });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.blob();
+}
 
 function seg(value: string): string {
   return encodeURIComponent(value);

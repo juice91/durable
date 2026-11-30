@@ -19,6 +19,7 @@ import { useFrame } from "@/components/frame/FrameContext";
 import { useViewportWidth } from "@/components/frame/useMediaQuery";
 import { TraceLink } from "@/components/traces/TraceLink";
 import { logSheetWidth } from "@/components/traces/traceSheetModel";
+import { deadlineCountdown, timeoutActionText } from "@/lib/workflowDeadlines";
 import { ApprovalStatusBadge } from "./ApprovalStatusBadge";
 import { InboxApprovalCard } from "./InboxApprovalCard";
 
@@ -162,7 +163,16 @@ export function ApprovalSheet({ approval, missing = false, missingError = null, 
                   <h3 className="mb-1 text-caption font-medium text-muted-foreground">Details</h3>
                   <dl className="divide-y divide-border">
                     <Field label="Requested"><time dateTime={approval.requested_at ?? undefined}>{when(approval.requested_at)}</time></Field>
-                    <Field label="Deadline"><time dateTime={approval.deadline ?? undefined}>{when(approval.deadline)}</time></Field>
+                    <Field label="Deadline">
+                      <time dateTime={approval.deadline ?? undefined}>{when(approval.deadline)}</time>
+                      {!approval.decided_at && approval.deadline ? ` (${deadlineCountdown(approval.deadline, Date.now())})` : ""}
+                    </Field>
+                    {approval.kind === "step" && !approval.pause && !approval.decided_at ? (
+                      <Field label="At the deadline" testId="approval-sheet-on-timeout">
+                        {approval.deadline_reason === "run" ? "The run fails: its own deadline comes first" : timeoutActionText(approval.on_timeout, approval.timeout_next)}
+                      </Field>
+                    ) : null}
+                    {approval.reminded_at ? <Field label="Reminder" testId="approval-sheet-reminder"><time dateTime={approval.reminded_at}>{when(approval.reminded_at)}</time></Field> : null}
                     {approval.decided_at ? (
                       <Field label="Decided" testId="approval-sheet-decided">
                         <time dateTime={approval.decided_at}>{when(approval.decided_at)}</time>

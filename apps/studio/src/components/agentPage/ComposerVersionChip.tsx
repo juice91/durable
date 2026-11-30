@@ -18,6 +18,8 @@ export interface ComposerVersionChipProps {
   onChange: (ref: VersionRef) => void;
   /** Draft is listed first when it holds unpublished changes (else last). */
   draftDiffers: boolean;
+  /** The caller may run the draft (`edit` on the agent): otherwise it is listed only while it is the target. */
+  allowDraft?: boolean;
   error: string | null;
   disabled?: boolean;
 }
@@ -33,9 +35,10 @@ export function versionChipLabel(ref: VersionRef, latestVersion: number | null):
 }
 
 /** The composer's version chip: Latest, each published version newest first, and Draft. */
-export function ComposerVersionChip({ versions, latestVersion, versionRef, onChange, draftDiffers, error, disabled = false }: ComposerVersionChipProps) {
+export function ComposerVersionChip({ versions, latestVersion, versionRef, onChange, draftDiffers, allowDraft = true, error, disabled = false }: ComposerVersionChipProps) {
   const listed = [...(versions ?? [])].sort((a, b) => b.version - a.version);
-  const draft = <option value="draft">Draft (unpublished)</option>;
+  // An unpublished agent has nothing else to target, so its chip still names the draft.
+  const draft = allowDraft || versionRef === "draft" ? <option value="draft">Draft (unpublished)</option> : null;
   return (
     <ComposerChipSelect
       id="playground-version"

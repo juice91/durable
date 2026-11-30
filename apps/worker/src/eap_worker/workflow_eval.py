@@ -55,6 +55,8 @@ from typing import Any, Literal
 from pydantic import TypeAdapter
 
 from eap_secrets.redaction import REDACTED
+from eap_secrets.sensitive import is_sensitive_key
+from eap_schemas.secrets import EMBEDDED_REF, SecretArguments, is_secret_ref
 from eap_schemas.workflows import (
     REF_KEY,
     AllCondition,
@@ -74,6 +76,7 @@ __all__ = [
     "IterationExit",
     "LoopItemsError",
     "RefMissing",
+    "authored_references",
     "build_context",
     "evaluate",
     "evaluate3",
@@ -206,22 +209,14 @@ def render_template(inner: Any, context: dict[str, Any]) -> Any:
     return inner
 
 
-SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization", "x-api-key"})
-
-
-def sensitive_header(name: str) -> bool:
-    lowered = name.lower()
-    return lowered in SENSITIVE_HEADERS or "token" in lowered or "secret" in lowered
-
-
 def mask_recorded_input(resolved: dict[str, Any]) -> dict[str, Any]:
     """A tool step's resolved input as it is RECORDED (events, spans, the run row): the values of sensitive
-    headers (authorization, cookie, proxy-authorization, x-api-key, any name containing "token" or "secret",
-    case-insensitively) of a `headers` object are replaced by REDACTED. The live call keeps the real values."""
+    headers (`eap_secrets.sensitive.is_sensitive_key`) of a `headers` object are replaced by REDACTED. The
+    live call keeps the real values."""
     headers = resolved.get("headers")
-    if not isinstance(headers, dict) or not any(sensitive_header(str(k)) for k in headers):
+    if not isinstance(headers, dict) or not any(is_sensitive_key(str(k)) for k in headers):
         return resolved
-    return {**resolved, "headers": {k: REDACTED if sensitive_header(str(k)) else v for k, v in headers.items()}}
+    return {**resolved, "headers": {k: REDACTED if is_sensitive_key(str(k)) else v for k, v in headers.items()}}
 
 
 def resolve_value(value: Any, context: dict[str, Any]) -> Any:
@@ -249,6 +244,57 @@ def resolve_template(template: dict[str, Any], context: dict[str, Any]) -> dict[
     """A step's input mapping with every `$ref` and `$template` marker replaced, at any depth; RefMissing if
     one does not resolve."""
     return {key: resolve_value(value, context) for key, value in template.items()}
+
+
+def authored_references(template: dict[str, Any], secrets: SecretArguments) -> list[list[Any]]:
+    """The secret references a step's published input writes itself, as [path, name] pairs, a path being the
+    argument name and the keys and indexes below it: those of literal strings, and of the literal text of a
+    `$template` (only in a position where a reference may sit inside a longer string, and never a name a
+    placeholder could still extend). What a `$ref` or a placeholder brings in is data, and writes none."""
+    found: list[list[Any]] = []
+
+    def literal(text: str, path: tuple[Any, ...], embedded: bool, extended: bool = False) -> None:
+        if not embedded:
+            name = is_secret_ref(text)
+            if name is not None:
+                found.append([list(path), name])
+            return
+        for match in EMBEDDED_REF.finditer(text):
+            if not (extended and match.end() == len(text)):
+                found.append([list(path), match.group(1)])
+
+    def templated(node: Any, path: tuple[Any, ...], embedded: bool) -> None:
+        if isinstance(node, str):
+            spans = parse_placeholders(node)
+            if not spans:
+                literal(node, path, embedded)
+            elif embedded:
+                pos = 0
+                for start, end, _ in spans:
+                    literal(node[pos:start], path, embedded, extended=True)
+                    pos = end
+                literal(node[pos:], path, embedded)
+        elif isinstance(node, (list, dict)):
+            for key, item in node.items() if isinstance(node, dict) else enumerate(node):
+                templated(item, (*path, key), embedded)
+
+    def written(node: Any, path: tuple[Any, ...], embedded: bool) -> None:
+        if isinstance(node, str):
+            literal(node, path, embedded)
+        elif isinstance(node, list):
+            for index, item in enumerate(node):
+                written(item, (*path, index), embedded)
+        elif isinstance(node, dict):
+            if len(node) == 1 and TEMPLATE_KEY in node:
+                templated(node[TEMPLATE_KEY], path, embedded)
+            elif _ref_path(node) is None:
+                for key, item in node.items():
+                    written(item, (*path, key), embedded)
+
+    for argument, value in template.items():
+        if secrets.accepts(argument):
+            written(value, (argument,), argument in secrets.embedded)
+    return found
 
 
 def _operand(value: Any, context: dict[str, Any]) -> Any:

@@ -5,6 +5,9 @@ so a role change needs no sync; resource links and per-resource grants are store
 `check_many` one BatchCheck (or, above OpenFGA's batch limit, one ListObjects), `filter_ids` one Check (is the caller a
 tenant admin) plus one ListObjects. Nothing is cached across requests (a revoked right stops at once).
 
+API keys, and the runs a key started, are decided here too (eap_iam.keys): a tenant key by the actions its scopes list,
+with no call; a personal key as its owner, narrowed by its scopes.
+
 Fail closed: any engine failure raises `PolicyUnavailable`; the entry point answers 503. A request the engine cannot even
 express (an unknown action, a resource of another tenant) is denied without a call."""
 
@@ -31,6 +34,10 @@ from eap_iam import (
     UseGrant,
     USE_RESOURCE_KINDS,
     USE_SUBJECT_KINDS,
+    acting_key,
+    key_owner,
+    key_scope_allows,
+    owner_principal,
 )
 
 from eap_iam_openfga.client import CheckItem, OpenFgaClient, TupleKey
@@ -82,15 +89,21 @@ class OpenFgaPolicy:
             return None
 
     @staticmethod
-    def _abstains(principal: Principal) -> bool:
-        # An API key is bounded by the scopes and allowlists it carries (eap_iam.permits, evaluated before the engine);
-        # keys are never members, so there is nothing to ask OpenFGA (design 2.3).
-        return principal.kind == "api_key"
-
-    @staticmethod
     def _contextual(principal: Principal, user: str) -> tuple[TupleKey, ...]:
         tenant = tenant_ref(principal.tenant_id)
         return tuple(TupleKey(user, role, tenant) for role in ROLE_RELATIONS if role in principal.roles)
+
+    @staticmethod
+    def _key_decision(principal: Principal, action: str, resource: ResourceRef) -> Decision | None:
+        """The decision about a key-bound principal that needs no call, or None for a personal key whose scopes cover
+        the action (its owner is asked)."""
+        if resource.tenant_id != principal.tenant_id:
+            return _deny("deny:cross_tenant")
+        if not key_scope_allows(principal, action, resource.kind):
+            return _deny("deny:key_scope", action=action, kind=resource.kind)
+        if key_owner(principal) is None:
+            return Decision(allowed=True, reason="allow:key_scope", explain={"rule": "key_scope"})
+        return None
 
     # --- decisions -------------------------------------------------------------------------------------------------
 
@@ -120,8 +133,10 @@ class OpenFgaPolicy:
         return Decision(allowed=allowed, reason=reason, explain={"relation": relation})
 
     async def check(self, principal: Principal, action: str, resource: ResourceRef) -> Decision:
-        if self._abstains(principal):
-            return Decision(allowed=True, reason="abstain:constraints", explain={"rule": "openfga"})
+        if acting_key(principal) is not None:
+            if (decided := self._key_decision(principal, action, resource)) is not None:
+                return decided
+            principal = owner_principal(principal)
         item, decision = self._item(principal, action, resource)
         if item is None:
             assert decision is not None
@@ -132,12 +147,19 @@ class OpenFgaPolicy:
         self, principal: Principal, action: str, resources: Sequence[ResourceRef]
     ) -> dict[str, Decision]:
         out: dict[str, Decision] = {}
+        if acting_key(principal) is not None:
+            asked: list[ResourceRef] = []
+            for resource in resources:
+                if (decided := self._key_decision(principal, action, resource)) is not None:
+                    out[str(resource.id)] = decided
+                else:
+                    asked.append(resource)
+            if asked:
+                out.update(await self.check_many(owner_principal(principal), action, asked))
+            return out
         pending: list[tuple[str, CheckItem]] = []
         for resource in resources:
             key = str(resource.id)
-            if self._abstains(principal):
-                out[key] = Decision(allowed=True, reason="abstain:constraints", explain={"rule": "openfga"})
-                continue
             item, decision = self._item(principal, action, resource)
             if item is None:
                 assert decision is not None
@@ -176,8 +198,12 @@ class OpenFgaPolicy:
     async def filter_ids(
         self, principal: Principal, action: str, kind: str, candidate_ids: Sequence[str] | None = None
     ) -> IdFilter:
-        if self._abstains(principal):
-            return All()
+        if acting_key(principal) is not None:
+            if not key_scope_allows(principal, action, kind):
+                return Only(())
+            if key_owner(principal) is None:
+                return All()
+            principal = owner_principal(principal)
         user = self._user(principal)
         relation = relation_for(action, kind, True)
         if user is None or relation is None or kind in (KIND_TENANT,):

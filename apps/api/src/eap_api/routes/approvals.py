@@ -15,7 +15,7 @@ closed in the same transaction; then wakes the run (DBOS send on `tool_approval:
 decision event is the source of truth: when the wake-up fails the answer is still 200 with
 `"notified": false`, and the run picks the decision up at its next poll. Workflow steps are
 decided by POST /workflows/runs/{run_id}/steps/{step_id}/approve|reject (routes/workflow_runs.py);
-both go through eap_api.approvals.decide.
+both go through the approval service (eap_api.services.approvals).
 """
 
 from __future__ import annotations
@@ -45,8 +45,8 @@ from eap_api.services.approvals import (  # noqa: F401 - re-exported: the API's 
 )
 
 # The comment a person may add to a tool decision; a denial's comment reaches the model.
-# The body is {"comment"?}: 500 characters of at most 4 UTF-8 bytes each, plus slack.
-MAX_DECISION_BODY_BYTES = 8 * 1024
+# The body is {"comment"?}: 2000 characters of at most 12 bytes each as escaped JSON, plus slack.
+MAX_DECISION_BODY_BYTES = 32 * 1024
 MAX_DECISION_BODY_DEPTH = 8
 # A tool call id is chosen by the model provider (`call_…`, `toolu_…`, `pyd_ai_…`): printable ASCII
 # without spaces, at most 256 characters, checked before any query or event key.
@@ -146,7 +146,7 @@ def approve_tool_call(
     """Approve a gated tool call the run waits on: 200 {run_id, tool_call_id, decision:
     "approved", decided_by, comment, notified}. 404 unknown (or another tenant's) run, or a call
     that never waited for approval; 409 already decided (by a person or the timeout) or no longer
-    waiting (the run ended); 422 a comment over 500 characters or a malformed tool call id. The
+    waiting (the run ended); 422 a comment over 2000 characters or a malformed tool call id. The
     "already decided" 409 also gives the recorded `decision` (approved | denied | timed_out),
     `decided_by` (null for a timeout) and `decided_at`."""
     result = service.decide_tool(principal.tenant_id, principal.user_id, run_id, tool_call_id, "approved", body.comment)

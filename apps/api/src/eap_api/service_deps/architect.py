@@ -50,5 +50,7 @@ class ArchitectSuggesterPorts:
     def ensure_suggester(self, tenant_id: str, user_id: str) -> tuple[str, str | None]:
         return self.architect.ensure_suggester(tenant_id, user_id)
 
-    def run_drafter(self, suggester_id: str, prompt: str) -> tuple[dict[str, Any], list[str], str, str, str | None]:
-        return self.architect.run_drafter(self.tenant_id, suggester_id, prompt, "scorer suggestions")
+    async def run_drafter(
+        self, suggester_id: str, prompt: str
+    ) -> tuple[dict[str, Any], list[str], str, str, str | None]:
+        return await self.architect.run_drafter(self.tenant_id, suggester_id, prompt, "scorer suggestions")

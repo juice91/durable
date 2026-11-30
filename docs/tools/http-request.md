@@ -23,6 +23,8 @@ Grant it to an agent like any built-in tool (`tools: ["http.request"]`) or use i
 | `drop_response_paths` | array of JSON pointers, at most 16 | optional; see below |
 | `response_query`, `extract_html`, `parse_feed` | object | optional, at most one; shrink the body inside the tool; see [Reducers](#reducers) |
 | `body_from_url` | object | optional; the body is fetched from another URL first; see below. With `json` or `body` it answers `body_conflict` |
+| `max_redirects` | integer 0 to 5 | default 0; see [Redirects](#redirects) |
+| `redirect_allowed_hosts` | array of host names, at most 20 | optional; other hosts a redirect may go to |
 
 ## Result
 
@@ -37,7 +39,7 @@ Grant it to an agent like any built-in tool (`tools: ["http.request"]`) or use i
 - `json` is the parsed body when the content type is JSON (`application/json` or `+json`) and the body fits in
   `max_response_bytes`. Otherwise `text` holds the body as UTF-8; a longer body is cut at `max_response_bytes`
   and `truncated: true` is added.
-- A redirect (3xx) is returned as it is, with its `location`; it is never followed.
+- A redirect (3xx) is returned as it is, with its `location`, unless `max_redirects` is set.
 
 `drop_response_paths` (RFC 6901 pointers such as `/refreshJwt` or `/user/email`) removes those members from the
 parsed `json` before the tool returns, so they never reach the step output, events, spans or checkpoints. It is
@@ -57,6 +59,20 @@ an exception text.
 | `secret_not_found` | a `secret:<name>` has no stored value for the tenant; **nothing was sent** |
 | `secret_unreadable` | a stored secret could not be decrypted; nothing was sent |
 | `response_too_large` | a JSON body is larger than `max_response_bytes` (a text body is truncated instead) |
+
+## Redirects
+
+With `max_redirects` above 0, a 301, 302, 303, 307 or 308 is followed, up to that many hops. Each hop is checked
+like a new request (https only, public addresses only) and must stay on the host and port of `url` or go to a host
+listed in `redirect_allowed_hosts`. Another port counts as another host. `extract_html.allowed_hosts` filters links only and does not apply to redirects.
+
+- A hop to another host drops the `Authorization` and `Cookie` headers and every header, query parameter and body
+  that holds a secret value, for that hop and all later ones. A location that holds a secret value is not followed
+  to another host. Cookies a server set are not carried to another host.
+- 303, and 301 or 302 on a POST, continue as a GET without a body. 307 and 308 otherwise keep the method and body,
+  a `body_from_url` body included.
+- A hop that cannot be followed answers the redirect's status with `error.code` `redirect_refused`.
+- `redirected_from` lists the URLs when at least one hop was followed. It is redacted like the rest of the answer.
 
 ## Reducers
 
@@ -146,7 +162,7 @@ without a tool for any one service.
 | `max_bytes` | integer 1 to 5000000 | default 1000000; at most this many bytes are read |
 
 The worker fetches the URL first with a GET through the same outbound policy as the main request: public addresses
-only, checked again at connect, and **redirects are not followed** (a 3xx is refused). The answer must be 2xx with a
+only, checked again at connect, and **this fetch follows no redirects** (a 3xx is refused). The answer must be 2xx with a
 `Content-Type` that starts with `image/`, and no longer than `max_bytes`. Those bytes are then the request body, and
 `Content-Type` is the fetched one unless the caller set a `Content-Type` header. The credential headers go to the
 main request only, never to the image host. The result has the same shape as any other call.
@@ -171,6 +187,9 @@ redacted with the secret's value and its obvious encodings (URL, base64, hex), s
 request back does not leak it. The redaction is for accidental echoes; it does not stop a server that already
 holds the secret from returning it in some reversible form.
 
+A `secret:<name>` string that arrives as run data (a `$ref`, a `$template` placeholder) is sent as written: only a
+reference the step or the model writes resolves. See [How a tool call is guarded](guarded-tool-calls.md).
+
 ## Gating
 
 - **In an agent run**, a call whose arguments contain at least one secret reference waits for a person's
@@ -184,8 +203,11 @@ holds the secret from returning it in some reversible form.
 ## What a workflow records
 
 A workflow tool step's recorded input (the `step_started` event, spans, the run row) shows the values of sensitive
-headers as `[REDACTED]`: `authorization`, `cookie`, `proxy-authorization`, `x-api-key` and any header whose name
-contains `token` or `secret`, case-insensitively. The call itself sends the real value.
+headers as `[REDACTED]`, case-insensitively: `authorization`, `proxy-authorization`, cookies, API keys (`api-key`,
+`x-api-key` and the like), and any header whose name contains `password`, `passwd`, `pwd`, `secret`, `token`,
+`bearer`, `credential`, `access-key`, `private-key` or `jwt`
+([the one rule](../../packages/secrets/README.md#sensitive-names-and-redaction-eap_secretssensitive-eap_secretsredaction)).
+The call itself sends the real value.
 
 ## Outbound policy
 
@@ -196,7 +218,8 @@ connection is made, and proxies from the environment are ignored. Redirects are 
 
 ## Notes
 
-- The tool is declared `side_effect`: a workflow tool step reserves the call, so a worker that dies after the
-  request was sent ends the run `needs_attention` instead of sending it twice.
+- The tool is declared `side_effect`, and every method but `GET` is on the side-effect ledger, in an agent run as in
+  a workflow step: a worker that stops after the request was sent and before the result was saved does not send it
+  again; the run ends `needs_attention`. A `GET` is repeated.
 - Compose a header or a request body from step outputs in a workflow with `{"$template": ...}`; see
   [Bluesky post](../workflows/bluesky-post.md).

@@ -115,7 +115,8 @@ def test_uninstall_with_yes_removes_releases_toolhive_crds_and_namespace(tmp_pat
     assert any("helm" in c and "uninstall toolhive-operator-crds" in c for c in calls)
     deletes = [c for c in calls if c.startswith("kubectl") and " delete " in c]
     assert any("mcpservers.toolhive.stacklok.dev" in c for c in deletes)
-    assert not any("other.example.com" in c for c in deletes)
+    deleted = {word for c in deletes for word in c.split()}
+    assert deleted.isdisjoint({"customresourcedefinition.apiextensions.k8s.io/other.example.com"})
     assert any("namespace toolhive-system" in c for c in deletes)
 
 

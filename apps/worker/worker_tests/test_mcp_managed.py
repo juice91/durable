@@ -334,7 +334,8 @@ def test_idle_minutes_come_from_the_environment(monkeypatch):
     monkeypatch.setenv("EAP_MCP_IDLE_MINUTES", "5")
     assert sweep.idle_minutes() == 5
     monkeypatch.setenv("EAP_MCP_IDLE_MINUTES", "nonsense")
-    assert sweep.idle_minutes() == 30
+    with pytest.raises(ValueError, match="EAP_MCP_IDLE_MINUTES"):
+        sweep.idle_minutes()
 
 
 # --------------------------------------------------------------------------- through the toolset, real MCP server

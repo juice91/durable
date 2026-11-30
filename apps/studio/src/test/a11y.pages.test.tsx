@@ -111,6 +111,8 @@ const PAGES: PageCase[] = [
   { name: "settings profile", path: "/settings", search: "tab=profile", load: () => import("@/app/settings/page"), h1: "Settings", shows: "My recent activity" },
   { name: "settings providers", path: "/settings", search: "tab=providers", load: () => import("@/app/settings/page"), h1: "Settings", shows: "LiteLLM gateway" },
   { name: "settings connections", path: "/settings", search: "tab=connections", load: () => import("@/app/settings/page"), h1: "Settings", shows: "catalogue-prod" },
+  { name: "settings connected accounts", path: "/settings", search: "tab=connected-accounts", load: () => import("@/app/settings/page"), h1: "Settings", shows: "person@example.test" },
+  { name: "settings apps", path: "/settings", search: "tab=apps", load: () => import("@/app/settings/page"), h1: "Settings", shows: "Redirect URI to register at Google" },
   { name: "settings browser data", path: "/settings", search: "tab=browser-data", load: () => import("@/app/settings/page"), h1: "Settings", shows: "Data in this browser" },
 ];
 

@@ -30,6 +30,7 @@ from sqlalchemy import (
     Text,
     and_,
     exists,
+    func,
     literal,
     or_,
     select,
@@ -42,7 +43,7 @@ from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 from sqlalchemy.orm import Mapped, aliased, mapped_column, sessionmaker
 
 from eap_run_store.cursor import InvalidRunCursor, MAX_CURSOR_LENGTH
-from eap_run_store.store import TERMINAL_RUN_STATUSES, Base, RunModel
+from eap_run_store.store import TERMINAL_RUN_STATUSES, Base, ExecutionEventModel, RunModel
 
 ApprovalKind = Literal["tool", "step"]
 ApprovalStatus = Literal["pending", "decided"]
@@ -74,6 +75,10 @@ PA_DECISION_CHECK = "decision IS NULL OR decision IN ('approved', 'denied', 'tim
 PA_DECIDED_CHECK = "(decided_at IS NULL) = (decision IS NULL)"
 
 
+# The most levels of parent runs walked up from a run (RunStore's tree queries use the same bound).
+MAX_RUN_NESTING = 16
+
+
 def waiting_event_key(kind: ApprovalKind, approval_key: str) -> str:
     """The waiting event's key: `tool:{tool_call_id}:approval:waiting` or `step:{step_id}:waiting`."""
     return f"tool:{approval_key}:approval:waiting" if kind == "tool" else f"step:{approval_key}:waiting"
@@ -82,6 +87,42 @@ def waiting_event_key(kind: ApprovalKind, approval_key: str) -> str:
 def decision_event_key(kind: ApprovalKind, approval_key: str) -> str:
     """The decision event's key: `tool:{tool_call_id}:approval:decision` or `step:{step_id}:decision`."""
     return f"tool:{approval_key}:approval:decision" if kind == "tool" else f"step:{approval_key}:decision"
+
+
+def reminder_event_key(step_id: str) -> str:
+    """The one reminder of a waiting step: `step:{step_id}:reminder`."""
+    return f"step:{step_id}:reminder"
+
+
+# What an inbox item of a workflow step adds from its waiting event's data (absent: None).
+_WAIT_FACTS = ("on_timeout", "timeout_next", "deadline_reason")
+
+
+def _event_columns() -> list[Any]:
+    """Correlated reads beside a `pending_approvals` row: the reminder's time and the waiting event's facts. Both
+    go through the events' (run_id, event_key) index; a tool approval has neither."""
+    pa = PendingApprovalModel
+
+    def read(column: Any, key: Any, label: str) -> Any:
+        event = aliased(ExecutionEventModel, name=f"approval_{label}")
+        return (
+            select(column(event))
+            .where(
+                pa.kind == "step",
+                event.tenant_id == pa.tenant_id,
+                event.run_id == pa.run_id,
+                event.event_key == key,
+            )
+            .correlate(pa)
+            .scalar_subquery()
+            .label(label)
+        )
+
+    waiting = func.concat("step:", pa.approval_key, ":waiting")
+    return [
+        read(lambda e: e.ts, func.concat("step:", pa.approval_key, ":reminder"), "reminded_at"),
+        *(read(lambda e, name=name: e.data[name].astext, waiting, name) for name in _WAIT_FACTS),
+    ]
 
 
 def tool_approval_topic(run_id: str) -> str:
@@ -199,19 +240,22 @@ def insert_waiting_in_session(
             RunModel.tenant_id == tenant_id, RunModel.id == run_id
         )
     ).one()
-    # Runs nest at most two levels (store.RUN_PARENT_LINK_CHECK: only an agent run has a parent, and
-    # its parent is a workflow run, which has none), so the parent is the root. Taking the parent's
-    # own parent when it has one keeps root_run_id the top-level run should deeper nesting appear.
-    root_run_id, workflow_id = run_id, run.workflow_id
-    if run.parent_run_id is not None:
+    # The root is the top-level run (sub-workflows nest several levels: walk up). A run without a
+    # workflow of its own (an agent step) takes its nearest ancestor's.
+    root_run_id, workflow_id, parent_id = run_id, run.workflow_id, run.parent_run_id
+    for _level in range(MAX_RUN_NESTING):
+        if parent_id is None:
+            break
         parent = session.execute(
             select(RunModel.parent_run_id, RunModel.workflow_id).where(
-                RunModel.tenant_id == tenant_id, RunModel.id == run.parent_run_id
+                RunModel.tenant_id == tenant_id, RunModel.id == parent_id
             )
         ).one_or_none()
-        root_run_id = (parent.parent_run_id if parent is not None else None) or run.parent_run_id
-        if workflow_id is None and parent is not None:
-            workflow_id = parent.workflow_id
+        if parent is None:
+            break
+        root_run_id = parent_id
+        workflow_id = workflow_id or parent.workflow_id
+        parent_id = parent.parent_run_id
     values = {
         "tenant_id": tenant_id,
         "run_id": run_id,
@@ -300,8 +344,10 @@ def open_approval_exists(run_table=RunModel) -> Any:
     """SQL: the run (or, for a workflow run, one of its child runs) has an open approval row (the
     `waiting_approval` display status). Correlated to `run_table`.
 
-    Two EXISTS, each on its own index: the run's own rows by the primary key prefix
-    (tenant_id, run_id), and its child runs' rows by ix_pending_approvals_tenant_root_run.
+    Three EXISTS, each on its own index: the run's own rows by the primary key prefix
+    (tenant_id, run_id), its descendants' rows by ix_pending_approvals_tenant_root_run (a top-level
+    run), and its direct children's rows by ix_runs_parent_run (a sub-workflow run in the middle of
+    a tree; it does not see approvals two or more levels below itself).
 
     A row stays open when its run ends without a decision (failed, needs_attention, or completed
     while waiting): the decision CHECK has no value for "abandoned", and the event log has no
@@ -327,7 +373,19 @@ def open_approval_exists(run_table=RunModel) -> Any:
         )
         .exists()
     )
-    return or_(own, descendants)
+    nested = aliased(RunModel, name="approval_nested_run")
+    children = (
+        select(literal(1))
+        .select_from(pa.__table__.join(nested, and_(nested.tenant_id == pa.tenant_id, nested.id == pa.run_id)))
+        .where(
+            nested.parent_run_id == run_table.id,
+            nested.tenant_id == run_table.tenant_id,
+            pa.decided_at.is_(None),
+            nested.status.not_in(sorted(TERMINAL_RUN_STATUSES)),
+        )
+        .exists()
+    )
+    return or_(own, descendants, children)
 
 
 # ---------------------------------------------------------------------------- the inbox
@@ -387,8 +445,15 @@ class ApprovalCursor:
         return cls(at, data["r"], data["k"], data["a"], data["s"])
 
 
-def _approval_dict(row: PendingApprovalModel, run_status: str | None = None) -> dict[str, Any]:
+def _approval_dict(
+    row: PendingApprovalModel, run_status: str | None = None, *facts: Any
+) -> dict[str, Any]:
+    reminded_at, on_timeout, timeout_next, deadline_reason = facts or (None, None, None, None)
     return {
+        "reminded_at": reminded_at,
+        "on_timeout": on_timeout,
+        "timeout_next": timeout_next,
+        "deadline_reason": deadline_reason,
         "tenant_id": row.tenant_id,
         "run_id": row.run_id,
         "kind": row.kind,
@@ -452,7 +517,7 @@ class ApprovalStore:
         pa = PendingApprovalModel
         order_at = pa.requested_at if status == "pending" else pa.decided_at
         query = (
-            select(pa, RunModel.status)
+            select(pa, RunModel.status, *_event_columns())
             .join(RunModel, and_(RunModel.tenant_id == pa.tenant_id, RunModel.id == pa.run_id))
             .where(pa.tenant_id == tenant_id)
         )
@@ -477,7 +542,7 @@ class ApprovalStore:
             order_at.desc(), pa.run_id.desc(), pa.kind.desc(), pa.approval_key.desc()
         ).limit(limit + 1)
         with self.Session() as session:
-            rows = [_approval_dict(row, run_status) for row, run_status in session.execute(query).all()]
+            rows = [_approval_dict(*found) for found in session.execute(query).all()]
         next_cursor = None
         if len(rows) > limit:
             rows = rows[:limit]
@@ -502,12 +567,24 @@ class ApprovalStore:
                 ).scalar_one_or_none()
             return run.agent_id, workflow_id
 
+    def run_starting_key(self, tenant_id: str, run_id: str) -> str | None:
+        """The API key that started the run (itself or through a parent run), or None."""
+        from eap_run_store.store import starting_key
+
+        with self.Session() as session:
+            row = session.execute(
+                select(RunModel.started_by_key, RunModel.started_by_kind, RunModel.principal).where(
+                    RunModel.tenant_id == tenant_id, RunModel.id == str(run_id)
+                )
+            ).one_or_none()
+        return None if row is None else starting_key(row.started_by_key, row.started_by_kind, row.principal)
+
     def get(self, tenant_id: str, run_id: str, kind: ApprovalKind, approval_key: str) -> dict[str, Any] | None:
         """One projection row, or None (unknown, or another tenant's)."""
         pa = PendingApprovalModel
         with self.Session() as session:
             found = session.execute(
-                select(pa, RunModel.status)
+                select(pa, RunModel.status, *_event_columns())
                 .join(RunModel, and_(RunModel.tenant_id == pa.tenant_id, RunModel.id == pa.run_id))
                 .where(
                     pa.tenant_id == tenant_id,
@@ -516,21 +593,30 @@ class ApprovalStore:
                     pa.approval_key == approval_key,
                 )
             ).one_or_none()
-            return None if found is None else _approval_dict(found[0], found[1])
+            return None if found is None else _approval_dict(*found)
 
     def list_for_run(self, tenant_id: str, run_id: str, *, open_only: bool = False) -> list[dict[str, Any]]:
-        """The rows of a run and, for a workflow run, of its child runs (root_run_id), oldest first."""
+        """The rows of a run and, for a workflow run, of its child runs (all of them for a top-level run,
+        root_run_id; a sub-workflow run in the middle of a tree lists its direct children's), oldest first."""
         pa = PendingApprovalModel
         query = (
-            select(pa, RunModel.status)
+            select(pa, RunModel.status, *_event_columns())
             .join(RunModel, and_(RunModel.tenant_id == pa.tenant_id, RunModel.id == pa.run_id))
-            .where(pa.tenant_id == tenant_id, or_(pa.run_id == str(run_id), pa.root_run_id == str(run_id)))
+            .where(
+                pa.tenant_id == tenant_id,
+                or_(
+                    pa.run_id == str(run_id), pa.root_run_id == str(run_id),
+                    pa.run_id.in_(select(RunModel.id).where(
+                        RunModel.tenant_id == tenant_id, RunModel.parent_run_id == str(run_id)
+                    ).correlate(None)),
+                ),
+            )
         )
         if open_only:
             query = query.where(pa.decided_at.is_(None))
         query = query.order_by(pa.requested_at, pa.run_id, pa.kind, pa.approval_key)
         with self.Session() as session:
-            return [_approval_dict(row, run_status) for row, run_status in session.execute(query).all()]
+            return [_approval_dict(*found) for found in session.execute(query).all()]
 
 
 __all__ = [
@@ -551,6 +637,7 @@ __all__ = [
     "open_approval_exists",
     "projection_args",
     "record_decision_in_session",
+    "reminder_event_key",
     "tool_approval_topic",
     "waiting_event_key",
     "waiting_event_type",

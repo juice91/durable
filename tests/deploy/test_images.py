@@ -1,4 +1,7 @@
-"""Build and smoke the Python and Studio images in the pydanticos Colima profile."""
+"""Build and smoke the Python and Studio images in the pydanticos Colima profile.
+
+That profile is the VM a deployment runs in, so the tests that need the images skip unless
+``EAP_TEST_IMAGES_IN_DEPLOY_VM=1`` says that building there (and starting the profile) is intended."""
 
 from __future__ import annotations
 
@@ -17,6 +20,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PROFILE = "pydanticos"
 
 EXPECTED_CONTEXT = "colima-pydanticos"
+DEPLOY_VM_NAME = "pydanticos"  # a Docker context with this in its name is the deployment's VM
+OPT_IN_ENV = "EAP_TEST_IMAGES_IN_DEPLOY_VM"
 PYTHON_DF = REPO_ROOT / "deploy/docker/python.Dockerfile"
 STUDIO_DF = REPO_ROOT / "deploy/docker/studio.Dockerfile"
 
@@ -127,8 +132,41 @@ def test_profile_started_by_test_is_stopped(monkeypatch):
     assert calls == ["status", "start", "stop"]
 
 
-@pytest.fixture(scope="module")
-def images():
+def _refuse_deploy_vm(context: str) -> None:
+    """Skip before anything touches Docker or Colima when the context is the deployment's VM and nobody opted in."""
+    if DEPLOY_VM_NAME in context and os.environ.get(OPT_IN_ENV) != "1":
+        pytest.skip(
+            f"not building images in Docker context {context!r}: it is named like the deployment VM, and a build there "
+            f"competes with the running deployment for disk, CPU and memory. Set {OPT_IN_ENV}=1 to do it anyway."
+        )
+
+
+def test_the_deploy_vm_is_refused_before_docker_or_colima_runs(monkeypatch):
+    def forbidden(*a, **k):
+        raise AssertionError(f"ran a command: {a}")
+
+    monkeypatch.delenv(OPT_IN_ENV, raising=False)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(subprocess, "check_output", forbidden)
+    with pytest.raises(pytest.skip.Exception, match=OPT_IN_ENV):
+        next(_built_images())
+
+
+@pytest.mark.parametrize("value", ["", "0", "true"])
+def test_only_the_exact_opt_in_value_allows_the_deploy_vm(monkeypatch, value):
+    monkeypatch.setenv(OPT_IN_ENV, value)
+    with pytest.raises(pytest.skip.Exception):
+        _refuse_deploy_vm(EXPECTED_CONTEXT)
+
+
+@pytest.mark.parametrize(("context", "value"), [(EXPECTED_CONTEXT, "1"), ("default", "")])
+def test_the_opt_in_or_another_context_is_allowed(monkeypatch, context, value):
+    monkeypatch.setenv(OPT_IN_ENV, value)
+    _refuse_deploy_vm(context)
+
+
+def _built_images():
+    _refuse_deploy_vm(EXPECTED_CONTEXT)
     sha = _sha()
     python_tag = f"pydanticos-python:{sha}"
     studio_tag = f"pydanticos-studio:{sha}"
@@ -148,6 +186,11 @@ def images():
         yield {"python": python_tag, "studio": studio_tag, "sha": sha}
     finally:
         _restore_profile(started_by_test)
+
+
+@pytest.fixture(scope="module")
+def images():
+    yield from _built_images()
 
 
 def test_python_image_is_non_root_and_entrypoints_help(images):

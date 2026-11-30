@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
-from eap_api.services import workflow_runs
+from eap_api.services import run_cancel
 
 from .test_workflow_runs_api import FakeClient, api, fake, publish_demo  # noqa: F401 - fixtures
 from .run_helpers import requires_pg, hard_timeout
@@ -96,11 +96,6 @@ def test_refusals(api, fake):  # noqa: F811
     client, app, tenant_of = api
     tenant, headers = tenant_of()
     run_store, _ = app.state.run_stores
-    # Not a workflow run.
-    tool_run = uuid.uuid4()
-    run_store.create_tool_run(tenant, "clock.now", "{}", tool_run)
-    r = client.post(f"/api/v1/runs/{tool_run}/cancel", headers=headers)
-    assert r.status_code == 409 and r.json() == {"detail": "only workflow runs can be cancelled", "code": "cancel_not_supported"}
     # Unknown, and another tenant's.
     assert client.post(f"/api/v1/runs/{uuid.uuid4()}/cancel", headers=headers).status_code == 404
     run_id = _start(client, headers)
@@ -134,7 +129,7 @@ def test_crash_after_the_cascade_is_finished_by_a_retry(api, fake, monkeypatch):
     _, headers = tenant_of()
     run_id = _start(client, headers)
 
-    real = workflow_runs._finish_cancel
+    real = run_cancel._finish_cancel
     crashing = [True]
 
     def crash(*args: Any) -> Any:
@@ -142,7 +137,7 @@ def test_crash_after_the_cascade_is_finished_by_a_retry(api, fake, monkeypatch):
             raise RuntimeError("API died after the cascade")
         return real(*args)
 
-    monkeypatch.setattr(workflow_runs, "_finish_cancel", crash)
+    monkeypatch.setattr(run_cancel, "_finish_cancel", crash)
     assert client.post(f"/api/v1/runs/{run_id}/cancel", headers=headers).status_code == 503
     assert fake.cancels == [(run_id, True)]
     assert [e["type"] for e in _events(client, run_id, headers)] == ["cancel_requested"]

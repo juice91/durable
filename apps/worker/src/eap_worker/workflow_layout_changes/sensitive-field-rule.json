@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Redaction only: one shared rule for sensitive names and one cut-and-redact helper for tool results. Step names and order are unchanged; completed steps replay their recorded values, and a step still to run records its own result and masked input."
+}

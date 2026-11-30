@@ -119,13 +119,14 @@ spec:
 
 ## Paths that outside systems call
 
-Two path prefixes authenticate by themselves and are off by default. If you put a sign-in gate in front of the whole host
-(an authenticating proxy, for example), let only these prefixes through it, and add a rate limit for them at the proxy.
+Three paths authenticate by themselves and are off by default. If you put a sign-in gate in front of the whole host
+(an authenticating proxy, for example), let only these through it, and add a rate limit for them at the proxy.
 
 | Prefix | What authenticates it | Switch |
 |---|---|---|
 | `/api/v1/hooks/` | the HMAC signature of an [inbound webhook](webhooks.md) | `EAP_WEBHOOKS_ENABLED` |
 | `/api/v1/external/` | a `run` API key ([external access](external-access.md)) | `EAP_EXTERNAL_ACCESS_ENABLED` |
+| `/api/v1/oauth/callback` | a single-use state of a connect attempt a signed-in person started ([connected accounts](connected-accounts.md)); only browsers call it | `EAP_ACCOUNT_RETURN_URLS` |
 
 For webhooks set, in `deploy/k8s/configmap.yaml` or on the `api` Deployment:
 
@@ -134,7 +135,29 @@ For webhooks set, in `deploy/k8s/configmap.yaml` or on the `api` Deployment:
 | `EAP_WEBHOOKS_ENABLED` | `true` once the hooks path is reachable through your Ingress or proxy. Otherwise every hook URL answers 404. |
 | `EAP_WEBHOOK_BASE_URL` | The public https origin senders use (`https://studio.example.com`). A trigger cannot be enabled without it. |
 | `EAP_WEBHOOK_PUBLIC` | `true` states that the path is internet-facing; the API then refuses to start under `EAP_AUTH_MODE=dev`. |
-| `EAP_WEBHOOK_IP_RATE_PER_MINUTE` | Per-address limit of the hook route, per API process (default 120; `0` turns it off). |
+| `EAP_WEBHOOK_IP_RATE_PER_MINUTE` | Per-address limit of the hook route (default 120; `0` turns it off). |
+
+## Limits with more than one API process
+
+The API's request rates and concurrency caps are counted per API process unless `EAP_RATE_LIMIT_BACKEND=shared`, which
+counts them in the application database so that every process and replica shares one limit. `deploy/k8s/configmap.yaml`
+ships `shared`, and the API image's entrypoint sets it when it starts more than one process and the variable is unset
+([API processes](configuration.md#api-processes)). The default otherwise, `memory`, is for a single process (local
+development). An unknown value fails startup.
+
+It covers the webhook limits (per address, per trigger), the external agent limits (per address, per key, Agent Cards,
+calls in flight per key and in total), the OTLP rate per key, the SSE stream caps (`EAP_SSE_MAX_STREAMS_GLOBAL`,
+`EAP_SSE_MAX_STREAMS_PER_PRINCIPAL`) and the control endpoint's calls in flight (`EAP_MCP_MAX_CONCURRENT_*`). With
+`shared`, the "global" caps are the deployment's, not each process's.
+
+- Each check is one statement. A request over the limit of its own process is refused without asking the database.
+- A concurrency slot is a lease the process renews. If a process dies, its slots are free again within 30 seconds.
+- **When the database cannot answer**, the rate limits, the stream caps and the control endpoint's cap fall back to the
+  per-process limit (with N processes, up to N times the setting). The external agents' calls in flight are refused
+  instead ("retry shortly"): those callers are outside the platform and one call can start work and wait for minutes.
+- Keys are stored as digests (HMAC under `EAP_AUDIT_HASH_SALT` when set): no client address or principal is written.
+- Each API process opens up to 5 more database connections for this.
+- Refusal counters (`refusals_since_start` of a webhook trigger) stay per process.
 
 ## Sender addresses behind a proxy
 

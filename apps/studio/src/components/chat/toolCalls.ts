@@ -28,6 +28,40 @@ export interface ToolCallInfo {
    * as `[n](url)` is never trusted); absent for every other tool. Citation links in the answer come only from these (RM.16).
    */
   sources?: CitationSource[];
+  /** A workflow-tool call (`workflow_tool_started`): the child run, for the card's link and "Waiting on workflow X". */
+  workflow?: WorkflowCallInfo;
+}
+
+export interface WorkflowCallInfo {
+  workflowId: string;
+  name: string;
+  childRunId: string;
+  /** True while a `wait` call has no `workflow_tool_completed` (it may be waiting for a step, an approval or an input). */
+  waiting: boolean;
+  background: boolean;
+}
+
+function workflowCalls(events: readonly RunEvent[], turnRunning: boolean): Map<string, WorkflowCallInfo> {
+  const calls = new Map<string, WorkflowCallInfo>();
+  const text = (value: unknown) => (typeof value === "string" ? value : "");
+  for (const event of events) {
+    const id = event.data.tool_call_id;
+    if (typeof id !== "string") continue;
+    if (event.type === "workflow_tool_started" && text(event.data.child_run_id) && text(event.data.workflow_id)) {
+      const background = event.data.mode === "background";
+      calls.set(id, {
+        workflowId: text(event.data.workflow_id),
+        name: text(event.data.workflow_name) || text(event.data.tool_name),
+        childRunId: text(event.data.child_run_id),
+        waiting: turnRunning && !background,
+        background,
+      });
+    } else if (event.type === "workflow_tool_completed") {
+      const call = calls.get(id);
+      if (call) calls.set(id, { ...call, waiting: false });
+    }
+  }
+  return calls;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -84,17 +118,19 @@ export function toolCallInfos(events: readonly RunEvent[], turnRunning: boolean)
       refused.add(id);
     }
   }
+  const workflows = workflowCalls(events, turnRunning);
   const infos = new Map<string, ToolCallInfo>();
+  const workflowOf = (id: string) => (workflows.has(id) ? { workflow: workflows.get(id) } : {});
   for (const id of new Set([...started.keys(), ...results.keys()])) {
     const result = results.get(id);
     const start = started.get(id) ?? null;
     if (!result) {
       const pending: ToolCallStatus = refused.has(id) ? "denied" : awaiting.has(id) && turnRunning ? "waiting" : turnRunning ? "running" : "no_result";
-      infos.set(id, { status: pending, durationMs: null, ...(retrieveCalls.has(id) ? { sources: [] } : {}) });
+      infos.set(id, { status: pending, durationMs: null, ...(retrieveCalls.has(id) ? { sources: [] } : {}), ...workflowOf(id) });
       continue;
     }
     const duration = start !== null && result.at !== null && result.at >= start ? result.at - start : null;
-    infos.set(id, { status: result.status, durationMs: duration, ...(result.sources ? { sources: result.sources } : {}) });
+    infos.set(id, { status: result.status, durationMs: duration, ...(result.sources ? { sources: result.sources } : {}), ...workflowOf(id) });
   }
   return infos;
 }

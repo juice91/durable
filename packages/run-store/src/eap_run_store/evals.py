@@ -77,6 +77,7 @@ from eap_run_store.store import (
     Base,
     RunModel,
     RunModelRequestModel,
+    not_scoring_usage,
     RunNotFound,
     _run_dict,
     append_event_in_session,
@@ -1576,7 +1577,7 @@ class EvalStore:
         cond = own if child_run_id is None else (own | (q.run_id == child_run_id) | q.run_id.in_(steps))
         n, priced, total = session.execute(
             select(func.count(), func.count(q.cost_usd), func.coalesce(func.sum(q.cost_usd), 0)).where(
-                q.tenant_id == tenant_id, cond
+                q.tenant_id == tenant_id, cond, not_scoring_usage()
             )
         ).one()
         return Decimal(total) if n == priced else None

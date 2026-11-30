@@ -23,17 +23,21 @@ def test_tool_catalog_defaults_to_all_tools_allowed(client, auth_header, monkeyp
     assert [t["id"] for t in body[3:]] == [
         "kb.source.get", "settings.connection.check", "kb.source.sync", "workflow.run.wait", "workflow.run.result",
         "http.request", "workflow.return", "feed.parse", "json.query", "workflow.history", "html.extract", "text.check", "atproto.richtext", "clock.sleep",
+        "workflows.manage",
     ]
     sleep = next(t for t in body if t["id"] == "clock.sleep")
     assert (sleep["side_effect"], sleep["input_schema"]["properties"]) == (
         False, {"seconds": {"maximum": 120, "minimum": 1, "type": "integer"}})
     assert all(t["allowed"] for t in body[3:])
+    assert {t["id"]: t["summary"] for t in body} == {i: d.summary for i, d in TOOL_DECLARATIONS.items()}
+    assert all(t["summary"] for t in body)
     assert {t["id"]: t["side_effect"] for t in body[3:]}["kb.source.sync"] is True
     assert body[:3] == [
         {
             "id": "clock.now",
             "title": "Current time",
             "description": TOOL_DECLARATIONS["clock.now"].description,
+            "summary": TOOL_DECLARATIONS["clock.now"].summary,
             "side_effect": False,
             "external_idempotent": False,
             "input_schema": {
@@ -50,6 +54,7 @@ def test_tool_catalog_defaults_to_all_tools_allowed(client, auth_header, monkeyp
             "id": "tickets.create",
             "title": "Create ticket",
             "description": "Create a new ticket",
+            "summary": TOOL_DECLARATIONS["tickets.create"].summary,
             "side_effect": True,
             "external_idempotent": True,
             "input_schema": {
@@ -70,6 +75,7 @@ def test_tool_catalog_defaults_to_all_tools_allowed(client, auth_header, monkeyp
                 "Ask the person for a credential. They type it into a masked card; you receive only a "
                 "reference (secret:<name>) to pass as an argument, never the value"
             ),
+            "summary": TOOL_DECLARATIONS["secrets.request"].summary,
             "side_effect": True,
             "external_idempotent": False,
             "input_schema": {

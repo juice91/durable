@@ -10,7 +10,31 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from eap_schemas.http_request import HTTP_REQUEST_SECRET_ARGS
+from eap_schemas.secrets import SecretArguments
+
 _TOOL_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+
+
+MAX_TOOL_SUMMARY_CHARS = 120
+# The end of a first sentence: `.!?` before a space (not after "e.g." or "i.e."), or a full-width one.
+_SENTENCE_END = re.compile(r"(?<![ei]\.[ge]\.)(?<=[.!?])\s|(?<=[。！？])")
+
+
+def tool_summary(description: str | None, summary: str | None = None) -> str:
+    """The one-line human summary of a tool: the declared `summary`, else (an MCP tool) the first sentence of its
+    description, cut at `MAX_TOOL_SUMMARY_CHARS`. Empty when there is neither."""
+    if summary:
+        return summary
+    first_line = next((line.strip() for line in (description or "").splitlines() if line.strip()), "")
+    sentence = " ".join(_SENTENCE_END.split(first_line, maxsplit=1)[0].split())
+    if len(sentence) <= MAX_TOOL_SUMMARY_CHARS:
+        return sentence
+    cut = sentence[: MAX_TOOL_SUMMARY_CHARS - 1]
+    # Back to the last whole word, unless that would throw away most of the line.
+    if not sentence[len(cut)].isspace() and cut.rfind(" ") > MAX_TOOL_SUMMARY_CHARS // 2:
+        cut = cut[: cut.rfind(" ")]
+    return cut.rstrip() + "…"
 
 
 def _without_titles(value: Any, *, properties_map: bool = False) -> Any:
@@ -34,9 +58,20 @@ class ToolDeclaration(BaseModel):
     id: str
     title: str = Field(min_length=1)
     description: str = Field(min_length=1)
+    # One line for people (Studio's tool lists). Never part of the prompt or of a spec: `description` is what the
+    # model reads.
+    summary: str | None = Field(default=None, max_length=MAX_TOOL_SUMMARY_CHARS)
     side_effect: bool
     external_idempotent: bool
     input_model: type[BaseModel]
+    # Where the arguments may refer to secrets (`secret:<name>`), and which of those a model may choose without
+    # approval (eap_worker.guarded_call).
+    secret_args: SecretArguments = SecretArguments()
+    # Argument values that make a call of a side-effect tool safe to repeat ({argument: values}): such a call
+    # is not recorded on the side-effect ledger.
+    repeatable_when: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    # The implementation reserves its own side-effect key for an agent run's call, so the guard adds no second.
+    own_ledger: bool = False
     # One short example of the arguments, shown to the Architect next to the input schema.
     example: dict[str, Any] | None = None
     # What the tool returns: one example result and, where cheap, its JSON Schema. A step's output is exactly this
@@ -104,6 +139,12 @@ class TicketsCreateInput(BaseModel):
 
     title: str
     body: str
+
+
+class WorkflowsManageInput(BaseModel):
+    """Input for ``workflows.manage``: none."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 class SecretsRequestInput(BaseModel):
@@ -199,6 +240,8 @@ with warnings.catch_warnings():
         extract_html: HttpExtractHtml | None = None
         parse_feed: HttpParseFeed | None = None
         max_redirects: Annotated[int, Field(ge=0, le=5)] = Field(default=0)
+        redirect_allowed_hosts: list[Annotated[str, Field(min_length=1, max_length=253)]] | None = Field(
+            default=None, max_length=20)
 
         @model_validator(mode="after")
         def _cap_needs_a_reducer(self) -> "HttpRequestInput":
@@ -440,6 +483,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "clock.now": ToolDeclaration(
         id="clock.now",
         title="Current time",
+        summary="Reads the current UTC time, optionally shifted or split into date and hour parts.",
         description=(
             "Returns the current UTC time as an ISO string. offset_minutes (-10080..10080) shifts it; parts: true "
             "returns {iso, date, hour, minute, hour_prefix, weekday, epoch_s} instead, e.g. hour_prefix "
@@ -460,9 +504,11 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "tickets.create": ToolDeclaration(
         id="tickets.create",
         title="Create ticket",
+        summary="Creates a new ticket with a title and a body.",
         description="Create a new ticket",
         side_effect=True,
         external_idempotent=True,
+        own_ledger=True,
         input_model=TicketsCreateInput,
         result_example={"ticket_id": "T-123", "created": True},
         result_schema={"type": "object", "properties": {"ticket_id": {"type": "string"}, "created": {"type": "boolean"}}},
@@ -470,6 +516,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "secrets.request": ToolDeclaration(
         id="secrets.request",
         title="Request a secret",
+        summary="Asks a person to type a credential into a masked card; the agent only gets a reference.",
         description=(
             "Ask the person for a credential. They type it into a masked card; you receive only a "
             "reference (secret:<name>) to pass as an argument, never the value"
@@ -477,12 +524,14 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         side_effect=True,
         external_idempotent=False,
         input_model=SecretsRequestInput,
+        secret_args=SecretArguments(only=()),  # its arguments name a secret to store; none is resolved
         result_example={"ref": "secret:api-token", "stored": True},
         result_schema={"type": "object", "properties": {"ref": {"type": "string"}, "stored": {"type": "boolean"}}},
     ),
     "kb.source.get": ToolDeclaration(
         id="kb.source.get",
         title="Get a knowledge-base source",
+        summary="Reads one knowledge-base source: its settings, last sync and progress.",
         description=(
             "Read one knowledge-base source of the tenant: its knowledge base, connection, kind, provider, "
             "name, enabled flag, non-secret config, last successful sync and a summary of its checkpoint"
@@ -495,6 +544,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "settings.connection.check": ToolDeclaration(
         id="settings.connection.check",
         title="Check a connection",
+        summary="Checks that a stored connection's credentials are accepted by the provider.",
         description=(
             "Check that a tenant connection works (its stored credentials are accepted by the provider). "
             "Returns ok, the time of the check and a stable error code; never a credential"
@@ -508,12 +558,14 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "kb.source.sync": ToolDeclaration(
         id="kb.source.sync",
         title="Start a knowledge-base source sync",
+        summary="Starts a targeted, incremental or full sync of a knowledge-base source.",
         description=(
             "Start a targeted (with part_numbers), incremental or full synchronisation of a knowledge-base "
             "source. Returns the run id of the sync; use workflow.run.wait and workflow.run.result to follow it"
         ),
         side_effect=True,
         external_idempotent=True,
+        own_ledger=True,
         input_model=KbSourceSyncInput,
         result_example={"run_id": "…", "status": "queued"},
         result_schema={"type": "object", "properties": {"run_id": {"type": "string"}, "status": {"type": "string"}}},
@@ -521,6 +573,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "workflow.run.wait": ToolDeclaration(
         id="workflow.run.wait",
         title="Wait for a run",
+        summary="Waits up to five minutes for a run to end and reports its status.",
         description=(
             "Wait up to wait_seconds (1 to 300) for a run of the tenant to end. Returns its status, when it "
             "last changed and whether it has ended"
@@ -534,6 +587,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "workflow.run.result": ToolDeclaration(
         id="workflow.run.result",
         title="Get a sync run's report",
+        summary="Reads the report of a source sync run: counts, progress and errors.",
         description=(
             "The bounded report of a knowledge-base source sync run: counts, checkpoint and up to 50 errors. "
             "With require_success a failed, cancelled or attention-needing run is returned as an error"
@@ -546,6 +600,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "http.request": ToolDeclaration(
         id="http.request",
         title="HTTP request",
+        summary="Sends one HTTPS request to an outside service and returns its answer.",
         description=(
             "Send one HTTPS request (GET, POST, PUT, PATCH or DELETE) with optional headers, query and a JSON or "
             "text body, and return {status, ok, headers, json or text, elapsed_ms}. A non-2xx status is a result, "
@@ -555,9 +610,11 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
             "JSON pointers from the answer before it is recorded. query is an object of strings. "
             "Private and metadata addresses are refused. "
             "REDIRECTS: redirects are not followed unless `max_redirects` is set; when > 0, each hop (301/302/303/307/308) "
-            "is checked like a new request and must stay on the same host as the original URL or in `allowed_hosts` "
-            "(when provided). Cross-host hops drop `Authorization` and `Cookie` headers; 303 and 301/302 on POST switch "
-            "to GET without a body; 307/308 keep the method and body. The result gains `redirected_from` (the chain "
+            "is checked like a new request and must stay on the same host and port as the original URL "
+            "or go to a host in `redirect_allowed_hosts` (host names, at most 20; another port counts as another "
+            "host). Cross-host hops drop `Authorization` and `Cookie` headers and every header, query "
+            "parameter and body that holds a secret; 303 and 301/302 on POST switch "
+            "to GET without a body; 307/308 otherwise keep the method and body. The result gains `redirected_from` (the chain "
             "of URLs) only when at least one hop was followed. "
             "body_from_url "
             "{url, max_bytes (default 1000000, at most 5000000), allowed_hosts} sends bytes fetched from another "
@@ -582,6 +639,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         side_effect=True,
         external_idempotent=False,
         input_model=HttpRequestInput,
+        secret_args=HTTP_REQUEST_SECRET_ARGS,
+        repeatable_when={"method": ("GET",)},
         result_example={"status": 200, "ok": True, "headers": {"content-type": "application/json"}, "json": {"id": "abc"}, "elapsed_ms": 120},
         example={
             "method": "POST", "url": "https://api.example.com/v1/items",
@@ -592,6 +651,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "workflow.return": ToolDeclaration(
         id="workflow.return",
         title="Return a value",
+        summary="Ends a workflow with a value, an error code or a skipped outcome.",
         description=(
             "Return the given value unchanged. As a workflow's last step it shapes the run's output; with a value "
             "{error: {code, message}} it ends the run with that stable error code; with outcome \"skipped\" "
@@ -600,12 +660,14 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         side_effect=False,
         external_idempotent=False,
         input_model=WorkflowReturnInput,
+        secret_args=SecretArguments(only=()),  # the value is the run's output: nothing is resolved into it
         result_example={"ended": "nothing new"},
         example={"value": {"ended": "nothing new"}},
     ),
     "feed.parse": ToolDeclaration(
         id="feed.parse",
         title="Parse a feed",
+        summary="Turns RSS or Atom documents into a filtered list of items, newest first.",
         description=(
             "Parse RSS 2.0 or Atom into numbered items {id c1.., title, link, summary (plain text, at most 400 "
             "characters), published_at, source}, newest first, plus a one-line-per-item listing, the count and what "
@@ -628,6 +690,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "json.query": ToolDeclaration(
         id="json.query",
         title="Query JSON",
+        summary="Picks or reshapes parts of JSON data with a JMESPath expression.",
         description=(
             "Run a JMESPath expression (at most 500 characters) over any JSON data (at most 1 MiB) and return "
             "{result}; a missing path is a null result. Projections, filters, pipes and multiselect hashes work: "
@@ -644,6 +707,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "workflow.history": ToolDeclaration(
         id="workflow.history",
         title="Recent runs of this workflow",
+        summary="Reads what this workflow's recent runs returned, for example to skip repeats.",
         description=(
             "Read what the calling workflow's own recent runs returned (any version, same tenant, never the calling "
             "run; dry runs included), newest first, as {items, count}. since_hours (1-168, default 24) is the window; "
@@ -669,6 +733,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "html.extract": ToolDeclaration(
         id="html.extract",
         title="Extract from HTML",
+        summary="Extracts the article text or the matching links from an HTML page, without a browser.",
         description=(
             "Read an HTML page (http.request's text, up to 2 MiB) without a browser. base_url is the https URL it came "
             "from. mode article returns {title, text, published_at, canonical_url, og_image, description, lang, "
@@ -713,6 +778,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "text.check": ToolDeclaration(
         id="text.check",
         title="Check a text",
+        summary="Cleans a draft and checks it for length, forbidden content and copying.",
         description=(
             "Clean a text (trim, drop think-tags, a surrounding quote pair and a leading 摘要：) and run mechanical "
             "checks on it: grapheme length, no URLs, hashtags, emoji or Simplified Chinese, forbidden terms, a "
@@ -748,6 +814,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "atproto.richtext": ToolDeclaration(
         id="atproto.richtext",
         title="Bluesky rich text",
+        summary="Builds a Bluesky post's text with working hashtags and links.",
         description=(
             "Build the text and the facets of a Bluesky post. Hashtags and links are only real tags and links when "
             "the record carries app.bsky.richtext.facet entries with UTF-8 BYTE offsets (not character offsets, which "
@@ -785,10 +852,12 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "clock.sleep": ToolDeclaration(
         id="clock.sleep",
         title="Sleep",
+        summary="Waits 1 to 120 seconds, for pacing and demos.",
         description=(
             "Waits 1 to 120 whole seconds, then returns {slept_seconds, finished_at} (UTC ISO). For pacing and demos "
-            "(for example a durability demo), not for polling: use workflow.run.wait to wait for a run. Pure. The whole "
-            "sleep happens inside one durable step, so a worker crash during it repeats only this step."
+            "(for example a durability demo), not for polling: use workflow.run.wait to wait for a run. For a longer "
+            "wait, or until a time, use a workflow sleep step. Pure. The whole sleep happens inside one durable step, "
+            "so a worker crash during it repeats only this step."
         ),
         side_effect=False,
         external_idempotent=False,
@@ -801,21 +870,37 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
             "required": ["slept_seconds", "finished_at"],
         },
     ),
+    "workflows.manage": ToolDeclaration(
+        id="workflows.manage",
+        title="Manage workflows",
+        summary="Lets the agent draft, publish, run and schedule workflows; publishing waits for a person.",
+        description=(
+            "Workflow management for an agent: this tool describes what a workflow may use and the agent's approval "
+            "policy, and brings the workflows__* tools to draft, validate, publish and run workflows and to manage "
+            "their schedules, as the person the run acts for. Publishing and activating wait for a person"
+        ),
+        side_effect=False,
+        external_idempotent=False,
+        input_model=WorkflowsManageInput,
+        result_example={"approved": {"tools": [], "agents": []}, "policy": {"change_approval": "every_change"}},
+    ),
 }
 
 
 # Platform tools (RAG and memory milestone). They are added to a run by the platform, never listed
 # in `AgentSpec.tools`: `retrieve` when the spec attaches knowledge bases, `update_working_memory`
 # when working memory is set and not read-only. No built-in or MCP tool may take these model-facing
-# names. `final_result` (agent capabilities milestone) is the output tool of a spec with
+# names. `view_knowledge_image` (images in knowledge bases) is offered next to `retrieve` to a model
+# that takes images, and is reserved the same way. `final_result` (agent capabilities milestone) is the output tool of a spec with
 # structured output (eap_schemas.output); it is reserved the same way. `knowledge.search` is the
 # hidden tool behind the knowledge base search tester (tool runs only; excluded from the agent tool
 # picker).
 RETRIEVE_TOOL_NAME = "retrieve"
 UPDATE_WORKING_MEMORY_TOOL_NAME = "update_working_memory"
 OUTPUT_TOOL_NAME = "final_result"
+VIEW_KNOWLEDGE_IMAGE_TOOL_NAME = "view_knowledge_image"
 RESERVED_TOOL_NAMES: frozenset[str] = frozenset(
-    {RETRIEVE_TOOL_NAME, UPDATE_WORKING_MEMORY_TOOL_NAME, OUTPUT_TOOL_NAME}
+    {RETRIEVE_TOOL_NAME, UPDATE_WORKING_MEMORY_TOOL_NAME, OUTPUT_TOOL_NAME, VIEW_KNOWLEDGE_IMAGE_TOOL_NAME}
 )
 KNOWLEDGE_SEARCH_TOOL_ID = "knowledge.search"
 MAX_SEARCH_QUERY_CHARS = 2000
@@ -867,6 +952,7 @@ class KnowledgeSearchInput(BaseModel):
 KNOWLEDGE_SEARCH_DECLARATION = ToolDeclaration(
     id=KNOWLEDGE_SEARCH_TOOL_ID,
     title="Knowledge base search",
+    summary="Searches one knowledge base, for the search tester.",
     description="Search one knowledge base of the tenant (the knowledge base search tester)",
     side_effect=False,
     external_idempotent=False,

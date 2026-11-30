@@ -15,16 +15,17 @@ from functools import cached_property
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from eap_db import require_schema_at_head
 from eap_run_store import EventLog, PostgresSideEffectStore, RunStore
+from eap_run_store.pools import app_engine
 from eap_runtime import RequestContext, RunDeps, ToolRegistry, default_registry
 from eap_schemas import AgentSpec
 from eap_schemas.architect import BUILTIN_ONLY_TOOL_PREFIXES
 from eap_schemas.request_context import RESERVED_CONTEXT_NAMES
-from eap_worker.config import DELTA_CHANNEL, WorkerSettings
+from eap_worker.config import APP_DB_POOL_PREFIX, DEFAULT_APP_DB_POOL, DELTA_CHANNEL, WorkerSettings
 from eap_worker.crash import crash_point
 from eap_worker.tickets import FakeExternalTicketService, TenantTicketService
 
@@ -71,6 +72,15 @@ class WorkerDeps(RunDeps):
     # Step processors: (model request n, tool_call id) -> the arguments the tool ran with (or a
     # withheld marker), set by StepProcessorCapability. Per workflow execution, like retrieve_tally.
     step_decisions: dict = field(default_factory=dict, kw_only=True, compare=False, repr=False)
+    # The run's effective model id: whether it is offered `view_knowledge_image`.
+    model_id: str = field(default="", kw_only=True, compare=False)
+    # Agent messages: the run belongs to a background child's thread, so it is offered `ask_parent`. Decided once,
+    # recorded with the run's start.
+    ask_parent: bool = field(default=False, kw_only=True)
+    # Tool calls are guarded per model request (eap_worker.guarded_call.agent_call_key): side-effect calls go
+    # through the ledger, and a secret reference the model chose waits for an approval. False only for a run
+    # that was already past this point before the rule existed (the "guarded-tool-calls" patch).
+    guarded_calls: bool = field(default=False, kw_only=True)
 
 
 class _CrashAfterCallTicketService:
@@ -89,7 +99,9 @@ class _CrashAfterCallTicketService:
 class WorkerRuntime:
     def __init__(self, settings: WorkerSettings) -> None:
         self.settings = settings
-        self.engine: Engine = create_engine(settings.app_database_url, pool_pre_ping=True)
+        # Ordinary queries, through the pooler when EAP_DATABASE_POOLER is set: nothing on this engine may rely on a
+        # server session (eap_run_store.pools).
+        self.engine: Engine = app_engine(settings.app_database_url, APP_DB_POOL_PREFIX, DEFAULT_APP_DB_POOL)
         self.run_store = RunStore(self.engine)
         self.event_log = EventLog(self.engine)
         self.tickets = FakeExternalTicketService(self.engine)
@@ -101,8 +113,9 @@ class WorkerRuntime:
         register_platform_tools(self.registry)
 
     def check_schema(self) -> None:
-        """Fail fast unless Alembic has migrated eap_app to head; the worker never creates tables."""
-        require_schema_at_head(self.engine)
+        """Fail fast unless Alembic has migrated eap_app to head (or, when allowed, past it); the worker never creates
+        tables."""
+        require_schema_at_head(self.engine, allow_newer=self.settings.allow_newer_schema)
 
     @cached_property
     def allowed_tools(self) -> frozenset[str]:

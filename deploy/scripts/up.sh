@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=deploy/scripts/lib.sh
 source "${SCRIPT_DIR}/lib.sh"
+# shellcheck source=deploy/scripts/worker-sets.sh
+source "${SCRIPT_DIR}/worker-sets.sh"
 
 SECRETS_ENV=""
 while (($#)); do
@@ -18,6 +20,7 @@ validate_and_prepare_data_dir
 
 tmp_files=()
 secret_file="" rendered_file="" migrate_status_file="" migrate_err_file="" migrate_log_file="" runs_err_file="" platform_secret_file="" iam_rendered_file="" zitadel_secret_file="" openfga_secret_file=""
+layout_err_file="" versioned_rendered_file="" core_rendered_file="" apps_rendered_file="" iam_running_file=""
 # Set by the deploy stages below; read by the EXIT trap, so that a failure after a scale-down puts the platform back.
 platform_armed=0 iam_armed=0 marker_set=0
 cleanup() {
@@ -174,11 +177,78 @@ fi
 
 guard_contexts
 
+# A restore that nobody released (restore.sh): deploying would start workers on data that is not to be resumed yet.
+restore_marker=$(kubectl_for_profile -n "$NAMESPACE" get configmap restore-in-progress --ignore-not-found -o name) || {
+  printf 'Could not read whether a restore is in progress; the deploy stops before touching anything.\n' >&2
+  exit 1
+}
+[[ -z "$restore_marker" ]] || {
+  printf 'A restore is in progress (ConfigMap restore-in-progress): nothing was changed. Release it first (deploy/scripts/restore.sh status, then restore.sh release), then deploy.\n' >&2
+  exit 1
+}
+
 # The ToolHive operator runs managed MCP servers; idempotent, downloads the pinned helm release into ~/.local/bin if missing.
 # PYDANTICOS_SKIP_TOOLHIVE=1 skips it (the stub-based script tests, which have no helm).
 if [[ "${PYDANTICOS_SKIP_TOOLHIVE:-}" != 1 ]]; then
   "${SCRIPT_DIR}/toolhive.sh" install --context "$EXPECTED_CONTEXT"
 fi
+
+# Prints "<replicas> <image of CONTAINER>"; nothing when the object does not exist. A read error stops the deploy here.
+running_state() { # NAMESPACE KIND/NAME [CONTAINER]
+  local jsonpath='{.spec.replicas}'
+  [[ -z "${3:-}" ]] || jsonpath+=" {.spec.template.spec.containers[?(@.name==\"$3\")].image}"
+  kubectl_for_profile -n "$1" get "$2" --ignore-not-found -o "jsonpath=${jsonpath}"
+}
+
+# ---- Which deploy path: the workflow layout of the running and of the new release --------------------------------------
+# `python -m eap_worker.layout` in a release's image prints its compatibility key, fingerprint, patch markers, contract
+# migrations and whether its workers can run beside another version, and fails when the sources differ from the layout
+# CI checked.
+deploy_mode_setting=${PYDANTICOS_DEPLOY_MODE:-auto}
+[[ "$deploy_mode_setting" == auto || "$deploy_mode_setting" == drain ]] || {
+  printf 'PYDANTICOS_DEPLOY_MODE must be auto or drain.\n' >&2
+  exit 1
+}
+max_old_versions=${PYDANTICOS_MAX_OLD_VERSIONS:-2}
+retire_wait=${PYDANTICOS_RETIRE_WAIT:-60}
+[[ "$max_old_versions" =~ ^[0-9]+$ && "$retire_wait" =~ ^[0-9]+$ ]] || {
+  printf 'PYDANTICOS_MAX_OLD_VERSIONS and PYDANTICOS_RETIRE_WAIT must be whole numbers.\n' >&2
+  exit 1
+}
+make_tmp layout-err layout_err_file
+# "<compat> <fingerprint> <patches or -> <contracts, - for none, ? when not reported> <1 when it can overlap, else 0>";
+# nothing when the image cannot tell.
+image_layout() { # IMAGE
+  local line contracts='?' overlap=0
+  local pattern='^compat=([0-9a-f]{12}) fingerprint=([0-9a-f]{12}) patches=([A-Za-z0-9._,-]*)( contracts=([A-Za-z0-9_,]*) overlap=1)?$'
+  # Never pulled: an image that is gone from the VM must not be fetched from a registry by its name.
+  line=$(docker_for_profile run --rm --pull never --network none --entrypoint python "$1" -m eap_worker.layout 2>"$layout_err_file") || return 0
+  [[ "$line" =~ $pattern ]] || return 0
+  if [[ -n "${BASH_REMATCH[4]}" ]]; then
+    contracts=${BASH_REMATCH[5]:--}
+    overlap=1
+  fi
+  printf '%s %s %s %s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]:--}" "$contracts" "$overlap"
+}
+# The contract migrations of NEW that a build with OLD lacks (both as image_layout prints them); "unknown" when either
+# is not reported.
+contracts_beyond() { # NEW OLD
+  local name found=""
+  [[ "$1" != - ]] || return 0
+  [[ "$1" != '?' && "$2" != '?' ]] || { printf 'unknown\n'; return 0; }
+  for name in ${1//,/ }; do
+    [[ ",$2," == *",${name},"* ]] || found+="${found:+, }${name}"
+  done
+  [[ -z "$found" ]] || printf '%s\n' "$found"
+}
+# Read before the build: a rebuild of the same commit reuses the running image's tag.
+current_version=$(current_app_version)
+current_set=$(worker_set_of "$current_version")
+running_worker=$(running_state "$NAMESPACE" "statefulset/$current_set" worker)
+running_worker_image=""
+[[ "$running_worker" != *" "* ]] || running_worker_image=${running_worker#* }
+running_layout=""
+[[ -z "$running_worker_image" ]] || running_layout=$(image_layout "$running_worker_image")
 
 git_sha=$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD)
 python_image="pydanticos-python:${git_sha}"
@@ -247,6 +317,69 @@ if [[ "$builder_prune_age" =~ ^[0-9]+[hm]$ ]]; then
 else
   printf 'Warning: PYDANTICOS_BUILDER_PRUNE_AGE must look like 24h or 90m; not pruning the build cache.\n' >&2
 fi
+
+# pause: the workers stop for the migration and the new ones resume every in-flight run, while the API keeps serving.
+# versioned: the release is incompatible, so it runs as a new application version beside the workers that are there,
+#   which finish their own runs; the API keeps serving.
+# drain: the runs finish first (the API is down meanwhile). Only for a first install, or on request.
+refuse_deploy() { # REASON
+  printf 'Deploy refused, nothing was changed: %s. To deploy by draining instead (the API is down while queued and running runs finish), set PYDANTICOS_DEPLOY_MODE=drain (the Deploy Studio input deploy_mode).\n' "$1" >&2
+  exit 1
+}
+deploy_mode=drain layout_changed=1 target_version=$current_version
+new_contracts='?'
+new_layout=$(image_layout "$python_image")
+[[ -z "$new_layout" ]] || read -r new_compat new_fingerprint new_patches new_contracts _ <<<"$new_layout"
+if [[ "$deploy_mode_setting" == drain ]]; then
+  deploy_reason='PYDANTICOS_DEPLOY_MODE=drain'
+elif [[ -z "$running_worker_image" ]]; then
+  deploy_reason='no release is running'
+elif [[ -z "$new_layout" ]]; then
+  cat "$layout_err_file" >&2
+  refuse_deploy 'the workflow layout of the new image could not be verified'
+elif [[ -z "$running_layout" ]]; then
+  refuse_deploy "the running image ${running_worker_image} reports no workflow layout"
+else
+  read -r old_compat old_fingerprint old_patches old_contracts old_overlap <<<"$running_layout"
+  if [[ "$old_compat" == "$new_compat" ]]; then
+    missing_patches=""
+    for patch_name in ${old_patches//,/ }; do
+      [[ "$patch_name" == - || ",${new_patches}," == *",${patch_name},"* ]] || missing_patches+="${missing_patches:+, }${patch_name}"
+    done
+    [[ -z "$missing_patches" ]] || refuse_deploy "the new build lacks patch markers the running one records (${missing_patches}), so it cannot resume its runs"
+    deploy_mode=pause
+    if [[ "$old_fingerprint" == "$new_fingerprint" ]]; then
+      layout_changed=0
+      deploy_reason="the workflow layout is unchanged (fingerprint ${new_fingerprint})"
+    else
+      deploy_reason="the workflow layout changed compatibly (fingerprint ${old_fingerprint} -> ${new_fingerprint}, compatibility ${new_compat})"
+    fi
+  else
+    incompatible="the release is incompatible with the running one (compatibility ${old_compat} -> ${new_compat})"
+    [[ "$old_overlap" == 1 ]] || refuse_deploy "${incompatible}, and the running workers cannot run beside another version"
+    contracts=$(contracts_beyond "$new_contracts" "$old_contracts")
+    [[ -z "$contracts" ]] || refuse_deploy "${incompatible}, and the running workers cannot run on its schema (contract migrations: ${contracts})"
+    deploy_mode=versioned
+    deploy_reason=$incompatible
+    target_version="v-${git_sha:0:12}"
+    [[ "$target_version" != "$current_version" ]] || refuse_deploy "${incompatible}, but it is built from the commit that opened version ${current_version}"
+  fi
+fi
+target_set=$(worker_set_of "$target_version")
+# serving: the API stays up, and its Deployments are applied after the new workers are ready.
+serving=0
+[[ "$deploy_mode" == drain ]] || serving=1
+case "$deploy_mode" in
+  pause)
+    printf 'Deploy mode: pause-and-resume, because %s. The API stays up; in-flight runs of version %s pause while its workers (statefulset/%s) are replaced and resume afterwards.\n' "$deploy_reason" "$current_version" "$current_set"
+    ;;
+  versioned)
+    printf 'Deploy mode: versioned, because %s. The API stays up. New runs go to application version %s (statefulset/%s); version %s (statefulset/%s) keeps running beside it until its own runs have finished.\n' "$deploy_reason" "$target_version" "$target_set" "$current_version" "$current_set"
+    ;;
+  *)
+    printf 'Deploy mode: drain, because %s. The API is down while queued and running runs finish and the database migrates (application version %s).\n' "$deploy_reason" "$target_version"
+    ;;
+esac
 
 kubectl_for_profile apply -f "$REPO_ROOT/deploy/k8s/namespace.yaml"
 kubectl_for_profile apply -f "$REPO_ROOT/deploy/k8s/iam/namespace.yaml"
@@ -434,6 +567,9 @@ checksum_sed=(
   -e "s|@@CHECKSUM_PLATFORM@@|${checksum_platform}|g"
   -e "s|@@CHECKSUM_STUDIO@@|${checksum_studio}|g"
 )
+# The pooler reads the eap_app password and its start script (a ConfigMap, which alone restarts nothing).
+checksum_pgbouncer=$({ secrets_checksum EAP_APP_DATABASE_PASSWORD; cat -- "$REPO_ROOT/deploy/k8s/pgbouncer-start.sh"; } | shasum -a 256 | cut -c1-16)
+checksum_sed+=(-e "s|@@CHECKSUM_PGBOUNCER@@|${checksum_pgbouncer}|g")
 checksum_zitadel=$(secrets_checksum "${zitadel_keys[@]}")
 checksum_openfga=$(secrets_checksum "${openfga_keys[@]}")
 
@@ -442,6 +578,8 @@ checksum_openfga=$(secrets_checksum "${openfga_keys[@]}")
 #  - A run parked on a human approval (a pending_approvals row without decided_at) is not executing and
 #    may wait for days; its step layout is unchanged while it waits. Counting it blocked every deploy on
 #    2026-11-19 while the API was already scaled to 0, so nobody could decide the approval either.
+#  - A workflow asleep in a sleep step (a step_sleeping event whose step has not ended and whose wake-up is
+#    ahead) may sleep for days; the new workers resume the rest of the wait.
 #  - Runs whose kind is in PYDANTICOS_DRAIN_EXCLUDE_KINDS (comma list; kb_ingest when unset). Knowledge-base
 #    ingestion is idempotent per document and recovers across a worker restart, and a catalogue sync
 #    queues hundreds of them (868 on 2026-11-19, two at a time), so waiting for them failed the deploy.
@@ -462,6 +600,8 @@ if [[ -n "${exclude_kinds//[[:space:],]/}" ]]; then
     exclude_list+="${exclude_list:+, }'${kind_name}'"
   done
 fi
+# A run with a sleep step that is still waiting.
+sleeping_sql="SELECT 1 FROM public.execution_events s WHERE s.tenant_id = r.tenant_id AND s.run_id = r.id AND s.type = 'step_sleeping' AND (s.data->>'wake_at')::timestamptz > now() AND NOT EXISTS (SELECT 1 FROM public.execution_events d WHERE d.run_id = s.run_id AND d.event_key IN (regexp_replace(s.event_key, ':sleeping\$', ':completed'), regexp_replace(s.event_key, ':sleeping\$', ':failed')))"
 # Two counts in one row: runs that must drain, and runs of an excluded kind that carry on.
 drain_sql="SELECT count(*) FILTER (WHERE true"
 excluded_sql="false"
@@ -469,7 +609,7 @@ if [[ -n "$exclude_list" ]]; then
   drain_sql+=" AND COALESCE(r.kind, '') NOT IN (${exclude_list})"
   excluded_sql="COALESCE(r.kind, '') IN (${exclude_list})"
 fi
-drain_sql+="), count(*) FILTER (WHERE ${excluded_sql}) FROM public.runs r WHERE r.status IN ('queued', 'running') AND NOT EXISTS (SELECT 1 FROM public.pending_approvals a WHERE a.run_id = r.id AND a.decided_at IS NULL)"
+drain_sql+="), count(*) FILTER (WHERE ${excluded_sql}) FROM public.runs r WHERE r.status IN ('queued', 'running') AND NOT EXISTS (SELECT 1 FROM public.pending_approvals a WHERE a.run_id = r.id AND a.decided_at IS NULL) AND NOT EXISTS (${sleeping_sql})"
 
 # ---- No backup during a deploy ----------------------------------------------------------------------------------------
 # pg_dump holds ACCESS SHARE on every table until it ends, so a migration that alters a table fails with
@@ -535,14 +675,7 @@ done
 
 # ---- The release that is running now ----------------------------------------------------------------------------------
 # Recorded before anything is scaled or applied, so a failed deploy can put it back.
-
-# Prints "<replicas> <image of CONTAINER>"; nothing when the object does not exist. A read error stops the deploy here.
-running_state() { # NAMESPACE KIND/NAME [CONTAINER]
-  local jsonpath='{.spec.replicas}'
-  [[ -z "${3:-}" ]] || jsonpath+=" {.spec.template.spec.containers[?(@.name==\"$3\")].image}"
-  kubectl_for_profile -n "$1" get "$2" --ignore-not-found -o "jsonpath=${jsonpath}"
-}
-worker_before=$(running_state "$NAMESPACE" statefulset/worker worker)
+worker_before=$(running_state "$NAMESPACE" "statefulset/$current_set" worker)
 api_before=$(running_state "$NAMESPACE" deployment/api api)
 studio_before=$(running_state "$NAMESPACE" deployment/studio studio)
 openfga_before=$(running_state iam deployment/openfga)
@@ -553,9 +686,76 @@ api_exists=0
 api_replicas=${api_before%% *}
 [[ "$api_replicas" =~ ^[0-9]+$ ]] || api_replicas=1
 
+# The replica count a component comes back with: what it ran with, 1 when it was off or did not exist.
+replicas_after() { # STATE
+  local replicas=${1%% *}
+  [[ "$replicas" =~ ^[1-9][0-9]*$ ]] || replicas=1
+  printf '%s\n' "$replicas"
+}
+
+# Prints the manifests of INPUT with the worker StatefulSet renamed to NAME, its pods told apart by a label of their
+# own (the headless Service and the network policies keep selecting every version by app.kubernetes.io/name).
+rename_worker_set() { # INPUT NAME
+  awk -v set_name="$2" '
+    function flush(   i, chosen, indent) {
+      if (count == 0) return
+      chosen = (kind == "StatefulSet" && name == "worker")
+      print "---"
+      for (i = 1; i <= count; i++) {
+        if (chosen && lines[i] == "  name: worker") lines[i] = "  name: " set_name
+        print lines[i]
+        if (chosen && lines[i] ~ /^ +app\.kubernetes\.io\/name: worker$/) {
+          indent = lines[i]; sub(/app\..*/, "", indent)
+          print indent "pydanticos.dev/worker-set: " set_name
+        }
+      }
+      count = 0; kind = ""; name = ""; top = ""
+    }
+    /^---$/ { flush(); next }
+    {
+      lines[++count] = $0
+      if ($0 ~ /^[A-Za-z]/) top = $1
+      if ($1 == "kind:" && $0 ~ /^kind:/) kind = $2
+      if (top == "metadata:" && $0 ~ /^  name: /) name = $2
+    }
+    END { flush() }
+  ' "$1"
+}
+
+# Writes the kustomize output INPUT to CORE and APPS: the Deployments named in "name=replicas ..." go to APPS with
+# that many replicas instead of the committed 0, everything else to CORE (which may be the same file).
+partition_manifests() { # INPUT CORE APPS "name=replicas ..."
+  : >"$2"
+  : >"$3"
+  awk -v core="$2" -v apps="$3" -v wanted="$4" '
+    BEGIN { n = split(wanted, pairs, " "); for (i = 1; i <= n; i++) { split(pairs[i], kv, "="); replicas[kv[1]] = kv[2] } }
+    function flush(   i, target, chosen) {
+      if (count == 0) return
+      chosen = (kind == "Deployment" && name in replicas)
+      target = chosen ? apps : core
+      print "---" >> target
+      for (i = 1; i <= count; i++) {
+        if (chosen && lines[i] == "  replicas: 0") lines[i] = "  replicas: " replicas[name]
+        print lines[i] >> target
+      }
+      count = 0; kind = ""; name = ""; top = ""
+    }
+    /^---$/ { flush(); next }
+    {
+      lines[++count] = $0
+      if ($0 ~ /^[A-Za-z]/) top = $1
+      if ($1 == "kind:" && $0 ~ /^kind:/) kind = $2
+      if (top == "metadata:" && $0 ~ /^  name: /) name = $2
+    }
+    END { flush() }
+  ' "$1"
+}
+
 # ---- Putting the running release back ---------------------------------------------------------------------------------
 # How far the deploy got. restore_platform reads these.
-worker_stopped=0 manifests_applied=0 migrate_started=0 migrate_succeeded_seen=0 schema_before="" restore_failed=0
+worker_stopped=0 manifests_applied=0 migrate_started=0 migrate_succeeded_seen=0 schema_before="" restore_failed=0 pooler_failed=0
+# apps_applied: the new API and Studio templates are applied (with the rest in a drain, after the workers otherwise).
+apps_applied=0 worker_ready=0 release_changed=0 target_existed=0 older_sets=""
 
 # Runs SQL in eap_app and prints the result. The SQL is a positional argument of the remote sh, so it needs no quoting.
 psql_app() { # SQL
@@ -584,29 +784,51 @@ restore_step() { # kubectl args...
   kubectl_for_profile "$@" >&2 || { restore_failed=1; printf 'Restore step failed: kubectl %s\n' "$*" >&2; }
 }
 
-wait_for_no_worker_pods() { # TIMEOUT_SECONDS
+# PgBouncer (deploy/k8s/pgbouncer.yaml) must answer a query as eap_app before the migration, so that a broken pooler
+# fails the deploy while the previous release can still be put back. A new pod may be refused for a while, until its
+# NetworkPolicy is programmed. The password stays in the pooler's own environment.
+pooler_ready() {
+  local started
+  kubectl_for_profile -n "$NAMESPACE" rollout status deployment/pgbouncer --timeout=3m || return 1
+  started=$SECONDS
+  while true; do
+    # Single quotes are deliberate: the pooler's container expands its own password.
+    # shellcheck disable=SC2016
+    if kubectl_for_profile -n "$NAMESPACE" exec deployment/pgbouncer -- \
+      sh -c 'PGPASSWORD="$EAP_APP_DATABASE_PASSWORD" PGCONNECT_TIMEOUT=5 timeout 10 psql -h 127.0.0.1 -p 6432 -U eap_app -d eap_app -v ON_ERROR_STOP=1 -tAc "SELECT 1"' >/dev/null 2>"$runs_err_file"; then
+      return 0
+    fi
+    ((SECONDS - started < ${PYDANTICOS_POOLER_TIMEOUT:-90})) || break
+    sleep 3
+  done
+  cat "$runs_err_file" >&2
+  return 1
+}
+
+wait_for_no_worker_pods() { # SET TIMEOUT_SECONDS
   local started=$SECONDS pods
   while true; do
     pods=$(kubectl_for_profile -n "$NAMESPACE" get pods -l app.kubernetes.io/name=worker --no-headers 2>/dev/null || true)
-    [[ -n "${pods//[[:space:]]/}" ]] || return 0
-    ((SECONDS - started < $1)) || return 1
+    # The label is shared by every version's pods: only the ordinals of this StatefulSet count.
+    grep -Eq "^$1-[0-9]+( |\$)" <<<"$pods" || return 0
+    ((SECONDS - started < $2)) || return 1
     sleep 2
   done
 }
 
 # Scales one component back to what it ran, with its previous image when KEEP_NEW is 0 and the manifests were applied.
-restore_component() { # KIND/NAME CONTAINER STATE KEEP_NEW
-  local target=$1 container=$2 replicas image
+restore_component() { # KIND/NAME CONTAINER STATE KEEP_NEW [NEW_TEMPLATE_APPLIED]
+  local target=$1 container=$2 applied=${5:-$manifests_applied} replicas image
   read -r replicas image <<<"$3"
   if [[ -z "$replicas" ]]; then
     printf '%s did not exist before this deploy; nothing to restore.\n' "$target" >&2
     return 0
   fi
-  if ((manifests_applied && ! $4)) && [[ -n "$image" ]]; then
+  if ((applied && ! $4)) && [[ -n "$image" ]]; then
     # A StatefulSet does not replace a pod that never became ready when only its template changes: stop it first.
-    if [[ "$target" == statefulset/worker ]]; then
+    if [[ "$target" == statefulset/* ]]; then
       restore_step -n "$NAMESPACE" scale "$target" --replicas=0
-      wait_for_no_worker_pods "${PYDANTICOS_WORKER_STOP_TIMEOUT:-180}" || printf 'Worker pods are still terminating.\n' >&2
+      wait_for_no_worker_pods "${target#statefulset/}" "${PYDANTICOS_WORKER_STOP_TIMEOUT:-180}" || printf 'Worker pods are still terminating.\n' >&2
     fi
     restore_step -n "$NAMESPACE" set image "$target" "${container}=${image}"
   fi
@@ -618,8 +840,35 @@ restore_component() { # KIND/NAME CONTAINER STATE KEEP_NEW
   fi
 }
 
+# A versioned deploy that failed before the schema changed goes back: new runs go to the previous version again, and
+# the new version's workers are removed unless they already hold workflows of their own.
+revert_new_version() {
+  local count
+  if ((! release_changed)); then
+    ((manifests_applied)) || return 0
+    if ((target_existed)); then
+      # It was there before this deploy, and the manifests stopped it: it goes on with its runs.
+      restore_step -n "$NAMESPACE" scale "statefulset/$target_set" --replicas=1
+    else
+      restore_step -n "$NAMESPACE" delete statefulset "$target_set" --ignore-not-found --wait=true --timeout=3m
+    fi
+    return 0
+  fi
+  set_release_version "$current_version" || { restore_failed=1; printf 'Restore step failed: ConfigMap %s still names version %s.\n' "$release_config" "$target_version" >&2; }
+  restore_step -n "$NAMESPACE" exec "statefulset/$current_set" -- python -m eap_worker.versions promote "$current_version"
+  restore_step -n "$NAMESPACE" scale "statefulset/$target_set" --replicas=0
+  wait_for_no_worker_pods "$target_set" "${PYDANTICOS_WORKER_STOP_TIMEOUT:-180}" || printf 'Worker pods are still terminating.\n' >&2
+  if count=$(unfinished_workflows "$target_version") && ((count == 0 && ! target_existed)); then
+    restore_step -n "$NAMESPACE" delete statefulset "$target_set" --ignore-not-found --wait=true --timeout=3m
+    printf 'Removed statefulset/%s: version %s had nothing to run. New runs go to version %s.\n' "$target_set" "$target_version" "$current_version" >&2
+  else
+    restore_step -n "$NAMESPACE" scale "statefulset/$target_set" --replicas=1
+    printf 'statefulset/%s stays at 1 replica: version %s has %s unfinished workflows that only it can run. New runs go to version %s. Check it (deploy/scripts/workers.sh status).\n' "$target_set" "$target_version" "${count:-an unknown number of}" "$current_version" >&2
+  fi
+}
+
 restore_platform() {
-  local keep_new=0 schema_after="" attempt replicas
+  local keep_new=0 keep_worker schema_after="" attempt replicas
   platform_armed=0
   if ((! worker_stopped)); then
     # Only the API has been touched (the drain).
@@ -651,13 +900,51 @@ restore_platform() {
   else
     printf 'The database schema is unchanged%s: the previous release is put back.\n' "${schema_before:+ (revision ${schema_before})}" >&2
   fi
-  restore_component statefulset/worker worker "$worker_before" "$keep_new"
-  restore_component deployment/api api "$api_before" "$keep_new"
-  restore_component deployment/studio studio "$studio_before" "$keep_new"
+  if ((pooler_failed)); then
+    # Every release can use Postgres directly; the next deploy applies the ConfigMap, pooler line included, again.
+    restore_step -n "$NAMESPACE" patch configmap pydanticos-config --type=merge --patch '{"data":{"EAP_DATABASE_POOLER":null}}'
+    printf 'PgBouncer did not answer: the restored release connects to Postgres directly.\n' >&2
+  fi
+  keep_worker=$keep_new
+  # New workers that served may have advanced runs behind a new patch marker, which the old build cannot replay.
+  if ((worker_ready && layout_changed && ! keep_new)) && [[ "$deploy_mode" == pause ]]; then
+    keep_worker=1
+    printf 'The new workers ran with a changed workflow layout, which the previous workers cannot follow: they stay.\n' >&2
+  fi
+  # With the API serving, its new templates are applied last; on a migrated database they must still be.
+  if ((keep_new && ! apps_applied && serving)) && [[ -s "$apps_rendered_file" ]]; then
+    restore_step apply -f "$apps_rendered_file"
+    apps_applied=1
+  fi
+  if [[ "$deploy_mode" != versioned ]]; then
+    restore_component "statefulset/$current_set" worker "$worker_before" "$keep_worker"
+  else
+    printf 'The workers of version %s (statefulset/%s) were never stopped.\n' "$current_version" "$current_set" >&2
+    if ((keep_new)); then
+      ((release_changed)) || set_release_version "$target_version" || restore_failed=1
+      restore_step -n "$NAMESPACE" scale "statefulset/$target_set" --replicas="$(replicas_after "$worker_before")"
+      printf 'statefulset/%s (version %s) stays with the NEW image.\n' "$target_set" "$target_version" >&2
+    fi
+  fi
+  restore_component deployment/api api "$api_before" "$keep_new" "$apps_applied"
+  restore_component deployment/studio studio "$studio_before" "$keep_new" "$apps_applied"
+  # Pods that were never stopped still hold the pooler address: new ones read the ConfigMap.
+  if ((pooler_failed && serving)); then
+    [[ -z "$api_before" ]] || restore_step -n "$NAMESPACE" rollout restart deployment/api
+    local set_name never_stopped=$older_sets
+    [[ "$deploy_mode" != versioned ]] || never_stopped+=" $current_set"
+    for set_name in $never_stopped; do
+      restore_step -n "$NAMESPACE" rollout restart "statefulset/$set_name"
+    done
+  fi
   # Every scale first (a cancelled workflow gives only seconds), then wait and report.
-  [[ -z "$worker_before" ]] || restore_step -n "$NAMESPACE" rollout status statefulset/worker --timeout=3m
+  [[ -z "$worker_before" || "$deploy_mode" == versioned ]] || restore_step -n "$NAMESPACE" rollout status "statefulset/$current_set" --timeout=3m
   [[ -z "$api_before" ]] || restore_step -n "$NAMESPACE" rollout status deployment/api --timeout=3m
   [[ -z "$studio_before" ]] || restore_step -n "$NAMESPACE" rollout status deployment/studio --timeout=3m
+  # Last: the API of the previous release is back, so nothing enqueues for the new version any more.
+  if [[ "$deploy_mode" == versioned ]] && ((! keep_new)); then
+    revert_new_version
+  fi
   if ((restore_failed)); then
     printf 'THE RESTORE IS INCOMPLETE: check the platform now (deploy/scripts/status.sh).\n' >&2
   else
@@ -681,7 +968,75 @@ restore_iam() {
   done
 }
 
-if [[ "${PYDANTICOS_SKIP_DRAIN:-}" == 1 ]]; then
+# ---- The other worker versions ----------------------------------------------------------------------------------------
+# Older versions keep running beside this release, whatever the path. Before anything is touched: they must be able to
+# run on the new schema, and a versioned deploy must not pile up more of them than the database has room for.
+all_sets=$(worker_sets)
+for set_name in $all_sets; do
+  [[ "$set_name" == "$current_set" ]] || older_sets+="${older_sets:+ }${set_name}"
+done
+# The layout of a set's image, as image_layout prints it.
+set_layout() { # SET
+  local state
+  state=$(running_state "$NAMESPACE" "statefulset/$1" worker) || return 0
+  [[ "$state" != *" "* ]] || image_layout "${state#* }"
+}
+without() { # NAME "names ..."
+  local name kept=""
+  for name in $2; do
+    [[ "$name" == "$1" ]] || kept+="${kept:+ }${name}"
+  done
+  printf '%s\n' "$kept"
+}
+# A commit that opened a version, deployed again while that version is still there (going back one release): its set is
+# taken up again, if the new build can resume what it holds.
+if [[ "$deploy_mode" == versioned && " $older_sets " == *" $target_set "* ]]; then
+  read -r kept_compat _ kept_patches _ <<<"$(set_layout "$target_set")"
+  [[ "${kept_compat:-}" == "$new_compat" ]] || refuse_deploy "statefulset/${target_set} exists and this build cannot resume its runs"
+  for patch_name in ${kept_patches//,/ }; do
+    [[ "$patch_name" == - || ",${new_patches}," == *",${patch_name},"* ]] || refuse_deploy "statefulset/${target_set} exists and records the patch marker ${patch_name}, which this build lacks"
+  done
+  older_sets=$(without "$target_set" "$older_sets")
+  target_existed=1
+fi
+incapable_sets="" blocking="" kept_versions=0
+for set_name in $older_sets; do
+  version=$(version_of_set "$set_name")
+  count=$(unfinished_workflows "$version") || { printf 'The deploy stops before touching anything.\n' >&2; exit 1; }
+  ((count == 0)) || kept_versions=$((kept_versions + 1))
+  [[ "$new_contracts" != - ]] || continue
+  older_contracts='?'
+  older_layout=$(set_layout "$set_name")
+  [[ -z "$older_layout" ]] || read -r _ _ _ older_contracts _ <<<"$older_layout"
+  [[ -n "$(contracts_beyond "$new_contracts" "$older_contracts")" ]] || continue
+  if ((count == 0)); then
+    incapable_sets+="${incapable_sets:+ }${set_name}"
+  else
+    blocking+="${blocking:+; }version ${version} (statefulset/${set_name}): ${count} unfinished workflows"
+  fi
+done
+[[ -z "$blocking" ]] || {
+  printf 'Deploy refused, nothing was changed: this release migrates the schema beyond what older worker versions can run on, and they still hold runs: %s. Wait for them, or cancel those runs in Studio or the API (deploy/scripts/workers.sh status lists them), then deploy again.\n' "$blocking" >&2
+  exit 1
+}
+if [[ "$deploy_mode" == versioned ]]; then
+  current_count=$(unfinished_workflows "$current_version") || { printf 'The deploy stops before touching anything.\n' >&2; exit 1; }
+  ((current_count == 0)) || kept_versions=$((kept_versions + 1))
+  printf 'Version %s has %s unfinished workflows now.\n' "$current_version" "$current_count"
+  ((kept_versions <= max_old_versions)) || {
+    printf 'Deploy refused, nothing was changed: %s older worker versions would hold runs, and at most %s may (PYDANTICOS_MAX_OLD_VERSIONS; each costs database connections, docs/configuration.md). Wait for them, or cancel their runs (deploy/scripts/workers.sh status lists them), then deploy again.\n' "$kept_versions" "$max_old_versions" >&2
+    exit 1
+  }
+fi
+for set_name in $incapable_sets; do
+  remove_worker_set "$set_name"
+  printf 'Removed statefulset/%s: it has nothing to run, and could not run on the new schema.\n' "$set_name"
+  older_sets=$(without "$set_name" "$older_sets")
+done
+
+if ((serving)); then
+  : # Nothing to wait for: the API keeps serving and queues new runs, which the new workers take.
+elif [[ "${PYDANTICOS_SKIP_DRAIN:-}" == 1 ]]; then
   printf 'Drain skipped (PYDANTICOS_SKIP_DRAIN=1): queued and running runs are not waited for. The API stays up until right before the migration.\n'
 elif ((api_exists)); then
   platform_armed=1
@@ -716,7 +1071,7 @@ query_active_runs() {
   fi
 }
 
-if [[ "${PYDANTICOS_SKIP_DRAIN:-}" != 1 ]] && kubectl_for_profile -n "$NAMESPACE" get pod/postgres-0 >/dev/null 2>&1; then
+if [[ "$deploy_mode" == drain && "${PYDANTICOS_SKIP_DRAIN:-}" != 1 ]] && kubectl_for_profile -n "$NAMESPACE" get pod/postgres-0 >/dev/null 2>&1; then
   kubectl_for_profile -n "$NAMESPACE" rollout status statefulset/postgres --timeout=5m
   drain_timeout=${PYDANTICOS_DRAIN_TIMEOUT:-300}
   drain_started=$SECONDS
@@ -740,12 +1095,21 @@ if [[ "${PYDANTICOS_SKIP_DRAIN:-}" != 1 ]] && kubectl_for_profile -n "$NAMESPACE
   done
 fi
 
-if [[ -n "$worker_before" ]]; then
+# A forced drain does not wait for parked runs. If the new build cannot follow the running one, say what is at stake.
+if [[ "$deploy_mode" == drain && -n "$running_worker_image" ]]; then
+  read -r running_compat _ <<<"$running_layout"
+  if [[ -z "$new_layout" || -z "$running_layout" || "${running_compat:-}" != "${new_compat:-}" ]] \
+    && parked=$(unfinished_workflows "$current_version") && ((parked > 0)); then
+    printf 'Warning: %s unfinished workflows of version %s are carried over to the new build, which may not be able to follow them (waiting and excluded runs; a failed one needs a new run).\n' "$parked" "$current_version" >&2
+  fi
+fi
+
+if [[ -n "$worker_before" && "$deploy_mode" != versioned ]]; then
   platform_armed=1 worker_stopped=1
-  kubectl_for_profile -n "$NAMESPACE" scale statefulset/worker --replicas=0
+  kubectl_for_profile -n "$NAMESPACE" scale "statefulset/$current_set" --replicas=0
   # terminationGracePeriodSeconds is 120; wait past that grace period.
   worker_stop_timeout=${PYDANTICOS_WORKER_STOP_TIMEOUT:-180}
-  wait_for_no_worker_pods "$worker_stop_timeout" || {
+  wait_for_no_worker_pods "$current_set" "$worker_stop_timeout" || {
     printf 'Timed out after %s seconds waiting for worker pods to terminate (terminationGracePeriodSeconds is 120). A worker may still be finishing its current step. Rerun up.sh after the pods are gone.\n' "$worker_stop_timeout" >&2
     exit 1
   }
@@ -758,17 +1122,33 @@ kubectl_for_profile kustomize "$REPO_ROOT/deploy/k8s" \
     -e "s|pydanticos-studio:dev|${studio_image}|g" \
     -e "s|/var/lib/pydanticos-backup-dir|${PYDANTICOS_BACKUP_DIR}|g" \
     -e "s|EAP_MCP_API_SERVER_PORTS: 443,6443|EAP_MCP_API_SERVER_PORTS: 443,${api_endpoint_port}|g" \
+    -e "s|@@APP_VERSION@@|${target_version}|g" \
     "${checksum_sed[@]}" \
   >"$rendered_file"
+if [[ "$target_set" != worker ]]; then
+  make_tmp rendered-versioned versioned_rendered_file
+  rename_worker_set "$rendered_file" "$target_set" >"$versioned_rendered_file"
+  cat "$versioned_rendered_file" >"$rendered_file"
+fi
 if [[ -n "${PYDANTICOS_RENDER_OUT:-}" ]]; then
   cp "$rendered_file" "$PYDANTICOS_RENDER_OUT"
+fi
+# While the API serves, it and Studio (and the tunnel) must neither stop nor change before the new workers run: their
+# Deployments are applied after them, at their running replica counts, and roll over without a gap.
+apply_file=$rendered_file
+if ((serving)); then
+  kept="api=$(replicas_after "$api_before") studio=$(replicas_after "$studio_before")"
+  make_tmp rendered-core core_rendered_file
+  make_tmp rendered-apps apps_rendered_file
+  partition_manifests "$rendered_file" "$core_rendered_file" "$apps_rendered_file" "$kept"
+  apply_file=$core_rendered_file
 fi
 
 # From here on the whole platform is down or being changed, even when there was no worker to stop.
 if [[ -n "${api_before}${worker_before}${studio_before}" ]]; then platform_armed=1 worker_stopped=1; fi
 # Skipped drain: the API took new runs until now. Stop it only for the migration window; it comes back
 # up at the end, after the workers.
-if [[ "${PYDANTICOS_SKIP_DRAIN:-}" == 1 ]] && ((api_exists)); then
+if [[ "$deploy_mode" == drain && "${PYDANTICOS_SKIP_DRAIN:-}" == 1 ]] && ((api_exists)); then
   kubectl_for_profile -n "$NAMESPACE" scale deployment/api --replicas=0
 fi
 
@@ -839,8 +1219,15 @@ migrate_attempt=1
 while true; do
   kubectl_for_profile -n "$NAMESPACE" delete job migrate --ignore-not-found --wait=true
   manifests_applied=1
-  kubectl_for_profile apply -f "$rendered_file"
+  ((serving)) || apps_applied=1
+  kubectl_for_profile apply -f "$apply_file"
   kubectl_for_profile -n "$NAMESPACE" rollout status statefulset/postgres --timeout=5m
+  allow_replication_connections
+  if ! pooler_ready; then
+    pooler_failed=1
+    printf 'PgBouncer is not answering queries (kubectl --context %s -n %s logs deployment/pgbouncer); not migrating.\n' "$EXPECTED_CONTEXT" "$NAMESPACE" >&2
+    exit 1
+  fi
   if ((! migrate_started)); then
     schema_before=$(schema_revision) || {
       printf 'Could not read the database revision, so a failed migration could not be judged; not migrating.\n' >&2
@@ -856,11 +1243,27 @@ while true; do
   sleep "$lock_delay"
 done
 
-kubectl_for_profile -n "$NAMESPACE" scale statefulset/worker --replicas=1
-kubectl_for_profile -n "$NAMESPACE" rollout status statefulset/worker --timeout=10m
-kubectl_for_profile -n "$NAMESPACE" scale deployment/api --replicas=1
+# A drain starts one of each. Otherwise the running counts come back: each worker pod recovers its own runs at once.
+worker_replicas=1 serving_api_replicas=1 studio_replicas=1
+if ((serving)); then
+  worker_replicas=$(replicas_after "$worker_before")
+  serving_api_replicas=$(replicas_after "$api_before")
+  studio_replicas=$(replicas_after "$studio_before")
+fi
+# Read by the workers when they start: the one whose version this is takes the new runs and the schedules.
+release_changed=1
+set_release_version "$target_version"
+kubectl_for_profile -n "$NAMESPACE" scale "statefulset/$target_set" --replicas="$worker_replicas"
+kubectl_for_profile -n "$NAMESPACE" rollout status "statefulset/$target_set" --timeout=10m
+worker_ready=1
+# Workers before the API: only now does the API roll to the new release.
+if ((serving)); then
+  apps_applied=1
+  kubectl_for_profile apply -f "$apps_rendered_file"
+fi
+kubectl_for_profile -n "$NAMESPACE" scale deployment/api --replicas="$serving_api_replicas"
 kubectl_for_profile -n "$NAMESPACE" rollout status deployment/api --timeout=5m
-kubectl_for_profile -n "$NAMESPACE" scale deployment/studio --replicas=1
+kubectl_for_profile -n "$NAMESPACE" scale deployment/studio --replicas="$studio_replicas"
 kubectl_for_profile -n "$NAMESPACE" rollout status deployment/studio --timeout=5m
 
 # The new release serves. A failure below leaves it in place and concerns the identity services only.
@@ -894,6 +1297,15 @@ SQL
 make_tmp iam-rendered iam_rendered_file
 kubectl_for_profile kustomize "$REPO_ROOT/deploy/k8s/iam" \
   | sed "${cluster_sed[@]}" -e "s|@@CHECKSUM_ZITADEL@@|${checksum_zitadel}|g" -e "s|@@CHECKSUM_OPENFGA@@|${checksum_openfga}|g" >"$iam_rendered_file"
+# While the API serves it asks these services: applying the manifests must not stop them.
+if ((serving)); then
+  iam_running=""
+  [[ "$openfga_state" != on || ! "${openfga_before%% *}" =~ ^[1-9] ]] || iam_running+=" openfga=${openfga_before%% *}"
+  [[ "$zitadel_state" != on || ! "${zitadel_before%% *}" =~ ^[1-9] ]] || iam_running+=" zitadel=${zitadel_before%% *}"
+  make_tmp iam-rendered-running iam_running_file
+  partition_manifests "$iam_rendered_file" "$iam_running_file" "$iam_running_file" "$iam_running"
+  iam_rendered_file=$iam_running_file
+fi
 iam_armed=1
 kubectl_for_profile apply -f "$iam_rendered_file"
 
@@ -914,6 +1326,63 @@ else
   printf 'No ZITADEL fields in the deploy secrets: ZITADEL stays at 0 replicas.\n'
 fi
 
+# ---- Older worker versions --------------------------------------------------------------------------------------------
+# The new release serves; nothing below undoes it. An older version is removed once it has nothing left to run, and
+# stays otherwise, at one replica (a removed pod's runs move to it: executor takeover). Never removed on a guess.
+iam_armed=0
+old_api_pods() {
+  kubectl_for_profile -n "$NAMESPACE" get pods -l app.kubernetes.io/name=api \
+    -o 'jsonpath={range .items[?(@.metadata.deletionTimestamp)]}{.metadata.name}{" "}{end}'
+}
+retire_older_versions() {
+  local set_name version count total terminating started replicas
+  started=$SECONDS
+  # An API pod of the previous release could still enqueue a run for its version while it terminates.
+  while terminating=$(old_api_pods) && [[ -n "${terminating// /}" ]]; do
+    ((SECONDS - started < 90)) || break
+    sleep 2
+  done
+  terminating=$(old_api_pods) || terminating=unknown
+  started=$SECONDS
+  while ((retire_wait > 0)); do
+    total=0
+    for set_name in $1; do
+      count=$(unfinished_workflows "$(version_of_set "$set_name")") || count=1
+      total=$((total + count))
+    done
+    ((total > 0 && SECONDS - started < retire_wait)) || break
+    sleep 5
+  done
+  for set_name in $1; do
+    version=$(version_of_set "$set_name")
+    if ! count=$(unfinished_workflows "$version"); then
+      printf 'Warning: version %s stays (statefulset/%s): its runs could not be counted.\n' "$version" "$set_name" >&2
+      continue
+    fi
+    if ((count == 0)) && [[ -z "${terminating// /}" ]]; then
+      if remove_worker_set "$set_name"; then
+        printf 'Version %s has no unfinished workflows: removed statefulset/%s.\n' "$version" "$set_name"
+      else
+        printf 'Warning: could not remove statefulset/%s; run deploy/scripts/workers.sh retire.\n' "$set_name" >&2
+      fi
+      continue
+    fi
+    replicas=$(running_state "$NAMESPACE" "statefulset/$set_name") || replicas=""
+    [[ "$replicas" == 1 ]] || kubectl_for_profile -n "$NAMESPACE" scale "statefulset/$set_name" --replicas=1 \
+      || printf 'Warning: could not scale statefulset/%s to 1.\n' "$set_name" >&2
+    # A rotated secret restarts it too; it resumes its runs.
+    kubectl_for_profile -n "$NAMESPACE" patch statefulset "$set_name" --type=merge \
+      --patch "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"pydanticos.dev/secrets-checksum\":\"${checksum_platform}\"}}}}}" \
+      || printf 'Warning: could not update the secrets checksum of statefulset/%s.\n' "$set_name" >&2
+    printf 'Version %s: %s unfinished workflows remain on statefulset/%s (1 replica). It is removed by a later deploy, or by deploy/scripts/workers.sh retire, once they have finished.\n' "$version" "$count" "$set_name"
+  done
+}
+if [[ "$deploy_mode" == versioned ]]; then
+  older_sets+="${older_sets:+ }${current_set}"
+fi
+[[ -z "$older_sets" ]] || retire_older_versions "$older_sets"
+
+printf 'Application version %s (statefulset/%s) takes new runs.\n' "$target_version" "$target_set"
 printf 'Deployed %s and %s to %s.\n' "$python_image" "$studio_image" "$EXPECTED_CONTEXT"
 # Last, so it is on screen: how to create the admin account, while there is none.
 if [[ -n "$local_admin" ]]; then print_cluster_setup; fi

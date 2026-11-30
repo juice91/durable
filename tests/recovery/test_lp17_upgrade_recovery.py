@@ -4,10 +4,9 @@ A `git archive` of the pre-milestone ref is built in a temp directory with its o
 (`uv sync --all-packages --frozen`, about 2 s from the uv cache); the pre-milestone API and
 worker are then launched from that build. A loop-free workflow (parallel step + approval wait +
 agent join) is published and run on the old build. At `step:approve:waiting`, the old worker is
-stopped; this build's worker takes over on the same DBOS schema and database (both builds are at
-alembic head 0017_api_keys, so `upgrade_to_this_build()` is a no-op migration-wise but still
-switches the running build). The approval is decided through this build's API, and the run
-completes.
+stopped; `upgrade_to_this_build()` migrates the database from that build's head (0017_api_keys) to
+this tree's, and this build's worker takes over on the same DBOS schema. The approval is decided
+through this build's API, and the run completes.
 
 Assertions:
 - the recovered run's events start with exactly what the previous build wrote, byte-equivalent;
@@ -17,7 +16,7 @@ Assertions:
 - the run's final status is `completed`, and SSE replay matches the event log.
 
 Reuses the `BuildProcess`, `World` and helpers from `tests/recovery/test_ac_compat.py`, with one
-LP.17 subclass that pins PREVIOUS_COMMIT to `git merge-base HEAD main` (the pre-milestone ref).
+LP.17 subclass that pins PREVIOUS_COMMIT to main right before the loops milestone merged.
 The launcher fix that matches the whole READY line (`EAP_API_READY port=\\d+`, test_ac_compat's
 flake fix) is inherited.
 """
@@ -43,10 +42,10 @@ from test_ac_compat import (  # noqa: F401 - helper re-use
 )
 import test_ac_compat as ac
 
-LP17_PREVIOUS_COMMIT = subprocess.run(
-    ["git", "merge-base", "HEAD", "main"], cwd=REPO_ROOT, check=True, capture_output=True, text=True
-).stdout.strip()
-LP17_PREVIOUS_HEAD = "0017_api_keys"  # both builds are at this revision
+# main right before the workflow loops milestone merged (7b13d5b). Pinned: `git merge-base HEAD main` named
+# that commit only while the milestone was on its branch; afterwards it named the code under test.
+LP17_PREVIOUS_COMMIT = "fc26e495"
+LP17_PREVIOUS_HEAD = "0017_api_keys"
 FORBIDDEN_LOOP_KEY_FRAGMENTS = ("loop:", ":tick", "loop_iteration", "evaluate", "judge")
 
 
@@ -71,11 +70,11 @@ def lp17_previous_build(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 class LoopsWorld(World):
-    """World pinned to the LP.17 pre-milestone build (both builds at alembic 0017_api_keys)."""
+    """World pinned to the LP.17 pre-milestone build (alembic 0017_api_keys)."""
 
     def __init__(self, previous: Path, tmp_path: Path) -> None:
-        # The parent constructor asserts `self.revision() == PREVIOUS_HEAD`. Both builds are at
-        # 0017_api_keys, so swap the module-level constant for the duration of __init__.
+        # The parent constructor asserts the previous build's head (PREVIOUS_HEAD), so swap the module-level
+        # constants for the duration of __init__.
         original_commit, original_head = ac.PREVIOUS_COMMIT, ac.PREVIOUS_HEAD
         ac.PREVIOUS_COMMIT = LP17_PREVIOUS_COMMIT
         ac.PREVIOUS_HEAD = LP17_PREVIOUS_HEAD
@@ -126,7 +125,7 @@ def test_upgrade_recovery_from_pre_milestone_build_with_a_parallel_step_and_an_a
     HEAD's API completes the run with the same step list as a clean previous-build reference run.
     Nothing loops-milestone-specific leaks into the recovered event log."""
     w = lp17_world
-    report(f"pre-milestone ref: {LP17_PREVIOUS_COMMIT} (merge-base HEAD main); head {LP17_PREVIOUS_HEAD}")
+    report(f"pre-milestone ref: {LP17_PREVIOUS_COMMIT} (before the loops milestone); head {LP17_PREVIOUS_HEAD}")
 
     # ---- reference run on the previous build (no kill): records the step list to compare against.
     w.start_api()

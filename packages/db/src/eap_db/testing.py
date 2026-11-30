@@ -34,8 +34,8 @@ import warnings
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import column, create_engine, delete, table, text
+from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import OperationalError
 
 DEFAULT_TEST_DATABASE_URL = "postgresql+psycopg://eap_app:eap_app_password@localhost:54329/eap_app"
@@ -47,6 +47,15 @@ def dbos_test_url() -> str:
     url = os.environ.get("EAP_TEST_DBOS_URL") or DEFAULT_TEST_DBOS_URL
     return url.replace("postgresql://", "postgresql+psycopg://", 1)
 SCHEMA_ENV = "EAP_TEST_SCHEMA"
+
+
+def delete_tenant_rows(connection: Connection, tenant_id: str, *table_names: str) -> None:
+    """Test cleanup: delete one tenant's rows from each table, in the given order (children before parents).
+    SQLAlchemy quotes each table name and binds the tenant id."""
+    for name in table_names:
+        rows = table(name, column("tenant_id"))
+        connection.execute(delete(rows).where(rows.c.tenant_id == tenant_id))
+
 
 _state: dict[str, str] = {}
 

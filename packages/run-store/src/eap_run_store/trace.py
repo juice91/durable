@@ -17,6 +17,7 @@ Spans (kind, where they come from, start → end):
 - `tool_call`: `tool:{id}:call` → `tool:{id}:result` (agent and tool runs), a sibling of the model
   requests under the run, with `attributes.model_request` naming the request that issued it.
 - `processor`: one `processor_result` event (`processor:input:{i}`, or
+  `processor:input:{i}:context` for an AG-UI turn's page context, or
   `processor:output:{i}:model:{n}` for model request n, `attributes.model_request` = n; older
   `processor:output:{i}` keys are still read),
   zero length, named by `processor_type`; attributes phase, index, processor_type, action, reason,
@@ -24,7 +25,8 @@ Spans (kind, where they come from, start → end):
   cost_usd from its usage row (`moderation:input:{i}` or `moderation:output:{i}:model:{n}`, the
   event key's `:model:{n}` suffix carried over). Status `error` for a block.
 - `workflow_step`: `step:{id}:started` → `step:{id}:completed|failed`; approval steps carry the
-  waiting data and the decision. Steps a parallel step's branches ran are nested under that
+  waiting data and the decision; a sleep step carries `attributes.sleep` {wake_at, sleeping_since}
+  and is `waiting` while it sleeps. Steps a parallel step's branches ran are nested under that
   parallel step (from the workflow spec, when the caller provides it); all others under the run.
 
 RAG and memory spans (RM.19). Attributes are ids, counts, scores, model, usage and cost only, never
@@ -77,7 +79,8 @@ Agent capability spans (AC.17). Attributes never carry error, tool argument or o
   run's start to the record; `ok` when the case passed, else `error`; status, counts, duration and
   cost. The case's child run (parent_step_id `case:{case_id}`) nests under it, and each judge usage
   row (`judge:{case_id}:{i}`) is a zero-length `judge` span at the record (the rows carry no timing).
-- A run with an open approval has `display_status: "waiting_approval"` and span status `waiting`.
+- A run with an open approval has `display_status: "waiting_approval"` and span status `waiting`; a
+  sleeping run (`display_status: "sleeping"`) has span status `waiting` too.
 - Totals add `judge_requests`, `judge_input_tokens`, `judge_output_tokens` and `judge_cost_usd`
   (request_operation `judge`), so `chat_*` stays the agent's model only.
 
@@ -188,6 +191,7 @@ from eap_run_store.store import (
     ExecutionEventModel,
     RunModel,
     RunModelRequestModel,
+    not_scoring_usage,
     TERMINAL_RUN_STATUSES,
     _run_dict,
     _run_select,
@@ -442,7 +446,7 @@ class TraceReader:
             ).first()
             if root is None:
                 return None
-            root_run = _run_dict(root[0], bool(root[1]))
+            root_run = _run_dict(*root)
             # One event budget for the whole trace: the run's own events first, then each child's
             # (creation order) while budget is left; children past it are not loaded at all.
             budget = MAX_TRACE_EVENTS
@@ -472,7 +476,9 @@ class TraceReader:
             child_rows = child_rows[:MAX_CHILD_RUNS]
             # Agents as tools: an agent run's children are the runs of the agents it called, which may call
             # others. Walk down through agent runs, within the same child budget.
-            frontier = [r for r in child_rows if r[0].kind == "agent"]
+            # A sub-workflow (a `workflow` step's run, below a workflow run) has children of its own too.
+            nests = ("agent", "workflow") if root_run["kind"] == "workflow" else ("agent",)
+            frontier = [r for r in child_rows if r[0].kind in nests]
             for _level in range(MAX_AGENT_TOOL_LEVELS):
                 room = MAX_CHILD_RUNS - len(child_rows)
                 if not frontier or room <= 0:
@@ -488,7 +494,7 @@ class TraceReader:
                     children_truncated = True
                     deeper = deeper[:room]
                 child_rows = child_rows + deeper
-                frontier = [r for r in deeper if r[0].kind == "agent"]
+                frontier = [r for r in deeper if r[0].kind in nests]
             else:
                 if frontier and conn.execute(  # the level limit: runs below the last level are not read
                     _run_select()
@@ -496,12 +502,13 @@ class TraceReader:
                     .limit(1)
                 ).first() is not None:
                     children_truncated = True
-            runs = [root_run] + [_run_dict(r[0], bool(r[1])) for r in child_rows]
+            runs = [root_run] + [_run_dict(*r) for r in child_rows]
             ids = [r["id"] for r in runs]
             requests: dict[str, dict[str, dict[str, Any]]] = {i: {} for i in ids}
             for row in conn.execute(
                 select(*RunModelRequestModel.__table__.columns).where(
-                    RunModelRequestModel.tenant_id == tenant_id, RunModelRequestModel.run_id.in_(ids)
+                    RunModelRequestModel.tenant_id == tenant_id, RunModelRequestModel.run_id.in_(ids),
+                    not_scoring_usage(),  # a live judge's cost is scoring's, not the run's
                 )
             ).mappings():
                 requests[row["run_id"]][row["request_key"]] = dict(row)
@@ -696,7 +703,8 @@ OBSERVER_ATTRIBUTES = (
 # `post_turn_done` (P1.C1): shown as the run span's `post_turn` attribute (no span of its own).
 POST_TURN_ATTRIBUTES = ("observe", "index")
 _MARKER_EVENTS = frozenset(
-    {"post_turn_done", "memory_observe_trimmed", "score", "agent_tool_started", "agent_tool_completed"}
+    {"post_turn_done", "memory_observe_trimmed", "score", "score_judge_requested", "agent_tool_started",
+     "agent_tool_completed", "workflow_tool_started", "workflow_tool_completed"}
 )
 AGENT_TOOL_ATTRIBUTES = ("agent_id", "version", "child_run_id", "depth", "timeout_seconds")
 WORKING_MEMORY_ATTRIBUTES = ("tool_call_id", "scope", "format", "version", "changed_keys", "other_changed_keys", "redacted")
@@ -843,7 +851,7 @@ class _Builder:
             data = end_event.get("data") or {}
             run_output = data["result"] if "result" in data else data.get("output", run_output)
         status = _RUN_STATUS.get(run["status"], "running")
-        if run.get("display_status") == "waiting_approval":
+        if run.get("display_status") in ("waiting_approval", "sleeping"):
             status = "waiting"
         self.add(
             span_id, parent_id, kind, _run_name(run), start, end, status, attributes, run_input, run_output
@@ -919,6 +927,10 @@ class _Builder:
                 completed_call = by_key.get(f"agent_tool:{call_id}:completed")
                 if started_call is not None or completed_call is not None:  # a refused call has no start
                     attrs.update(self._agent_tool_attributes(started_call, completed_call))
+                started_call = by_key.get(f"workflow_tool:{call_id}:started")
+                completed_call = by_key.get(f"workflow_tool:{call_id}:completed")
+                if started_call is not None or completed_call is not None:
+                    attrs.update(self._workflow_tool_attributes(started_call, completed_call))
                 if data.get("tool_name") == RETRIEVE_TOOL or data.get("tool_id") == KNOWLEDGE_SEARCH_TOOL:
                     span_kind = "retrieve"
                     attrs.update(self._retrieve_attributes(rd, data, rdata))
@@ -998,6 +1010,22 @@ class _Builder:
                 attrs["agent_tool_error_code"] = cdata["error_code"]
         return attrs
 
+    @staticmethod
+    def _workflow_tool_attributes(started: dict[str, Any] | None, completed: dict[str, Any] | None) -> dict[str, Any]:
+        """Attributes of a workflow-tool call's `tool_call` span, from its `workflow_tool_started` and
+        `workflow_tool_completed` events: ids, version, depth, mode and the outcome code, never values."""
+        attrs: dict[str, Any] = {"workflow_tool": True}
+        sdata = (started or {}).get("data") or {}
+        for k in ("workflow_id", "version", "child_run_id", "depth", "mode", "timeout_seconds"):
+            if k in sdata:
+                attrs[k if k in ("workflow_id", "child_run_id") else f"workflow_tool_{k}"] = sdata[k]
+        if completed is not None:
+            cdata = completed.get("data") or {}
+            attrs["workflow_tool_status"] = cdata.get("status")
+            if cdata.get("error_code") is not None:
+                attrs["workflow_tool_error_code"] = cdata["error_code"]
+        return attrs
+
     def _processor(self, rd: RunData, event: dict[str, Any], run_span: str) -> None:
         """One `processor_result` event (`processor:{phase}:{i}` or `processor:output:{i}:model:{n}`)
         as a zero-length span named by its processor type. Only allowlisted fields become attributes
@@ -1019,7 +1047,10 @@ class _Builder:
         is_model_call = data.get("processor_type") == "moderation" or "usage" in data or "model_id" in data
         if is_model_call:
             # `processor:output:{i}:model:{n}` -> `moderation:output:{i}:model:{n}` (the worker's key).
+            # `processor:input:{i}:context` (an AG-UI turn's page context) -> `moderation:input:{i}:context`.
             suffix = ":" + ":".join(parts[3:]) if len(parts) >= 5 and parts[3] == "model" else ""
+            if parts[3:] == ["context"]:
+                suffix = ":context"
             request_key = f"moderation:{phase}:{index}{suffix}"
             row = rd.requests.get(request_key)
             if row is not None or "usage" in data:
@@ -1349,7 +1380,7 @@ class _Builder:
             return
         if scope and self._scope_omitted(rd, scope):
             return  # an iteration left out (MAX_LOOP_ITERATION_SPANS, MAX_LOOP_TRACE_EVENTS)
-        phases = ("completed", "failed", "waiting", "decision")
+        phases = ("completed", "failed", "waiting", "decision", "sleeping", "reminder")
         try:
             keys = {phase: scoped_event_key(scope, step_id, phase) for phase in phases}
             token = instance_token(scope, step_id)
@@ -1363,6 +1394,8 @@ class _Builder:
         failed = by_key.get(keys["failed"])
         waiting = by_key.get(keys["waiting"])
         decision = by_key.get(keys["decision"])
+        sleeping = by_key.get(keys["sleeping"])
+        reminder = by_key.get(keys["reminder"])
         attrs: dict[str, Any] = {"step_id": step_id, "step_type": data.get("step_type")}
         if scope:
             attrs["scope"] = scope_string(scope)
@@ -1378,10 +1411,14 @@ class _Builder:
             fdata = failed.get("data") or {}
             status, end = "error", failed["ts"]
             attrs.update(step_status=fdata.get("status"), error=fdata.get("error"), error_code=fdata.get("error_code"))
-        elif waiting is not None and decision is None and open_status == "running":
+        elif (waiting is not None and decision is None or sleeping is not None) and open_status == "running":
             status = "waiting"
         else:
             status = open_status
+        if sleeping is not None:
+            attrs["sleep"] = {
+                "wake_at": (sleeping.get("data") or {}).get("wake_at"), "sleeping_since": _iso(sleeping["ts"]),
+            }
         if waiting is not None:
             wdata = waiting.get("data") or {}
             attrs["approval"] = {
@@ -1389,7 +1426,10 @@ class _Builder:
                 "timeout_hours": wdata.get("timeout_hours"),
                 "deadline": wdata.get("deadline"),
                 "waiting_since": _iso(waiting["ts"]),
+                **{k: wdata[k] for k in ("on_timeout", "timeout_next", "deadline_reason") if k in wdata},
             }
+            if reminder is not None:
+                attrs["approval"]["reminded_at"] = _iso(reminder["ts"])
         if decision is not None:
             ddata = decision.get("data") or {}
             attrs["decision"] = {
@@ -1414,7 +1454,7 @@ class _Builder:
                 self._pending.append(lambda: self._step(rd, event, by_key, run_span, open_status))
                 return
         else:
-            parent = self.parents.get(step_id)
+            parent = self.parents.get(step_id) if rd is self.data.root else None  # the root's spec only
             parent_span = f"{rid}:step:{parent}" if parent is not None else run_span
         span_id = f"{rid}:step:{token}"
         self.add(
@@ -1425,9 +1465,13 @@ class _Builder:
             return
         if judge_rows:
             self._judges(rd, span_id, scope, step_id, judge_rows, output, end or event["ts"])
-        if rd is not self.data.root:
+        if rd is self.data.root:
+            found = self.children_by_step.get(scoped_parent_step_id(scope, step_id), ())
+        elif rd.run["kind"] == "workflow":  # a sub-workflow's own steps and their child runs
+            found = self.children_by_call.get((str(rd.run["id"]), scoped_parent_step_id(scope, step_id)), ())
+        else:
             return
-        for child in self.children_by_step.get(scoped_parent_step_id(scope, step_id), ()):
+        for child in found:
             if child.run["id"] not in self.placed_children:
                 self.placed_children.add(child.run["id"])
                 self.run(child, span_id, "child_run")

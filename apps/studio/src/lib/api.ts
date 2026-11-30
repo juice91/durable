@@ -19,6 +19,8 @@ export interface AgentSpec {
     name: string;
   };
   tools: string[];
+  /** Left out entirely for an agent that is no Bot. */
+  bot?: BotSection;
   /** Left out entirely when empty, so the spec hash does not change for agents without MCP tools. */
   mcp_tools?: McpToolRef[];
   model_settings?: {
@@ -40,12 +42,25 @@ export interface AgentSpecSummary {
   model: { provider: string | null; name: string | null };
   tool_count: number;
   spec_hash: string;
+  /** A Bot's only: its section, its supervision with every default filled in, and its built-in tool ids. */
+  bot?: BotSection;
+  supervision?: Record<string, unknown>;
+  capabilities?: string[];
+}
+
+/** `spec.bot` (eap_schemas.bot): its presence marks the agent as a Bot, so `{}` counts. */
+export interface BotSection {
+  template_id?: string;
+  icon?: string;
+  summary?: string;
 }
 
 export interface Agent {
   id: string;
   name: string;
   draft_spec: AgentSpec;
+  /** The Bot section of the spec that runs (the draft's while unpublished); null for an agent that is no Bot. */
+  bot?: BotSection | null;
   latest_version: number | null;
   /** What the latest published version runs; null for a draft-only agent. */
   latest_spec_summary?: AgentSpecSummary | null;

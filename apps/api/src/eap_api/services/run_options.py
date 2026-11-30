@@ -10,7 +10,7 @@ import json
 import os
 import uuid
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -19,6 +19,7 @@ from eap_api.models import AgentModel, AgentVersionModel
 from eap_api.services.errors import Conflict, InvalidInput, NotFound, PayloadTooLarge
 from eap_run_store.agent_checks import check_publishable, validate_stored_draft
 from eap_schemas import AgentSpec, ModelRef, ModelSettings
+from eap_schemas.client_context import DEFAULT_CLIENT_CONTEXT_MAX_BYTES, client_context_size, split_client_context
 from eap_schemas.model_settings_support import merge_model_settings, unsupported_settings
 from eap_schemas.models_policy import ModelNotAllowed, ModelPolicy
 from eap_schemas.request_context import RequestContextError, validate_request_context
@@ -26,6 +27,17 @@ from eap_schemas.request_context import RequestContextError, validate_request_co
 DRAFT = "draft"
 # The hand-off `version` argument of a draft test run (published versions start at 1).
 DRAFT_HANDOFF_VERSION = 0
+# The cap of an AG-UI run's free-form client context (agents with `accept_client_context`).
+CLIENT_CONTEXT_MAX_BYTES_ENV = "EAP_AGUI_CLIENT_CONTEXT_MAX_BYTES"
+
+
+def client_context_max_bytes() -> int:
+    """EAP_AGUI_CLIENT_CONTEXT_MAX_BYTES (8 KiB by default; a non-integer or non-positive value is the default)."""
+    try:
+        value = int(os.environ.get(CLIENT_CONTEXT_MAX_BYTES_ENV, DEFAULT_CLIENT_CONTEXT_MAX_BYTES))
+    except ValueError:
+        return DEFAULT_CLIENT_CONTEXT_MAX_BYTES
+    return value if value > 0 else DEFAULT_CLIENT_CONTEXT_MAX_BYTES
 
 
 def version_row(db: Session, agent_id: uuid.UUID | str, version: int) -> AgentVersionModel | None:
@@ -161,6 +173,32 @@ def validate_context(spec: AgentSpec, value: dict[str, Any] | None) -> dict[str,
         raise InvalidInput("request_context is invalid", detail_object=detail) from None
 
 
+def context_of_run(
+    spec: AgentSpec, request_context: dict[str, Any] | None, entries: Sequence[Any]
+) -> tuple[dict[str, Any], list[dict[str, str]] | None]:
+    """(the accepted request context, the free-form client context to record or None) of a new run.
+
+    `entries` are AG-UI `context` entries: those described by a context field supply its value, which
+    `request_context` overrides; the merged values are validated as one request context. The others
+    are kept only for a spec with `accept_client_context`, up to `client_context_max_bytes()` (422
+    `client_context_too_large`); without the flag they are ignored."""
+    if not entries:
+        return validate_context(spec, request_context), None
+    try:
+        mapped, unmapped = split_client_context(spec.context_fields, entries)
+    except RequestContextError as exc:
+        raise InvalidInput("request_context is invalid", detail_object=context_error_detail(exc.errors)) from None
+    context = validate_context(spec, {**mapped, **(request_context or {})} if mapped else request_context)
+    if not spec.accept_client_context or not unmapped:
+        return context, None
+    cap = client_context_max_bytes()
+    if client_context_size(unmapped) > cap:
+        msg = f"the context entries that name no context field must be at most {cap} bytes in total"
+        detail = [{"loc": ["body", "context"], "msg": msg, "type": "client_context_too_large"}]
+        raise InvalidInput(msg, detail_object=detail)
+    return context, unmapped
+
+
 def settings_json(settings: ModelSettings | None) -> dict[str, Any] | None:
     """The per-run settings as stored: only the fields that are set, None when none is."""
     values = settings.set_values() if settings is not None else {}
@@ -218,9 +256,12 @@ class RunOptions:
     model_id: str
     model_overridden: bool
     model_settings: dict[str, Any] | None = None
+    # An AG-UI turn's free-form client context (only RunStore.create_turn records one).
+    client_context: list[dict[str, str]] | None = None
 
     def store_kwargs(self) -> dict[str, Any]:
         return {
+            **({"client_context": self.client_context} if self.client_context else {}),
             "request_context": self.request_context,
             "draft_spec": self.target.draft_spec,
             "model_id": self.model_id,
@@ -239,11 +280,13 @@ def resolve_run_options(
     model: ModelRef | None,
     input_text: str,
     model_settings: ModelSettings | None = None,
+    context_entries: Sequence[Any] = (),
 ) -> RunOptions:
     """Validate a new run's options, in this order: target (404/409, 422 for an invalid draft),
-    request context (422 list), model override and settings (422), payload size (413)."""
+    request context with the AG-UI context entries (422 list; `context_of_run`), model override and
+    settings (422), payload size (413)."""
     target = resolve_target(db, tenant_id, agent, version)
-    context = validate_context(target.spec, request_context)
+    context, client_context = context_of_run(target.spec, request_context, context_entries)
     check_model_override(target.spec, model, model_settings)
     check_spec_payload_size(target.spec_dict, input_text)
     model_id, overridden = effective_model(target.spec, model)
@@ -253,6 +296,7 @@ def resolve_run_options(
         model_id=model_id,
         model_overridden=overridden,
         model_settings=settings_json(model_settings),
+        client_context=client_context,
     )
 
 

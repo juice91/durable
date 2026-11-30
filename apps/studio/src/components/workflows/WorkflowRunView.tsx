@@ -7,7 +7,8 @@ import { StatusPill } from "@/components/runs/StatusPill";
 import { EventTimeline, formatValue } from "@/components/runs/EventTimeline";
 import { ApiError } from "@/lib/api";
 import { getRun, listEvents, subscribeRun, type Run, type RunEvent, type RunStatus } from "@/lib/runs";
-import { deriveRunView, findStep, isTerminal, mergeEvents, resolveRunStates, type IterationSelection } from "@/lib/workflowRunState";
+import { isOpen, deriveRunView, findStep, isTerminal, mergeEvents, resolveRunStates, type IterationSelection } from "@/lib/workflowRunState";
+import { deadlineCountdown } from "@/lib/workflowDeadlines";
 import { getWorkflowVersion, type WorkflowSpec } from "@/lib/workflows";
 import { Copy } from "lucide-react";
 import { ICON_STROKE_WIDTH } from "@/lib/icons";
@@ -24,6 +25,7 @@ import { PageHeader } from "@/components/frame/PageHeader";
 import { TraceLink } from "@/components/traces/TraceLink";
 import { WorkflowCanvas, WorkflowStepList } from "./WorkflowGraph";
 import { StepIoPanel } from "./StepIoPanel";
+import { SubWorkflowWaiting } from "./SubWorkflowRun";
 import { StepExplanation } from "./StepExplanation";
 import { useWorkflowExplanation } from "@/lib/workflowExplanations";
 import { ApprovalCard, formatDateTime } from "@/components/approvals/ApprovalCard";
@@ -260,7 +262,7 @@ export function WorkflowRunView({
   // The live clock that grows open bars: ticks once a second only while the run is live and a step
   // is open; an ended run's bars close at the run's end instead (`timelineClock`).
   const [now, setNow] = useState(() => Date.now());
-  const live = !isTerminal(view.status) && Object.values(view.steps).some((d) => d.state === "running" || d.state === "waiting");
+  const live = !isTerminal(view.status) && Object.values(view.steps).some((d) => isOpen(d.state));
   useEffect(() => {
     if (!live) return;
     setNow(Date.now());
@@ -413,7 +415,7 @@ export function WorkflowRunView({
         <ApprovalCard
           key={id}
           subject={effectiveWorkflowId ? { kind: "workflow", id: effectiveWorkflowId } : null}
-          approval={{ kind: "step", runId, stepId: id, prompt: view.steps[id]?.prompt ?? null, deadline: view.steps[id]?.deadline ?? null, resumeSchema: (view.steps[id]?.resumeSchema as JsonSchema | null | undefined) ?? null }}
+          approval={{ kind: "step", runId, stepId: id, prompt: view.steps[id]?.prompt ?? null, deadline: view.steps[id]?.deadline ?? null, resumeSchema: (view.steps[id]?.resumeSchema as JsonSchema | null | undefined) ?? null, onTimeout: view.steps[id]?.onTimeout ?? null, timeoutNext: view.steps[id]?.timeoutNext ?? null, deadlineReason: view.steps[id]?.deadlineReason ?? null, remindedAt: view.steps[id]?.remindedAt ?? null }}
           onRefresh={refresh}
           onDecided={() => {
             refocusAfterDecision.current = true;
@@ -422,6 +424,11 @@ export function WorkflowRunView({
       ))}
     </section>
   ) : null;
+  // Running `workflow` steps: an approval inside the child run surfaces here as a link to it.
+  const runningChildren = isTerminal(view.status)
+    ? []
+    : Object.values(view.steps).filter((d) => d.stepType === "workflow" && d.state === "running" && d.childRunId);
+  const childWaits = runningChildren.map((d) => <SubWorkflowWaiting key={d.childRunId} stepId={d.stepId} runId={d.childRunId as string} />);
   const floatingDetail = selectedDetail && layout.stepDetail === "floating" ? (
     <StepIoPanel explanation={<StepExplanation control={explanationControl} stepId={selectedDetail.stepId} published />} step={selectedStep} detail={selectedDetail} iterationLabel={iterationLabel} iterations={selectedPager?.iterations} onClose={() => setSelected(null)} className="pointer-events-auto min-w-0 space-y-3 rounded-lg border border-border bg-surface-raised p-4 shadow-overlay">{loopExtras}</StepIoPanel>
   ) : null;
@@ -437,6 +444,12 @@ export function WorkflowRunView({
               <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-label">
                 <dt className="text-muted-foreground">Status</dt>
                 <dd className="flex min-w-0 flex-wrap items-center gap-2">{cancelledPlain ? <CancelledPill /> : <><StatusPill status={view.status} />{cancelledSecondary}</>}</dd>
+                {view.wakeAt ? (
+                  <>
+                    <dt className="text-muted-foreground">Wakes at</dt>
+                    <dd className="min-w-0"><time data-testid="workflow-run-wake-at" dateTime={view.wakeAt}>{formatDateTime(view.wakeAt)}</time></dd>
+                  </>
+                ) : null}
                 <dt className="text-muted-foreground">Run id</dt>
                 <dd className="flex min-w-0 items-center gap-1">
                   <span data-testid="workflow-run-id" className="truncate font-mono text-caption">{runId}</span>
@@ -450,6 +463,15 @@ export function WorkflowRunView({
                 ) : null}
                 <dt className="text-muted-foreground">Started</dt>
                 <dd className="min-w-0">{formatDateTime(run?.created_at)}</dd>
+                {view.deadline && !isTerminal(view.status) ? (
+                  <>
+                    <dt className="text-muted-foreground">Deadline</dt>
+                    <dd data-testid="workflow-run-deadline" className="min-w-0">
+                      <time dateTime={view.deadline}>{formatDateTime(view.deadline)}</time>{" "}
+                      <span className="tabular-nums text-muted-foreground">({deadlineCountdown(view.deadline, Date.now())})</span>
+                    </dd>
+                  </>
+                ) : null}
                 <dt className="text-muted-foreground">Duration</dt>
                 <dd data-testid="workflow-run-duration" className="tabular-nums">{duration}</dd>
               </dl>
@@ -580,7 +602,7 @@ export function WorkflowRunView({
             </p>
           ) : null}
 
-          {approvals || floatingDetail ? (
+          {approvals || floatingDetail || childWaits.length > 0 ? (
             <div
               data-testid="workflow-right-column"
               style={{ top: CANVAS_INSET_PX, right: CANVAS_INSET_PX, bottom: 56, left: rightLeft }}
@@ -588,6 +610,7 @@ export function WorkflowRunView({
             >
               <div style={{ maxWidth: layout.stepDetail === "floating" ? STEP_PANEL_WIDTH : APPROVAL_OVERLAY_MAX_WIDTH }} className="flex max-h-full w-full min-w-0 flex-col gap-2 overflow-y-auto">
                 {approvals}
+                {childWaits}
                 {floatingDetail}
               </div>
             </div>

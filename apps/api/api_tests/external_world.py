@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from typing import Any
 
 import pytest
+from eap_db.testing import delete_tenant_rows
 from eap_iam import RequestView
 from fastapi.testclient import TestClient
 from sqlalchemy import text
@@ -72,9 +73,10 @@ def remove_tenants(app: Any, tenants: list[str]) -> None:
     engine = app.state.database_engine
     with engine.begin() as conn:
         for t in tenants:
-            for table in ("external_runs", "external_endpoints", "api_keys", "workflow_exports", "external_clients",
-                          "audit_log"):
-                conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": t})
+            delete_tenant_rows(
+                conn, t,
+                "external_runs", "external_endpoints", "api_keys", "workflow_exports", "external_clients", "audit_log",
+            )
     for t in tenants:
         cleanup_tenant(engine, t)
         with engine.begin() as conn:

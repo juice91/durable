@@ -27,7 +27,7 @@ DEFAULT_RETENTION_DAYS = 400
 MAX_LIMIT = 200
 DETAIL_FIELDS = frozenset({
     "method", "route", "status", "name", "from", "to", "version", "decision", "scope", "role", "step_id", "tool", "count", "actor_email", "via_api_key", "reason",
-    "client", "protocol", "export", "agent",
+    "client", "protocol", "export", "agent", "app", "provider", "capabilities",
 })
 MAX_DETAIL_VALUE = 200
 _CREDENTIAL = re.compile(r"(pos_[A-Za-z0-9_-]{8,}|Bearer\s+\S+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]{16,})")
@@ -89,6 +89,22 @@ def clean_detail(detail: dict[str, Any] | None) -> dict[str, Any] | None:
     return cleaned or None
 
 
+def add_in_session(session, entry: AuditEntry) -> str:
+    """Add the audit row of `entry` to the caller's transaction (so it commits, or not, with what it records)."""
+    if entry.outcome not in OUTCOMES:
+        raise ValueError(f"unknown audit outcome {entry.outcome!r}")
+    row_id = str(uuid4())
+    session.add(
+        AuditLogModel(
+            id=row_id, tenant_id=entry.tenant_id, actor_kind=entry.actor_kind, actor_subject=entry.actor_subject,
+            on_behalf_of=entry.on_behalf_of, action=entry.action, resource_kind=entry.resource_kind,
+            resource_id=entry.resource_id, outcome=entry.outcome, request_id=entry.request_id,
+            run_id=entry.run_id, detail=clean_detail(entry.detail),
+        )
+    )
+    return row_id
+
+
 def _row(model: AuditLogModel) -> dict[str, Any]:
     return {
         "id": model.id,
@@ -111,18 +127,8 @@ class AuditStore:
         self.Session = sessionmaker(bind=engine)
 
     def record(self, entry: AuditEntry) -> str:
-        if entry.outcome not in OUTCOMES:
-            raise ValueError(f"unknown audit outcome {entry.outcome!r}")
-        row_id = str(uuid4())
         with self.Session() as session:
-            session.add(
-                AuditLogModel(
-                    id=row_id, tenant_id=entry.tenant_id, actor_kind=entry.actor_kind, actor_subject=entry.actor_subject,
-                    on_behalf_of=entry.on_behalf_of, action=entry.action, resource_kind=entry.resource_kind,
-                    resource_id=entry.resource_id, outcome=entry.outcome, request_id=entry.request_id,
-                    run_id=entry.run_id, detail=clean_detail(entry.detail),
-                )
-            )
+            row_id = add_in_session(session, entry)
             session.commit()
         return row_id
 

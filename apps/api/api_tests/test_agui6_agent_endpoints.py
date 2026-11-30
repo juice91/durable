@@ -6,9 +6,10 @@ model message, run_completed) and marks the run completed, unless the test holds
 
 from __future__ import annotations
 
-import threading
+import asyncio
 import time
 import uuid
+from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
@@ -20,6 +21,7 @@ from eap_api.launcher import DBOSRunLauncher, LauncherSettings, get_run_launcher
 from eap_api.routes.ag_ui import AgUiRouteSettings, get_agui_settings
 from eap_api.sse import StreamLimiter, StreamSettings, get_delta_source, get_stream_limiter, get_stream_settings, no_deltas
 from eap_api.app import create_app
+from eap_api.deps import get_wake_source
 from eap_run_store import EventLog, RunStore
 
 from .conftest import get_auth_header
@@ -127,6 +129,32 @@ def post(client: TestClient, agent_id: str, payload: dict[str, Any], headers: di
             return response.status_code, response.json(), []
         assert response.headers["content-type"].startswith("text/event-stream")
         return 200, None, list(iter_frames(response, deadline_s=30))
+
+
+def finish_once_waited_on(app, tenant_id: str, run_id: str, answer: str, *, waited: float = 0.0) -> None:
+    """Completes the held turn `run_id` when a request is waiting for it: after the server has seen it running and
+    sleeps until a wake-up. Tied to the server's own wait, so however long the request takes to get there, the turn
+    is still running then. `waited`: first let the server wait that long, and go round its loop once more (which
+    sends whatever became due, a keep-alive among it)."""
+
+    class FinishOnWait(asyncio.Event):
+        first_wait: float | None = None
+        due = False
+
+        async def wait(self) -> bool:
+            if self.first_wait is None:
+                self.first_wait = time.monotonic()
+            if waited and (time.monotonic() - self.first_wait < waited or not self.due):
+                self.due = time.monotonic() - self.first_wait >= waited
+                return await super().wait()  # never set: the server's own pause ends it
+            complete(app, tenant_id, run_id, answer)  # no await in between: the wait's timeout cannot cut it short
+            return True
+
+    @asynccontextmanager
+    async def wake_source(subscribed: str):
+        yield FinishOnWait() if subscribed == run_id else asyncio.Event()
+
+    app.dependency_overrides[get_wake_source] = lambda: wake_source
 
 
 def types(frames) -> list[str]:
@@ -252,7 +280,7 @@ def test_minus_one_cursor_on_an_unrecorded_run_id_runs_it_as_a_continuation(ag, 
         assert r.status_code == 200
     second = derive_agent_run_id(tenant, agent_id, "t", "r2")
     worker.hold = False
-    threading.Thread(target=lambda: (time.sleep(0.4), complete(app, tenant, second, "second answer"))).start()
+    finish_once_waited_on(app, tenant, second, "second answer")
     status, _, frames = post(client, agent_id, body("t", "r3", user("u3", "c")), {**h, "Last-Event-ID": "r3:-1"})
     got = types(frames)
     assert status == 200 and got[0] == "CUSTOM:pydanticos.waiting" and "RUN_STARTED" not in got
@@ -276,6 +304,26 @@ def test_a_failing_key_recheck_ends_the_stream_with_stream_interrupted(ag, tenan
     status, _, frames = post(client, agent_id, body("t", "r1", user("u1", "a")), {"Authorization": f"Bearer {key}"})
     assert status == 200
     assert frames[-1].data["type"] == "RUN_ERROR" and frames[-1].data["code"] == "stream_interrupted"
+
+
+def test_post_and_attach_streams_subscribe_to_the_runs_wake_ups(ag, tenant):
+    client, app = ag
+    subscribed: list[str] = []
+
+    @asynccontextmanager
+    async def recording(run_id: str):
+        subscribed.append(run_id)
+        yield asyncio.Event()
+
+    app.dependency_overrides[get_wake_source] = lambda: recording
+    h = get_auth_header(tenant, "alice")
+    agent_id = make_agent(client, h)
+    assert post(client, agent_id, body("t", "r1", user("u1", "hello")), h)[0] == 200
+    url = f"/api/v1/ag-ui/agents/{agent_id}/threads/t/runs/r1/stream"
+    with client.stream("GET", url, headers=h) as response:
+        list(iter_frames(response))
+    native = derive_agent_run_id(tenant, agent_id, "t", "r1")
+    assert subscribed == [native, native]
 
 
 def test_get_attach_and_thread_snapshot(ag, tenant):
@@ -316,12 +364,7 @@ def test_previous_turn_wait_then_snapshot_then_own_turn(ag, tenant, worker):
         assert r.status_code == 200  # closed at once: the turn stays running (held)
     first = derive_agent_run_id(tenant, agent_id, "t", "r1")
     worker.hold = False
-
-    def finish_first() -> None:
-        time.sleep(0.4)
-        complete(app, tenant, first, "first answer")
-
-    threading.Thread(target=finish_first).start()
+    finish_once_waited_on(app, tenant, first, "first answer")
     status, _, frames = post(client, agent_id, body("t", "r2", user("u1", "first"), user("u2", "second")), h)
     assert status == 200
     got = types(frames)
@@ -519,3 +562,33 @@ def test_a_partial_regenerate_keeps_the_earlier_turn_text(ag, tenant):
     ids = [m["id"] for m in thread["messages"]]
     assert ids == ["u0", "r1-m0", "u1", "r2-m0"] and len(ids) == len(set(ids))
     assert thread["messages"][0]["content"] == "x\n\ny"
+
+
+def test_a_thread_does_not_adopt_a_run_that_is_not_its_turn(ag, tenant, worker):
+    client, app = ag
+    h = get_auth_header(tenant, "alice")
+    agent_id = make_agent(client, h)
+    native = derive_agent_run_id(tenant, agent_id, "thread-1", "r1")
+    RunStore(app.state.database_engine).create_run(tenant, uuid.UUID(agent_id), 1, "hello", uuid.UUID(native))
+
+    status, detail, _ = post(client, agent_id, body("thread-1", "r1", user("u1", "hello")), h)
+
+    assert status == 409, detail
+    assert worker.calls == []
+
+
+def test_a_turn_recorded_without_its_ag_ui_row_is_adopted(ag, tenant, worker):
+    """A crash between the turn and its AG-UI row: the same request attaches to the turn."""
+    client, app = ag
+    h = get_auth_header(tenant, "alice")
+    agent_id = make_agent(client, h)
+    native = derive_agent_run_id(tenant, agent_id, "thread-1", "r1")
+    conversation = derive_conversation_id(tenant, agent_id, "thread-1")
+    store = RunStore(app.state.database_engine)
+    store.create_conversation(tenant, agent_id, None, conversation, resource_id="alice", external_thread_id="thread-1")
+    store.create_turn(tenant, conversation, 1, "hello", uuid.UUID(native))
+
+    status, detail, frames = post(client, agent_id, body("thread-1", "r1", user("u1", "hello")), h)
+
+    assert status == 200, detail
+    assert types(frames)[-1] == "RUN_FINISHED" and len(runs_of(app, tenant)) == 1

@@ -268,7 +268,7 @@ const ROUTE_NAMES = [
       .filter((name): name is string => !!name),
   ),
 ].sort((a, b) => b.length - a.length);
-const NAMES = ROUTE_NAMES.map((n) => n.replace(/[-]/g, "\\-")).join("|");
+const NAMES = ROUTE_NAMES.map((n) => n.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&")).join("|");
 // API client calls take paths relative to /api/v1 (`request("/processors")`); those are not page links.
 const API_CALL = /\b(?:request|getJson|postJson|fetch|api\.\w+)\s*(?:<[^>]*>)?\(/;
 // An internal route literal: starts with "/" then a letter, "?", or is just "/" ; API paths (/api/) are fine.

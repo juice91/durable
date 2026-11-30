@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { ArchitectError, draftAgent, formToSpec, saveAgent, seedArchitect, specToForm, EMPTY_FORM } from "./architect";
+import { ArchitectError, draftAgent, formToSpec, saveAgent, seedArchitect, specToForm, storedSpecToArchitect, EMPTY_FORM } from "./architect";
 
 beforeEach(() => vi.stubEnv("NEXT_PUBLIC_EAP_DEV_TOKEN", "t"));
 afterEach(() => {
@@ -35,4 +35,11 @@ describe("lib/architect", () => {
     vi.stubGlobal("fetch", reply(409, { detail: "Choose", code: "choose_model", providers: [] }));
     await expect(seedArchitect()).rejects.toMatchObject({ code: "choose_model" });
   });
+});
+
+test("a stored agent's workflow tools become the form's, naming the Architect's own workflows by slug", () => {
+  const stored = { name: "A", instructions: "i", workflow_tools: [{ workflow_id: "row-w1", mode: "background" }, { workflow_id: "row-w2", name: "other" }] };
+  const spec = storedSpecToArchitect(stored, "a-bot", new Map([["row-w1", "triage"]]));
+  expect(spec.workflow_tools).toEqual([{ workflow: "triage", mode: "background" }, { workflow: "row-w2", name: "other" }]);
+  expect(formToSpec(specToForm(spec)).workflow_tools).toEqual(spec.workflow_tools);
 });

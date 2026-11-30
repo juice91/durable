@@ -162,7 +162,7 @@ def test_deny_with_comment_and_the_comment_cap(api, fake):
     client, app, tenant_of = api
     tenant, headers = tenant_of()
     run_id, _ = waiting_tool_call(client, app, tenant, headers)
-    r = client.post(tool_url(run_id, "call_1", "deny"), json={"comment": "x" * 501}, headers=headers)
+    r = client.post(tool_url(run_id, "call_1", "deny"), json={"comment": "x" * 2001}, headers=headers)
     assert r.status_code == 422
     assert client.post(tool_url(run_id, "call_1", "deny"), json={"other": 1}, headers=headers).status_code == 422
     r = client.post(tool_url(run_id, "call_1", "deny"), json={"comment": "y" * 500}, headers=headers)
@@ -250,6 +250,7 @@ def test_inbox_lists_both_kinds_with_filters_and_a_cursor(api, fake):
         "tool_name": "send_email", "args": {"to": "a@b.c"}, "prompt": None, "status": "pending",
         "requested_at": None, "deadline": None, "decided_at": None, "decision": None, "decided_by": None,
         "run_status": "running", "summary": None,
+        "on_timeout": None, "timeout_next": None, "deadline_reason": None, "reminded_at": None,
     }
     assert step["step_id"] == "approve" and step["tool_call_id"] is None and step["prompt"] == "OK?"
     assert step["workflow_id"] is not None and step["tool_name"] is None and step["args"] is None

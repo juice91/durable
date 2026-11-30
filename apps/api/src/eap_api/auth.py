@@ -13,9 +13,11 @@ from eap_iam import (
     ACTION_INGEST_OTLP,
     ACTION_INGEST_WEBHOOK,
     ACTION_RUN_AGUI,
+    EXTRA_DEV_BEARER,
     AuthError,
     IamConfigError,
     RequestView,
+    acting_key,
     require_iam_configured,
 )
 from eap_iam import Principal as IamPrincipal
@@ -133,24 +135,35 @@ async def authenticate_webhook(request: Request, trigger_id: str, body: bytes) -
 
 
 def run_actor(principal: IamPrincipal) -> RunActor:
-    """Who a run started by this request acts as (design 4.1): the user, the key (for its creator), or a run."""
+    """Who a run started by this request acts as (design 4.1): the user, the key, or a run. A run a key starts (itself
+    or through its run) records the key: it acts with the key's rights."""
+    key_id = acting_key(principal)
     owner = principal.extra.get("owner") if principal.kind == "api_key" else None
-    if owner:  # a personal API key: the run is the owner's
-        return RunActor(kind="user", subject=str(owner), on_behalf_of=str(owner))
+    if owner:  # a personal API key: the run is the owner's, narrowed to the key
+        return RunActor(
+            kind="user", subject=str(owner), on_behalf_of=str(owner), roles=tuple(sorted(principal.roles)), key_id=key_id,
+        )
     on_behalf_of = principal.subject if principal.kind == "user" else principal.on_behalf_of
     roles = tuple(sorted(principal.roles)) if principal.kind == "user" else None
-    return RunActor(kind=principal.kind, subject=principal.subject, on_behalf_of=on_behalf_of, roles=roles)
+    return RunActor(
+        kind=principal.kind, subject=principal.subject, on_behalf_of=on_behalf_of, roles=roles, key_id=key_id,
+    )
 
 
 def bind_agui_actor(principal: "AgUiPrincipal") -> None:
     """The same binding for the compatibility shape (the MCP control endpoint authenticates to it): a run a tool call
     starts names who started it."""
     if principal.kind == "api_key" and principal.owner_subject:
-        actor = RunActor(kind="user", subject=principal.owner_subject, on_behalf_of=principal.owner_subject)
+        roles = () if principal.iam is None else tuple(sorted(principal.iam.roles))
+        actor = RunActor(
+            kind="user", subject=principal.owner_subject, on_behalf_of=principal.owner_subject, roles=roles,
+            key_id=principal.key_id,
+        )
     elif principal.kind == "api_key":
-        actor = RunActor(kind="api_key", subject=str(principal.key_id))
+        actor = RunActor(kind="api_key", subject=str(principal.key_id), key_id=principal.key_id)
     elif principal.kind == "architect_run":
-        actor = RunActor(kind="run", subject=str(principal.user_id))
+        key_id = None if principal.iam is None else acting_key(principal.iam)
+        actor = RunActor(kind="run", subject=str(principal.user_id), key_id=key_id)
     else:
         roles = () if principal.iam is None else tuple(sorted(principal.iam.roles))
         actor = RunActor(kind="user", subject=str(principal.user_id), on_behalf_of=str(principal.user_id), roles=roles)
@@ -215,7 +228,7 @@ def feedback_viewer(principal: Any) -> str | None:
     return principal.user_id
 
 
-# --- AG-UI principals: a tenant API key or the dev bearer (AGUI.3; D16 of the AG-UI plan) -------
+# --- AG-UI principals: an API key, a signed-in user or the dev bearer (AGUI.3; D16 of the AG-UI plan) -------
 
 AGUI_RUN_SCOPE = "agui:run"
 MISSING_SCOPE_DETAIL = f"API key lacks the {AGUI_RUN_SCOPE} scope"
@@ -228,16 +241,21 @@ MCP_ROUTE_KINDS = frozenset({"user", "api_key", "run"})
 
 
 class AgUiPrincipal(BaseModel):
-    """Who calls an AG-UI route: a tenant API key (`kind="api_key"`) or the dev bearer (`"dev"`). The MCP control
+    """Who calls an AG-UI route: a tenant API key (`kind="api_key"`), a signed-in user (`"user"`) or the dev bearer
+    (`"dev"`). The MCP control
     endpoint also takes `"architect_run"`: a live run of the built-in Architect calling its `control__*` tools
     (`user_id` is `architect-run:<run id>`; see `eap_api.mcp_control.auth`).
 
     A key carries its scopes and optional allowlists. Both `agent_ids` and `workflow_ids` None is
     a tenant-wide key; once either is set, a None list on the other dimension allows nothing
-    (fail closed). `allowed_origins` None means any origin. The dev bearer has no limits. Keys may not run drafts or override the model (D16)."""
+    (fail closed). `allowed_origins` None means any origin.
+
+    Only the dev bearer may run drafts, override the model or name another resource by its kind alone (D16). A signed-in
+    user may where the policy grants them `edit` on the target (the AG-UI routes ask); keys never may run drafts or
+    override the model."""
 
     tenant_id: str
-    kind: Literal["dev", "api_key", "architect_run"]
+    kind: Literal["dev", "user", "api_key", "architect_run"]
     user_id: str | None = None
     key_id: str | None = None
     scopes: tuple[str, ...] = ()
@@ -265,15 +283,15 @@ class AgUiPrincipal(BaseModel):
     @property
     def default_resource_id(self) -> str:
         """The resource of a conversation derived from a thread when the client names none (D3):
-        the dev bearer's user id, else `apikey:<key_id>`."""
+        the user's id (signed in or the dev bearer), else `apikey:<key_id>`."""
         if self.kind == "architect_run":
             return str(self.user_id)
-        return self.user_id if self.kind == "dev" and self.user_id else f"apikey:{self.key_id}"
+        return self.user_id if self.kind in ("dev", "user") and self.user_id else f"apikey:{self.key_id}"
 
     @property
     def is_unrestricted(self) -> bool:
-        """Neither allowlist is set: every agent and workflow of the tenant (the dev bearer, or a
-        key created without allowlists)."""
+        """Neither allowlist is set: every agent and workflow of the tenant (a user, or a key created
+        without allowlists). The policy engine still decides."""
         return self.agent_ids is None and self.workflow_ids is None
 
     def allows_agent(self, agent_id: str) -> bool:
@@ -290,7 +308,8 @@ class AgUiPrincipal(BaseModel):
 
 
 def to_agui_principal(principal: IamPrincipal, dev_scopes: tuple[str, ...] = ()) -> AgUiPrincipal:
-    """The compatibility shape of a core principal: a key, a live Architect run or a user (the dev bearer)."""
+    """The compatibility shape of a core principal: a key, a live Architect run, the dev bearer or a signed-in user (any
+    user whose provider does not mark it `EXTRA_DEV_BEARER`)."""
     if principal.kind == "api_key":
         order = principal.extra.get("scope_order")
         return AgUiPrincipal(
@@ -311,10 +330,13 @@ def to_agui_principal(principal: IamPrincipal, dev_scopes: tuple[str, ...] = ())
             kind="architect_run",
             user_id=principal.subject,
             scopes=tuple(sorted(principal.scopes, reverse=True)),
+            agent_ids=principal.agent_ids,
+            workflow_ids=principal.workflow_ids,
             iam=principal,
         )
+    kind = "dev" if principal.extra.get(EXTRA_DEV_BEARER) is True else "user"
     return AgUiPrincipal(
-        tenant_id=principal.tenant_id, kind="dev", user_id=principal.subject, scopes=dev_scopes, iam=principal
+        tenant_id=principal.tenant_id, kind=kind, user_id=principal.subject, scopes=dev_scopes, iam=principal
     )
 
 
@@ -324,8 +346,8 @@ async def agui_principal(request: Request, authorization: Annotated[str | None, 
 
     `Authorization: Bearer pos_<id>_<secret>` is an API key: it works whatever EAP_AUTH_MODE is. A malformed,
     unknown, wrong-secret, revoked or expired key is 401 `Invalid API key`; a key without the `agui:run` scope is 403.
-    Anything else is the dev bearer, which needs EAP_AUTH_MODE=dev (else 401 `dev bearer authentication is not
-    enabled`). The key itself is never logged."""
+    Anything else is a user: a token of the configured identity providers, or the dev bearer, which needs
+    EAP_AUTH_MODE=dev (else 401 `dev bearer authentication is not enabled`). The key itself is never logged."""
     principal = await authenticate_request(request, KEY_ROUTE_KINDS, ACTION_RUN_AGUI)
     return to_agui_principal(principal, (AGUI_RUN_SCOPE,))
 

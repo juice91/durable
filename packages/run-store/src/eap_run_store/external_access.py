@@ -87,7 +87,7 @@ class WorkflowEffects:
     """What running a workflow version does outside the platform, and whether a person stands in the way."""
 
     side_effects: tuple[str, ...]  # sorted, e.g. "tool:http.request", "agent:<id>:mcp:<spec>"
-    has_gate: bool  # an approval or input step
+    has_gate: bool  # an approval or input step that only a person can let the run pass
     input_into_prompt: bool  # an agent step's input references the run input
 
 
@@ -114,7 +114,8 @@ def workflow_effects(conn: Connection, tenant_id: str, spec: WorkflowSpec) -> Wo
     has_gate = input_into_prompt = False
     for _scope, step in walk_steps(spec.steps):
         if isinstance(step, (ApprovalStep, InputStep)):
-            has_gate = True
+            # `continue`, `approve` and `default` let the run go on when nobody decided: not a gate.
+            has_gate = has_gate or step.on_timeout in ("fail", "reject")
         elif isinstance(step, ToolStep):
             declared = TOOL_DECLARATIONS.get(step.tool_id)
             if declared is not None and declared.side_effect:

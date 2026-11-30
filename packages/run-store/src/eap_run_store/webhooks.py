@@ -8,6 +8,7 @@ a request body, a signature or a header other than a sanitised label.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import uuid
@@ -34,6 +35,8 @@ from sqlalchemy.orm import Mapped, mapped_column, sessionmaker
 
 from eap_run_store.revisions import bump_row
 from eap_run_store.store import Base, RunModel
+
+log = logging.getLogger(__name__)
 
 TRIGGER_STATUSES = ("disabled", "pending_enable", "enabled", "archived")
 PRESET_NAMES = ("github", "standard_webhooks", "custom")
@@ -141,6 +144,7 @@ _LOCAL_LOCKS: dict[str, threading.Lock] = {}
 _LOCAL_LOCKS_GUARD = threading.Lock()
 _HOLDERS = threading.BoundedSemaphore(4)
 _LOCK_POLL_SECONDS = 0.02
+_TRY_START_LOCK = text("SELECT pg_try_advisory_xact_lock(hashtextextended(:k, 0))")
 
 
 def _local_lock(trigger_id: str) -> threading.Lock:
@@ -473,21 +477,25 @@ class WebhookStore:
 
         Three layers, so a waiter never sits on a database connection: a per-trigger in-process lock, a process-wide cap
         on the connections held for this (`_HOLDERS`: the run creation under the lock needs another connection from
-        the same pool, so holders must never be able to take the whole pool), and a session-level advisory lock for
-        other API replicas, taken with `pg_try_advisory_lock` in a short polling loop."""
-        key = f"webhook-start:{trigger_id}"
+        the same pool, so holders must never be able to take the whole pool), and an advisory lock for other API
+        replicas, taken with `pg_try_advisory_xact_lock` in a short polling loop. The lock belongs to a transaction
+        that stays open for the block, so it holds through a transaction-pooling proxy, and ending the transaction (or
+        losing the connection) releases it."""
+        params = {"k": f"webhook-start:{trigger_id}"}
         with _local_lock(trigger_id), _HOLDERS:
             conn = self.engine.connect()
             try:
-                while not conn.execute(text("SELECT pg_try_advisory_lock(hashtextextended(:k, 0))"), {"k": key}).scalar():
+                while not conn.execute(_TRY_START_LOCK, params).scalar():
                     conn.rollback()
                     time.sleep(_LOCK_POLL_SECONDS)
-                conn.rollback()
                 try:
                     yield
                 finally:
-                    conn.execute(text("SELECT pg_advisory_unlock(hashtextextended(:k, 0))"), {"k": key})
-                    conn.commit()
+                    try:
+                        conn.rollback()  # ends the transaction, which releases the lock
+                    except Exception as exc:  # a dead connection has lost the lock already, and the block is over
+                        log.warning("the webhook start lock's connection failed on release (%s)", type(exc).__name__)
+                        conn.invalidate()  # never back into the pool
             finally:
                 conn.close()
 

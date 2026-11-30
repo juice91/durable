@@ -7,6 +7,7 @@ import { useAuiState, type TextMessagePartProps, type ToolCallMessagePartProps }
 import { type Components } from "react-markdown";
 import { ChevronRight, Wrench } from "lucide-react";
 import { cn } from "@/lib/cn";
+import { routes } from "@/lib/routes";
 import { ICON_STROKE_WIDTH } from "@/lib/icons";
 import { Badge, type BadgeProps } from "@/components/ui/Badge";
 import { focusRing } from "@/components/ui/Button";
@@ -15,7 +16,7 @@ import { SafeLink, SafeMarkdown } from "@/components/markdown/SafeMarkdown";
 import { ToolDecisionView } from "./ToolDecisionView";
 import type { ToolDecision } from "./turnCapabilities";
 import { CITATION_ATTR, citationHref, citationSourcesForRun, citationTitle, pageLabel, type CitationSource } from "./citations";
-import { formatDuration, messageRunId, toolCallInfoKey, TOOL_STATUS_LABELS, type ToolCallInfo, type ToolCallStatus } from "./toolCalls";
+import { formatDuration, messageRunId, toolCallInfoKey, TOOL_STATUS_LABELS, type ToolCallInfo, type ToolCallStatus, type WorkflowCallInfo } from "./toolCalls";
 
 /**
  * `toolCallInfoKey(runId, toolCallId)` → its status and duration (see toolCalls.ts); the chat
@@ -71,6 +72,20 @@ function json(value: unknown): string {
 }
 
 const monoBlock = "max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-sm bg-fill-hover p-2 font-mono text-caption text-foreground";
+
+/** Under a workflow-tool call's card: what it waits for and the link to the child workflow run. */
+function WorkflowCallLine({ workflow }: { workflow: WorkflowCallInfo }) {
+  return (
+    <p data-testid="tool-call-workflow" className="-mt-1 mb-2 flex min-w-0 flex-wrap items-center gap-x-2 px-1 text-caption text-muted-foreground">
+      <span className="min-w-0 break-words" role="status">
+        {workflow.waiting ? `Waiting on workflow ${workflow.name}` : workflow.background ? `Workflow ${workflow.name} runs on its own` : `Workflow ${workflow.name}`}
+      </span>
+      <Link href={routes.workflowRun(workflow.workflowId, workflow.childRunId)} className={cn("rounded-sm text-foreground underline underline-offset-2", focusRing)}>
+        Open workflow run
+      </Link>
+    </p>
+  );
+}
 
 /**
  * One tool call as a collapsible card: the tool name, its status and duration in the header;
@@ -129,6 +144,7 @@ export function ToolCallCard({ toolCallId, toolName, args, result }: ToolCallMes
         </CollapsibleContent>
       </div>
     </Collapsible>
+    {info?.workflow ? <WorkflowCallLine workflow={info.workflow} /> : null}
     {decision ? <ToolDecisionView toolName={decision.toolName} toolCallId={toolCallId} decision={decision.decision} lostRace={decision.lostRace} /> : null}
     </>
   );

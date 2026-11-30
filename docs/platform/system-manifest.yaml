@@ -7,7 +7,7 @@
 #   - generated (between the markers): produced from code constants and the capability registry. Never edit by
 #     hand: run `uv run python scripts/ci/system_manifest.py --write`. CI runs `--check` and fails on any drift.
 # Design: an internal design note (section 3).
-manifest_version: 2
+manifest_version: 4
 platform:
   name: pydanticos
   purpose: >-
@@ -49,7 +49,8 @@ lifecycle:
     - A draft changes nothing that is running; publishing creates an immutable version.
     - Publishing, restoring a version, archiving and schedule changes go live, so a person approves each of them.
     - A schedule starts the latest published version of its workflow at each fire.
-    - A long wait for a person belongs in an approval step, not in a loop.
+    - A long wait for a person belongs in an approval step with its own deadline, not in a loop.
+    - A wait of minutes to days, or until a time, is a durable sleep step.
     - A run that is interrupted resumes from its recorded steps; it does not start again.
     - Step ids follow one convention so workflows read the same everywhere. A branch step is named <subject>_gate (check_gate, login_gate, richtext_gate).
     - A step that ends the run with a result is named ret_<reason> (ret_posted, ret_dry, ret_check_failed).
@@ -113,6 +114,7 @@ generated:
   - update_working_memory
   - webhook.
   - workflow.
+  - workflows.
   known_gaps:
   - alternatives:
     - feature.agent_tools
@@ -193,6 +195,12 @@ generated:
       max_steps: 50
       max_template_placeholders: 64
       step_output_bytes: 32768
+    workflow_tools:
+      default_max_calls_per_run: 5
+      default_timeout_seconds: 300
+      max_calls_per_run: 20
+      max_per_agent: 8
+      max_timeout_seconds: 86400
   providers:
   - anthropic
   - cloudflare
@@ -204,9 +212,12 @@ generated:
     - parallel
     - tool
     - branch
+    - sleep
+    - workflow
     platform:
     - agent
     - tool
+    - workflow
     - branch
     - parallel
     - approval
@@ -214,6 +225,7 @@ generated:
     - foreach
     - loop
     - evaluate
+    - sleep
   tools:
   - id: architect.add_eval_case
     requires_approval: true
@@ -471,6 +483,11 @@ generated:
     side_effect: false
     writable_by_architect: false
   - id: workflow.run.wait
+    requires_approval: false
+    scope: platform_only
+    side_effect: false
+    writable_by_architect: false
+  - id: workflows.manage
     requires_approval: false
     scope: platform_only
     side_effect: false

@@ -42,11 +42,11 @@ from eap_run_store.evals import (
 from eap_schemas.architect import as_uuid
 from eap_schemas.evals import DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY, EvaluatorSpec
 from eap_schemas.models_policy import ModelPolicy
+from eap_schemas.run_queue import run_queue_target
 
 log = logging.getLogger("eap_worker.architect_evals")
 
 EVAL_WORKFLOW_NAME = "eap.eval_run"  # mirrors eap_api.launcher.EVAL_WORKFLOW_NAME
-EVAL_QUEUE_NAME = "eap-agent-runs"  # mirrors eap_api.launcher.QUEUE_NAME
 TARGETS = ("workflow", "agent")
 MAX_BATCH_CASES = 20
 MAX_RESULTS = 50
@@ -356,7 +356,7 @@ def _enqueue(run_id: uuid.UUID, tenant_id: str, input_json: str, traceparent: st
     from eap_worker.runtime import get_runtime
 
     options: dict[str, Any] = {
-        "queue_name": EVAL_QUEUE_NAME,
+        **run_queue_target(tenant_id),
         "workflow_name": EVAL_WORKFLOW_NAME,
         "workflow_id": str(run_id),
         "app_version": get_runtime().settings.app_version,

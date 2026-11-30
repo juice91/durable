@@ -543,7 +543,12 @@ class Harness:
             ]
 
     def wait_terminal(self, run_id: str, timeout: float = 90) -> dict[str, Any]:
-        """The runs row once it is completed, failed or needs_attention (any of them)."""
+        """The runs row once it is completed, skipped, failed or needs_attention and the run's DBOS
+        workflow has ended too.
+
+        The row turns terminal in `eap.finish_run`, a step: the workflow records the steps after it
+        (spans, post-turn memory) and its own outcome later. Asserting DBOS state, or the step list,
+        straight after the row is a race."""
         terminal = {"completed", "skipped", "failed", "needs_attention"}
 
         def done() -> dict[str, Any] | None:
@@ -551,9 +556,17 @@ class Harness:
             return run if run["status"] in terminal else None
 
         try:
-            return wait_for(done, timeout=timeout, what=f"run {run_id} to reach a terminal status")
+            run = wait_for(done, timeout=timeout, what=f"run {run_id} to reach a terminal status")
+            self.wait_workflow_ended(run_id, timeout=timeout)
         except AssertionError as exc:
             raise AssertionError(f"{exc}\n{self.worker_logs()}") from None
+        return run
+
+    def wait_workflow_ended(self, workflow_id: str, timeout: float = 90) -> None:
+        """Until DBOS holds no unfinished workflow with this id (children it awaited ended before it)."""
+        unfinished = {"PENDING", "ENQUEUED", "DELAYED"}
+        wait_for(lambda: not unfinished & {w[0] for w in self.workflows(workflow_id)}, timeout=timeout,
+                 what=f"the DBOS workflow of {workflow_id} to end")
 
     def wait_event(self, run_id: str, event_key: str, timeout: float = 60) -> EventRow:
         def found() -> EventRow | None:
@@ -565,16 +578,7 @@ class Harness:
             raise AssertionError(f"{exc}\n{self.worker_logs()}") from None
 
     def wait_completed(self, run_id: str, timeout: float = 90) -> dict[str, Any]:
-        terminal = {"completed", "skipped", "failed", "needs_attention"}
-
-        def done() -> dict[str, Any] | None:
-            run = self.run_row(run_id)
-            return run if run["status"] in terminal else None
-
-        try:
-            run = wait_for(done, timeout=timeout, what=f"run {run_id} to reach a terminal status")
-        except AssertionError as exc:
-            raise AssertionError(f"{exc}\n{self.worker_logs()}") from None
+        run = self.wait_terminal(run_id, timeout=timeout)
         assert run["status"] == "completed", (run, self.worker_logs())
         return run
 

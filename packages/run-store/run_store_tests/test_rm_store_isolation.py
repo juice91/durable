@@ -263,8 +263,22 @@ def _cross_tenant_calls(a: World, b: World, ks: KnowledgeStore, ms: MemoryStore)
         "start_reindex": lambda: ks.start_reindex(B, a.kb_id, embedding_model="test:hash768", dimensions=768),
         "copy_generation_chunks": lambda: ks.copy_generation_chunks(B, a.kb_id, a.generation + 1),
         "mark_reindex_failed": lambda: ks.mark_reindex_failed(B, a.kb_id, a.generation + 1, "x"),
+        "fail_unfinished_ingest": lambda: ks.fail_unfinished_ingest(
+            B, a.kb_id, f'{{"doc_version": {a.doc_version}, "document_id": "{a.doc_id}"}}', "x"),
+        "fail_unfinished_ingest_reindex": lambda: ks.fail_unfinished_ingest(
+            B, a.kb_id, f'{{"reindex": {a.generation + 1}}}', "x"),
         "claim_reindex_retry": lambda: ks.claim_reindex_retry(B, a.kb_id, a.generation + 1),
         "cancel_reindex": lambda: ks.cancel_reindex(B, a.kb_id),
+        # Images (docs/knowledge/images.md): B reads and changes nothing of A's.
+        "image_extraction": lambda: ks.image_extraction(B, a.doc_id),
+        "documents_missing_images": lambda: ks.documents_missing_images(B, a.kb_id, "pages:1", ["text/markdown"]),
+        "has_image_chunks": lambda: ks.has_image_chunks(B, [a.kb_id]),
+        "find_image": lambda: ks.find_image(B, [a.kb_id], "0" * 64),
+        "image_hashes": lambda: ks.image_hashes(B, a.kb_id),
+        "drop_image_chunks": lambda: ks.drop_image_chunks(B, a.doc_id, a.doc_version, a.generation),
+        "set_pdf_images": lambda: ks.set_pdf_images(B, a.kb_id, "pages"),
+        "upsert_image_chunks": lambda: ks.upsert_image_chunks(
+            B, a.doc_id, a.doc_version, a.generation, [], stamp="pages:1", metadata={}, extractor_version=1),
         # MemoryStore reads
         "get_working_memory_conversation": lambda: ms.get_working_memory(B, AGENT, "conversation", a.conv_id),
         "list_observations": lambda: ms.list_observations(B, a.conv_id, include_superseded=True, include_markers=True),

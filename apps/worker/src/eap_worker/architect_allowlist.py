@@ -15,6 +15,8 @@ list did not offer.
   effort: a server that does not answer is listed with no tools, so none can be granted from it).
   Every granted MCP tool is gated.
 - knowledge_bases: the tenant's knowledge bases.
+- workflows: the published workflows a created workflow may run as a `workflow` step and a created agent may call as a
+  tool (`workflow_tools`); publishing either needs `run` on them.
 - models: the worker's model policy (`EAP_ALLOWED_MODELS`) read worker-side, no snapshot table: the
   concrete `provider:name` entries, `test:*` as the scripted test models, `litellm:*` as what the
   gateway's `/models` lists, `cloudflare:*` as the Workers AI text-generation catalogue (when a token and
@@ -48,6 +50,7 @@ from eap_schemas.architect import (
     AllowlistMcpServer,
     AllowlistModel,
     AllowlistTool,
+    AllowlistWorkflow,
     offer_tool,
 )
 from eap_schemas.architect_seed import rank_model_ids
@@ -239,8 +242,11 @@ async def discover_mcp_tools(engine: Engine, tenant_id: str, names: Sequence[str
     return out
 
 
-def _read_tenant(engine: Engine, tenant_id: str) -> tuple[list[str], list[dict[str, Any]], list[AllowlistAgent]]:
+def _read_tenant(
+    engine: Engine, tenant_id: str
+) -> tuple[list[str], list[dict[str, Any]], list[AllowlistAgent], list[AllowlistWorkflow]]:
     from eap_run_store import KnowledgeStore
+    from eap_run_store.sub_workflows import callable_workflows
 
     with engine.connect() as conn:
         servers = list(conn.execute(_MCP_SERVERS, {"t": tenant_id}).scalars())
@@ -248,8 +254,9 @@ def _read_tenant(engine: Engine, tenant_id: str) -> tuple[list[str], list[dict[s
             AllowlistAgent(id=r.slug, name=r.name, row_id=str(r.id))
             for r in conn.execute(_AGENTS, {"t": tenant_id})
         ]
+        workflows = [AllowlistWorkflow(**w) for w in callable_workflows(conn, tenant_id)]
     kbs = KnowledgeStore(engine).list_knowledge_bases(tenant_id)
-    return servers, kbs, agents
+    return servers, kbs, agents, workflows
 
 
 async def approved_for_tenant(
@@ -272,7 +279,7 @@ async def approved_for_tenant(
         registry = registry if registry is not None else rt.registry
         settings = settings if settings is not None else rt.settings
         allowed_tools = allowed_tools if allowed_tools is not None else rt.allowed_tools
-    server_names, kbs, agents = await asyncio.to_thread(_read_tenant, engine, tenant_id)
+    server_names, kbs, agents, workflows = await asyncio.to_thread(_read_tenant, engine, tenant_id)
     tools_by_server = await (mcp_lister or discover_mcp_tools)(engine, tenant_id, server_names)
     models = await asyncio.to_thread(models_from_settings, settings, gateway_lister or _gateway_models)
     return Allowlist(
@@ -283,6 +290,7 @@ async def approved_for_tenant(
         knowledge_bases=tuple(AllowlistKnowledgeBase(id=str(kb["id"]), name=str(kb["name"])) for kb in kbs),
         models=models,
         agents=tuple(agents),
+        workflows=tuple(workflows),
         default_model=models[0].id if models else None,
     )
 

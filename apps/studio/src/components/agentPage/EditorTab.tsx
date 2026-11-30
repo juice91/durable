@@ -222,7 +222,7 @@ export function EditorTab({ agentId }: { agentId: string }) {
           {`Compare with latest (v${latestVersion})`}
         </Button>
       ) : null}
-      {permissions.can("run") ? (
+      {mayEdit && permissions.can("run") ? (
         <Button size="sm" variant="ghost" asChild>
           <Link href={routes.agentChat(agent.id, { version: "draft" })} data-testid="editor-test-draft">
             <MessageSquare strokeWidth={ICON_STROKE_WIDTH} aria-hidden="true" />

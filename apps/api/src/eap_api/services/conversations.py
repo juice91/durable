@@ -10,7 +10,7 @@ the worker on every attempt (`launch_recorded_run`), so a crash between the two 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -22,9 +22,11 @@ from eap_api.ports import RunLauncher
 from eap_api.services.agent_archive import refuse_if_archived
 from eap_api.services.converse import require_converse, require_own_conversation
 from eap_api.services.errors import Conflict, InvalidInput, NotFound, Unavailable
+from eap_api.services.run_authoring import require_run_options
 from eap_api.services.run_filters import BAD_CURSOR, plain_refusals
 from eap_api.services.run_options import RunOptions, resolve_run_options, same_options
 from eap_api.services.runs import get_run_or_404, launch_recorded_run, lock_agent, run_json
+from eap_api.services.workflow_tool_access import require_workflow_tool_run
 from eap_observability.context import current_trace_context
 from eap_run_store.cursor import MAX_CURSOR_LENGTH  # noqa: F401 - re-exported for the route's query limit
 from eap_run_store import (
@@ -135,6 +137,7 @@ class ConversationService(AccessBound):
         client-supplied conversation_id (with the same resource_id; 409 for a different one).
         `resource_id` defaults to the caller's user id and is immutable."""
         require_converse(self._access, self.db, tenant_id, agent_id)
+        require_run_options(self._access, "agent", str(agent_id), resource_id=resource_id)
         tenant_agent = (
             self.db.query(AgentModel)
             .filter(AgentModel.id == str(agent_id), AgentModel.tenant_id == tenant_id)
@@ -247,15 +250,19 @@ class ConversationService(AccessBound):
         model: ModelRef | None,
         input_text: str,
         model_settings: ModelSettings | None = None,
+        context_entries: Sequence[Any] = (),
     ) -> RunOptions:
         """A new turn's validated options: Conflict AGENT_ARCHIVED for an archived agent (a recorded turn
         is replayed, never refused), then resolve_run_options (NotFound / Conflict / InvalidInput /
         PayloadTooLarge)."""
         refuse_if_archived(agent)
-        return resolve_run_options(
+        options = resolve_run_options(
             self.db, tenant_id, agent, version=version, request_context=request_context, model=model,
-            input_text=input_text, model_settings=model_settings,
+            input_text=input_text, model_settings=model_settings, context_entries=context_entries,
         )
+        if options.target.is_draft:
+            require_workflow_tool_run(self._access, options.target.spec_dict)
+        return options
 
     def record_and_launch_turn(
         self,
@@ -287,14 +294,15 @@ class ConversationService(AccessBound):
         Conflict (another tenant's run_id or a different request), Unavailable (the enqueue failed) and
         **TurnInProgress** (not a ServiceError: the caller decides, see `turn_in_progress_message`) while
         the latest turn is not terminal."""
-        tenant_run = self.run_store.get_run(tenant_id, uuid.UUID(str(run_id)))
+        recording = self.run_store.within(self.db)  # the agent lock's connection: no second one from the pool
+        tenant_run = recording.get_run(tenant_id, uuid.UUID(str(run_id)))
         created = False
         if tenant_run is None:
             options = new_options() if callable(new_options) else new_options
             # The request span (FastAPI instrumentation) is current here; (None, None) when telemetry is off.
             trace_id, traceparent = current_trace_context()
             try:
-                recorded_id, created = self.run_store.create_turn(
+                recorded_id, created = recording.create_turn(
                     tenant_id, conversation_id, options.target.version, input_text, uuid.UUID(str(run_id)),
                     trace_id=trace_id, traceparent=traceparent, **options.store_kwargs(),
                     client_tools=client_tools, client_tool_results=client_tool_results, ag_ui_run=ag_ui_run,
@@ -303,7 +311,7 @@ class ConversationService(AccessBound):
                 raise NotFound(CONVERSATION_NOT_FOUND) from None
             except RunIdConflict:
                 raise Conflict("run_id is already in use") from None
-            tenant_run = get_run_or_404(self.run_store, tenant_id, recorded_id)
+            tenant_run = get_run_or_404(recording, tenant_id, recorded_id)
         if not created and not same_request(tenant_run):
             raise Conflict(conflict_detail)
         return launch_recorded_run(self.db, self.launcher, self.run_store, tenant_id, tenant_run, created), created
@@ -326,7 +334,10 @@ class ConversationService(AccessBound):
         conv = self.require_conversation(tenant_id, conversation_id)
         if require_converse(self._access, self.db, tenant_id, conv["agent_id"]):
             assert self._access is not None
-            require_own_conversation(self._access, self.run_store, tenant_id, conv["id"])
+            require_own_conversation(self._access, self.run_store.within(self.db), tenant_id, conv["id"])
+        require_run_options(
+            self._access, "agent", str(conv["agent_id"]), version=version, model=model, model_settings=model_settings
+        )
         agent = lock_agent(self.db, tenant_id, conv["agent_id"])
 
         # A retry of a recorded turn is compared with the row and relaunched as recorded; only a new

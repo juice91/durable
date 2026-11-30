@@ -48,7 +48,16 @@ spec:
             readOnlyRootFilesystem: true
           envFrom:
             - configMapRef: {name: pydanticos-config}
+            # up.sh: EAP_CURRENT_APP_VERSION, the version new runs go to (deploy/scripts/worker-sets.sh).
+            - configMapRef: {name: pydanticos-release, optional: true}
           env:
+            # The application version of this StatefulSet's workers; up.sh replaces the placeholder. A pod that
+            # restarts keeps its version, whatever the ConfigMaps say by then.
+            - name: EAP_APP_VERSION
+              value: "@@APP_VERSION@@"
+            # An older version runs beside a newer release, whose migrations only expand (packages/db/README.md).
+            - name: EAP_WORKER_NEWER_SCHEMA
+              value: allow
             - name: EAP_EXECUTOR_ID
               valueFrom:
                 fieldRef: {fieldPath: metadata.name}

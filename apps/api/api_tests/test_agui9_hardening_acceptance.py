@@ -64,6 +64,12 @@ HOOKS_PREFIX = "/api/v1/hooks/"
 # The built-in admin's setup and sign-in come before there is any credential and read none (swept by
 # test_agui9_hardening.test_the_local_sign_in_routes_take_no_key and test_local_auth_api).
 LOCAL_AUTH_PATH = "/api/v1/auth/local"
+# The worker's check before a run subscription delivery takes only the worker's own token, in every mode: swept below.
+WORKER_PATH = "/api/v1/internal/"
+# An agent's workflow management takes a live run's token and nothing else; swept separately below.
+RUN_TOKEN_PREFIX = "/api/v1/agent-workflows/"
+# An identity provider's redirect reads no credential (swept by test_agui9_hardening.test_the_provider_redirect_takes_no_key).
+OAUTH_CALLBACK_PATH = "/api/v1/oauth/callback"
 
 
 def _outside(app):
@@ -71,7 +77,8 @@ def _outside(app):
     # is swept separately below, where no credential of any kind may make it answer anything but its uniform refusals.
     return [
         (m, p) for m, p in _routes(app)
-        if p != "/healthz" and not is_agui_path(p) and not p.startswith((HOOKS_PREFIX, LOCAL_AUTH_PATH))
+        if p != "/healthz" and not is_agui_path(p)
+        and not p.startswith((HOOKS_PREFIX, LOCAL_AUTH_PATH, WORKER_PATH, RUN_TOKEN_PREFIX, OAUTH_CALLBACK_PATH))
     ]
 
 
@@ -110,6 +117,15 @@ def test_sweep_outside_ag_ui_no_key_is_ever_accepted(c, world, monkeypatch, mode
 
 
 @pytest.mark.parametrize("mode", ["dev", "api_key"])
+def test_the_run_token_routes_accept_no_key_and_no_bearer(c, world, monkeypatch, mode):
+    monkeypatch.setenv("EAP_AUTH_MODE", mode)
+    routes = [(m, p) for m, p in _routes(c.app) if p.startswith(RUN_TOKEN_PREFIX)]
+    assert [m for m, _p in routes] == ["POST", "POST"]
+    for headers in ({}, _bearer(world["valid"]), _bearer(world["revoked"]), _bearer(world["foreign"]), _dev(world["tenant"])):
+        assert [c.request(m, p, headers=headers, json={"args": {}}).status_code for m, p in routes] == [401, 401], headers
+
+
+@pytest.mark.parametrize("mode", ["dev", "api_key"])
 def test_the_public_hook_route_accepts_no_key_and_no_bearer(c, world, monkeypatch, mode):
     monkeypatch.setenv("EAP_AUTH_MODE", mode)
     hook = f"{HOOKS_PREFIX}{uuid.uuid4()}"
@@ -126,6 +142,21 @@ def test_sweep_dev_bearer_is_accepted_outside_ag_ui_only_in_dev_mode(c, world, m
     assert all(s == 401 for s in _statuses(c, dev).values())
     r = c.get("/api/v1/agents", headers=dev)
     assert r.json() == DEV_OFF and r.headers["www-authenticate"] == "Bearer"
+
+
+@pytest.mark.parametrize("mode", ["dev", "api_key"])
+def test_the_worker_route_accepts_no_key_and_no_bearer(c, world, monkeypatch, mode):
+    monkeypatch.setenv("EAP_AUTH_MODE", mode)
+    routes = [(m, p) for m, p in _routes(c.app) if p.startswith(WORKER_PATH)]
+    refusals = {
+        "/api/v1/internal/agent-messages/authorization": "an agent message token is required",
+        "/api/v1/internal/run-subscriptions/authorization": "a run subscription token is required",
+    }
+    assert sorted(routes) == [("POST", path) for path in sorted(refusals)]
+    for headers in ({}, _bearer(world["valid"]), _bearer(world["revoked"]), _bearer(world["foreign"]), _dev(world["tenant"])):
+        for path, detail in refusals.items():
+            r = c.post(path, headers=headers)
+            assert r.status_code == 401 and r.json()["detail"] == detail, (path, headers)
 
 
 @pytest.mark.parametrize("mode", ["dev", "api_key"])

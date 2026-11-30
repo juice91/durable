@@ -259,7 +259,8 @@ def test_an_allowlisted_manage_key_cannot_create_or_touch_other_resources(world)
 def test_agent_chat_and_approvals_decide_through_a_real_worker(live_world):
     w = live_world
     _tenant, h = w.tenant_of()
-    key = manage_key(w, h)
+    # A key decides approvals only with the scope for it, and only of runs it started.
+    key = w.make_key(h, scopes=["agui:run", "manage", "approvals:own"])
     spec = {"name": "Ticketer", "instructions": "Open a ticket for the user's problem, then confirm it.",
             "model": {"provider": "test", "name": "ticket"}, "tools": ["tickets.create"],
             "approvals": {"tools": ["tickets.create"]}}

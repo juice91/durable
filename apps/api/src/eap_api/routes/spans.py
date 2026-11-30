@@ -20,6 +20,7 @@ from eap_api.schemas import ErrorDetail
 from eap_api.service_deps.runs import SpanServiceDep
 from eap_api.services.runs import MAX_CURSOR_LENGTH
 from eap_api.services.spans import SPAN_KINDS
+from eap_schemas import RunKind
 
 router = APIRouter(tags=["spans"], responses={422: {"model": ErrorDetail}}, route_class=GuardedJsonRoute)
 PrincipalDep = Annotated[Principal, Depends(current_principal)]
@@ -38,7 +39,7 @@ def list_spans(
     source: Annotated[Literal["platform", "external"] | None, Query(description="Only the platform's own spans or only external OTLP spans; absent = both")] = None,
     agent_id: uuid.UUID | None = None,
     run_status: Annotated[list[str] | None, Query(alias="status")] = None,
-    kind: Annotated[Literal["agent", "tool", "workflow", "kb_ingest", "eval", "kb_source_sync"] | None, Query()] = None,
+    kind: Annotated[RunKind | None, Query()] = None,
     tool_id: Annotated[str | None, Query(max_length=64)] = None,
     workflow_id: uuid.UUID | None = None,
     created_from: Annotated[datetime | None, Query(alias="from")] = None,

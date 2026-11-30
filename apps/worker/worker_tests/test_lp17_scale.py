@@ -33,6 +33,7 @@ import pytest
 from dbos import DBOSClient
 from sqlalchemy import text
 
+from eap_schemas.run_queue import run_queue_target
 from worker_tests.conftest import (
     APP_DB_URL,
     DBOS_DB_URL,
@@ -173,7 +174,7 @@ def test_a_one_thousand_iteration_loop_stays_within_the_per_iteration_operation_
         client = DBOSClient(system_database_url=DBOS_DB_URL, dbos_system_schema=scale_schema)
         client.enqueue(
             {
-                "queue_name": "eap-agent-runs",
+                **run_queue_target(tenant),
                 "workflow_name": "eap.workflow_run",
                 "workflow_id": str(run_id),
                 "app_version": APP_VERSION,

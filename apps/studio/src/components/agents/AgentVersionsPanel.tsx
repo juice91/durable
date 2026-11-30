@@ -4,6 +4,7 @@ import React, { useCallback, useRef, useState } from "react";
 import Link from "next/link";
 import { MoreHorizontal } from "lucide-react";
 import { ApiError } from "@/lib/api";
+import { useCan } from "@/lib/permissions";
 import type { AgentVersion as ApiAgentVersion } from "@/lib/api";
 import { routes } from "@/lib/routes";
 import { cn } from "@/lib/cn";
@@ -196,6 +197,8 @@ export function AgentVersionsPanel({ versions, agentId, hasUnsavedEdits = false,
   const [openMenu, setOpenMenu] = useState<CompareRef | null>(null);
   const [selected, setSelected] = useState<number[]>([]);
   const [inlineCompare, setInlineCompare] = useState<{ base: CompareRef; target: CompareRef } | null>(null);
+  // Chatting with the draft needs `edit` on the agent.
+  const mayTestDraft = useCan("agent", agentId, "edit");
   const latest = versions.reduce((max, v) => Math.max(max, v.version), 0);
   const restore = useVersionRestore({
     agentId,
@@ -272,7 +275,7 @@ export function AgentVersionsPanel({ versions, agentId, hasUnsavedEdits = false,
               </DropdownMenuSubContent>
             </DropdownMenuSub>
           ) : null}
-          {agentId ? (
+          {agentId && (ref !== "draft" || mayTestDraft) ? (
             <DropdownMenuItem asChild>
               <Link
                 href={routes.agentChat(agentId, { version: ref })}

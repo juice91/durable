@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Recorded outputs and step order are unchanged. Gate answers differ only under enforcement for a run with no stored grant set: every run started under enforcement stores one in its start step or is a tool run, and a deploy drains runs before the new workers start."
+}

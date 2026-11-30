@@ -1,7 +1,7 @@
 # eap-worker
 
 Durable agent runs for the Enterprise Agent Platform: one generic Pydantic AI agent (`eap-agent`,
-`DBOSDurability`) driven by the DBOS workflow `eap.agent_run` on queue `eap-agent-runs`, per the
+`DBOSDurability`) driven by the DBOS workflow `eap.agent_run` on the run queue (below), per the
 "Run hand-off contract" in an internal design note.
 
 Run it: `uv run python -m eap_worker` (blocks), or `bash scripts/dev-worker.sh` for a restart loop
@@ -11,6 +11,41 @@ that recovers the previous process's pending runs (fixed `EAP_EXECUTOR_ID`). Con
 The worker never creates tables: at startup it checks that `eap_app` is at the latest Alembic
 migration and exits with `database schema is not at the latest migration; run: uv run alembic -c
 packages/db/alembic.ini upgrade head` if not (see `packages/db/README.md`).
+
+## Taking over a worker that is gone
+
+A restarted worker recovers its own pending runs (DBOS, by `EAP_EXECUTOR_ID`). For an executor that does not come
+back (a scale-down, a lost pod), `eap_worker.executor_takeover` lets a live worker do it: each worker records a
+heartbeat in `worker_executors` (before DBOS launches, then on its own thread and connections), and sweeps for
+executors of its DBOS system schema and `EAP_APP_VERSION` silent longer than `EAP_EXECUTOR_STALE_SECONDS`. Under a
+row lock on the silent executor, it runs DBOS 3.5.0's recovery for that id, which re-enqueues the pending
+workflows; whoever dequeues one replays its checkpointed steps. A resumed executor that was judged gone cannot
+record a step or an outcome for a taken-over workflow (DBOS's ownership token). Settings and operator behaviour:
+`deploy/README.md`, "Scaling the workers". On a DBOS upgrade, check `dbos_recover`: it calls the private
+`DBOS._recover_pending_workflows`.
+
+## Database errors and stranded runs
+
+**Retries.** The steps that only read or write the database (start, event appends, finish, step begin, approvals,
+child resolution, eval records) retry a transient error (`eap_run_store.is_transient`: serialization failure or
+deadlock, a lost or refused connection, an exhausted pool, PgBouncer's `query_wait_timeout`) eight times, the delay
+doubling from 0.5 s: about a minute of waiting. Any other error fails at once. DBOS records one result per step, so
+the retries change no step layout. Add `**DB_STEP_RETRY` (`eap_worker.db_retry`) only to a step that a second
+execution cannot duplicate anything of; never to one that calls a model, a tool or another service.
+
+**Stranded runs.** A run whose workflow ended without finishing it (an outage longer than the retries, an `ERROR`,
+`CANCELLED` or `MAX_RECOVERY_ATTEMPTS_EXCEEDED` workflow, or none at all) is finished by the scheduled
+`eap.stranded_runs`: `failed` with `error_code` `run_stranded`, or `needs_attention` while a side effect's outcome is
+unknown; a run that already has its `end` event gets the status that event fixes. Each is audited (`run.reconcile`,
+by `system:stranded-runs`), and a knowledge base ingest or source sync leaves its document, reindex or sync failed.
+Live workflows (`PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED`) are never touched, nor is a `SUCCESS` one, a run
+with a heartbeat or change inside the grace, a cancel `eap.cancel_reconcile` finishes, an absent child of an
+unfinished run, or a queued run another sweep still starts. Settings:
+`EAP_STRANDED_RUNS_SCHEDULE`, `_GRACE_SECONDS` (300), `_MISSING_GRACE_SECONDS` (900), `_LIMIT`
+([docs/configuration-tuning.md](../../docs/configuration-tuning.md)).
+
+The first sweep after an upgrade also finishes the runs that were already stranded. The API and the workers must use
+the same DBOS system database and schema, as they already must: a run DBOS does not know counts as absent.
 
 ## Models
 
@@ -42,9 +77,100 @@ output is the `message_history` passed to `agent.iter`, so a recovered turn repl
 history its first attempt had. A run without a conversation skips the step and keeps the milestone 1
 step layout.
 
+## The run queue
+
+Agent, tool, workflow, eval, score and knowledge-base source sync runs are queued on
+`eap-agent-runs-fair` (`eap_schemas.run_queue`), partitioned by tenant: the API, the schedule tick
+(schedules), the external run sweep and the `kb.source.sync` and `architect.start_eval_run` tools
+enqueue there with the tenant id as partition key. Every worker caps it (`eap_worker.run_queue`):
+
+| Setting | Default | Cap |
+|---|---|---|
+| `EAP_RUN_QUEUE_WORKER_CONCURRENCY` | 32 (1 to 1000) | Runs one worker executes at once |
+| `EAP_RUN_QUEUE_TENANT_CONCURRENCY` | 16, or the worker cap if smaller (1 to the worker cap) | Of those, runs of one tenant |
+
+Both are per worker process, not across the deployment, and are stored with the queue in the DBOS
+database: give every worker the same values. A bad value stops the worker at start.
+
+- **What takes a slot.** A run the worker takes from the queue. Child runs (sub-workflows, agents
+  and workflows as tools, eval cases, parallel branches, loop iterations) start in their parent's
+  process and take none of their own, so the work in a process can exceed the cap by the children
+  its runs fan out to (bounded by the specs' own limits, e.g. an eval's `max_concurrency`). Queuing
+  them would let parents hold every slot their children need.
+- **What waits for free.** A run waiting for a person (approval, input, pause, tool approval), in a
+  `sleep` step or in `workflow.run.wait` gives its slot back, and so do the runs awaiting it. It
+  counts again when it goes on, so a worker can briefly be over a cap after several resume at once;
+  it takes nothing new until it is below. DBOS 3.5 has no public way to do this: `run_queue.install`
+  replaces the process's registry of running workflows (a private attribute), and the worker refuses
+  to start if a DBOS upgrade changes it. After a restart, recovered runs go back through the queue,
+  so more runs than the cap are resumed a poll at a time.
+- **Not covered.** A run that waits inside one step for another queued run without declaring it (an
+  agent calling the platform's own API or MCP control endpoint and waiting) keeps its slot.
+- **Latency.** A run beyond a cap stays `queued`. That includes interactive ones (chat turns,
+  Architect drafts, whose API request waits up to 60 s) when their tenant is at its cap.
+- **`max_executor_threads` is not set.** DBOS runs every workflow's `asyncio.to_thread` offloads,
+  sync steps, sync workflows and recovery on one thread pool; under a cap, a thread waiting for work
+  that needs another thread can stall the worker. The caps above bound the load instead.
+
+### Upgrade from the unpartitioned queue (deploy note)
+
+A DBOS queue is partitioned or not, and a partitioned queue never dequeues a workflow without a
+partition key, so the partitioned queue has a new name. `eap-agent-runs` stays registered,
+unpartitioned, with the same per-worker cap, so runs enqueued (or recovered) there still run;
+nothing new is enqueued on it. While it drains, a worker can run up to the worker cap from each of
+the two queues. As for the ingest queue below: do not mix worker versions (an old worker also polls
+the new queue's row), start the new workers before the new API, and remove the old queue only once no
+old API runs and no workflow on it is `ENQUEUED` or `PENDING`.
+
+## Changing a workflow
+
+A deploy (`deploy/scripts/up.sh`) stops the workers, migrates and starts new ones, which resume the runs that were in
+flight. That works only while the new code replays what the old code
+recorded: the same steps in the same order, with results it can still read.
+
+**The layout record.** `eap_worker.layout` computes a fingerprint of what recovery replays: every `@DBOS.workflow`
+and, transitively, every definition it refers to in `eap_worker`, `eap_runtime`, `eap_schemas`, `eap_processors` and
+`eap_kb_sources` (helpers, capabilities, tools, models, constants; not the settings registry, `eap_schemas.settings`,
+which reads the environment and replays nothing), compared as syntax trees without comments and
+docstrings; of a `@DBOS.step` only its name and result type; and the versions of `dbos`, `pydantic-ai-slim`,
+`pydantic-graph` and `pydantic`. It is committed as `workflow_layout.json`, and CI fails a pull request whose layout
+differs from the base branch's unless the change says why it is safe:
+
+| The change | What to do |
+|---|---|
+| It adds, removes, renames or reorders operations, and older runs must keep the old ones | Put it behind a patch marker, `if await DBOS.patch_async("name"):` (`DBOS.patch` in sync code), keep the old branch, then `uv run python -m eap_worker.layout --write`. Later, `DBOS.deprecate_patch` and then remove the marker once no old run is left |
+| It cannot alter any recorded operation or value (a refactor, a log line, a new optional field nothing older reads) | `uv run python -m eap_worker.layout --write --compatible <name> --reason "why"` |
+| Older runs cannot be recovered by the new build | `uv run python -m eap_worker.layout --write --breaking <name> --reason "why"`. The deploy then starts the new build as a new application version beside the old workers, which finish their runs |
+
+A declaration is a file of its own in `workflow_layout_changes/`; never edit or delete one that is on `main`. After
+merging `main` into a branch, run `--write` again if the record conflicts or `--check` fails.
+
+**What the check cannot see.** It reads source: a value that a step builds and workflow code reads (a new dictionary
+key that older recordings lack), a function looked up by a string, or a change inside another library is not detected.
+Think about old recordings when you change what a step returns. A patched or "compatible" declaration is your statement,
+not something CI can verify; the SIGTERM recovery tests (`worker_tests/test_workflow_sigterm_recovery.py`) show how to
+prove one.
+
+## Beside an older release
+
+After an incompatible release, workers of the previous one keep running until their runs end, which can be months
+(approvals, `sleep`). A worker knows whether it is current from `EAP_CURRENT_APP_VERSION` (unset: it is). A current one
+makes its version DBOS's latest at start and applies the schedules; any other only finishes the workflows of its own
+`EAP_APP_VERSION`. `EAP_WORKER_NEWER_SCHEMA=allow` lets it start on a database a later release migrated.
+`python -m eap_worker.versions list|promote <version>` shows the versions and moves "latest" back by hand.
+
+A change must keep the older workers working:
+
+- migrations expand only ([packages/db/README.md](../../packages/db/README.md), "Compatible migrations");
+- a DBOS queue whose partitioning changes gets a new name (the old workers' queued runs have no key for it);
+- what the API sends to a running workflow (DBOS message topics and payloads, run events it waits for) stays readable by
+  the older build, or the change adds a second form;
+- the API routes a running workflow calls (the control endpoint, internal authorization) keep answering the older build;
+- settings an older build reads stay valid for it: it reads the new ConfigMaps when a pod restarts.
+
 ## Upgrading
 
-The API enqueues runs on `eap-agent-runs`; workers run them. Order a deploy so no run is picked up
+The API enqueues runs on the run queue; workers run them. Order a deploy so no run is picked up
 by a worker that does not understand it:
 
 1. **Run the migrations** first: `uv run alembic -c packages/db/alembic.ini upgrade head` (this
@@ -62,12 +188,15 @@ by a worker that does not understand it:
    and an older worker's `eap.start_run` safety net would re-create an in-flight one as a
    published-version run with `agent_version = 0`.
 
-`EAP_APP_VERSION` (default `m1`) is the DBOS application version. The API enqueues with it and a
+`EAP_APP_VERSION` (default `m1`; the deploy manifests set it on the API and on each worker StatefulSet) is the DBOS application version. The API enqueues with it and a
 worker dequeues and recovers only workflows recorded with its own value, so the API and its workers
 must always share it.
 
-**Recommended default: drain, keep `m1`.** Stop the API (or stop new runs), let the queue empty,
-migrate, deploy the workers, then the API.
+**`deploy/scripts/up.sh` chooses how.** When the layout allows it ("Changing a workflow"), it stops the workers,
+migrates, starts the new ones and rolls the API: in-flight runs resume. Otherwise it starts the new release as a new
+application version beside the old workers ("Beside an older release"). A drain (stop new runs, let the queue empty,
+migrate, deploy the workers, then the API) is done on request. The notes below that ask for a drain are releases whose
+changes the layout record would declare breaking.
 
 **Ingestion runs do not need the drain.** `deploy/scripts/up.sh` leaves `kb_ingest` runs out of the
 drain count (`PYDANTICOS_DRAIN_EXCLUDE_KINDS`, default `kb_ingest`): they are idempotent per document,
@@ -76,13 +205,9 @@ queues hundreds of them, so waiting for them would block every deploy. When a re
 `eap.kb_ingest*` step names or order, set `PYDANTICOS_DRAIN_EXCLUDE_KINDS=""` for that deploy so they
 drain like every other run.
 
-Bumping it (e.g. to `p0`) avoids the drain only if the old pool keeps running untouched. Start the
-new workers and API with the new value and leave the old `m1` workers up until their runs finish
-(including workflow runs waiting on an approval), then retire them. This breaks as soon as an old
-worker restarts or is rescheduled: a worker starts only when the database is at exactly the revision
-it was built for (`require_schema_at_head`), so after the migration an old worker cannot come back,
-and a run recorded under `m1` with no `m1` worker left stays queued or running. If your platform
-may restart or reschedule workers during the window, drain instead.
+**Sleeping workflow runs do not need the drain either.** A run waiting in a `sleep` step may sleep for days; `up.sh`
+leaves it out and the new workers wait for the rest. As with a run parked on an approval, a release that changes the
+workflow interpreter's step order must still recover it.
 
 ## Settings (RAG and memory)
 
@@ -99,6 +224,7 @@ value stops the worker instead of failing each run.
 | `EAP_EMBEDDING_MAX_BATCH_INPUTS`, `EAP_EMBEDDING_MAX_BATCH_TOKENS` | 32, 16384 | Caps per provider request; a larger call is split |
 | `EAP_EMBEDDING_TIMEOUT_S` | 120 | Per provider request (transport retries off; the step retries) |
 | `EAP_RECALL_TIMEOUT_S` | 8 | Deadline of each pre-turn recall query attempt |
+| `EAP_MODEL_REQUEST_TIMEOUT_S` | 600 | The most a model provider may be silent: the wait for a streamed response's first output (reasoning tokens count) and each wait after it, or for a whole non-streamed answer. A request over it is not retried and the run fails `model_timeout`. A long answer that keeps arriving is not cut off |
 | `EAP_KB_INGEST_CONCURRENCY` | 2 | `eap.kb_ingest` runs at once per worker, on the `eap-kb-ingest-fair` queue (partitioned by knowledge base; the same cap on the legacy `eap-kb-ingest`) |
 | `EAP_KB_MAX_INGEST_TOKENS` | 2000000 | Per-run budget of un-cached approximate embedding tokens (`ingest_budget_exceeded` before any provider call) |
 | `EAP_KB_MAX_PDF_PAGES` | 2000 (1 to 20000) | Pages a PDF may have; more fails the ingest `extraction_failed` (`extract_limit`) |
@@ -386,7 +512,7 @@ Operating notes:
   its judge calls an `evaluator_failures` entry. Keep the API's and the workers' lists in step.
 - **Eval concurrency.** One eval run drives up to `max_concurrency` (default 4, at most 8) child
   agent runs at once, in-process inside the `eap.eval_run` workflow, outside the
-  `eap-agent-runs` queue's concurrency limit. Size workers (and the model provider's rate limits)
+  run queue's concurrency limits. Size workers (and the model provider's rate limits)
   for that on top of the queue's own runs.
 - **Cost caps need real prices.** The shipped `config/model-prices.json` prices `litellm:*` (and
   `test:*`) at 0, so `limits.max_cost_usd` never trips with it: publishing warns

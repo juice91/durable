@@ -36,7 +36,9 @@ from eap_schemas import CatalogPackage
 from eap_schemas.secrets import SECRET_REF_PREFIX, is_secret_ref
 from eap_secrets import Keyring, mcp_env_context
 from eap_secrets.redaction import redact, secret_variants
+from eap_secrets.sensitive import mask_log_text
 
+from eap_api.services.errors import InvalidInput
 from eap_api.mcp_servers.models import McpRuntimeModel, McpServerModel, McpServerSecretModel
 
 log = logging.getLogger("eap_api.mcp_servers.managed")
@@ -48,11 +50,6 @@ RESTARTABLE = ("starting", "running", "idle", "failed")  # a pod that exists or 
 STOPPABLE = ("pending", "starting", "running", "idle", "failed")
 MAX_LOG_TAIL = 1000
 DEFAULT_LOG_TAIL = 200
-_KEYLIKE = re.compile(
-    r"""(?i)\b([A-Za-z0-9_.-]*(?:token|key|secret|password)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)"""
-)  # token=x, token: x, "password":"x y", API_KEY = 'x y'
-_KEYLIKE_FLAG = re.compile(r"(?i)(--[A-Za-z0-9_.-]*(?:token|key|secret|password)\s+)(\S+)")  # --api-key x
-_BEARER = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+")  # Authorization: Bearer x
 # Variables that change how the process or its loader runs; a catalog entry declaring one is refused.
 DENIED_ENV = frozenset({
     "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "PATH", "PYTHONPATH", "PYTHONSTARTUP", "HOME",
@@ -207,6 +204,10 @@ def require_refs(store: SecretStore, tenant_id: str, refs: Mapping[str, str]) ->
     """Every referenced secret must exist for this tenant (SecretMissing otherwise)."""
     if not refs:
         return
+    if store.reserved(tenant_id, refs.values()):
+        raise InvalidInput(
+            "a referenced secret is the client secret of an OAuth client", code="secret_reserved"
+        )
     have = {r["name"] for r in store.names(tenant_id)}
     for name in sorted(set(refs.values())):
         if name not in have:
@@ -341,16 +342,10 @@ def handle_of(row: McpRuntimeModel) -> RuntimeHandle:
 
 
 def redact_lines(lines: list[str], secrets: Mapping[str, str]) -> list[str]:
-    """Every sealed value (all its encodings) and anything shaped `token=...`, `password=...`, `API_KEY=...`
-    masked; the key names stay."""
+    """Every sealed value (all its encodings) masked, and every value beside a credential name or flag
+    (`eap_secrets.sensitive.mask_log_text`); the names stay."""
     variants = secret_variants(secrets.values()) if secrets else []
-    out = []
-    for line in lines:
-        masked = redact(line, variants) if variants else line
-        masked = _KEYLIKE.sub(lambda m: f"{m.group(1)}[redacted]", masked)
-        masked = _KEYLIKE_FLAG.sub(lambda m: f"{m.group(1)}[redacted]", masked)
-        out.append(_BEARER.sub(lambda m: f"{m.group(1)}[redacted]", masked))
-    return out
+    return [mask_log_text(redact(line, variants) if variants else line, "[redacted]") for line in lines]
 
 
 __all__ = [

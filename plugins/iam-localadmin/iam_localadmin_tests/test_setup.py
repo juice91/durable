@@ -9,7 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from eap_iam import IamConfigError, SignInError
-from sqlalchemy import text
+from sqlalchemy import literal_column, select
+from sqlalchemy import table as sql_table
 
 from eap_iam_localadmin.__main__ import main
 from eap_iam_localadmin.store import IP_LIMIT
@@ -38,7 +39,8 @@ def refusal(call) -> SignInError:
 
 def rows(engine, table: str) -> list[dict]:
     with engine.connect() as c:
-        return [dict(r) for r in c.execute(text(f"SELECT * FROM iam_localadmin_{table}")).mappings()]
+        query = select(literal_column("*")).select_from(sql_table(f"iam_localadmin_{table}"))
+        return [dict(r) for r in c.execute(query).mappings()]
 
 
 def test_a_fresh_start_prints_one_code_and_stores_only_its_hash(start, engine, capsys, caplog):
@@ -164,3 +166,41 @@ def test_the_command_issues_a_new_code_and_unlocks(database, fresh):
     assert provider.set_up_admin(new, "owner", CHOSEN, IP)
     code, output = cli(database[1], ["setup-code"])
     assert code == 3 and "already exists" in output and not CODE.search(output)
+
+
+def _server_env(clock) -> dict[str, str]:
+    """What the entrypoint gives every process of one server: when that server started."""
+    return {**FRESH, "EAP_SERVER_STARTED_AT": str(int(clock.now.timestamp()))}
+
+
+def test_the_processes_of_one_server_print_one_code_between_them(start, clock, capsys):
+    env = _server_env(clock)
+    first = start(**env)
+    (code,) = CODE.findall(capsys.readouterr().err)
+    clock.advance(seconds=1)
+    second = start(**env)  # another process of the same server, or one restarted by the server later
+    assert CODE.findall(capsys.readouterr().err) == []
+    assert second.set_up_admin(code, "owner", CHOSEN, IP) == ("studio", "localadmin:owner")
+    assert first.setup_required() is False
+
+
+def test_processes_that_start_together_print_one_code(start, clock, capsys):
+    env = _server_env(clock)
+    start(**env)  # makes the throw-away schema's first connection outside the race
+    capsys.readouterr()
+    clock.advance(seconds=60)
+    env = _server_env(clock)
+    with ThreadPoolExecutor(4) as pool:
+        providers = list(pool.map(lambda _: start(**env), range(4)))
+    (code,) = CODE.findall(capsys.readouterr().err)
+    assert providers[0].set_up_admin(code, "owner", CHOSEN, IP) == ("studio", "localadmin:owner")
+
+
+def test_the_next_server_start_makes_a_new_code(start, clock, capsys):
+    start(**_server_env(clock))
+    (old,) = CODE.findall(capsys.readouterr().err)
+    clock.advance(seconds=5)
+    restarted = start(**_server_env(clock))
+    (new,) = CODE.findall(capsys.readouterr().err)
+    assert new != old
+    assert refusal(lambda: restarted.set_up_admin(old, "owner", CHOSEN, IP)).code == "invalid_setup_code"

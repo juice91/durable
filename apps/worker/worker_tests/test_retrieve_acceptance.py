@@ -22,6 +22,7 @@ from sqlalchemy import text
 from eap_run_store import KnowledgeStore
 from eap_schemas import AgentSpec
 from eap_schemas.knowledge import MAX_RETRIEVE_RESULT_BYTES
+from eap_schemas.run_queue import run_queue_target
 from eap_worker.models import hash_embedding
 from eap_worker.platform_tools import (
     KB_GONE_ALL,
@@ -287,7 +288,8 @@ def test_toolset_factory_is_unchanged_without_knowledge_bases(worker, kb_tenant)
     kb = str(uuid.uuid4())
     with_kb = build(rag_spec({"id": kb}))
     assert isinstance(with_kb, RunToolset)
-    assert with_kb.platform is not None and with_kb.platform.names == {"retrieve"}
+    # view_knowledge_image is built with it, and offered only to a vision model over a knowledge base with images.
+    assert with_kb.platform is not None and with_kb.platform.names == {"retrieve", "view_knowledge_image"}
     assert with_kb.mcp is None
 
 
@@ -474,7 +476,7 @@ def test_knowledge_search_orders_by_score_and_flags_truncated_content(worker, cl
     input_json = json.dumps({"knowledge_base_id": kb["id"], "query": "paper jams tray two", "top_k": 3},
                             sort_keys=True, separators=(",", ":"))
     worker.run_store.create_tool_run(kb_tenant, "knowledge.search", input_json, run_id, knowledge_base_id=kb["id"])
-    client.enqueue({"queue_name": "eap-agent-runs", "workflow_name": "eap.tool_run", "workflow_id": str(run_id),
+    client.enqueue({**run_queue_target(kb_tenant), "workflow_name": "eap.tool_run", "workflow_id": str(run_id),
                     "app_version": APP_VERSION}, str(run_id), kb_tenant, "knowledge.search", input_json)
     row = wait_terminal(worker.run_store, kb_tenant, run_id)
     assert row["status"] == "completed", row

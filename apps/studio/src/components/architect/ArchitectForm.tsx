@@ -57,11 +57,13 @@ function limitToOptions(spec: ArchitectAgentSpec, options: ArchitectOptions | nu
   const kbs = new Set(options.knowledge_bases.map((kb) => kb.id));
   const mcp = new Set(options.mcp_servers.flatMap((server) => server.tools.map((tool) => `${server.name}\u0000${tool}`)));
   const models = new Set(options.models.map((model) => model.id));
+  const workflows = new Set((options.workflows ?? []).map((workflow) => workflow.id));
   return {
     ...form,
     model: models.has(form.model) ? form.model : "",
     tools: form.tools.filter((id) => tools.has(id)),
     knowledge_bases: form.knowledge_bases.filter((id) => kbs.has(id)),
+    workflow_tools: form.workflow_tools.filter((ref) => workflows.has(ref.workflow)),
     mcp_tools: form.mcp_tools.filter((ref) => mcp.has(`${ref.server}\u0000${ref.tool}`)),
   };
 }
@@ -286,6 +288,29 @@ export function ArchitectForm({ options, source, onSaved, onReload }: ArchitectF
                   <label className="flex items-center gap-2 text-label">
                     <input type="checkbox" className={checkboxClass} checked={form.knowledge_bases.includes(kb.id)} onChange={(event) => set("knowledge_bases", toggled(form.knowledge_bases, kb.id, event.target.checked))} />
                     <span>{kb.name}</span>
+                  </label>
+                </li>
+              ))}
+            </ul>
+          </fieldset>
+        ) : null}
+
+        {(options?.workflows ?? []).length > 0 ? (
+          <fieldset className="min-w-0">
+            <legend className={labelClass}>Workflows it may call</legend>
+            <ul className="space-y-1">
+              {(options?.workflows ?? []).map((workflow) => (
+                <li key={workflow.id}>
+                  <label className="flex items-center gap-2 text-label">
+                    <input
+                      type="checkbox"
+                      className={checkboxClass}
+                      checked={form.workflow_tools.some((ref) => ref.workflow === workflow.id)}
+                      onChange={(event) =>
+                        set("workflow_tools", toggled(form.workflow_tools, form.workflow_tools.find((ref) => ref.workflow === workflow.id) ?? { workflow: workflow.id }, event.target.checked, (a, b) => a.workflow === b.workflow))
+                      }
+                    />
+                    <span>{workflow.name}</span>
                   </label>
                 </li>
               ))}

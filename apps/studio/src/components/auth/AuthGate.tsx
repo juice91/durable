@@ -135,7 +135,7 @@ function ZitadelGate({ children }: { children: React.ReactNode }) {
       keepFresh();
       setPhase("ready");
     } else {
-      startLogin(window.location.pathname + window.location.search).catch(fail);
+      startLogin(window.location.pathname + window.location.search + window.location.hash).catch(fail);
     }
     return () => {
       live = false;
@@ -149,7 +149,7 @@ function ZitadelGate({ children }: { children: React.ReactNode }) {
       subscribeTokens(() => {
         if (getTokens() === null && oidc() && !oidc()!.justLoggedIn()) {
           setPhase("working");
-          startLogin(window.location.pathname + window.location.search).catch(() => setPhase("error"));
+          startLogin(window.location.pathname + window.location.search + window.location.hash).catch(() => setPhase("error"));
         }
       }),
     [],

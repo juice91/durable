@@ -1,14 +1,16 @@
 """Shared Pydantic schemas for the Enterprise Agent Platform."""
 
 from datetime import datetime, timezone
-from typing import Any, Literal, Tuple
+from typing import Any, Literal, Tuple, get_args
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, field_validator, model_serializer
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator, model_serializer
 from pydantic.functional_validators import model_validator
 
+from eap_schemas.agent_messages import MESSAGING_TOOL_NAMES
 from eap_schemas.agent_tools import AgentToolRef, check_agent_tool_refs
 from eap_schemas.approvals import ApprovalPolicy
+from eap_schemas.bot import BotSpec
 from eap_schemas.embedding_policy import (
     EmbeddingDimensionMismatch,
     EmbeddingModel,
@@ -49,6 +51,11 @@ from eap_schemas.memory import (
 )
 from eap_schemas.model_ref import ModelRef
 from eap_schemas.permissions import Permissions
+from eap_schemas.supervision import (
+    WORKFLOW_MANAGEMENT_TOOL_ID,
+    WORKFLOW_MANAGEMENT_TOOL_NAMES,
+    SupervisionSpec,
+)
 from eap_schemas.output import OUTPUT_TOOL_NAME, OutputInvalid, OutputSpec
 from eap_schemas.processors import (
     MAX_PROCESSORS_PER_PHASE,
@@ -59,6 +66,7 @@ from eap_schemas.processors import (
     ProcessorSpec,
 )
 from eap_schemas.request_context import MAX_CONTEXT_FIELDS, ContextField
+from eap_schemas.workflow_tools import WorkflowToolRef, check_workflow_tool_refs
 from eap_schemas.workflow_scope import (
     LOOP_ERROR_CODES,
     LOOP_ERROR_MESSAGES,
@@ -90,6 +98,8 @@ from eap_schemas.tools import (
 __all__ = (
     "AgentSpec",
     "AgentToolRef",
+    "BotSpec",
+    "WorkflowToolRef",
     "AgentVersion",
     "ApprovalPolicy",
     "MAX_FALLBACK_MODELS",
@@ -128,6 +138,7 @@ __all__ = (
     "PROCESSOR_DECLARATIONS",
     "ProcessorDeclaration",
     "ProcessorSpec",
+    "RUN_EVENTS_CHANNEL",
     "RunEvent",
     "RunEventType",
     "TOOL_DECLARATIONS",
@@ -161,8 +172,16 @@ __all__ = (
     "scoped_parent_step_id",
     "scoped_tool_call_id",
     "status_for_end",
+    "STEP_EVENT_STATUS",
+    "RunKind",
+    "RUN_KINDS",
 )
 
+
+# The Postgres NOTIFY channel that says "this run has something new": sent in the transaction of every
+# event append and run status write (eap_run_store), listened to by the API's streams. The payload is
+# `{tenant_id, run_id, parent_run_id?, seq?}` and never carries run data: readers re-read Postgres.
+RUN_EVENTS_CHANNEL = "eap_run_events"
 
 MAX_FALLBACK_MODELS = 3
 
@@ -237,6 +256,10 @@ class AgentSpec(BaseModel):
     step_processors: Tuple[ProcessorSpec, ...] = Field(default=(), max_length=MAX_PROCESSORS_PER_PHASE)
     stream_processors: Tuple[ProcessorSpec, ...] = Field(default=(), max_length=MAX_PROCESSORS_PER_PHASE)
     context_fields: Tuple[ContextField, ...] = Field(default=(), max_length=MAX_CONTEXT_FIELDS)
+    # AG-UI client context (eap_schemas.client_context): the `context` entries that name no context
+    # field reach the model as page-provided reference data of that turn. Left out of every dump
+    # while false.
+    accept_client_context: StrictBool = False
     # Knowledge and memory (RAG and memory milestone, RM.2). Same rule: left out of every dump while
     # empty (no knowledge bases; memory None), so every stored spec keeps its JSON and hash. Inside
     # KnowledgeBaseRef and MemoryConfig every None field is dropped too. `memory: {}` is NOT empty:
@@ -254,9 +277,18 @@ class AgentSpec(BaseModel):
     # Agents as tools (eap_schemas.agent_tools): published agents of the tenant the model may call.
     # Same rule: left out of every dump while empty.
     agent_tools: Tuple[AgentToolRef, ...] = ()
+    # Workflows as tools (eap_schemas.workflow_tools): published workflows of the tenant the model may call.
+    # Same rule: left out of every dump while empty.
+    workflow_tools: Tuple[WorkflowToolRef, ...] = ()
     # What the spec may use (eap_schemas.permissions, IAM P0b): schema only, nothing enforces it yet. Left out of the
     # dump while absent (an empty-but-present block is kept), so every stored spec keeps its JSON and hash.
     permissions: Permissions | None = None
+    # Supervision of a Bot (eap_schemas.supervision): when a person is asked before the agent changes workflows and
+    # schedules, and what is notified. A section of defaults is the same as none, and none is left out of the dump.
+    supervision: SupervisionSpec | None = None
+    # Marks the agent as a Bot (eap_schemas.bot). Left out of the dump while absent; an empty section is kept, because
+    # the section itself is the mark.
+    bot: BotSpec | None = None
 
     @model_serializer(mode="wrap")
     def _omit_empty_optional_fields(self, handler):
@@ -308,6 +340,21 @@ class AgentSpec(BaseModel):
             raise ValueError(f"tool name {conflicts[0]!r} is reserved for a platform tool")
         return self
 
+    @field_validator("supervision")
+    @classmethod
+    def drop_default_supervision(cls, v):
+        return None if v is not None and v.is_default() else v
+
+    @model_validator(mode="after")
+    def check_workflow_management_names(self):
+        """With the workflow management capability no agent or workflow tool may take one of its tool names."""
+        if WORKFLOW_MANAGEMENT_TOOL_ID not in self.tools:
+            return self
+        for ref in (*self.agent_tools, *self.workflow_tools):
+            if ref.name in WORKFLOW_MANAGEMENT_TOOL_NAMES:
+                raise ValueError(f"tool name {ref.name!r} is used by the workflow management capability")
+        return self
+
     @field_validator("limits")
     @classmethod
     def drop_empty_limits(cls, v):
@@ -329,6 +376,16 @@ class AgentSpec(BaseModel):
             seen.add(key)
         return self
 
+    def has_background_children(self) -> bool:
+        """Whether a run of this agent may start children it does not wait for (agent or workflow tools in the
+        background), whose notices reach it."""
+        return self.has_background_agents() or any(ref.mode == "background" for ref in self.workflow_tools)
+
+    def has_background_agents(self) -> bool:
+        """Whether an agent tool starts its child in the background: such an agent gets the messaging tools
+        (docs/agents/communication.md), whose names its other tools then may not use."""
+        return any(ref.mode == "background" for ref in self.agent_tools)
+
     @model_validator(mode="after")
     def check_agent_tools(self):
         """Agent tool refs: unique agents and explicit names, and no explicit name equal to the model-facing
@@ -338,9 +395,28 @@ class AgentSpec(BaseModel):
         taken = {builtin_tool_name(tool_id) for tool_id in self.tools}
         taken |= {mcp_tool_name(ref.server, ref.tool) for ref in self.mcp_tools}
         taken |= RESERVED_TOOL_NAMES
+        if self.has_background_agents():
+            taken |= set(MESSAGING_TOOL_NAMES)
         for ref in self.agent_tools:
             if ref.name is not None and ref.name in taken:
                 raise ValueError(f"agent tool name {ref.name!r} is already used by another tool")
+        return self
+
+    @model_validator(mode="after")
+    def check_workflow_tools(self):
+        """Workflow tool refs: unique workflows and explicit names, and no explicit name equal to the model-facing name
+        of a built-in tool, an MCP tool, a reserved platform tool or an agent tool. A DERIVED name depends on the
+        workflow, so publish checks it (eap_run_store.agent_checks)."""
+        check_workflow_tool_refs(self.workflow_tools)
+        taken = {builtin_tool_name(tool_id) for tool_id in self.tools}
+        taken |= {mcp_tool_name(ref.server, ref.tool) for ref in self.mcp_tools}
+        taken |= RESERVED_TOOL_NAMES
+        taken |= {ref.name for ref in self.agent_tools if ref.name is not None}
+        if self.has_background_agents():
+            taken |= set(MESSAGING_TOOL_NAMES)
+        for ref in self.workflow_tools:
+            if ref.name is not None and ref.name in taken:
+                raise ValueError(f"workflow tool name {ref.name!r} is already used by another tool")
         return self
 
     @model_validator(mode="after")
@@ -435,12 +511,15 @@ class AgentSpec(BaseModel):
 # while empty.
 _OMIT_WHEN_EMPTY = (
     "permissions",
+    "supervision",
+    "bot",
     "mcp_tools",
     "input_processors",
     "output_processors",
     "step_processors",
     "stream_processors",
     "context_fields",
+    "accept_client_context",
     "knowledge_bases",
     "memory",
     "output",
@@ -448,6 +527,7 @@ _OMIT_WHEN_EMPTY = (
     "limits",
     "fallback_models",
     "agent_tools",
+    "workflow_tools",
 )
 
 
@@ -588,8 +668,12 @@ RunEventType = Literal[
     "loop_iteration_failed",  # key `loop:{S}:failed`: {step_id, scope, index, error_code, error}
     "cancel_requested",  # written by the API (POST /runs/{id}/cancel), key `cancel`: {requested_by}
     # Reusable scorers (W2.3): written by the worker after a run finished, key `score:{scorer_id}`:
-    # {scorer, scorer_id, score, passed, reason}. Never output text.
+    # {scorer, scorer_id, score, passed, reason}. Never output text. An LLM judge adds {model_id, cost_usd}; a judge
+    # call the daily budget refused is `score:skip:{scorer_id}` with `skipped: true`.
     "score",
+    # An LLM-judge scorer reserved a call of the daily judge budget, key `score:call:{scorer_id}`:
+    # {scorer_id, model_id, owner}. The tenant's rows of today are the calls the budget counts.
+    "score_judge_requested",
     # Message feedback (W2.4): legacy, no longer written. Feedback is per user, so it lives only in
     # `message_feedback` rows and is replayed to its own author; a shared run event would leak it.
     "message_feedback",
@@ -598,6 +682,10 @@ RunEventType = Literal[
     # tool_result events).
     "agent_tool_started",  # {tool_call_id, tool_name, agent_id, version, child_run_id, depth}
     "agent_tool_completed",  # {tool_call_id, tool_name, child_run_id, status, error_code?}
+    # Workflows as tools (eap_schemas.workflow_tools): the caller's log, keys `workflow_tool:{tool_call_id}:started|completed`.
+    # Ids, names, counts and codes, never the input or output values.
+    "workflow_tool_started",  # {tool_call_id, tool_name, workflow_id, workflow_name, version, child_run_id, depth, mode, timeout_seconds}
+    "workflow_tool_completed",  # {tool_call_id, tool_name, child_run_id, status (completed|started|skipped|failed|cancelled|timeout|refused), error_code?}
     # System-aware Architect: the built-in Architect's context was built at run start, key `system_context`.
     # Data carries provenance and hashes (versions, manifest and registry hashes, the principal summary,
     # truncated and degraded layer names, estimated sizes), never the context's text.
@@ -606,7 +694,41 @@ RunEventType = Literal[
     # `permission_denied:{kind}:{name}`. Data: {code, reason (not_granted | authz_unavailable), resource_kind, name, message,
     # subject_kind, subject_id}; names only, never a value.
     "permission_denied",
+    # A workflow `sleep` step is waiting, key `step:{step_id}:sleeping` (scoped in a loop body):
+    # {step_id, wake_at} (ISO 8601, UTC).
+    "step_sleeping",
+    "step_reminder",  # a waiting step's deadline is near, key `step:{step_id}:reminder`: {step_id, deadline}
+    # A `workflow` step with a timeout or deadline fixed it, key `step:{step_id}:deadline` (scoped in a loop body):
+    # {step_id, deadline, deadline_reason?, on_timeout?, timeout_next?}.
+    "step_deadline",
+    # Run subscriptions: what a subscription did about this finished run, appended after `end`, key
+    # `subscription:{subscription_id}`: {subscription_id, conversation_id, state: started|skipped, turn_run_id, reason}.
+    "subscription_delivery",
+    # Messages between a supervising run and its background children (docs/agents/communication.md), written in both
+    # runs, allowed after `end`. Keys `agent_message:{id}:sent | received | undelivered`.
+    "agent_message_sent",  # {message_id, kind, direction, peer_run_id, body}
+    "agent_message_received",  # the same, `body` as the model got it (`blocked: true` and no body when refused)
+    "agent_message_undelivered",  # {message_id, reason}
+    "agent_question_escalated",  # the asking run, key `agent_message:{id}:escalated`: {message_id, reason}
 ]
+
+# What a run executed (`runs.kind`): the one list behind the API's `kind` filters, the run store and the platform
+# reads. Studio's RUN_KIND_LABELS (apps/studio/src/lib/runs.ts) is tested against it.
+RunKind = Literal["agent", "tool", "workflow", "kb_ingest", "eval", "kb_source_sync"]
+RUN_KINDS: tuple[RunKind, ...] = get_args(RunKind)
+
+# The workflow step events that set a step's status, and the status each one means. The other step events
+# (step_reminder, step_deadline) leave it unchanged. A decision ends the wait; step_completed or step_failed ends the step.
+STEP_EVENT_STATUS: dict[RunEventType, str] = {
+    "step_started": "running",
+    "step_waiting": "waiting",
+    "step_sleeping": "waiting",
+    "step_approved": "running",
+    "step_rejected": "running",
+    "step_timed_out": "running",
+    "step_completed": "completed",
+    "step_failed": "failed",
+}
 
 
 class RunEvent(BaseModel):

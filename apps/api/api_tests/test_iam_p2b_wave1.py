@@ -15,9 +15,11 @@ import os
 import uuid
 
 import pytest
+from eap_db.testing import delete_tenant_rows
 from eap_iam import Grant, ResourceRef
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import column, func, select
+from sqlalchemy import table as sql_table
 
 from eap_api.app import create_app
 from eap_api.deps import iam_of
@@ -67,7 +69,8 @@ class World:
 
     def count(self, table: str) -> int:
         with self.app.state.database_engine.connect() as conn:
-            return conn.execute(text(f"SELECT count(*) FROM {table} WHERE tenant_id = :t"), {"t": self.tenant}).scalar_one()
+            rows = sql_table(table, column("tenant_id"))
+            return conn.execute(select(func.count()).select_from(rows).where(rows.c.tenant_id == self.tenant)).scalar_one()
 
     def grant(self, user: str, relation: str, kind: str, resource_id: str) -> None:
         import asyncio
@@ -88,8 +91,7 @@ def world():
     engine = app.state.database_engine
     cleanup_tenant(engine, w.tenant)
     with engine.begin() as conn:
-        for table in ("workflow_schedules", "workflow_versions", "workflows"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": w.tenant})
+        delete_tenant_rows(conn, w.tenant, "workflow_schedules", "workflow_versions", "workflows")
     engine.dispose()
 
 

@@ -34,7 +34,7 @@ class PersonalApiKeyCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=API_KEY_NAME_MAX_CHARS)
-    scopes: list[Literal["agui:run", "mcp", "manage", "otlp"]] = Field(default_factory=lambda: ["mcp"], min_length=1, max_length=8)
+    scopes: list[Literal["agui:run", "mcp", "manage", "otlp", "publish", "approvals:own"]] = Field(default_factory=lambda: ["mcp"], min_length=1, max_length=8)
     expires_at: datetime | None = None
 
 

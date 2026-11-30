@@ -101,12 +101,86 @@ def test_an_id_openfga_would_refuse_is_denied_without_a_call():
     assert sum(fake.calls.values()) == 0
 
 
-def test_an_api_key_abstains_because_its_constraints_decide():
+ADMIN_ONLY = [
+    ("create", "secret", None), ("create", "mcp_server", None), ("create", "api_key", None), ("grant_use", "secret", "s"),
+    ("grant_use", "mcp_server", "m"), ("manage_connections", "tenant", T), ("manage_members", "tenant", T),
+    ("manage_settings", "tenant", T), ("read_audit", "tenant", T), ("edit", "secret", "s"), ("edit", "mcp_server", "m"),
+    ("revoke", "api_key", "k"),
+]
+
+
+def tenant_key(*scopes: str) -> Principal:
+    return principal(subject="key1", kind="api_key", scopes=frozenset(scopes))
+
+
+def personal_key(*scopes: str, roles=("editor",), owner="zitadel:u1", **kw) -> Principal:
+    return principal(
+        subject="key1", kind="api_key", scopes=frozenset(scopes), roles=frozenset(roles), extra={"owner": owner}, **kw
+    )
+
+
+@pytest.mark.parametrize("action,kind,rid", [*ADMIN_ONLY, ("publish", "agent", "a1"), ("approve", "agent", "a1"),
+                                             ("archive", "workflow", "w"), ("create", "scorer", None)])
+def test_a_tenant_key_does_only_what_its_scopes_list(action, kind, rid):
     fake = FakeOpenFga()
-    key = principal(subject="key1", kind="api_key", scopes=frozenset({"mcp"}))
-    d = run(engine(fake).check(key, "read", ref()))
-    assert d.allowed and d.reason == "abstain:constraints"
-    assert isinstance(run(engine(fake).filter_ids(key, "read", "agent")), All)
+    key = tenant_key("mcp", "manage", "agui:run")
+    d = run(engine(fake).check(key, action, ResourceRef(kind, rid, T)))
+    assert not d.allowed and d.reason == "deny:key_scope"
+    assert sum(fake.calls.values()) == 0
+
+
+def test_a_tenant_keys_scopes_allow_their_actions_without_a_call():
+    fake = FakeOpenFga()
+    policy = engine(fake)
+    assert run(policy.check(tenant_key("mcp"), "read", ref())).reason == "allow:key_scope"
+    assert not run(policy.check(tenant_key("mcp"), "run", ref())).allowed
+    assert run(policy.check(tenant_key("agui:run"), "run", ref())).allowed
+    assert run(policy.check(tenant_key("manage"), "create", ResourceRef("agent", None, T))).allowed
+    assert run(policy.check(tenant_key("publish"), "agent.publish", ref())).allowed
+    assert run(policy.check(tenant_key("approvals:own"), "approve", ref())).allowed
+    assert run(policy.check(tenant_key("run"), "run.external", ref("workflow", "w"))).allowed
+    assert run(policy.check(tenant_key("mcp"), "read", ref(tenant="other"))).reason == "deny:cross_tenant"
+    assert isinstance(run(policy.filter_ids(tenant_key("mcp"), "read", "agent")), All)
+    assert run(policy.filter_ids(tenant_key("mcp"), "read", "secret")) == Only(())
+    many = run(policy.check_many(tenant_key("agui:run"), "publish", [ref(id="a1"), ref(id="a2")]))
+    assert [d.allowed for d in many.values()] == [False, False]
+    assert sum(fake.calls.values()) == 0
+
+
+def test_a_personal_key_is_asked_about_as_its_owner_with_the_owners_roles():
+    fake = FakeOpenFga()
+    fake.allowed.add(("user:zitadel%3Au1", "can_publish", "agent:acme/a1"))
+    policy = engine(fake)
+    assert run(policy.check(personal_key("manage"), "publish", ref())).allowed
+    _, body = fake.requests[-1]
+    assert body["tuple_key"]["user"] == "user:zitadel%3Au1"
+    assert body["contextual_tuples"]["tuple_keys"] == [
+        {"user": "user:zitadel%3Au1", "relation": "editor", "object": "tenant:acme"}
+    ]
+    # What the owner may not do, the key may not: the engine is asked and says no.
+    refused = run(policy.check(personal_key("manage"), "create", ResourceRef("secret", None, T)))
+    assert not refused.allowed and refused.reason == "deny:no_grant"
+    assert not run(policy.check_many(personal_key("manage"), "run", [ref(id="a2")]))["a2"].allowed
+
+
+def test_a_personal_keys_scopes_narrow_its_owner_without_a_call():
+    fake = FakeOpenFga()
+    policy = engine(fake)
+    for key, action in ((personal_key("mcp"), "edit"), (personal_key("agui:run"), "publish"),
+                        (personal_key("manage", "agui:run"), "approve")):
+        assert run(policy.check(key, action, ref())).reason == "deny:key_scope", (key.scopes, action)
+    assert run(policy.filter_ids(personal_key("otlp"), "read", "agent")) == Only(())
+    assert sum(fake.calls.values()) == 0
+
+
+def test_a_keys_run_is_decided_like_the_key():
+    fake = FakeOpenFga()
+    run_of = principal(
+        subject="architect-run:r1", kind="run", scopes=frozenset({"manage"}), extra={"key_id": "key1"},
+    )
+    policy = engine(fake)
+    assert run(policy.check(run_of, "create", ResourceRef("agent", None, T))).allowed
+    assert not run(policy.check(run_of, "create", ResourceRef("secret", None, T))).allowed
     assert sum(fake.calls.values()) == 0
 
 
