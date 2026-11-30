@@ -132,7 +132,7 @@
 <div class="box rise" style="--i:0"><h3>自動檢查</h3><p class="txt">1. 全部測試通過且沒有 skip：import-linter、pytest（含 crash matrix）、API 接真實 Postgres、Studio vitest。</p><p class="txt">2. Crash matrix 的每個情境：side effect 只發生一次、seq 連續、run 以 completed 結束、SSE 重連結果一致。</p><p class="txt">3. Hosted CI 與自建 CI 在 main 上全部通過；每晚另外跑 worker 與 recovery 測試。</p></div>
 <div class="box rise" style="--i:1"><h3>人工檢查</h3><p class="txt">4. 建立 Agent、publish、在 Playground 執行，再看 trace、log、metrics，整條路徑走得通。</p><p class="txt">5. 含 Approval 的 Workflow：執行到 approval 停下，重啟 Worker，按下同意後流程跑完；decision event 只有一筆。</p><p class="txt">6. Knowledge 與 Memory：上傳文件、完成匯入、回答附上出處、更新 working memory；刪除使用者後 memory 一併清除。</p></div>
 </div>
-<p class="note">Merge 條件：final review 沒有未解決的 Critical 或 Important；Studio 在各種螢幕寬度、深淺色、純鍵盤操作下都可正常使用；以 Lighthouse 檢測，無障礙項目 95 分以上（滿分 100）。完整文件：<a href="https://github.com/juice91/durable/blob/main/docs/design/system-spec.zh-TW.md">Spec</a></p>
+<p class="note">Merge 條件：final review 沒有未解決的 Critical 或 Important；Studio 在各種螢幕寬度、深淺色、純鍵盤操作下都可正常使用。完整文件：<a href="https://github.com/juice91/durable/blob/main/docs/design/system-spec.zh-TW.md">Spec</a></p>
 <div class="footer"><p class="ft">Durable · 總覽 · Spec</p><p class="ft pg"></p></div>
 <aside>Spec 節收尾。左邊由機器判定，右邊由人實際走一次；兩邊都通過才算驗收。</aside>
 </section>
