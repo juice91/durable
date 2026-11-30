@@ -7,10 +7,13 @@ import { formatDateTime } from "@/components/approvals/ApprovalCard";
 import type { IterationDetail, StepDetail } from "@/lib/workflowRunState";
 import type { WorkflowStep } from "@/lib/workflows";
 import { TraceLink } from "@/components/traces/TraceLink";
+import { SubWorkflowRun } from "./SubWorkflowRun";
 import { formatScore } from "@/lib/format";
 import { CopyableText } from "@/components/ui/CopyableText";
 import { CopyButton } from "@/components/ui/CopyButton";
 import { BranchCases, branchCasesText, branchTaken } from "./BranchCases";
+import { sleepSummary } from "@/lib/workflowSleep";
+import { deadlineCountdown, timeoutActionText, timeoutOutcomeText } from "@/lib/workflowDeadlines";
 import { evaluationView, refineAttempts, refineEvaluateStep, type EvaluationView, type RefineAttempt } from "./refineAttempts";
 
 /** What a copy of a value gives: a string as it is, anything else as raw (indented) JSON. */
@@ -184,7 +187,19 @@ export function StepIoPanel({ step, detail, onClose, className, iterationLabel, 
       </p>
       {explanation}
       {iterationLabel ? <p data-testid="step-io-iteration" className="text-caption text-muted-foreground">{iterationLabel}</p> : null}
-      {detail.childRunId ? (
+      {detail.childRunId && type === "workflow" ? <SubWorkflowRun runId={detail.childRunId} /> : null}
+      {type === "workflow" && detail.deadline ? (
+        <div data-testid="step-wait" className="space-y-1 text-xs text-muted-foreground">
+          <p>
+            Deadline <time dateTime={detail.deadline}>{formatDateTime(detail.deadline)}</time>
+            {detail.state === "running" ? <span className="ml-1 tabular-nums">({deadlineCountdown(detail.deadline, Date.now())})</span> : null}
+            {detail.deadlineReason === "run" ? " (the run's own deadline)" : null}
+          </p>
+          {detail.state === "running" && detail.deadlineReason !== "run" ? <p>At the deadline: the sub-workflow is cancelled. {timeoutActionText(detail.onTimeout, detail.timeoutNext)}</p> : null}
+          {detail.timedOutTo ? <p data-testid="step-timeout-outcome" className="font-medium text-warning-text">The sub-workflow did not finish in time: the run continued at {detail.timedOutTo}.</p> : null}
+        </div>
+      ) : null}
+      {detail.childRunId && type !== "workflow" ? (
         <p className="text-sm">
           {/* The child run's trace: in place, as the trace Sheet, on a page that hosts one (SL.12). */}
           <TraceLink data-testid="step-child-run-link" runId={detail.childRunId} tab="events" className="text-info-text underline-offset-4 hover:underline">
@@ -193,16 +208,37 @@ export function StepIoPanel({ step, detail, onClose, className, iterationLabel, 
         </p>
       ) : null}
       {detail.toolId ? <p className="text-xs text-muted-foreground">Tool <span className="font-mono">{detail.toolId}</span></p> : null}
-      {type === "approval" ? (
-        <div className="space-y-1 text-sm">
-          <p className="whitespace-pre-wrap text-foreground">{detail.prompt ?? (step?.type === "approval" ? step.prompt : "")}</p>
-          {detail.deadline ? <p className="text-xs text-muted-foreground">Deadline {formatDateTime(detail.deadline)}</p> : null}
+      {type === "approval" || type === "input" ? (
+        <div data-testid="step-wait" className="space-y-1 text-sm">
+          <p className="whitespace-pre-wrap text-foreground">{detail.prompt ?? (step?.type === "approval" || step?.type === "input" ? step.prompt : "")}</p>
+          {detail.deadline ? (
+            <p className="text-xs text-muted-foreground">
+              Deadline <time dateTime={detail.deadline}>{formatDateTime(detail.deadline)}</time>
+              {detail.state === "waiting" ? <span className="ml-1 tabular-nums">({deadlineCountdown(detail.deadline, Date.now())})</span> : null}
+              {detail.deadlineReason === "run" ? " (the run's own deadline)" : null}
+            </p>
+          ) : null}
+          {detail.deadline && !detail.decision && detail.deadlineReason !== "run" ? (
+            <p className="text-xs text-muted-foreground">At the deadline: {timeoutActionText(detail.onTimeout, detail.timeoutNext)}</p>
+          ) : null}
+          {detail.remindedAt ? <p className="text-xs text-warning-text">Reminder recorded {formatDateTime(detail.remindedAt)}</p> : null}
+          {timeoutOutcomeText(detail) ? <p data-testid="step-timeout-outcome" className="text-xs font-medium text-warning-text">{timeoutOutcomeText(detail)}</p> : null}
           {detail.decision ? (
             <div data-testid="step-decision" data-decision={detail.decision.kind} className="rounded-md border border-border bg-muted/40 p-2">
               <p className="font-medium text-foreground">{DECISION_LABELS[detail.decision.kind]}{detail.decision.decidedBy ? <> by <span data-testid="step-decided-by" className="font-mono">{detail.decision.decidedBy}</span></> : null}</p>
               {detail.decision.comment ? <p data-testid="step-decision-comment" className="mt-1 whitespace-pre-wrap text-muted-foreground">{detail.decision.comment}</p> : null}
             </div>
           ) : detail.state === "waiting" ? <p className="text-xs text-muted-foreground">Decide in the approval card (Needs input).</p> : null}
+        </div>
+      ) : null}
+      {type === "sleep" ? (
+        <div data-testid="step-sleep" className="space-y-1 text-sm">
+          {step?.type === "sleep" ? <p className="text-foreground">Sleep {sleepSummary(step)}</p> : null}
+          {detail.wakeAt ? (
+            <p className="text-xs text-muted-foreground">
+              {detail.state === "sleeping" ? "Wakes at" : "Wake-up time"} <time data-testid="step-sleep-wake-at" dateTime={detail.wakeAt}>{formatDateTime(detail.wakeAt)}</time>
+            </p>
+          ) : null}
         </div>
       ) : null}
       {step?.type === "branch" ? (

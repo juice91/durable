@@ -1,7 +1,7 @@
 """The `permissions` block of an agent or workflow spec (IAM design 3.1) and the extractor of what a spec implies (3.4).
 
-The block says what the spec may use: secrets, knowledge bases, MCP servers and tools, HTTP hosts, agents callable as
-tools, built-in tools. P0b ships the SCHEMA and a read-only extractor: nothing validates, grants or enforces a block
+The block says what the spec may use: secrets, knowledge bases, MCP servers and tools, HTTP hosts, agents and workflows
+callable as tools, built-in tools. P0b ships the SCHEMA and a read-only extractor: nothing validates, grants or enforces a block
 (that is P3). On a spec the field is omitted while absent, so every stored spec keeps its JSON and `canonical_*_hash`;
 inside the block every empty list is omitted too. An empty-but-present block (`permissions: {}`) is kept: later it will
 mean "the spec uses nothing".
@@ -19,8 +19,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 from eap_schemas._omit import OmitNoneModel
-from eap_schemas.http_request import EMBEDDED_REF
-from eap_schemas.secrets import is_secret_ref
+from eap_schemas.secrets import secret_names
 
 HTTP_REQUEST_TOOL = "http.request"
 MAX_ENTRIES = 200
@@ -36,12 +35,18 @@ class AgentPermission(OmitNoneModel):
     version: int | None = Field(default=None, ge=1)
 
 
+class WorkflowPermission(OmitNoneModel):
+    workflow_id: str = Field(min_length=1, max_length=64)
+    version: int | None = Field(default=None, ge=1)
+
+
 class Permissions(OmitNoneModel):
     secrets: tuple[str, ...] = Field(default=(), max_length=MAX_ENTRIES)
     knowledge_bases: tuple[str, ...] = Field(default=(), max_length=MAX_ENTRIES)
     mcp: tuple[McpPermission, ...] = Field(default=(), max_length=MAX_ENTRIES)
     http_hosts: tuple[str, ...] = Field(default=(), max_length=MAX_ENTRIES)
     agents: tuple[AgentPermission, ...] = Field(default=(), max_length=MAX_ENTRIES)
+    workflows: tuple[WorkflowPermission, ...] = Field(default=(), max_length=MAX_ENTRIES)
     tools: tuple[str, ...] = Field(default=(), max_length=MAX_ENTRIES)
 
     @model_serializer(mode="wrap")
@@ -109,6 +114,7 @@ def implied_permissions(spec: dict[str, Any], kind: Literal["agent", "workflow"]
     mcp: dict[str, list[str]] = {}
     hosts: set[str] = set()
     agents: dict[tuple[str, int | None], None] = {}
+    workflows: dict[tuple[str, int | None], None] = {}
     tools: list[str] = []
     dynamic: list[str] = []
 
@@ -131,6 +137,10 @@ def implied_permissions(spec: dict[str, Any], kind: Literal["agent", "workflow"]
             if isinstance(ref, dict) and isinstance(ref.get("agent_id"), str):
                 version = ref.get("version")
                 agents[(ref["agent_id"], version if isinstance(version, int) and not isinstance(version, bool) else None)] = None
+        for ref in spec.get("workflow_tools") or []:
+            if isinstance(ref, dict) and isinstance(ref.get("workflow_id"), str):
+                version = ref.get("version")
+                workflows[(ref["workflow_id"], version if isinstance(version, int) and not isinstance(version, bool) else None)] = None
     else:
         for path, step in _walk(spec.get("steps"), "steps"):
             step_type = step.get("type")
@@ -159,11 +169,7 @@ def implied_permissions(spec: dict[str, Any], kind: Literal["agent", "workflow"]
     # Secret refs: an exact `secret:<name>` string, or one embedded in a header value, anywhere in the spec but not in
     # prose fields (an agent's instructions and a workflow's description never resolve a secret).
     for path, text in _strings({k: v for k, v in spec.items() if k not in ("instructions", "description")}):
-        name = is_secret_ref(text)
-        if name is not None:
-            secrets.add(name)
-        else:
-            secrets.update(EMBEDDED_REF.findall(text))
+        secrets.update(secret_names(text, embedded=True))
     # A computed secret reference: `$template` that builds a `secret:` prefix at run time.
     for path, node in _walk(spec):
         template = node.get("$template")
@@ -176,6 +182,7 @@ def implied_permissions(spec: dict[str, Any], kind: Literal["agent", "workflow"]
         mcp=tuple(McpPermission(server=server, tools=tuple(names) or ("*",)) for server, names in sorted(mcp.items())),
         http_hosts=tuple(sorted(hosts)),
         agents=tuple(AgentPermission(agent_id=a, version=v) for a, v in agents),
+        workflows=tuple(WorkflowPermission(workflow_id=w, version=v) for w, v in workflows),
         tools=tuple(tools),
     )
     return ImpliedReport(permissions=permissions, dynamic=bool(dynamic), dynamic_paths=tuple(dynamic))
@@ -206,5 +213,6 @@ def grant_uses(spec: dict[str, Any], kind: Literal["agent", "workflow"]) -> Gran
 
 
 __all__ = [
-    "AgentPermission", "GrantUses", "ImpliedReport", "McpPermission", "Permissions", "grant_uses", "implied_permissions",
+    "AgentPermission", "GrantUses", "ImpliedReport", "McpPermission", "Permissions", "WorkflowPermission", "grant_uses",
+    "implied_permissions",
 ]

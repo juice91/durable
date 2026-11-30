@@ -297,11 +297,12 @@ def test_find_unfinished_cancels_threshold_kind_and_limit(run_store, event_log, 
     _age_cancel(engine, older, 600)
     _age_cancel(engine, younger, 10)
     _age_cancel(engine, agent_run, 600)
-    assert _mine(run_store, tenant) == [str(older)]  # too young and non-workflow runs are skipped
-    assert sorted(_mine(run_store, tenant, timedelta(seconds=5))) == sorted([str(older), str(younger)])
+    assert _mine(run_store, tenant) == [str(older), str(agent_run)]  # too young is skipped; an agent run is not
+    everything = [str(older), str(agent_run), str(younger)]
+    assert sorted(_mine(run_store, tenant, timedelta(seconds=5))) == sorted(everything)
     assert len(run_store.find_unfinished_cancels(timedelta(seconds=5), limit=1)) <= 1
     mine = [r for r in run_store.find_unfinished_cancels(timedelta(seconds=5), limit=10000) if r["tenant_id"] == tenant]
-    assert [r["run_id"] for r in mine] == [str(older), str(younger)]  # oldest request first
+    assert [r["run_id"] for r in mine] == everything  # oldest request first
     assert all(isinstance(r["requested_at"], datetime) for r in mine)
 
 

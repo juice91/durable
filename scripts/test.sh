@@ -24,7 +24,7 @@ if docker info >/dev/null 2>&1; then
 else
     echo "== SKIP tests/scripts/pgvector-upgrade-test.sh (Docker is not running)"
 fi
-# AG-UI smoke (AGUI.14): @ag-ui/client 1.0.3 against a throwaway Postgres, API and worker
+# AG-UI smoke (AGUI.14): @ag-ui/client 1.0.5 against a throwaway Postgres, API and worker
 # (ports 54349, 8200, 8209; never the dev stack), removed afterwards; needs Docker.
 if docker info >/dev/null 2>&1; then
     run timeout 600 bash tests/ag-ui-smoke/run.sh

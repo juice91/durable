@@ -29,11 +29,16 @@ userinfo endpoint (cached 5 minutes); `sub`, `org_id` and `display_name` are the
 
 `MembershipSource`: list, invite, change role and remove, through the ZITADEL Management API as a machine user (the JWT
 profile grant; the key is `EAP_ZITADEL_MACHINE_KEY`). A member is a user of the tenant's org with a grant on the project.
+Roles count only from an active grant of an active user of that org; any other member is listed without roles
+(`docs/iam.md`, "Which grants and users carry roles"). User states are read with `POST /management/v1/users/_search`.
 Invite creates the human user through `POST /v2/users/human` with an e-mail code (ZITADEL needs SMTP configured to send
 it; without SMTP the admin sets the user's password in the ZITADEL console) and grants the role. Where the machine user
 lacks `user.write` in the organisation (asked with `POST /auth/v1/permissions/zitadel/me/_search`, cached a minute) it
 only grants a role to a user who already exists, and refuses a new address with `no_user_creation`. The last admin can
-never be demoted or removed. Without the machine user's key the source is not `configured` and the capabilities answer omits it
+never be demoted or removed. The check is read-then-write: the plug-in serialises its writes within one process, and
+the platform API serialises them per tenant across replicas with a Postgres advisory lock. The grant search the check
+reads can be about a minute behind, so the API also does not count an admin it demoted or removed in the last 10 minutes
+(`docs/iam.md`). Without the machine user's key the source is not `configured` and the capabilities answer omits it
 (Studio hides the Members page).
 
 ## Configuration
@@ -85,6 +90,17 @@ To remove it, in this order (otherwise people who sign in to Access through ZITA
 2. In the ZITADEL console: Projects, `durable`, Applications, `Cloudflare Access`, delete.
 3. Delete the stored client secret (`EAP_ZITADEL_ACCESS_CLIENT_SECRET`), and stop passing `--cloudflare-access`: a run
    with it creates the application again.
+
+### The Bot API server (optional)
+
+```sh
+python -m eap_iam_zitadel.bootstrap --bot-app --bot-url https://bot.example.com --bot-secret-file <new file> \
+  --key-file <instance-owner-key.json>          # add --dry-run first (no secret file needed then)
+```
+
+Creates or repairs the confidential web application `Durable Bot API` and keeps the instance's refresh token lifetimes
+at 30 days or more. The client secret goes to the new owner-only file, never to stdout: store it, then delete the file.
+`--rotate-bot-secret` issues a new one. Settings, scopes and the reasons: [IAM](../../docs/iam.md#the-bot-api-server).
 
 ## Platform users and instance policy
 

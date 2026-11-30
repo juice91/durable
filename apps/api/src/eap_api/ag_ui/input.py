@@ -1,7 +1,7 @@
 """AG-UI input mapping (AGUI.5): a `RunAgentInput` body onto the shared run-start path.
 
 Plan: an internal design note, D3 (threadId), D4 (runId, fingerprint), D5 (the
-tail), D10 (client tools), D11 (ignored state and context), D15 (resume entries), D16 (what keys
+tail), D10 (client tools), D11 (ignored state; `context` is kept), D15 (resume entries), D16 (what keys
 may not do), D18 (limits). Protocol-agnostic on purpose: the body is read as plain JSON with our
 own lenient parsing (the AG-UI 1.0 `RunAgentInput` shape), so this module needs no `ag_ui` import.
 
@@ -33,7 +33,11 @@ What it does, in order (`parse_run_agent_input`):
   never a tool result, never reaches `check_tool_results` or `resume_with_input`, and is not in
   the fingerprint, so a body with and without it is the same run. A tool message for any other
   call id is read as before (and is 422 when it answers no pending client call).
-- `state`, `context`, `parentRunId`, `protocolVersion` and unknown fields: accepted and ignored.
+- `context`: kept as sent (`AgUiInput.context`, a list; anything else is none). What an entry does
+  is decided by the agent's run options (`eap_api.services.run_options.context_of_run`: a
+  description naming a `context_fields` field supplies its value; the others reach the model only
+  for an agent with `accept_client_context`). Workflows read none of it. Not in the fingerprint.
+- `state`, `parentRunId`, `protocolVersion` and unknown fields: accepted and ignored.
 - No user text, no tool result and no resume entry: 422 `no_new_input`.
 
 Routes call `parse_run_agent_input_async` (the threadpool), never the sync parse on the event
@@ -67,6 +71,8 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ValidationError
 
 from eap_api.request_guard import guarded_json_route
+from eap_api.services.access import Access
+from eap_api.services.run_authoring import RESOURCE_NOT_ALLOWED, refused_option
 from eap_schemas import AgentSpec, ModelRef, ModelSettings
 from eap_schemas.client_tools import (
     MAX_AGUI_INPUT_BYTES,
@@ -138,9 +144,6 @@ RESUME_DUPLICATE = "resume_duplicate"
 RESUME_MISSING_INTERRUPT = "resume_missing_interrupt"
 RESUME_UNKNOWN_INTERRUPT = "resume_unknown_interrupt"
 WORKFLOW_INPUT_INVALID = "workflow_input_invalid"
-DRAFT_NOT_ALLOWED = "draft_not_allowed"
-MODEL_OVERRIDE_NOT_ALLOWED = "model_override_not_allowed"
-MODEL_SETTINGS_OVERRIDE_NOT_ALLOWED = "model_settings_override_not_allowed"
 RESOURCE_MISMATCH = "resource_mismatch"
 RESOURCE_ID_INVALID = "resource_id_invalid"
 
@@ -242,7 +245,8 @@ class ResumeEntry:
 
 @dataclass(frozen=True)
 class IgnoredInput:
-    """What the mapping read past (D5, D11), as counts only, for the log."""
+    """What the mapping read past (D5, D11), as counts only, for the log. `context_entries` counts
+    every `context` entry; which of them a run uses depends on the agent."""
 
     messages_before_tail: int = 0
     tail_by_role: dict[str, int] = field(default_factory=dict)
@@ -254,7 +258,7 @@ class IgnoredInput:
         return {
             "agui_ignored_messages": self.messages_before_tail + sum(self.tail_by_role.values()),
             "agui_ignored_tail_roles": dict(sorted(self.tail_by_role.items())),
-            "agui_ignored_context": self.context_entries,
+            "agui_context_entries": self.context_entries,
             "agui_state_present": self.state_present,
             "agui_resume_echoes": self.resume_echoes,
         }
@@ -294,6 +298,8 @@ class AgUiInput:
     input_messages: tuple[tuple[str, str], ...] = ()
     # (message id, attachment ids) of the kept user messages that reference uploaded files (W2.4).
     attachments: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # `context` as sent. Page data: never in a repr, a log or an error.
+    context: tuple[Any, ...] = field(default=(), repr=False)
 
     @property
     def has_user_input(self) -> bool:
@@ -668,6 +674,7 @@ def parse_run_agent_input(body: Any) -> AgUiInput:
         options=options,
         resume=resume,
         ignored=ignored,
+        context=tuple(context) if isinstance(context, list) else (),
     )
     logger.info("ag-ui input mapped", extra=ignored.log_fields())
     return mapped
@@ -695,7 +702,8 @@ FINGERPRINT_VERSION = 1
 def fingerprint_payload(mapped: AgUiInput) -> dict[str, Any]:
     """What the fingerprint covers: the new input, the tool results, the resume entries, the client
     tools and every run option. Not ids (the row is keyed by them), not ignored history, state or
-    context, so a forged history never changes it. Order-free collections are sorted: tool results
+    context, so a forged history never changes it, and a page whose context has changed since the
+    first POST attaches to the recorded run (which keeps the context it was recorded with). Order-free collections are sorted: tool results
     by call id, resume entries by interrupt id, tools by name. An absent and an empty
     requestContext are the same.
 
@@ -861,31 +869,23 @@ def check_thread_resource(conversation: dict[str, Any], options: AgUiRunOptions)
 # --------------------------------------------------------------------------- checks needing context
 
 
-def check_principal_options(options: AgUiRunOptions, *, is_api_key: bool) -> None:
-    """D16: an API key may not run the draft or override the model or its settings (403). The dev bearer may."""
-    if not is_api_key:
+def check_principal_options(options: AgUiRunOptions, access: Access, kind: str, target_id: str) -> None:
+    """D16: the run options that need more than `run` on the target (403; eap_api.services.run_authoring, the rule of
+    every entry point). An API key never runs the draft or overrides the model over AG-UI. Asks the policy engine, so
+    call it off the event loop."""
+    refused = refused_option(
+        access, kind, target_id, keys_may_author=False, version=options.version, model=options.model,
+        model_settings=options.model_settings, resource_id=options.resource_id,
+    )
+    if refused is None:
         return
-    if options.version == "draft":
-        raise AgUiInputError(
-            status.HTTP_403_FORBIDDEN,
-            DRAFT_NOT_ALLOWED,
-            ["forwardedProps", "pydanticos", "version"],
-            "an API key may not run the draft",
-        )
-    if options.model is not None:
-        raise AgUiInputError(
-            status.HTTP_403_FORBIDDEN,
-            MODEL_OVERRIDE_NOT_ALLOWED,
-            ["forwardedProps", "pydanticos", "model"],
-            "an API key may not override the model",
-        )
-    if options.model_settings is not None and options.model_settings.set_values():
-        raise AgUiInputError(
-            status.HTTP_403_FORBIDDEN,
-            MODEL_SETTINGS_OVERRIDE_NOT_ALLOWED,
-            ["forwardedProps", "pydanticos", "modelSettings"],
-            "an API key may not override the model settings",
-        )
+    key_never = access.principal.kind == "api_key" and refused.code != RESOURCE_NOT_ALLOWED
+    who = "an API key may not" if key_never else "you need the right to edit the target to"
+    head, *rest = refused.field.split("_")
+    field = head + "".join(word.title() for word in rest)  # the AG-UI option names are camelCase
+    raise AgUiInputError(
+        status.HTTP_403_FORBIDDEN, refused.code, ["forwardedProps", "pydanticos", field], f"{who} {refused.what}"
+    )
 
 
 def server_tool_names(spec: AgentSpec) -> frozenset[str]:

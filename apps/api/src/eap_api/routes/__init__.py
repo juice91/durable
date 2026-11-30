@@ -2,7 +2,7 @@
 
 import logging
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Body, HTTPException, Query, status
 from fastapi.responses import JSONResponse
@@ -67,11 +67,14 @@ def list_agents(
     service: AgentServiceDep,
     archived: bool = False,
     include_system: bool = False,
+    kind: Literal["bot"] | None = None,
 ) -> list[dict]:
     """List the current tenant's agents: the active ones, or with `?archived=true` the archived
     ones only (see eap_api.agent_archive). The Architect's drafter helpers (`builtin_role ==
-    "drafter"`) are left out unless `?include_system=true`; they stay reachable by id."""
-    return JSONResponse(content=service.list(principal.tenant_id, archived=archived, include_system=include_system))
+    "drafter"`) are left out unless `?include_system=true`; they stay reachable by id. `?kind=bot` lists the Bots
+    only: agents whose published version has a `bot` section (their draft's while there is no version)."""
+    agents = service.list(principal.tenant_id, archived=archived, include_system=include_system, kind=kind)
+    return JSONResponse(content=agents)
 
 
 @router.get(

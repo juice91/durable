@@ -23,3 +23,5 @@ curl -X POST "$API/api/v1/workflows/$WORKFLOW_ID/schedules" -H "Authorization: B
   created: the schedule is stopped and says why in `last_error`.
 - A missed window (the workers were down) fires **once**, not once for every minute that was missed.
 - The run id is derived from the schedule and the fire time, so a crash during a tick cannot start the same fire twice.
+  If that id already names a run the schedule did not create, that fire is passed over: `last_error` is
+  `derived_run_mismatch` until the next fire succeeds, and the schedule stays active.

@@ -19,6 +19,7 @@ from typing import Any
 
 from sqlalchemy import text
 
+from eap_schemas.run_queue import run_queue_target
 from worker_tests.conftest import wait_for
 
 
@@ -110,7 +111,7 @@ def enqueue_workflow_run(
     )
     client.enqueue(
         {
-            "queue_name": "eap-agent-runs",
+            **run_queue_target(tenant_id),
             "workflow_name": "eap.workflow_run",
             "workflow_id": str(run_id),
             "app_version": app_version,

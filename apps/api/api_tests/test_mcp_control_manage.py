@@ -22,7 +22,7 @@ pytestmark = requires_pg
 MANAGE_TOOLS = {
     "agent.save_draft", "agent.publish", "agent.archive", "agent.chat", "workflow.save_draft", "workflow.publish",
     "workflow.archive", "workflow.run.start", "workflow.run.cancel", "workflow.schedule.set", "kb.create", "kb.source.create",
-    "kb.source.sync", "settings.connection.create", "mcp.server.install", "mcp.server.runtime", "approvals.decide",
+    "kb.source.sync", "kb.update", "kb.reextract", "settings.connection.create", "mcp.server.install", "mcp.server.runtime", "approvals.decide",
 }
 SPEC = {"name": "Drafted", "instructions": "Help.", "model": {"provider": "test", "name": "echo"}}
 
@@ -63,6 +63,7 @@ def test_every_mutation_is_refused_without_the_manage_scope(world):
         "kb.create": {"name": "x", "embedding_model": "test:hash"},
         "kb.source.create": {"kb_id": some, "connection_id": some, "name": "x", "provider": "fake"},
         "kb.source.sync": {"kb_id": some, "source_id": some, "mode": "full"},
+        "kb.update": {"kb_id": some, "pdf_images": "off"}, "kb.reextract": {"kb_id": some},
         "settings.connection.create": {"name": "x", "config": {"provider": "fake"}},
         "mcp.server.install": {"catalog_name": "x"}, "mcp.server.runtime": {"server_id": some, "action": "stop"},
         "approvals.decide": {"run_id": some, "kind": "tool", "key": "k", "decision": "approve"},
@@ -188,6 +189,80 @@ def test_kb_connection_and_source_tools(world, monkeypatch):
     assert [s["run_id"] for s in syncs.data["items"]] == [sync.data["run_id"]]
 
 
+def _audit(world, tenant, tool):
+    return [row[0] for row in world.sql(
+        "SELECT outcome FROM audit_log WHERE tenant_id = :t AND action = :a ORDER BY at", t=tenant, a=f"mcp.{tool}")]
+
+
+def test_kb_update_changes_the_image_setting_and_description_with_the_rest_refusals(world, monkeypatch):
+    monkeypatch.setenv("EAP_ALLOWED_EMBEDDING_MODELS", "test:*")
+    tenant, h = world.tenant_of()
+    key = manage_key(world, h)
+    kb_id = world.call(key, "kb.create", {"name": "sheets", "embedding_model": "test:hash"}).data["id"]
+    other = world.call(key, "kb.create", {"name": "other", "embedding_model": "test:hash"})
+    assert not other.is_error, other.data
+
+    monkeypatch.setenv("EAP_IMAGE_EMBEDDING_MODELS", "litellm:other")
+    assert world.call(key, "kb.get", {"kb_id": kb_id}).data["image_capable"] is False
+    refused = world.call(key, "kb.update", {"kb_id": kb_id, "pdf_images": "pages"})
+    assert refused.is_error and refused.error["code"] == "image_model_required", refused.data
+    assert "EAP_IMAGE_EMBEDDING_MODELS" in refused.error["message"]
+
+    monkeypatch.setenv("EAP_IMAGE_EMBEDDING_MODELS", "test:*")
+    on = world.call(key, "kb.update", {"kb_id": kb_id, "pdf_images": "pages", "description": "Datasheets"})
+    assert not on.is_error, on.data
+    assert on.data["chunking"]["extract"] == {"pdf_images": "pages"} and on.data["description"] == "Datasheets"
+
+    # A field left out stays as it is; an empty description clears it; "off" removes the setting.
+    renamed = world.call(key, "kb.update", {"kb_id": kb_id, "name": "Datasheets"})
+    assert renamed.data["name"] == "Datasheets" and renamed.data["description"] == "Datasheets", renamed.data
+    cleared = world.call(key, "kb.update", {"kb_id": kb_id, "description": "", "pdf_images": "off"})
+    assert cleared.data["description"] is None and "extract" not in cleared.data["chunking"], cleared.data
+
+    assert world.call(key, "kb.update", {"kb_id": kb_id, "pdf_images": "all"}).error["code"] == "invalid"
+    assert world.call(key, "kb.update", {"kb_id": kb_id, "name": "other"}).error["code"] == "conflict"
+    assert world.call(key, "kb.update", {"kb_id": kb_id, "description": "a\u0000b"}).error["code"] == "invalid"
+    assert world.call(key, "kb.update", {"kb_id": str(uuid.uuid4()), "pdf_images": "off"}).error["code"] == "not_found"
+    outcomes = _audit(world, tenant, "kb.update")
+    assert outcomes.count("success") == 3 and outcomes.count("failed") == 5, outcomes
+
+    _, stranger = world.tenant_of("mallory")
+    theirs = world.call(manage_key(world, stranger), "kb.update", {"kb_id": kb_id, "description": "mine now"})
+    assert theirs.error["code"] == "not_found"
+
+
+def test_kb_reextract_selects_outdated_documents_by_default_and_every_document_when_asked(world, monkeypatch):
+    from eap_api.mcp_control import tools_manage
+
+    monkeypatch.setenv("EAP_ALLOWED_EMBEDDING_MODELS", "test:*")
+    tenant, h = world.tenant_of()
+    key = manage_key(world, h)
+    kb_id = world.call(key, "kb.create", {"name": "docs", "embedding_model": "test:hash"}).data["id"]
+    with world.rest() as c:
+        for name in ("a.md", "b.md"):
+            r = c.put(f"/knowledge-bases/{kb_id}/documents/{name}", json={"content": "# T\n\ntext", "mime_type": "text/markdown"}, headers=h)
+            assert r.status_code == 202, r.text
+    ingests = len(world.fake.calls)
+
+    nothing = world.call(key, "kb.reextract", {"kb_id": kb_id})
+    assert not nothing.is_error, nothing.data
+    assert (nothing.data["selected"], nothing.data["started"]) == (0, 0) and len(world.fake.calls) == ingests
+
+    monkeypatch.setattr(tools_manage, "REEXTRACT_DOCUMENT_LIMIT", 1)
+    every = world.call(key, "kb.reextract", {"kb_id": kb_id, "only_outdated": False})
+    assert not every.is_error, every.data
+    assert (every.data["selected"], every.data["started"], every.data["failed"]) == (2, 2, 0), every.data
+    assert [d["document_key"] for d in every.data["documents"]] == ["a.md"] and every.data["documents_truncated"] is True
+    assert "knowledge_base" not in every.data
+    assert len(world.fake.calls) == ingests + 2
+
+    assert world.call(key, "kb.reextract", {"kb_id": str(uuid.uuid4())}).error["code"] == "not_found"
+    assert _audit(world, tenant, "kb.reextract") == ["success", "success", "failed"]
+    _, stranger = world.tenant_of("mallory")
+    theirs = world.call(manage_key(world, stranger), "kb.reextract", {"kb_id": kb_id, "only_outdated": False})
+    assert theirs.error["code"] == "not_found" and len(world.fake.calls) == ingests + 2
+
+
 def test_mcp_server_install_never_takes_a_secret_value_and_runtime_controls_a_managed_pod(world):
     from eap_run_store.secrets import SecretStore
     from eap_secrets import load_keyring
@@ -259,7 +334,8 @@ def test_an_allowlisted_manage_key_cannot_create_or_touch_other_resources(world)
 def test_agent_chat_and_approvals_decide_through_a_real_worker(live_world):
     w = live_world
     _tenant, h = w.tenant_of()
-    key = manage_key(w, h)
+    # A key decides approvals only with the scope for it, and only of runs it started.
+    key = w.make_key(h, scopes=["agui:run", "manage", "approvals:own"])
     spec = {"name": "Ticketer", "instructions": "Open a ticket for the user's problem, then confirm it.",
             "model": {"provider": "test", "name": "ticket"}, "tools": ["tickets.create"],
             "approvals": {"tools": ["tickets.create"]}}

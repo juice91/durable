@@ -10,12 +10,12 @@ import {
   validateRange,
   MAX_BUCKETS,
   OPERATION_LABELS,
-  type MetricsKind,
   type MetricsOperation,
   type MetricsPageState,
   type RangePreset,
 } from "@/lib/metrics";
 import { Select } from "@/components/ui/Select";
+import { RUN_KIND_LABELS, RUN_KINDS, type RunKind } from "@/lib/runs";
 
 export interface MetricsFilterBarProps {
   state: MetricsPageState;
@@ -167,13 +167,11 @@ export function MetricsFilterBar({
             </label>
             <label className={labelCls}>
               Kind
-              <Select aria-label="Kind" className={control} value={state.kind ?? ""} onValueChange={(v) => set({ kind: (v || null) as MetricsKind | null })}>
+              <Select aria-label="Kind" className={control} value={state.kind ?? ""} onValueChange={(v) => set({ kind: (v || null) as RunKind | null })}>
                 <option value="">All kinds</option>
-                <option value="agent">Agent</option>
-                <option value="workflow">Workflow</option>
-                <option value="tool">Tool</option>
-                <option value="kb_ingest">Knowledge ingest</option>
-                <option value="eval">Eval</option>
+                {RUN_KINDS.map((kind) => (
+                  <option key={kind} value={kind}>{RUN_KIND_LABELS[kind]}</option>
+                ))}
               </Select>
             </label>
             <label className={labelCls}>

@@ -27,7 +27,8 @@ pytestmark = pytest.mark.usefixtures("secrets_key")
 
 class ToolServer:
     """FastMCP over Streamable HTTP in a uvicorn thread with `add`, `boom` (the tool raises) and
-    `leak` (returns the Authorization header value it was called with)."""
+    `leak` (returns the Authorization header value it was called with); with `required_auth` set it answers 401
+    unless Authorization matches."""
 
     def __init__(self, required_auth: str | None = None) -> None:
         from fastmcp import FastMCP
@@ -57,6 +58,11 @@ class ToolServer:
         inner = mcp.http_app(path="/mcp")
 
         async def app(scope, receive, send):
+            if required_auth is not None and scope["type"] == "http":
+                if dict(scope["headers"]).get(b"authorization", b"").decode() != required_auth:
+                    await send({"type": "http.response.start", "status": 401, "headers": [(b"content-length", b"0")]})
+                    await send({"type": "http.response.body", "body": b""})
+                    return
             await inner(scope, receive, send)
 
         self.server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))

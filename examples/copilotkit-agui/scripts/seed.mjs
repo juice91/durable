@@ -70,6 +70,14 @@ const gated = await publishAgent({
   tools: ["tickets.create"],
   approvals: { tools: ["tickets.create"] },
 });
+// A context field the page fills with a readable (app/chat.tsx, PageContext). The scripted
+// test:context model answers with its instructions, so the rendered value is visible.
+const pageAware = await publishAgent({
+  name: "Demo page context",
+  instructions: "The user is on the {{context.page}} page of the shop. Answer about that page.",
+  model: model("context"),
+  context_fields: [{ name: "page", type: "enum", values: ["orders", "billing", "settings"], description: "The open page" }],
+});
 const echo = await publishAgent({ name: "Demo echo", instructions: "Echo.", model: model("echo") });
 const workflow = await call("POST", "/workflows", {
   spec: {
@@ -83,7 +91,19 @@ const workflow = await call("POST", "/workflows", {
   },
 });
 await call("POST", `/workflows/${workflow.id}/versions`);
-const created = await call("POST", "/api-keys", { name: "CopilotKit example" });
+// approvals:own lets the example's Approve and Deny buttons answer runs this key started; naming
+// scopes replaces the default, so agui:run is listed too.
+const created = await call("POST", "/api-keys", { name: "CopilotKit example", scopes: ["agui:run", "approvals:own"] });
+
+// What the API answered goes into a file of NAME=value lines: take only the characters ids and keys are made of.
+function envValue(what, value) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]+$/.test(value)) throw new Error(`unexpected ${what} in the API's answer`);
+  return value;
+}
+const ids = Object.fromEntries(
+  Object.entries({ assistant, browserTools, gated, pageAware, workflow: workflow.id }).map(([what, id]) => [what, envValue(`${what} id`, id)]),
+);
+const apiKey = envValue("API key", created.key);
 
 const here = dirname(fileURLToPath(import.meta.url));
 const envFile = join(here, "..", ".env.local");
@@ -92,14 +112,14 @@ writeFileSync(
   [
     `# Written by scripts/seed.mjs for tenant ${tenant}.`,
     `PYDANTICOS_API_URL=${origin.replace(/\/+$/, "")}`,
-    `PYDANTICOS_API_KEY=${created.key}`,
-    `PYDANTICOS_AGENT_ID=${assistant}`,
-    `PYDANTICOS_WORKFLOW_ID=${workflow.id}`,
-    `PYDANTICOS_AGENTS=browserTools=${browserTools},gatedTickets=${gated}`,
+    `PYDANTICOS_API_KEY=${apiKey}`,
+    `PYDANTICOS_AGENT_ID=${ids.assistant}`,
+    `PYDANTICOS_WORKFLOW_ID=${ids.workflow}`,
+    `PYDANTICOS_AGENTS=browserTools=${ids.browserTools},gatedTickets=${ids.gated},pageAware=${ids.pageAware}`,
     "COPILOTKIT_TELEMETRY_DISABLED=true",
     "",
   ].join("\n"),
   { mode: 0o600 },
 );
 console.log(`Seeded tenant ${tenant}; wrote ${envFile} (the key is in that file only).`);
-console.log(`  pydanticosAgent=${assistant}  browserTools=${browserTools}  gatedTickets=${gated}  pydanticosWorkflow=${workflow.id}`);
+console.log(`  pydanticosAgent=${assistant}  browserTools=${browserTools}  gatedTickets=${gated}  pageAware=${pageAware}  pydanticosWorkflow=${workflow.id}`);

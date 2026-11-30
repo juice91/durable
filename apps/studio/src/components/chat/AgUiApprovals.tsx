@@ -25,7 +25,7 @@ export interface AgUiApprovalLookups {
   decision: (runId: string, toolCallId: string) => ToolDecision | null;
 }
 
-/** The resume entry for a decision (`reason` is the comment, at most 500 characters server side). */
+/** The resume entry for a decision (`reason` is the comment, capped like every decision comment). */
 export function resumeEntry(interruptId: string, approved: boolean, comment = ""): AgUiResumeEntry {
   const reason = comment.trim();
   return { interruptId, status: "resolved", payload: reason ? { approved, reason } : { approved } };

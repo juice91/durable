@@ -42,7 +42,12 @@ def _require_single_schema(connection) -> None:
 
 
 def _configure(connection) -> None:
+    caller_owns_transaction = connection.in_transaction()
     _require_single_schema(connection)
+    if not caller_owns_transaction:
+        # The check above began a transaction. End it, so that Alembic begins (and commits) the migration's own: a
+        # revision may then leave it for a statement that cannot run in one (CREATE INDEX CONCURRENTLY, 0048).
+        connection.commit()
     context.configure(
         connection=connection,
         target_metadata=target_metadata(),
@@ -82,10 +87,9 @@ def run_migrations_online() -> None:
 
     engine = create_engine(_database_url(), poolclass=pool.NullPool)
     try:
-        # begin(), not connect(): _configure's search-path query autobegins the connection's
-        # transaction, so Alembic's begin_transaction() joins it as an external one and never
-        # commits; this block commits it (a failed migration rolls everything back).
-        with engine.begin() as connection:
+        # connect(), not begin(): Alembic owns the transaction (see _configure). It commits at the end, and a failed
+        # migration rolls everything back, except what a revision's autocommit block committed before it.
+        with engine.connect() as connection:
             _configure(connection)
             with context.begin_transaction():
                 context.run_migrations()

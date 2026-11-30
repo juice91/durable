@@ -1,9 +1,11 @@
 """Reaching a registered MCP server: the connection test (`tools/list`) and one tool call recorded on the
 tool-run ledger.
 
-A test or call is bounded (EAP_MCP_TEST_TIMEOUT_SECONDS); header values are decrypted for the call only and
-cleared after it; a failure is reduced to a stable code, never exception text. A managed server is started and
-waited for first (eap_api.services.mcp_runtime).
+A test or call is bounded (EAP_MCP_TEST_TIMEOUT_SECONDS); header values are opened for the call only (decrypted,
+and a stored-secret reference replaced, as the worker does: eap_run_store.mcp_headers) and cleared after it; a
+failure is reduced to a stable code, never exception text. A managed server is started and waited for first
+(eap_api.services.mcp_runtime). Under grant enforcement a caller may send only the stored secrets they may grant
+(`permission_denied`), the rule of a direct tool run.
 """
 
 from __future__ import annotations
@@ -24,11 +26,14 @@ from eap_api.mcp_servers.models import McpServerModel, McpServerSecretModel
 from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.mcp_runtime import McpRuntimeService, Target, get_server_or_404, target_of
-from eap_api.services.mcp_servers import keyring, secret_context
+from eap_api.services.mcp_servers import keyring
+from eap_iam import enforcement_requested
 from eap_run_store import EventLog, RunIdConflict, RunStore
 from eap_run_store.definition_errors import DefinitionConflict, DefinitionInvalid, DefinitionNotFound
+from eap_run_store.mcp_headers import HeaderSecretError, OpenedHeaders, open_headers
+from eap_run_store.secrets import SecretStore
 from eap_schemas import mcp_tool_name, status_for_end
-from eap_secrets import DecryptionFailed
+from eap_secrets import SecretsError
 from eap_secrets.outbound import OutboundPolicy
 
 log = logging.getLogger("eap_api.mcp_servers")
@@ -108,6 +113,24 @@ class McpConnectionService(AccessBound):
             ).all()
             return target_of(db, server), [(name, bytes(ct), key_id) for name, ct, key_id in secrets]
 
+    def _open_headers(self, tenant_id: str, server_id: str, sealed: list[tuple[str, bytes, str]]) -> tuple[OpenedHeaders, str | None]:
+        """The headers to send, or the stable code that says why they cannot be (blocking)."""
+        ring = keyring()
+        access = self._access
+        may_use = None
+        if access is not None and enforcement_requested() and access.supports_grants:
+            may_use = lambda name: access.allowed("grant_use", "secret", name)  # noqa: E731
+        try:
+            return open_headers(ring, SecretStore(self._engine, ring), tenant_id, server_id, sealed, may_use), None
+        except HeaderSecretError as exc:
+            log.warning("mcp server header secret reference not used: code=%s tenant=%s server=%s ref=secret:%s",
+                        exc.code, tenant_id, server_id, exc.name)
+            return OpenedHeaders({}), exc.code
+        except SecretsError as exc:  # messages carry no key material
+            self._runtime.log_failure(log, "mcp server secret could not be decrypted", exc, code="secret_unreadable",
+                        tenant_id=tenant_id, server_id=server_id)
+            return OpenedHeaders({}), "secret_unreadable"
+
     def _record_result(self, tenant_id: str, server_id: uuid.UUID, outcome: str, code: str | None) -> None:
         with Session(self._engine) as db:
             server = db.scalar(
@@ -131,17 +154,10 @@ class McpConnectionService(AccessBound):
         policy = self._policy
         target, secrets = await anyio.to_thread.run_sync(self._load_for_test, tenant_id, server_id)
 
-        headers: dict[str, str] = {}
-        code: str | None = None
+        opened, code = OpenedHeaders({}), None
         if secrets:
-            ring = keyring()
-            try:
-                for name, ciphertext, key_id in secrets:
-                    headers[name] = ring.decrypt(ciphertext, key_id, context=secret_context(tenant_id, str(server_id), name))
-            except DecryptionFailed as exc:
-                code = "secret_unreadable"
-                self._runtime.log_failure(log, "mcp server secret could not be decrypted", exc, code=code,
-                            tenant_id=tenant_id, server_id=str(server_id))
+            opened, code = await anyio.to_thread.run_sync(self._open_headers, tenant_id, str(server_id), secrets)
+        headers = opened.headers
 
         url: str | None = None
         info: dict[str, Any] = {}
@@ -167,7 +183,7 @@ class McpConnectionService(AccessBound):
 
         if code is None:
             assert url is not None
-            result = await list_server_tools(url, headers, policy, connection_timeout_s())
+            result = await list_server_tools(url, headers, policy, connection_timeout_s(), opened.secret_values)
             headers.clear()
             if result.status == "ok":
                 await anyio.to_thread.run_sync(self._record_result, tenant_id, server_id, "ok", None)
@@ -177,7 +193,8 @@ class McpConnectionService(AccessBound):
             self._runtime.log_failure(log, "mcp server connection test failed", result.error, code=code,
                         tenant_id=tenant_id, server_id=str(server_id))
 
-        if code != "runtime_starting":  # transient: the stored last result stays what the last real test said
+        # transient, or about this caller: the stored last result stays what the last real test said
+        if code not in ("runtime_starting", "permission_denied"):
             await anyio.to_thread.run_sync(self._record_result, tenant_id, server_id, "error", code)
         return body(status="error", error_code=code, tools=[])
 
@@ -222,17 +239,10 @@ class McpConnectionService(AccessBound):
                 raise DefinitionConflict("run_id is already used by a different run request")
             return _run_body(existing)  # the recorded run; the tool is never called twice
 
-        headers: dict[str, str] = {}
-        code: str | None = None
+        opened, code = OpenedHeaders({}), None
         if secrets:
-            ring = keyring()
-            try:
-                for hname, ciphertext, key_id in secrets:
-                    headers[hname] = ring.decrypt(ciphertext, key_id, context=secret_context(tenant_id, sid, hname))
-            except DecryptionFailed as exc:
-                code = "secret_unreadable"
-                self._runtime.log_failure(log, "mcp server secret could not be decrypted", exc, code=code,
-                            tenant_id=tenant_id, server_id=sid)
+            opened, code = await anyio.to_thread.run_sync(self._open_headers, tenant_id, sid, secrets)
+        headers = opened.headers
 
         timeout = connection_timeout_s()
         schema: dict[str, Any] = {}
@@ -241,7 +251,7 @@ class McpConnectionService(AccessBound):
             url, policy, code = await self._runtime.resolve_target(tenant_id, sid, target, policy)
         if code is None:
             assert url is not None
-            listed = await list_server_tools(url, headers, policy, timeout)
+            listed = await list_server_tools(url, headers, policy, timeout, opened.secret_values)
             if listed.status == "ok":
                 found = next((t for t in listed.tools if t["name"] == tool), None)
                 if found is None:
@@ -292,7 +302,9 @@ class McpConnectionService(AccessBound):
                     await anyio.to_thread.run_sync(record, "tool:tool_run:call", "tool_call", {**call_data, "args": tool_input})
                     called = True
                     try:
-                        result = await call_server_tool(url, headers, policy, timeout, tool, tool_input)
+                        result = await call_server_tool(
+                            url, headers, policy, timeout, tool, tool_input, opened.secret_values
+                        )
                     except Exception as exc:  # the ledger row must never stay `running`
                         # No exception text is stored: it can carry a URL or a header value. The type and
                         # code are logged. The request may have gone out before the raise, so the tool may

@@ -2,7 +2,7 @@
 
 import React from "react";
 import { ComposerPrimitive } from "@assistant-ui/react";
-import { ArrowUp, ShieldCheck } from "lucide-react";
+import { ArrowUp, ShieldCheck, Square } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { ICON_STROKE_WIDTH } from "@/lib/icons";
 import { focusRing } from "@/components/ui/Button";
@@ -23,14 +23,18 @@ export interface ComposerProps {
   attachmentCapabilities?: ModelCapabilities | null;
   /** The attachment adapter's soft note about the last file added. */
   attachmentNotice?: string | null;
+  /** A turn is in progress: shows Stop, which cancels its run. */
+  onStop?: (() => void) | null;
+  /** The cancel is being sent. */
+  stopping?: boolean;
 }
 
 /**
  * The chat composer (inside the thread's assistant-ui runtime): the message box, then a row with the
- * option chips on the left and the output-check hint and Send on the right. Enter sends, Shift+Enter
+ * option chips on the left and the output-check hint, Stop (while a turn runs) and Send on the right. Enter sends, Shift+Enter
  * adds a line. The row wraps, so the chips fit a 375 px screen.
  */
-export function Composer({ chips, outputChecked, notices, placeholder = "Message the agent…", attachments = false, attachmentCapabilities = null, attachmentNotice = null }: ComposerProps) {
+export function Composer({ chips, outputChecked, notices, placeholder = "Message the agent…", attachments = false, attachmentCapabilities = null, attachmentNotice = null, onStop = null, stopping = false }: ComposerProps) {
   return (
     <ComposerPrimitive.Root
       data-testid="chat-composer"
@@ -53,6 +57,22 @@ export function Composer({ chips, outputChecked, notices, placeholder = "Message
               <span className="hidden sm:inline">Output checked before display</span>
               <span className="sr-only sm:hidden">Output checked before display</span>
             </span>
+          ) : null}
+          {onStop ? (
+            <button
+              type="button"
+              aria-label="Stop"
+              title="Stop this turn"
+              data-testid="composer-stop"
+              disabled={stopping}
+              onClick={onStop}
+              className={cn(
+                "inline-flex size-8 items-center justify-center rounded-md border border-border bg-surface text-foreground hover:bg-fill-selected disabled:cursor-not-allowed disabled:opacity-50",
+                focusRing,
+              )}
+            >
+              <Square aria-hidden="true" strokeWidth={ICON_STROKE_WIDTH} className="size-3.5 fill-current" />
+            </button>
           ) : null}
           <ComposerPrimitive.Send
             aria-label="Send message"

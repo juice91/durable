@@ -14,6 +14,7 @@ import uuid
 import pytest
 from sqlalchemy import text
 
+from eap_schemas.run_queue import run_queue_target
 from worker_tests.cancel_acceptance_helpers import (
     Gate, assert_cancelled_tree, ends, gated_echo_model, snapshot, stays, tree_ids, usage_rows,
 )
@@ -122,7 +123,7 @@ def test_cancel_before_start_never_starts_or_calls_a_model(worker, client, api, 
     with worker.engine.connect() as conn:
         version_id = conn.execute(text("SELECT id FROM workflow_versions WHERE workflow_id=:w"), {"w": wf}).scalar_one()
     client.enqueue(
-        {"queue_name": "eap-agent-runs", "workflow_name": "eap.workflow_run", "workflow_id": run_id,
+        {**run_queue_target(tenant), "workflow_name": "eap.workflow_run", "workflow_id": run_id,
          "app_version": APP_VERSION, "delay_seconds": 6},
         run_id, tenant, str(version_id), canonical({}),
     )
@@ -220,7 +221,7 @@ def test_api_crash_between_cascade_and_end_is_finished_by_the_reconciler(
 ):
     from dbos import DBOS
 
-    from eap_api.services import workflow_runs
+    from eap_api.services import run_cancel
     from eap_worker.cancel_reconcile import (
         CANCEL_RECONCILE_SCHEDULE_NAME, ReconcileConfig, apply_cancel_reconcile_schedule,
     )
@@ -230,7 +231,7 @@ def test_api_crash_between_cascade_and_end_is_finished_by_the_reconciler(
     def crash(*_a):
         raise RuntimeError("API died after the cascade")
 
-    monkeypatch.setattr(workflow_runs, "_finish_cancel", crash)
+    monkeypatch.setattr(run_cancel, "_finish_cancel", crash)
     assert _cancel(api, tenant, run_id).status_code == 503
     # The DBOS tree is cancelled but no end was written: the run is stuck without the reconciler.
     assert _dbos_status(client, run_id) == "CANCELLED"
@@ -251,13 +252,13 @@ def test_api_crash_between_cascade_and_end_is_finished_by_the_reconciler(
 
 
 def test_a_retried_cancel_after_the_crash_finishes_at_once(worker, client, api, tenant, defs, gate, monkeypatch):
-    from eap_api.services import workflow_runs
+    from eap_api.services import run_cancel
 
     run_id, ids = _gated_tree(worker, api, tenant, gate)
-    real = workflow_runs._finish_cancel
-    monkeypatch.setattr(workflow_runs, "_finish_cancel", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
+    real = run_cancel._finish_cancel
+    monkeypatch.setattr(run_cancel, "_finish_cancel", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
     assert _cancel(api, tenant, run_id).status_code == 503
-    monkeypatch.setattr(workflow_runs, "_finish_cancel", real)
+    monkeypatch.setattr(run_cancel, "_finish_cancel", real)
     r = _cancel(api, tenant, run_id)
     assert r.status_code == 202 and r.json()["status"] == "failed"
     assert_cancelled_tree(worker.engine, worker.run_store, tenant, ids)

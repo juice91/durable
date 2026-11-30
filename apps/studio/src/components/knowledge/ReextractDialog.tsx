@@ -27,7 +27,7 @@ function documents(n: number): string {
 
 /**
  * "Re-extract outdated": re-extracts the documents whose recorded extractor version is older than
- * the current one, after a dry run shows how many. On a chunker v1 knowledge base it can also move it
+ * the current one (and PDFs without images of the current setting), after a dry run shows how many. On a chunker v1 knowledge base it can also move it
  * to chunker v2, which re-extracts every document. Each document gets a new version and its own
  * ingest run; unchanged sections keep their embeddings, so only changed sections cost anything.
  */
@@ -85,7 +85,7 @@ export function ReextractDialog({ kbId, chunkerVersion, onStarted, onClose }: Re
         <DialogHeader>
           <DialogTitle>Re-extract outdated documents</DialogTitle>
           <DialogDescription>
-            Documents read by an older extractor version get a new version from the same content. Sections whose text did not change keep their embeddings.
+            Documents read by an older extractor version, and PDFs whose images were not extracted with the current image setting, get a new version from the same content. Sections whose text did not change keep their embeddings.
           </DialogDescription>
         </DialogHeader>
         <div className="flex min-w-0 flex-col gap-4">

@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Background workflow tool calls now link their child inside the existing resolve step (a new argument with a default; the step's recorded output is unchanged), the inbox flag recorded at start also covers specs with background workflow tools (a run recorded without it has no safe-point step), and the tick's recorded counts gain a key. No recorded operation of an older run changes."
+}

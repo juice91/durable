@@ -16,6 +16,7 @@ import pytest
 from sqlalchemy import text
 
 from eap_run_store.evals import EvalStore
+from eap_schemas.run_queue import run_queue_target
 from eap_worker.evaluators import (
     EVALUATOR_RAISED,
     NO_COST,
@@ -336,7 +337,7 @@ def test_eval_run_created_before_ac11_now_runs(worker, client, tenant, defs):
     worker.run_store.create_eval_run(tenant, agent_id, 1, suite_id, snapshot, run_id)
     stored = worker.run_store.get_run(tenant, run_id)
     assert stored["status"] in {"queued", "pending", "running"} and results(worker.engine, tenant, run_id) == []
-    client.enqueue({"queue_name": "eap-agent-runs", "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
+    client.enqueue({**run_queue_target(tenant), "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
                     "app_version": APP_VERSION}, str(run_id), tenant, stored["input"])
     run = wait_terminal(worker.run_store, tenant, run_id, timeout=120)
     assert run["status"] == "completed", run

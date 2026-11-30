@@ -1,6 +1,6 @@
 # AG-UI smoke test (AGUI.14)
 
-The official TypeScript client, `@ag-ui/client@1.0.3`, against a real PydanticOS API and worker
+The official TypeScript client, `@ag-ui/client@1.0.5`, against a real PydanticOS API and worker
 with the scripted `test:*` models. It has its own pnpm workspace root and lockfile, so it is not
 part of the repo's workspace.
 
@@ -51,6 +51,7 @@ Every AG-UI call uses that key.
 | `mcp_tool` | `ResumableHttpAgent` | `TOOL_CALL_START/ARGS/END/RESULT` for `mcp__smoke__lookup_order`; the MCP server ran it once |
 | `frontend_tool` | `HttpAgent` | The run ends with success and `pendingToolCallIds`, with no server-side result. The client's tool message continues the next run (`tool said: ...`), and that result is not re-emitted |
 | `previous_turn` | `HttpAgent` | The stream drops after `RUN_STARTED` while a 5 s MCP call runs. The next message gets `RUN_STARTED`, `CUSTOM pydanticos.waiting`, a `MESSAGES_SNAPSHOT` with the missed answer (in the server's order), then its own turn. The slow tool ran once |
+| `context` | `HttpAgent` | `GET /ag-ui/agents/{id}` lists the context field and the flag. A run with two `context` entries: one fills the required field, the other reaches the model in the `<page_context>` block; the thread keeps only the user's text |
 | `structured` | `HttpAgent` | `RUN_FINISHED.result` is the object, also returned by `runAgent()`. One text message holds its JSON. There is no `final_result` tool call |
 | `tool_approval` | `HttpAgent` | `RUN_FINISHED` interrupt (`reason: tool_call`, `toolCallId`, id `approval:{run}:tool:{call}`) and `CUSTOM pydanticos.approval_required`. The resume (approve) gives `pydanticos.approval_decided`, then the tool result in the same durable run. One `tool_result` event in the native log |
 | `tool_approval_copilotkit` | `HttpAgent` | The resume body CopilotKit 1.83 sends: the resume entry plus a `tool` message answering the gated call with the payload. The server drops that echo: no 422, one decision, the tool runs once |

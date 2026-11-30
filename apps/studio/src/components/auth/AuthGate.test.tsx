@@ -47,6 +47,13 @@ describe("AuthGate", () => {
     await waitFor(() => expect(ctl.startLogin).toHaveBeenCalledTimes(1));
   });
 
+  it("keeps the fragment of the page asked for: a connect sign-in lands with its ticket there", async () => {
+    window.history.replaceState(null, "", "/settings?tab=connected-accounts#flow=f1&ticket=fake-ticket");
+    render(<AuthGate enabled><p>page</p></AuthGate>);
+    await waitFor(() => expect(ctl.startLogin).toHaveBeenCalledWith("/settings?tab=connected-accounts#flow=f1&ticket=fake-ticket"));
+    window.history.replaceState(null, "", "/");
+  });
+
   it("enabled with a token: shows the page", () => {
     setTokens({ accessToken: "a", expiresAt: Date.now() + 60_000 });
     render(<AuthGate enabled><p>page</p></AuthGate>);

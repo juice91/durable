@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "an Architect save builds the draft it writes from the stored one inside the same tool call; the saved-spec tools record the same operations and result shapes, and the new bot and supervision arguments are optional"
+}

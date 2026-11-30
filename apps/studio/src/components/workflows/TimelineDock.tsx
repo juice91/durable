@@ -21,6 +21,7 @@ const BAR_CLASSES: Record<NodeState, string> = {
   pending: "bg-transparent",
   running: "bg-[var(--viz-series-1-color)] animate-pulse motion-reduce:animate-none",
   waiting: "bg-warning",
+  sleeping: "bg-info/60",
   completed: "bg-[var(--viz-series-1-color)]",
   failed: "bg-[var(--viz-critical-color)]",
   skipped: "bg-muted-foreground/30",
@@ -129,7 +130,7 @@ export function TimelineDock({ runId, rows, open, height, onOpenChange, onHeight
                       ) : null}
                     </span>
                     <span data-testid="workflow-timeline-duration" className="whitespace-nowrap font-mono text-caption tabular-nums text-muted-foreground">
-                      {row.durationMs !== null ? formatRunDuration(row.startedAt, row.endedAt) : row.state === "running" || row.state === "waiting" ? "in progress" : "—"}
+                      {row.durationMs !== null ? formatRunDuration(row.startedAt, row.endedAt) : row.state === "running" || row.state === "waiting" || row.state === "sleeping" ? "in progress" : "—"}
                     </span>
                   </button>
                   {it ? null : (

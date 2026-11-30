@@ -257,13 +257,56 @@ def test_the_backup_pod_mounts_the_marker_as_an_optional_volume():
 # ---- the migration really is one transaction ----------------------------------------------------------------------
 
 
+# Revisions that may leave the transaction, each only for a concurrent index build and only while the upgrade has
+# written nothing (packages/db/README.md, "Indexes on busy tables"; their own tests prove it against Postgres).
+CONCURRENT_INDEX_REVISIONS = {"0048_subscription_source_index.py"}
+
+
 def test_no_migration_leaves_the_single_transaction():
     """Restoring the old images after a failed migration relies on Postgres rolling all of it back."""
     root = SCRIPTS_DIR.parents[1] / "packages" / "db" / "src" / "eap_db" / "migrations"
     env = (root / "env.py").read_text()
-    assert "with engine.begin() as connection:" in env
+    assert "with engine.connect() as connection:" in env and "connection.commit()" in env
     assert "transaction_per_migration" not in env
+    found = set()
     for path in sorted((root / "versions").glob("*.py")):
         source = path.read_text()
-        for token in ("autocommit_block", "AUTOCOMMIT", 'execute("COMMIT', "execute('COMMIT", "postgresql_concurrently"):
+        for token in ("AUTOCOMMIT", 'execute("COMMIT', "execute('COMMIT", "postgresql_concurrently"):
             assert token not in source, f"{path.name}: {token}"
+        if "autocommit_block" in source:
+            assert "pg_current_xact_id_if_assigned() IS NULL" in source, path.name
+            found.add(path.name)
+    assert found == CONCURRENT_INDEX_REVISIONS
+
+
+def test_the_pooler_is_checked_before_the_migration_and_before_the_platform_starts(tmp_path: Path):
+    proc, log = _up(tmp_path)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    rollout = _at(log, "rollout status deployment/pgbouncer", _at(log, "rollout status statefulset/postgres"))
+    query = _at(log, "exec deployment/pgbouncer", rollout)
+    migrate = _at(log, "patch job migrate", query)
+    _at(log, "scale statefulset/worker --replicas=1", migrate)
+    assert "patch configmap pydanticos-config" not in log
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"STUB_FAIL_ONCE": "rollout status deployment/pgbouncer"},
+        # The pod is ready (its port listens) but a query through it fails.
+        {"STUB_FAIL_SUBSTRING": "deployment/pgbouncer --", "PYDANTICOS_POOLER_TIMEOUT": "0"},
+    ],
+    ids=["rollout", "query"],
+)
+def test_a_broken_pooler_stops_before_the_migration_and_the_restored_release_connects_directly(
+    tmp_path: Path, failure: dict[str, str]
+):
+    proc, log = _up(tmp_path, failure)
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert "patch job migrate" not in log
+    assert "not migrating" in proc.stderr
+    # Unpooled first, so the restored pods never start with an address that does not answer.
+    unpooled = _at(log, 'patch configmap pydanticos-config --type=merge --patch {"data":{"EAP_DATABASE_POOLER":null}}')
+    for line in PREVIOUS:
+        assert _at(log, line) > unpooled
+    assert "connects to Postgres directly" in proc.stderr

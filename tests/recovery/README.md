@@ -19,6 +19,10 @@ Each test gets its own DBOS system schema, application version, executor id and 
 workers recover and dequeue only its own run. Worker processes are stopped and the schema and the
 tenant's rows (runs, events, side effects, fake tickets, agents) are deleted afterwards.
 
+A run row turns terminal inside the step `eap.finish_run`; the workflow records its later steps and its
+DBOS outcome after that. `wait_terminal` and `wait_completed` therefore wait for both; a test that learns
+of the end another way (an API answer) calls `wait_workflow_ended` before it asserts DBOS state.
+
 ## How a crash is made
 
 - Worker: `python -m eap_worker` is started with `EAP_CRASH_AT=<point>` (and `EAP_CRASH_EVENT_KEY`

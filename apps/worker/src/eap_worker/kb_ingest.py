@@ -4,7 +4,7 @@ Hand-off (apps/api/src/eap_api/launcher.py, KB_INGEST_WORKFLOW_NAME): the API in
 kind 'kb_ingest' and enqueues `eap.kb_ingest(run_id, tenant_id, knowledge_base_id, input_json)` on
 its own queue `eap-kb-ingest-fair` (eap_worker.config.KB_INGEST_QUEUE_NAME, partitioned by tenant
 and knowledge base; at most EAP_KB_INGEST_CONCURRENCY, default 2, running per worker) with
-workflow_id = run_id. Runs enqueued on the unpartitioned `eap-kb-ingest` or on `eap-agent-runs`
+workflow_id = run_id. Runs enqueued on the unpartitioned `eap-kb-ingest` or on the run queue of the time
 before those changes still run there. `input_json` is the run's canonical input:
 
     ingest:  {"doc_version": N, "document_id": "<uuid>"}   chunk and embed that version, then switch
@@ -33,6 +33,15 @@ Step layout (each line is a DBOS step, so recovery replays recorded results):
                                         the same total/embedded/pending counts without parsing, with
                                         `inserted` 0 (as kb_chunk's re-execution). Text/Markdown/HTML documents and
                                         runs without the flag keep eap.kb_chunk; reindex never parses
+    eap.kb_extract_images (ingest, docs/knowledge/images.md) after eap.kb_extract_chunk, for a PDF
+                                        whose eap.start_ingest output has `images` (the knowledge base
+                                        wants them and its model takes them): extract the images in a
+                                        second sandbox child, put their bytes in the blob store,
+                                        replace the version's image rows, reuse cached embeddings,
+                                        count again; then ingest_progress {phase: images} (key
+                                        `images:{r}`). It never fails the ingest for an image problem:
+                                        the text goes on without images (`warning`). An image batch
+                                        whose embedding fails drops the version's images the same way
     eap.kb_copy        (reindex)        copy the active chunks into G (no re-chunking), reuse cached
                                         embeddings in G, count what is left
                                         -> cost cap: un-cached approx tokens over EAP_KB_MAX_INGEST_TOKENS
@@ -107,6 +116,7 @@ Events carry counts, ids, models and costs only, never document text.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -129,8 +139,16 @@ from eap_run_store.knowledge import (
     GenerationNotWritable,
     KnowledgeBaseLimitExceeded,
 )
-from eap_schemas.embedding_policy import EmbeddingDimensionMismatch, EmbeddingModelNotAllowed
-from eap_schemas.knowledge import ChunkingConfig, KnowledgeBaseNotFound
+from eap_schemas import settings as platform_settings
+from eap_schemas.embedding_policy import EmbeddingDimensionMismatch, EmbeddingModelNotAllowed, check_model_list
+from eap_schemas.knowledge import (
+    CHUNK_KIND_IMAGE,
+    IMAGE_EXTRACTOR_VERSION,
+    ChunkingConfig,
+    KnowledgeBaseNotFound,
+    image_blob_key,
+    image_extraction_stamp,
+)
 from eap_worker import embeddings as _embeddings
 from eap_worker.crash import crash_point
 from eap_worker.embeddings import is_retryable
@@ -141,6 +159,7 @@ log = logging.getLogger("eap_worker")
 
 KB_INGEST_WORKFLOW_NAME = "eap.kb_ingest"
 INGEST_PROGRESS = "ingest_progress"
+VISION_MODELS_ENV = "EAP_VISION_MODELS"
 
 MAX_INGEST_TOKENS_ENV = "EAP_KB_MAX_INGEST_TOKENS"
 DEFAULT_MAX_INGEST_TOKENS = 2_000_000
@@ -188,6 +207,7 @@ __all__ = [
     "kb_chunk_step",
     "kb_copy_step",
     "kb_extract_chunk_step",
+    "kb_extract_images_step",
     "extract_event_key",
     "EMBED_SPLIT_KEY",
     "MAX_BATCH_CHUNKS",
@@ -232,13 +252,7 @@ class IngestFailed(Exception):
 
 def max_ingest_tokens() -> int:
     """EAP_KB_MAX_INGEST_TOKENS: the per-run budget of un-cached approximate embedding tokens."""
-    raw = os.environ.get(MAX_INGEST_TOKENS_ENV)
-    if raw is None or not raw.strip():
-        return DEFAULT_MAX_INGEST_TOKENS
-    value = int(raw)
-    if value < 1:
-        raise ValueError(f"{MAX_INGEST_TOKENS_ENV} must be a positive integer, got {raw!r}")
-    return value
+    return platform_settings.get(MAX_INGEST_TOKENS_ENV)
 
 
 def _batch_chunks() -> int:
@@ -263,6 +277,18 @@ def validate_settings() -> None:
     max_ingest_tokens()
     _batch_chunks()
     extract_limits()
+    image_caps()
+    for name in (_embeddings.IMAGE_EMBEDDING_MODELS_ENV, VISION_MODELS_ENV):
+        check_model_list(name, platform_settings.get(name))
+
+
+def image_caps() -> tuple[int, int]:
+    """(images, bytes) indexed of one document at most (EAP_KB_IMAGE_MAX_PER_DOCUMENT,
+    EAP_KB_IMAGE_MAX_BYTES_PER_DOCUMENT)."""
+    return (
+        platform_settings.get("EAP_KB_IMAGE_MAX_PER_DOCUMENT"),
+        platform_settings.get("EAP_KB_IMAGE_MAX_BYTES_PER_DOCUMENT"),
+    )
 
 
 def batch_request_key(index: int) -> str:
@@ -351,6 +377,11 @@ def _cancelled(reason: str) -> dict[str, Any]:
 
 def _embedding_failure(exc: BaseException, model_id: str) -> dict[str, Any]:
     """A non-retryable embedding error as a failure code (never the exception's text)."""
+    if isinstance(exc, _embeddings.ImageModelRequired):
+        return _failure(
+            "embedding_model_not_allowed", "ImageModelRequired",
+            f"embedding model '{model_id}' does not take images",
+        )
     if isinstance(exc, EmbeddingModelNotAllowed):
         return _failure(
             "embedding_model_not_allowed", "EmbeddingModelNotAllowed",
@@ -403,6 +434,21 @@ def _worker_extractor(params: dict[str, Any], source: dict[str, Any]) -> str | N
 def extract_event_key(doc_version: int) -> str:
     """The `extracted` event's key: one per document version in a run."""
     return f"extract:{int(doc_version)}"
+
+
+def _wanted_images(extractor: str | None, source: dict[str, Any], run_id: str) -> dict[str, str] | None:
+    """{"mode", "stamp"} when this PDF's images are to be extracted: the knowledge base asks for them
+    and its embedding model takes them. None otherwise (a model that does not is logged)."""
+    if extractor != "pdf":
+        return None
+    config = ChunkingConfig.model_validate(source["chunking"]).extract
+    stamp = image_extraction_stamp(config)
+    if stamp is None or config is None:
+        return None
+    if not _embeddings.image_capable(str(source["embedding_model"])):
+        log.warning("kb_ingest run %s: images skipped, the embedding model takes none (image_model_required)", run_id)
+        return None
+    return {"mode": str(config.pdf_images), "stamp": stamp}
 
 
 def _scope(mode: str, document_id: str | None, doc_version: int | None) -> dict[str, Any]:
@@ -463,6 +509,9 @@ async def start_ingest_step(run_id: str, tenant_id: str, kb_id: str, input_json:
             return {**base, "outcome": "already_active"}
         if source["superseded"]:
             return {**base, "outcome": "superseded"}
+        images = _wanted_images(extractor, source, run_id)
+        if images is not None:
+            base["images"] = images
         store.mark_document_ingesting(tenant_id, document_id, version, run_id)
         return {**base, "outcome": "ok"}
 
@@ -810,6 +859,112 @@ async def kb_extract_chunk_step(
     return await asyncio.to_thread(finish)
 
 
+@DBOS.step(name="eap.kb_extract_images", should_retry=_transient, **STEP_RETRY)
+async def kb_extract_images_step(
+    run_id: str, tenant_id: str, kb_id: str, document_id: str, doc_version: int, mode: str, stamp: str
+) -> dict[str, Any]:
+    """The version's images (docs/knowledge/images.md): extracted in the sandbox, stored in the blob
+    store under their hashes, written as image chunk rows, cached embeddings reused.
+
+    Returns {"status": "ok", "images", "skipped", "warning" (a code, or None), "inserted", "total",
+    "embedded", "pending_tokens"}, or the missing / superseded / stale outcomes of eap.kb_chunk. A
+    problem with the images (the sandbox, the blob store, the chunk cap) is a `warning` with the
+    text's counts, never a failure; then nothing is recorded, so a re-extract tries again. Safe to
+    repeat: blobs are content-addressed and the rows are replaced only where they differ."""
+    from eap_knowledge import ExtractionFailed
+
+    from eap_worker import extract_sandbox
+    from eap_worker.attachments import blob_store
+
+    store = _store()
+
+    def read() -> dict[str, Any]:
+        source = store.get_ingest_source(tenant_id, document_id, doc_version)
+        if source is None or source["document"]["kb_id"] != str(kb_id):
+            kb_gone = store.get_knowledge_base(tenant_id, kb_id) is None
+            return {"outcome": _cancelled("knowledge_base_deleted" if kb_gone else "document_deleted")}
+        base = {"generation": source["generation"], "embedding_model": source["embedding_model"]}
+        if source["already_active"]:
+            return {"outcome": {**base, "status": "already_active"}}
+        if source["superseded"]:
+            return {"outcome": {**base, "status": "superseded"}}
+        return {"base": base, "source": source}
+
+    def counts(base: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        progress = store.embedding_progress(
+            tenant_id, kb_id, base["generation"], document_id=document_id, doc_version=doc_version
+        )
+        return {
+            **base, "status": "ok", "images": 0, "skipped": {}, "warning": None, "inserted": 0, **extra,
+            "total": progress.total, "embedded": progress.embedded, "pending_tokens": progress.pending_tokens,
+        }
+
+    state = await asyncio.to_thread(read)
+    if "outcome" in state:
+        return state["outcome"]
+    base, source = state["base"], state.pop("source")
+    doc = source["document"]
+    max_images, max_bytes = image_caps()
+
+    async def failed(code: str, exc: BaseException) -> dict[str, Any]:
+        log_failure(log, "kb ingest images skipped", exc, code=code, run_id=run_id, tenant_id=tenant_id)
+        return await asyncio.to_thread(counts, base, warning=code)
+
+    try:
+        result = await extract_sandbox.extract_images_in_sandbox(
+            doc["content"], mode=mode, max_images=max_images, max_total_bytes=max_bytes
+        )
+    except ExtractionFailed as exc:
+        return await failed(exc.code, exc)
+    except extract_sandbox.SandboxSpawnFailed as exc:
+        return await failed("extract_failed", exc)
+    del doc["content"]
+    records: list[dict[str, Any]] = []
+    try:
+        blobs = blob_store()
+        for image in result.images:
+            digest = hashlib.sha256(image.data).hexdigest()
+            await blobs.put(
+                image_blob_key(tenant_id, kb_id, digest), _once(image.data), len(image.data), image.media_type
+            )
+            records.append({
+                "sha256": digest, "media_type": image.media_type, "size": len(image.data), "width": image.width,
+                "height": image.height, "page": image.page, "source": image.source, "caption": image.caption,
+                "bbox": list(image.bbox) if image.bbox is not None else None,
+            })
+    except Exception as exc:  # noqa: BLE001 - the store is down or misconfigured: the text goes on
+        return await failed("image_storage_failed", exc)
+    crash_point("kb_extract_images")
+
+    def write() -> dict[str, Any]:
+        try:
+            upserted = store.upsert_image_chunks(
+                tenant_id, document_id, doc_version, base["generation"], records, stamp=stamp,
+                metadata=doc["metadata"] or {}, extractor_version=_extractor_version("pdf"),
+            )
+            store.apply_cached_embeddings(
+                tenant_id, kb_id, base["generation"], document_id=document_id, doc_version=doc_version
+            )
+            return counts(
+                base, images=len(records), skipped=dict(result.skipped),
+                warning=result.warnings[0] if result.warnings else None, inserted=upserted.inserted,
+            )
+        except DocumentNotFound:
+            return _cancelled("document_deleted")
+        except KnowledgeBaseNotFound:
+            return _cancelled("knowledge_base_deleted")
+        except GenerationNotWritable:
+            return {**base, "status": "stale"}
+        except KnowledgeBaseLimitExceeded:
+            return counts(base, warning="knowledge_base_limit_exceeded")
+
+    return await asyncio.to_thread(write)
+
+
+async def _once(data: bytes) -> Any:
+    yield data
+
+
 @DBOS.step(name="eap.kb_copy", should_retry=_transient, **STEP_RETRY)
 async def kb_copy_step(run_id: str, tenant_id: str, kb_id: str, generation: int) -> dict[str, Any]:
     """Reindex: copy the active chunks into the pending `generation` (idempotent), reuse cached
@@ -890,29 +1045,51 @@ def _prepare_batch(
     return {"status": "pending", "batch": [c for c in batch if c.id not in filled], "filled": len(filled)}
 
 
-def _batch_texts(batch: list[Any]) -> tuple[list[str], dict[str, int], int]:
-    """(texts, slot by embed_text_hash, approx tokens): identical texts in one batch embedded once."""
-    texts: list[str] = []
+def _batch_texts(batch: list[Any]) -> tuple[list[Any], dict[str, int], int]:
+    """(inputs, slot by embed_text_hash, approx tokens): identical inputs in one batch embedded once.
+    An input is a text chunk's embed text, or an image chunk's `image` record (a batch holds one
+    kind)."""
+    inputs: list[Any] = []
     slot: dict[str, int] = {}
     tokens = 0
     for c in batch:
         if c.embed_text_hash not in slot:
-            slot[c.embed_text_hash] = len(texts)
-            texts.append(c.embed_text)
+            slot[c.embed_text_hash] = len(inputs)
+            inputs.append(c.image if c.kind == CHUNK_KIND_IMAGE else c.embed_text)
             tokens += c.approx_tokens
-    return texts, slot, tokens
+    return inputs, slot, tokens
+
+
+async def _read_images(tenant_id: str, kb_id: str, records: list[dict[str, Any]]) -> list[tuple[str, bytes]]:
+    """(media type, bytes) of image records, from the blob store."""
+    from eap_worker.attachments import blob_store
+
+    blobs = blob_store()
+    out: list[tuple[str, bytes]] = []
+    for record in records:
+        parts = [part async for part in blobs.open(image_blob_key(tenant_id, kb_id, record["sha256"]))]
+        out.append((record["media_type"], b"".join(parts)))
+    return out
 
 
 async def _call_provider(
-    rt: Any, *, run_id: str, tenant_id: str, key: str, embedding_model: str, texts: list[str],
+    rt: Any, *, run_id: str, tenant_id: str, key: str, embedding_model: str, texts: list[Any],
+    images_of: str | None = None,
 ) -> tuple[Any, dict[str, Any] | None]:
     """(the EmbeddingCall, None) or (None, a text-free failure dict). Retryable provider errors are
     retried here (EMBED_ATTEMPTS, RATE_LIMIT_ATTEMPTS for a rate limit); nothing is re-raised."""
     for attempt in range(max(EMBED_ATTEMPTS, RATE_LIMIT_ATTEMPTS)):
         try:
-            call = await _embeddings.embed_documents(
-                rt.settings, tenant_id=tenant_id, run_id=run_id, request_key=key, model_id=embedding_model, texts=texts
-            )
+            if images_of is None:
+                call = await _embeddings.embed_documents(
+                    rt.settings, tenant_id=tenant_id, run_id=run_id, request_key=key, model_id=embedding_model,
+                    texts=texts,
+                )
+            else:  # `texts` are image records of the knowledge base `images_of`
+                call = await _embeddings.embed_images(
+                    rt.settings, tenant_id=tenant_id, run_id=run_id, request_key=key, model_id=embedding_model,
+                    images=await _read_images(tenant_id, images_of, texts),
+                )
             return call, None
         except Exception as exc:  # noqa: BLE001 - classified here: a text-free failure dict, never re-raised
             limited = is_rate_limited(exc)
@@ -944,6 +1121,24 @@ def _record_refusal(
         {**event_data, "phase": "refused", "batch": index, "refused": reason}, usage=usage,
     )
     return refusal_outcome(reason, mode, embedding_model, embedded, total)
+
+
+def _drop_images(
+    store: KnowledgeStore, *, tenant_id: str, kb_id: str, generation: int, batch: list[Any],
+    failure: dict[str, Any], embedded: int, total: int, run_id: str,
+) -> dict[str, Any]:
+    """An image batch the provider did not embed, in an ingest: the batch's document goes on with its
+    text alone. {"status": "images_dropped", "embedded", "total", "warning"}."""
+    document_id, version = batch[0].document_id, batch[0].doc_version
+    try:
+        store.drop_image_chunks(tenant_id, document_id, version, generation)
+    except (DocumentNotFound, KnowledgeBaseNotFound, GenerationNotWritable) as exc:
+        return _gone_outcome(exc, "ingest")
+    progress = store.embedding_progress(tenant_id, kb_id, generation, document_id=document_id, doc_version=version)
+    log.warning("kb_ingest run %s: images dropped, their embedding failed (%s)", run_id, failure["code"])
+    return {
+        "status": "images_dropped", "embedded": progress.embedded, "total": progress.total, "warning": failure["code"],
+    }
 
 
 def _write_batch(
@@ -1042,10 +1237,19 @@ async def kb_embed_batch_step(
             "written": 0, "filled": filled, "tokens": 0,
         }
     texts, slot, tokens = _batch_texts(batch)
+    images = batch[0].kind == CHUNK_KIND_IMAGE
     call, failure = await _call_provider(
-        rt, run_id=run_id, tenant_id=tenant_id, key=key, embedding_model=embedding_model, texts=texts
+        rt, run_id=run_id, tenant_id=tenant_id, key=key, embedding_model=embedding_model, texts=texts,
+        images_of=kb_id if images else None,
     )
     if failure is not None:
+        if images and mode == "ingest":
+            return await asyncio.to_thread(
+                lambda: _drop_images(
+                    store, tenant_id=tenant_id, kb_id=kb_id, generation=generation, batch=batch, failure=failure,
+                    embedded=embedded_before + filled, total=total, run_id=run_id,
+                )
+            )
         return {**failure, "embedded": embedded_before + filled, "total": total}
     crash_point("kb_batch_before_commit", event_key=key)
     vectors = {c.id: call.vectors[slot[c.embed_text_hash]] for c in batch}
@@ -1135,10 +1339,19 @@ async def kb_embed_call_step(
             "written": 0, "filled": filled, "tokens": 0,
         }
     texts, slot, tokens = _batch_texts(batch)
+    images = batch[0].kind == CHUNK_KIND_IMAGE
     call, failure = await _call_provider(
-        rt, run_id=run_id, tenant_id=tenant_id, key=key, embedding_model=embedding_model, texts=texts
+        rt, run_id=run_id, tenant_id=tenant_id, key=key, embedding_model=embedding_model, texts=texts,
+        images_of=kb_id if images else None,
     )
     if failure is not None:
+        if images and mode == "ingest":
+            return await asyncio.to_thread(
+                lambda: _drop_images(
+                    store, tenant_id=tenant_id, kb_id=kb_id, generation=generation, batch=batch, failure=failure,
+                    embedded=embedded_before + filled, total=total, run_id=run_id,
+                )
+            )
         return {**failure, "embedded": embedded_before + filled, "total": total}
     try:
         blob, dims = pack_vectors(call.vectors)
@@ -1350,6 +1563,7 @@ class _Ctx:
         self.generation: int | None = None
         self.embed_split = False  # P1.C5: runs.input.embed_split (new runs); else eap.kb_embed_batch
         self.extractor: str | None = None  # P1.A3: eap.start_ingest's `extractor` -> eap.kb_extract_chunk
+        self.images: dict[str, str] | None = None  # eap.start_ingest's `images` -> eap.kb_extract_images
 
 
 def _ctx_of(input_json: str) -> _Ctx:
@@ -1416,6 +1630,7 @@ async def _drive(run_id: str, tenant_id: str, kb_id: str, ctx: _Ctx, start: dict
         raise _cancel(start.get("reason", "document_deleted"))
     ctx.generation = start.get("generation")
     ctx.extractor = start.get("extractor") if ctx.mode == "ingest" else None
+    ctx.images = start.get("images") if ctx.mode == "ingest" else None
     if start["outcome"] == "superseded":
         return {"mode": ctx.mode, "status": "superseded"}
     model: str = start["embedding_model"]
@@ -1444,6 +1659,24 @@ async def _drive(run_id: str, tenant_id: str, kb_id: str, ctx: _Ctx, start: dict
             if prep["status"] == "stale":
                 idle_rounds = _idle(idle_rounds, False)
                 continue
+            extracted: dict[str, Any] | None = None
+            if prep["status"] == "ok" and ctx.images is not None:
+                extracted = await kb_extract_images_step(
+                    run_id, tenant_id, kb_id, str(ctx.document_id), int(ctx.doc_version or 0),
+                    ctx.images["mode"], ctx.images["stamp"],
+                )
+                _raise_failure(extracted)
+                if extracted["status"] == "superseded":
+                    return {"mode": ctx.mode, "status": "superseded"}
+                if extracted["status"] == "ok":
+                    counted = {k: extracted[k] for k in ("total", "embedded", "pending_tokens")}
+                    prep = {**prep, **counted, "inserted": prep.get("inserted", 0) + extracted["inserted"]}
+                    ctx.generation = extracted["generation"]
+                else:  # the generation switched, or the version went active, under the step
+                    prep = {**prep, "status": extracted["status"]}
+                if prep["status"] == "stale":
+                    idle_rounds = _idle(idle_rounds, False)
+                    continue
             if prep["status"] == "ok":
                 progressed = prep.get("inserted", 0) > 0
                 if spent + prep["pending_tokens"] > prep["limit"]:
@@ -1461,6 +1694,15 @@ async def _drive(run_id: str, tenant_id: str, kb_id: str, ctx: _Ctx, start: dict
                         "message": progress_message(embedded, total),
                     },
                 )
+                if extracted is not None:
+                    await append_event_step(
+                        run_id, tenant_id, f"images:{round_}", INGEST_PROGRESS,
+                        {
+                            "phase": "images", "generation": ctx.generation, "embedded": embedded, "total": total,
+                            "images": extracted["images"], "skipped": extracted["skipped"],
+                            "warning": extracted["warning"], "message": progress_message(embedded, total),
+                        },
+                    )
                 stale = False
                 while True:
                     out = await embed_batch(
@@ -1476,6 +1718,19 @@ async def _drive(run_id: str, tenant_id: str, kb_id: str, ctx: _Ctx, start: dict
                         break
                     if out["status"] == "done":
                         break
+                    if out["status"] == "images_dropped":
+                        embedded, total = out["embedded"], out["total"]
+                        await append_event_step(
+                            run_id, tenant_id, f"images:{round_}:dropped:{index}", INGEST_PROGRESS,
+                            {
+                                "phase": "images", "generation": ctx.generation, "embedded": embedded,
+                                "total": total, "images": 0, "warning": out["warning"],
+                                "message": progress_message(embedded, total),
+                            },
+                        )
+                        index += 1  # the failed call's request key is spent
+                        progressed = True
+                        continue
                     embedded = out["embedded"]
                     spent += out.get("tokens", 0)
                     if out.get("written", 0) or out.get("filled", 0):

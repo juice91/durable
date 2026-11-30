@@ -6,12 +6,11 @@ import { ApiError, BASE_URL, apiErrorFromResponse, apiHeaders } from "./api";
 import { formatCost } from "./format";
 import type { ModelCapabilities } from "@/lib/attachments";
 import { routes } from "@/lib/routes";
+import { isRunKind, type RunKind } from "./runs";
 import type { TraceFilters } from "./traces";
 
 // ------------------------------------------------------------------------------------- types
 
-/** Run kinds of the `kind` filter; `eval` (AC.17) counts an eval run and its case runs. */
-export type MetricsKind = "agent" | "tool" | "workflow" | "kb_ingest" | "eval";
 export type MetricsInterval = "hour" | "day";
 export type BreakdownBy = "agent" | "model" | "operation";
 
@@ -19,14 +18,15 @@ export type BreakdownBy = "agent" | "model" | "operation";
  * What a model request was for (RM.19; the API's `operation`). All but `memory` partition the usage
  * rows: `embedding` (knowledge base ingest, retrieve, the search tester, semantic recall and index),
  * and among chat requests `moderation`, `observer`, `reflector`, `judge` (AC.17: an eval run's
- * LLM-judge requests) and `chat` (every other model request, failed fallback attempts included).
+ * LLM-judge requests), `scoring` (live LLM-judge scorers: the cost of scoring, in no run's own cost)
+ * and `chat` (every other model request, failed fallback attempts included).
  * `memory` is a filter only: observer, reflector and the recall and index embeddings.
  */
-export type MetricsOperation = "chat" | "moderation" | "observer" | "reflector" | "embedding" | "judge" | "memory";
+export type MetricsOperation = "chat" | "moderation" | "observer" | "reflector" | "embedding" | "judge" | "scoring" | "memory";
 
 /** The operations a `by=operation` breakdown returns (a partition of the requests). */
 export const BREAKDOWN_OPERATIONS: readonly Exclude<MetricsOperation, "memory">[] = [
-  "chat", "embedding", "observer", "reflector", "moderation", "judge",
+  "chat", "embedding", "observer", "reflector", "moderation", "judge", "scoring",
 ];
 
 /** Filter order and labels. */
@@ -38,6 +38,7 @@ export const OPERATION_LABELS: Record<MetricsOperation, string> = {
   reflector: "Reflector",
   moderation: "Moderation",
   judge: "Judge",
+  scoring: "Live scoring",
 };
 
 /** A breakdown row's name for an operation key (unknown keys as they are). */
@@ -105,7 +106,7 @@ export interface MetricsFilterEcho {
   agent_id: string | null;
   model: string | null;
   provider: string | null;
-  kind: MetricsKind | null;
+  kind: RunKind | null;
   /** RM.19 (absent from older APIs). */
   operation?: MetricsOperation | null;
 }
@@ -150,7 +151,7 @@ export interface MetricsFilters {
   agent_id?: string | null;
   model?: string | null;
   provider?: string | null;
-  kind?: MetricsKind | null;
+  kind?: RunKind | null;
   operation?: MetricsOperation | null;
 }
 
@@ -316,7 +317,7 @@ export interface MetricsPageState {
   agent_id: string | null;
   model: string | null;
   provider: string | null;
-  kind: MetricsKind | null;
+  kind: RunKind | null;
   /** RM.19; optional so states built before it stay valid (absent = no operation filter). */
   operation?: MetricsOperation | null;
 }
@@ -327,7 +328,6 @@ export const DEFAULT_PAGE_STATE: MetricsPageState = {
 
 type ParamReader = { get(name: string): string | null };
 
-const KINDS = new Set<string>(["agent", "tool", "workflow", "kb_ingest", "eval"]);
 const OPERATIONS = new Set<string>(Object.keys(OPERATION_LABELS));
 const RANGES = new Set<string>(["24h", "7d", "30d", "90d", "custom"]);
 
@@ -357,7 +357,7 @@ export function parsePageState(params: ParamReader | null | undefined): MetricsP
     agent_id: one("agent_id"),
     model: one("model"),
     provider: one("provider"),
-    kind: kind && KINDS.has(kind) ? (kind as MetricsKind) : null,
+    kind: isRunKind(kind) ? kind : null,
     // Present only when set, so states from before RM.19 compare equal.
     ...(operation && OPERATIONS.has(operation) ? { operation: operation as MetricsOperation } : {}),
   };

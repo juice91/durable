@@ -18,6 +18,8 @@ import time
 import uuid
 from typing import Any, Protocol
 
+import anyio
+import anyio.to_thread
 from sqlalchemy.orm import Session
 
 from eap_api.models import AgentModel
@@ -87,7 +89,9 @@ class SuggesterPorts(Protocol):
         """`(the tenant's suggester agent id, its model id)`, seeding the agent when missing. Raises the
         Architect's `choose_model` DefinitionError when a row is missing and no model exists."""
 
-    def run_drafter(self, suggester_id: str, prompt: str) -> tuple[dict[str, Any], list[str], str, str, str | None]:
+    async def run_drafter(
+        self, suggester_id: str, prompt: str
+    ) -> tuple[dict[str, Any], list[str], str, str, str | None]:
         """One run of the agent and its answer: `(parsed object, assumptions, raw, run_id, model)`."""
 
 
@@ -183,12 +187,23 @@ class ScorerSuggestionService(AccessBound):
         provider, _, name = model_id.partition(":")
         return agent_id, ModelRef(provider=provider, name=name)
 
-    def suggest(
-        self, tenant_id: str, user_id: str, kind: str, target_id: uuid.UUID, *, max: int, include_runs: bool,
+    def _prepare(
+        self, tenant_id: str, user_id: str, kind: str, target_id: uuid.UUID, max: int, include_runs: bool,
         ports: SuggesterPorts,
-    ) -> dict[str, Any]:
-        """Suggest rules for the agent (`kind` "agent") or workflow ("workflow"): `{suggestions, model, dropped}`."""
+    ) -> dict[str, Any] | tuple[tuple[Any, ...], str, ModelRef, str]:
+        """Everything before the suggester runs (blocking): the cached answer, or `(cache key, suggester agent id,
+        judge model, prompt)`. It leaves no transaction open, so the wait for the run holds no connection."""
+        try:
+            return self._read_inputs(tenant_id, user_id, kind, target_id, max, include_runs, ports)
+        finally:
+            self.db.close()
+
+    def _read_inputs(
+        self, tenant_id: str, user_id: str, kind: str, target_id: uuid.UUID, max: int, include_runs: bool,
+        ports: SuggesterPorts,
+    ) -> dict[str, Any] | tuple[tuple[Any, ...], str, ModelRef, str]:
         name, spec = self._target(tenant_id, kind, target_id)
+        self.db.close()  # seeding and the run list below take their own connections
         digest = hashlib.sha256(json.dumps(spec, sort_keys=True, default=str).encode()).hexdigest()
         key = (tenant_id, kind, str(target_id), digest, max, include_runs)
         cached = _cache_get(key)
@@ -201,8 +216,21 @@ class ScorerSuggestionService(AccessBound):
             filters = {"agent_id": target_id} if kind == "agent" else {"workflow_id": target_id}
             runs = self.run_store.list_runs(tenant_id, limit=MAX_RUNS, status="completed", **filters)
         definition = _agent_definition(name, spec) if kind == "agent" else _workflow_definition(name, spec)
+        return key, suggester_id, judge, build_prompt(definition, runs, max)
+
+    async def suggest(
+        self, tenant_id: str, user_id: str, kind: str, target_id: uuid.UUID, *, max: int, include_runs: bool,
+        ports: SuggesterPorts,
+    ) -> dict[str, Any]:
+        """Suggest rules for the agent (`kind` "agent") or workflow ("workflow"): `{suggestions, model, dropped}`."""
+        prepared = await anyio.to_thread.run_sync(
+            self._prepare, tenant_id, user_id, kind, target_id, max, include_runs, ports
+        )
+        if isinstance(prepared, dict):
+            return prepared
+        key, suggester_id, judge, prompt = prepared
         try:
-            parsed, _, raw, _, model = ports.run_drafter(suggester_id, build_prompt(definition, runs, max))
+            parsed, _, raw, _, model = await ports.run_drafter(suggester_id, prompt)
         except DefinitionError as exc:
             if exc.code in _RELABEL:
                 detail = exc.detail.replace("drafter", "scorer suggester").replace("definition", "list of rules")

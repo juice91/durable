@@ -93,6 +93,7 @@ const PAGES: PageCase[] = [
   { name: "knowledge", path: "/knowledge", load: () => import("@/app/knowledge/page"), h1: "Knowledge", shows: "Product docs" },
   { name: "knowledge base", path: "/knowledge/kb1", params: { id: "kb1" }, load: () => import("@/app/knowledge/[id]/page"), h1: "Product docs", shows: "#knowledge-document-row" },
   { name: "knowledge base sources", path: "/knowledge/kb1", params: { id: "kb1" }, search: "tab=sources", load: () => import("@/app/knowledge/[id]/page"), h1: "Product docs", shows: "Acme parts" },
+  { name: "knowledge base settings", path: "/knowledge/kb1", params: { id: "kb1" }, search: "tab=settings", load: () => import("@/app/knowledge/[id]/page"), h1: "Product docs", shows: "#knowledge-images-cost" },
   { name: "processors", path: "/processors", load: () => import("@/app/processors/page"), h1: "Processors", shows: "#processor-row" },
   { name: "processor detail", path: "/processors/pii_redact", params: { type: "pii_redact" }, load: () => import("@/app/processors/[type]/page"), h1: "PII redaction", shows: "#result-row" },
   { name: "metrics", path: "/metrics", load: () => import("@/app/metrics/page"), h1: "Metrics", shows: "#recent-failure" },
@@ -111,6 +112,8 @@ const PAGES: PageCase[] = [
   { name: "settings profile", path: "/settings", search: "tab=profile", load: () => import("@/app/settings/page"), h1: "Settings", shows: "My recent activity" },
   { name: "settings providers", path: "/settings", search: "tab=providers", load: () => import("@/app/settings/page"), h1: "Settings", shows: "LiteLLM gateway" },
   { name: "settings connections", path: "/settings", search: "tab=connections", load: () => import("@/app/settings/page"), h1: "Settings", shows: "catalogue-prod" },
+  { name: "settings connected accounts", path: "/settings", search: "tab=connected-accounts", load: () => import("@/app/settings/page"), h1: "Settings", shows: "person@example.test" },
+  { name: "settings apps", path: "/settings", search: "tab=apps", load: () => import("@/app/settings/page"), h1: "Settings", shows: "Redirect URI to register at Google" },
   { name: "settings browser data", path: "/settings", search: "tab=browser-data", load: () => import("@/app/settings/page"), h1: "Settings", shows: "Data in this browser" },
 ];
 

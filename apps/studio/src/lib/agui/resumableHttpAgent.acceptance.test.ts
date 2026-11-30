@@ -407,9 +407,8 @@ describe("dependency pins (acceptance)", () => {
       ["'@ag-ui/core'", "1.0.5"],
       ["rxjs", "7.8.1"],
     ]) {
-      const m = new RegExp(`\\n      ${name}:\\n        specifier: ${version.replace(/\./g, "\\.")}\\n        version: ${version.replace(/\./g, "\\.")}`).exec(
-        studio,
-      );
+      const literal = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const m = new RegExp(`\\n      ${name}:\\n        specifier: ${literal}\\n        version: ${literal}`).exec(studio);
       expect(m, name).not.toBeNull();
     }
   });

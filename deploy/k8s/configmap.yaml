@@ -61,13 +61,22 @@ data:
   # directly: a loopback peer. These are the only origins that get CORS for it (loopback hosts only; no credentials).
   EAP_CORS_LOOPBACK_ORIGINS: http://127.0.0.1:13000,http://localhost:13000
   EAP_AGUI_CORS_ORIGINS: http://localhost:13000,http://127.0.0.1:13000
+  # Connection pooling: the ordinary queries of the API and the worker on the
+  # application database go through PgBouncer (transaction mode). Removing the line connects them to Postgres directly.
+  EAP_DATABASE_POOLER: pgbouncer.pydanticos.svc.cluster.local:6432
   EAP_APP_VERSION: m1
   EAP_DBOS_SYSTEM_SCHEMA: dbos
+  # Run queue (docs/configuration.md): runs one worker executes at once, and of those, runs of one tenant. A run waiting
+  # for a person, a sleep or a queued run counts against neither.
+  EAP_RUN_QUEUE_WORKER_CONCURRENCY: "32"
+  EAP_RUN_QUEUE_TENANT_CONCURRENCY: "16"
   EAP_LITELLM_BASE_URL: http://host.lima.internal:4001
   EAP_LITELLM_EMBEDDING_BASE_URL: http://host.lima.internal:4001
   EAP_ALLOWED_MODELS: "litellm:*,anthropic:*"
   EAP_ALLOWED_EMBEDDING_MODELS: "litellm:Qwen3-VL-Embedding-8B-mlx-8bit=1024"
-  EAP_ALLOWED_TOOLS: "clock.now,clock.sleep,secrets.request,http.request,workflow.return,workflow.history,feed.parse,json.query,text.check,html.extract,atproto.richtext,tickets.create,kb.source.get,settings.connection.check,kb.source.sync,workflow.run.wait,workflow.run.result"
+  # Embedding models that take images: a knowledge base indexes images only with one of them (docs/knowledge/images.md).
+  EAP_IMAGE_EMBEDDING_MODELS: "litellm:Qwen3-VL-Embedding-8B-mlx-8bit"
+  EAP_ALLOWED_TOOLS: "clock.now,clock.sleep,secrets.request,http.request,workflow.return,workflow.history,feed.parse,json.query,text.check,html.extract,atproto.richtext,tickets.create,kb.source.get,settings.connection.check,kb.source.sync,workflow.run.wait,workflow.run.result,workflows.manage"
   EAP_LOKI_URL: http://lgtm:3100
   # The worker reaches the API's MCP control endpoint as the Architect's run (the `control__*` tools); the bearer is a
   # two-minute run token signed with a key derived from EAP_SECRETS_KEY, so nothing else is configured.
@@ -86,9 +95,12 @@ data:
   # External OpenTelemetry traces (POST /api/v1/otlp/v1/traces, API key scope `otlp`). Off by default: set
   # EAP_OTLP_FORWARD_ENDPOINT to http://lgtm:4318/v1/traces to ALSO forward each received request, unchanged
   # (so not redacted), to the collector; the API's egress to lgtm:4318 is already allowed. The rate limit is
-  # requests per minute per key and per API replica (0 = no limit).
+  # requests per minute per key (0 = no limit).
   EAP_OTLP_FORWARD_ENDPOINT: ""
   EAP_OTLP_RATE_LIMIT_PER_MINUTE: "600"
+  # Rate limits and concurrency caps (webhooks, external agents, OTLP, SSE streams, the control endpoint) counted in
+  # the application database, so the API's replicas share one limit. `memory` counts per process.
+  EAP_RATE_LIMIT_BACKEND: shared
 ---
 apiVersion: v1
 kind: ConfigMap

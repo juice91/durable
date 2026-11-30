@@ -20,6 +20,21 @@ export const APPROVAL_STATUSES: readonly ApprovalStatus[] = ["pending", "decided
 export const APPROVAL_KIND_LABELS: Record<ApprovalKind, string> = { tool: "Tool call", step: "Workflow step" };
 export const APPROVAL_DECISION_LABELS: Record<ApprovalDecision, string> = { approved: "Approved", denied: "Denied", timed_out: "Timed out" };
 
+/** Who asks the question of an `ask_parent` card, and why a person got it. */
+export interface AskedBy {
+  message_id: string;
+  /** deadline | parent_gone | needs_person | forbidden | rate_limited (null: not recorded). */
+  reason: string | null;
+  task: string | null;
+  child_run_id: string;
+  child_agent_id: string | null;
+  child_agent_name: string | null;
+  /** The parent, null for a reader who may not see its agent. */
+  parent_run_id: string | null;
+  parent_agent_id: string | null;
+  parent_agent_name: string | null;
+}
+
 /** One inbox item, as `GET /approvals` serves it. */
 export interface Approval {
   run_id: string;
@@ -35,12 +50,20 @@ export interface Approval {
   tool_name: string | null;
   /** What the call would do, in words (a tool with a summariser, such as architect.*); else null. */
   summary?: string | null;
+  /** A child run's question (`ask_parent`): who asks and why. */
+  asked_by?: AskedBy | null;
   /** The tool call's arguments (≤ 8 KiB, else `{truncated: true}`); null for a step. */
   args: unknown;
   prompt: string | null;
   status: ApprovalStatus;
   requested_at: string | null;
   deadline: string | null;
+  /** A workflow step's wait: what happens at the deadline (null: the run fails), where `continue` goes, "run" when
+   * the run's own deadline is the one that counts, and when the reminder was recorded. */
+  on_timeout?: string | null;
+  timeout_next?: string | null;
+  deadline_reason?: string | null;
+  reminded_at?: string | null;
   decided_at: string | null;
   decision: ApprovalDecision | null;
   decided_by: string | null;
@@ -61,8 +84,8 @@ export interface ApprovalPage {
   next_cursor: string | null;
 }
 
-/** The tool decision routes' comment cap (the API answers 422 above it). */
-export const MAX_TOOL_APPROVAL_COMMENT = 500;
+/** The cap of any decision comment, REST and AG-UI alike (the API answers 422 above it). */
+export const MAX_TOOL_APPROVAL_COMMENT = 2000;
 /** One page of the inbox. */
 export const APPROVALS_PAGE_LIMIT = 50;
 
@@ -200,7 +223,7 @@ export interface ToolApprovalDecisionResult {
 /**
  * Approve or deny a gated tool call. 404: unknown run or a call that never waited; 409: already
  * decided (the body then names the recorded decision) or the run no longer waits; 422: comment
- * over 500 characters. Errors are thrown as ApiError.
+ * over 2000 characters. Errors are thrown as ApiError.
  */
 export async function decideToolApproval(
   runId: string,
@@ -236,6 +259,13 @@ export function parseSecretRequest(toolName: string | null | undefined, args: un
   const { name, purpose } = args as Record<string, unknown>;
   if (typeof name !== "string" || !name) return null;
   return { name, purpose: typeof purpose === "string" ? purpose : "" };
+}
+
+/** The question of an `ask_parent` card (a child run asking a person, docs/agents/communication.md), else null. */
+export function parseAgentQuestion(toolName: string | null | undefined, args: unknown): string | null {
+  if (toolName !== "ask_parent" || typeof args !== "object" || args === null) return null;
+  const { question } = args as Record<string, unknown>;
+  return typeof question === "string" && question ? question : null;
 }
 
 // --- Decisions made on a card ----------------------------------------------------------------
@@ -484,8 +514,9 @@ export function applyDecision(
   return { ...approval, status: "decided", decision, decided_at: decidedAt, decided_by: decidedBy };
 }
 
-/** The row's subject: the gated tool's name, or the workflow step id. */
+/** The row's subject: who asks (a child run's question), the gated tool's name, or the workflow step id. */
 export function approvalSubject(approval: Approval): string {
+  if (approval.asked_by?.child_agent_name) return `Question from ${approval.asked_by.child_agent_name}`;
   return approval.kind === "tool" ? approval.tool_name || approval.approval_key : approval.step_id || approval.approval_key;
 }
 
@@ -510,7 +541,9 @@ export interface ApprovalLinks {
  * conversation). The trace Sheet link is the run id itself (`TraceLink`).
  */
 export function approvalLinks(approval: Approval, { conversationId = null }: { conversationId?: string | null } = {}): ApprovalLinks {
-  const workflowRun = approval.workflow_id ? routes.workflowRun(approval.workflow_id, approval.root_run_id) : null;
+  // A step waits in the run itself (a sub-workflow's own run); a tool call, in an agent run under a workflow run.
+  const waitingRun = approval.kind === "step" ? approval.run_id : approval.root_run_id;
+  const workflowRun = approval.workflow_id ? routes.workflowRun(approval.workflow_id, waitingRun) : null;
   const conversation =
     approval.kind === "tool" && approval.agent_id && conversationId && !workflowRun
       ? routes.agentChat(approval.agent_id, { conversation: conversationId })

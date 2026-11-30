@@ -76,6 +76,8 @@ spec:
                 secretKeyRef: {name: openfga-secrets, key: OPENFGA_PRESHARED_KEY, optional: true}
             - {name: OPENFGA_DATASTORE_ENGINE, value: postgres}
             - {name: OPENFGA_DATASTORE_URI, value: "postgres://openfga:$(OPENFGA_DB_PASSWORD)@postgres.pydanticos.svc.cluster.local:5432/openfga?sslmode=disable"}
+            # Its share of Postgres max_connections (docs/configuration.md, "Database connections").
+            - {name: OPENFGA_DATASTORE_MAX_OPEN_CONNS, value: "30"}
             - {name: OPENFGA_AUTHN_METHOD, value: preshared}
             - {name: OPENFGA_PLAYGROUND_ENABLED, value: "false"}
             - {name: OPENFGA_METRICS_ENABLED, value: "true"}

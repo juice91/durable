@@ -124,14 +124,16 @@ class RunStarter(Protocol):
     ) -> StartedRun:
         """Record a run of the tenant's agent (its latest published version unless `version`) idempotently
         (a client `run_id`, default fresh) and hand it to the worker. Raises ServiceError: NotFound (agent),
-        Conflict (archived, no version, run_id used by a different run), Unavailable (hand-off failed)."""
+        Conflict (archived, no version, run_id used by a different run), Unavailable (hand-off failed). Leaves
+        no transaction open: the caller waits next."""
         ...
 
-    def wait_for_run(
+    async def wait_for_run(
         self, tenant_id: str, run_id: UUID, *, timeout: float, poll_interval: float = 0.5
     ) -> dict[str, Any]:
-        """Poll until the run has a terminal status and return the stored row; on timeout cancel the run's
-        tree and raise RunWaitTimeout."""
+        """Poll until the run has a terminal status and return the stored row, holding no thread or database
+        connection between polls; on timeout (or when this call is cancelled) cancel the run's tree, and on
+        timeout raise RunWaitTimeout."""
         ...
 
     def read_run_json(self, tenant_id: str, run_id: UUID) -> dict[str, Any]:

@@ -109,6 +109,7 @@ const CASES: Case[] = [
     ["New schedule", button("New schedule"), "editor"],
     ["Pause", button("Pause Nightly"), "editor"],
     ["Delete", button("Delete Nightly"), "admin"],
+    ["New subscription", button("New subscription"), "editor"],
   ] },
   { page: "workflow tests", path: "/workflows/w1/tests", params: { id: "w1" }, element: () => <WorkflowTestsRoute />, shows: "#eval-suite-row", controls: [["New suite", byId("eval-suite-new"), "editor"]] },
   { page: "paused run", path: "/workflows/w1/runs/wr2", params: { id: "w1", runId: "wr2" }, element: () => <WorkflowRunRoute />, shows: "#workflow-paused-banner", controls: [

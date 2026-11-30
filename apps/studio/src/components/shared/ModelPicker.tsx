@@ -53,6 +53,12 @@ export function useModelList(enabled = true): { models: ModelOption[] | null; er
   return state;
 }
 
+/** The hint for a model that cannot, or is not known to, call tools; null for one that can (or an item without the field). */
+function toolsLabel(model: ModelOption | undefined): "no tools" | "tools unknown" | null {
+  if (model?.function_calling === false) return "no tools";
+  return model?.function_calling === null ? "tools unknown" : null;
+}
+
 export interface ModelPickerProps {
   /** Element ids of the two controls (a "focus this field" jump targets them). */
   providerId: string;
@@ -73,6 +79,8 @@ export interface ModelPickerProps {
   problem?: string | null;
   problemId?: string;
   hint?: string;
+  /** Say which models cannot, or are not known to, call tools (the picker of a model that is given tools). */
+  toolHint?: boolean;
 }
 
 function providerOptionText(id: string, status: ProviderStatus | undefined): string {
@@ -104,6 +112,7 @@ export function ModelPicker({
   problem = null,
   problemId,
   hint,
+  toolHint = false,
 }: ModelPickerProps) {
   const loaded = useProviderStatuses(providersProp === undefined);
   const providers = providersProp === undefined ? loaded : providersProp;
@@ -171,7 +180,11 @@ export function ModelPicker({
   const status = provider ? statusOf(provider) : undefined;
   const modelListed = concrete.some((m) => m.name === name);
 
-  const modelOptions: ComboboxOption[] = concrete.map((m) => ({ value: m.name, label: m.name, description: m.description ?? undefined }));
+  const modelOptions: ComboboxOption[] = concrete.map((m) => ({
+    value: m.name,
+    label: m.name,
+    description: [m.description, toolHint ? toolsLabel(m) : null].filter(Boolean).join(" · ") || undefined,
+  }));
   if (name && !modelListed) modelOptions.unshift({ value: name, label: `${name} (not listed)` });
 
   const changeProvider = (next: string) => {
@@ -188,7 +201,8 @@ export function ModelPicker({
     modelHint = `${concrete.length} ${concrete.length === 1 ? "model" : "models"} on ${provider}.`;
   }
 
-  const describedBy = describe(Boolean(modelHint));
+  const tools = toolHint ? toolsLabel(concrete.find((m) => m.name === name)) : null;
+  const describedBy = [describe(Boolean(modelHint)), tools ? `${modelId}-tools` : null].filter(Boolean).join(" ") || undefined;
   return (
     <div className="min-w-0 space-y-1" data-testid="model-picker" data-picker={modelId} data-mode={wildcard ? "free-text" : "list"}>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -259,6 +273,14 @@ export function ModelPicker({
         </div>
       </div>
       {modelHint ? <p id={`${modelId}-hint`} className={hintClass} data-testid="model-picker-hint">{modelHint}</p> : null}
+      {tools ? (
+        <p id={`${modelId}-tools`} className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-caption text-muted-foreground" data-testid="model-picker-tools">
+          <Badge variant={tools === "no tools" ? "warning" : "neutral"}>{tools}</Badge>
+          <span className="min-w-0 break-words">
+            {tools === "no tools" ? "An agent with tools cannot use them on this model." : "It is not known whether this model calls tools."}
+          </span>
+        </p>
+      ) : null}
       {problem ? <p id={problemId ?? `${modelId}-problem`} className={problemClass}>{problem}</p> : null}
     </div>
   );

@@ -104,7 +104,7 @@ def test_execution_and_concurrency_caps(monkeypatch):
     assert workflow_routes.loop_limit_problems(spec) == []
 
 
-@pytest.mark.parametrize("value", ["abc", "0", "-3", "1.5", "+5", "1_0", " 7", "٣", "1001"])
+@pytest.mark.parametrize("value", ["abc", "0", "-3", "1.5", "+5", "1_0", "٣", "1001"])
 def test_invalid_cap_values_raise_naming_the_variable(monkeypatch, value):
     monkeypatch.setenv("EAP_WORKFLOW_MAX_LOOP_ITERATIONS", value)
     with pytest.raises(ValueError, match="EAP_WORKFLOW_MAX_LOOP_ITERATIONS must be a whole number from 1 to 1000"):

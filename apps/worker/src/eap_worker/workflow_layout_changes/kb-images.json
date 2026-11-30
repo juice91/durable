@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "eap.kb_extract_images and the image events run only when eap.start_ingest's recorded output has the new key images, which no earlier recording has; an image batch can only exist after that step. view_knowledge_image is a recorded tool definition like any other, offered by a later get_tools step only for a knowledge base with images and a model EAP_VISION_MODELS lists; WorkerDeps.model_id has a default and is not recorded; without images, search results and stored messages are unchanged."
+}

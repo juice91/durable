@@ -173,3 +173,20 @@ def test_parent_run_id_is_recorded_on_the_sync_row(engine, world):
     rid = uuid.uuid4()
     launch(engine, FakeLauncher(), a, src, run_id=rid, parent_run_id=str(uuid.uuid4()))
     assert SyncStore(engine).get_by_run(a, str(rid)).parent_run_id is not None
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_a_tool_sync_does_not_adopt_a_run_made_another_way(engine, world, recorded):
+    a, src = next(iter(world.items()))
+    fake, parent = FakeLauncher(), str(uuid.uuid4())
+    rid = tool_run_id(a, src.id, parent, "call_1")
+    if recorded:  # a sync with the same request, started without that calling run
+        launch(engine, fake, a, src, run_id=rid)
+    else:  # a run row only, with another request
+        RunStore(engine).create_kb_source_sync_run(a, rid, src.id, {"mode": "full", "part_numbers": []})
+    calls = len(fake.calls)
+
+    with pytest.raises(SourceLaunchError) as exc:
+        launch(engine, fake, a, src, run_id=rid, parent_run_id=parent)
+
+    assert exc.value.code == "run_id_conflict" and len(fake.calls) == calls

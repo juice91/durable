@@ -5,6 +5,11 @@ resources the worker's runtime sweep (every minute) stops a managed server that 
 `EAP_MCP_IDLE_MINUTES` minutes (default 30, 1 to 10080). Its objects stay; only the pod is scaled down. The server
 list shows the state as a pill: **Running**, **Stopped (idle)**, **Starting** or **Failed**.
 
+## Secrets in headers
+
+A header value may be `secret:<name>` or contain one (`Bearer secret:<name>`); the connection test, a direct tool run
+and agent runs open it the same way. See [How a tool call is guarded](tools/guarded-tool-calls.md#mcp-server-headers).
+
 ## Test starts a stopped server
 
 The **Test connection** button (`POST /mcp-servers/{id}/test`) starts a stopped managed server and waits for it, up to
@@ -23,3 +28,18 @@ on demand; the first call after an idle stop is slower by the pod's start time.
 Edit a managed server and tick **Keep running (never stop when idle)** (`PATCH /mcp-servers/{id}` with
 `{"keep_warm": true}`, managed servers only; stored as `mcp_servers.keep_warm`). The sweep skips its runtime however
 long it has been idle. The cost is a pod that runs all the time.
+
+## Tool hints and badges
+
+The test's tool list carries each tool's MCP annotation hints when the server sends annotations: `readOnlyHint`,
+`destructiveHint`, `openWorldHint` and `idempotentHint`, booleans only, and only the ones the server stated. The agent
+editor's Tools step (after **Load tools**) reads them:
+
+| The server states | Studio shows |
+|---|---|
+| `readOnlyHint: true`, and not `destructiveHint: true` | **read-only** |
+| `readOnlyHint: false`, `destructiveHint: true` or `openWorldHint: true` | **sends data out** (beside **read-only** for a read-only tool of an open world, such as a web search) |
+| none of these, or no annotations | no badge: unknown |
+
+A tool with annotations that do not say it is read-only, or that say it is destructive, also carries a suggestion to
+require approval. Hints are the server's own claims: they never change what an agent may call or what needs approval.

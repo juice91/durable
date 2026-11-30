@@ -5,7 +5,6 @@ and AGUI.4 conformance on every stream. Reuses the implementer's worker fixtures
 from __future__ import annotations
 
 import logging
-import threading
 import time
 import uuid
 from typing import Any
@@ -21,8 +20,8 @@ from .agui4_harness import SCHEMA
 from .conftest import get_auth_header
 from .run_helpers import iter_frames
 from .test_agui6_agent_endpoints import (  # noqa: F401  (fixtures and helpers)
-    ScriptedWorker, _key, _no_hang, ag, agui_settings, body, complete, post, pytestmark, runs_of,
-    tenant, types, user, worker,
+    ScriptedWorker, _key, _no_hang, ag, agui_settings, body, complete, finish_once_waited_on, post, pytestmark,
+    runs_of, tenant, types, user, worker,
 )
 from .test_runs import make_agent
 
@@ -190,7 +189,7 @@ def test_second_post_while_first_runs_waits_with_keepalives_then_runs(ag, tenant
         assert r.status_code == 200
     first = derive_agent_run_id(tenant, agent, "t", "r1")
     worker.hold = False
-    threading.Timer(0.6, complete, args=(app, tenant, first, "first answer")).start()
+    finish_once_waited_on(app, tenant, first, "first answer", waited=0.1)  # the fixture's heartbeat interval
     status, _, frames = post(client, agent, body("t", "r2", user("u1", "first"), user("u2", "second")), h)
     assert status == 200
     check(frames, run_id="r2")

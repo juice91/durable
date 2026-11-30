@@ -47,6 +47,31 @@ while that run is a live run of the built-in Architect. The audit record of ever
 (`architect-run:<run id>`), and its scope is the tenant of the run; no API key is stored anywhere. See
 [Limits and audit](mcp-control.md#limits-and-audit).
 
+## What a save keeps
+
+The Architect, in chat and on its page, writes an agent in a small format. A save over an existing draft writes what that
+format states and keeps the rest of the draft:
+
+| Part of the draft | On a save |
+| --- | --- |
+| `name`, `instructions`, `model`, `tools`, `mcp_tools`, `knowledge_bases`, `workflow_tools`, `memory`, `output` | Written from the format; leaving an optional one out removes it |
+| Settings inside those that the format has no field for (a knowledge base's `top_k`, the memory configuration, `top_p` and other model settings, a workflow tool's version and limits, the output's name and retries) | Kept while the entry stays |
+| `bot`, `supervision` | Written when the save states them (a value replaces the whole section; `"supervision": {}` is the defaults); otherwise kept |
+| Every other section (processors, request context, limits, fallback models, agent tools, permissions and any added later) | Kept |
+| A tool the Architect may not grant, such as `workflows.manage`, that the draft already lists | Kept; the Architect can never add it |
+| `approvals` | Entries for tools that stay are kept, with the timeout; tools that always need a person are added |
+
+When what is kept and what is written cannot stand together (the new model is also a fallback model, say), the save is
+refused with `agent_invalid` and nothing changes. An empty Bot mark (`"bot": {}`) marks the agent; removing the mark is
+done in the agent editor. The page's form has no fields for `bot`, `supervision` and the output schema: it carries what
+it read. A publish publishes the whole draft, so it includes what was kept, edits a person made by hand included.
+
+## Other agents that manage workflows
+
+The Architect's workflow authoring (its step kinds, format and allowlist) is also what any agent with the
+`workflows.manage` tool writes with; see [Supervision](agents/supervision.md). The Architect cannot grant that tool to
+an agent it creates.
+
 ## Viewers get read tools only
 
 A tenant `viewer` may chat with the Architect, in conversations they started, and the Architect can then only look things
@@ -84,7 +109,10 @@ What the platform can do is one registry, not prose. `GET /api/v1/capabilities` 
 (a `text.check` rule, an `http.request` reducer), agents as tools, features, MCP control tools and, per tenant, MCP
 servers, their tools and the model providers. The MCP tools `capability.list` and `capability.get` read the same
 service, and the Architect's `architect.list_capabilities` and `architect.get_capability` call it through the control
-bridge.
+bridge. The whole listing is far larger than a tool result may be, so the Architect's is summarised (id, status and one
+line per capability, the known gaps on the first page) and paged by `offset` / `next_offset`; `get_capability` gives one
+entry in full. The raw `capability.list` is therefore not among the Architect's `control__*` tools (MCP clients get it
+unchanged).
 
 - `status`: `available`, `designed_not_built` (designed, not in the code) or `disabled` (built, off now: a provider without
   credentials, a tool outside `EAP_ALLOWED_TOOLS`, a server that does not answer; `status_reason` says why).

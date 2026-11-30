@@ -2,7 +2,7 @@
 
 /**
  * The Architect page's workflow form: describe a workflow and let the drafter fill it in, or build it as
- * rows (agent, parallel and tool steps, run in order), see the graph it compiles to, save a draft or save
+ * rows (agent, parallel, tool, workflow and sleep steps, run in order), see the graph it compiles to, save a draft or save
  * and go live, and once it is live put it on a schedule. Everything is the restricted format of
  * `lib/architect-workflow.ts`; the API validates and compiles the real workflow. Tokens only.
  */
@@ -58,7 +58,7 @@ const labelClass = "text-label font-medium text-foreground";
 const alertClass = "rounded-md border border-destructive/30 bg-destructive/10 p-2 text-label text-destructive-text";
 const NO_PROBLEMS: StepProblems = { byStep: {}, general: [] };
 
-const KIND_LABELS = { agent: "Agent", parallel: "Parallel", tool: "Tool" } as const;
+const KIND_LABELS = { agent: "Agent", parallel: "Parallel", tool: "Tool", workflow: "Workflow", sleep: "Sleep" } as const;
 
 function browserTimezone(): string {
   try {
@@ -137,6 +137,7 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
   const [description, setDescription] = useState(initial?.spec.description ?? "");
   const [inputDescription, setInputDescription] = useState(initial?.spec.input_description ?? emptySpec().input_description);
   const [rows, setRows] = useState<WfRow[]>(() => rowsFromSteps(initial?.spec.steps ?? []));
+  const [runDuration, setRunDuration] = useState(initial?.spec.max_run_duration ?? null);
   const [version, setVersion] = useState<number | null>(initial?.version ?? null);
 
   const [describe, setDescribe] = useState("");
@@ -155,8 +156,8 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
 
   const { steps } = useMemo(() => stepsFromRows(rows), [rows]);
   const current: WfSpec = useMemo(
-    () => ({ name, id: slug.trim() || null, description, input_description: inputDescription, steps }),
-    [name, slug, description, inputDescription, steps],
+    () => ({ name, id: slug.trim() || null, description, input_description: inputDescription, max_run_duration: runDuration, steps }),
+    [name, slug, description, inputDescription, runDuration, steps],
   );
   const preview = useMemo(() => compilePreview(current), [current]);
   const defaultAgent = options.agents[0]?.id ?? "";
@@ -176,7 +177,7 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
       return next;
     });
   };
-  const addRow = (kind: "agent" | "parallel" | "tool") => {
+  const addRow = (kind: WfRow["kind"]) => {
     setRows((all) => {
       const [row] = rowsFromSteps([newStep(kind, stepsFromRows(all).steps, defaultAgent)]);
       return [...all, row];
@@ -195,6 +196,8 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
       setDescription(result.spec.description ?? "");
       setInputDescription(result.spec.input_description ?? emptySpec().input_description);
       setRows(rowsFromSteps(result.spec.steps ?? []));
+      // The page drafter does not write it: what the workflow already had stays.
+      setRunDuration((was) => result.spec.max_run_duration ?? was);
       setAssumptions(result.assumptions ?? []);
       setDropped(result.dropped ?? []);
       setProblems(NO_PROBLEMS);
@@ -304,7 +307,7 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
 
       <section aria-labelledby="wf-steps-title" className="space-y-3">
         <h2 id="wf-steps-title" className="text-title font-medium text-foreground">Steps</h2>
-        <p className="text-caption text-muted-foreground">Steps run in order. A parallel step runs its agents together and the next step joins them.</p>
+        <p className="text-caption text-muted-foreground">Steps run in order. A parallel step runs its agents together and the next step joins them; a sleep step waits.</p>
         {rows.length === 0 ? <p className="rounded-md border border-dashed border-border p-3 text-label text-muted-foreground">No steps yet. Add one below, or describe the workflow above.</p> : null}
         {rows.map((row, index) => {
           const own = problems.byStep[row.id];
@@ -348,6 +351,47 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
                 </>
               ) : null}
 
+              {row.kind === "workflow" ? (
+                <>
+                  <div className="space-y-1">
+                    <label htmlFor={`${row.key}-workflow`} className={labelClass}>Workflow</label>
+                    <Select id={`${row.key}-workflow`} value={row.workflow} onValueChange={(v) => patchRow(row.key, { workflow: v } as Partial<WfRow>)} className={field}>
+                      <option value="">Choose a workflow</option>
+                      {(options.workflows ?? []).map((w) => <option key={w.id} value={w.id}>{w.name} ({w.id}) · v{w.published_version}</option>)}
+                      {row.workflow && !(options.workflows ?? []).some((w) => w.id === row.workflow) ? <option value={row.workflow}>{row.workflow} (not available)</option> : null}
+                    </Select>
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor={`${row.key}-params`} className={labelClass}>Input</label>
+                    <textarea id={`${row.key}-params`} value={row.paramsText} onChange={(e) => patchRow(row.key, { paramsText: e.target.value } as Partial<WfRow>)} rows={3} spellCheck={false} placeholder='{"topic": "{{input}}"}' className={`${field} font-mono`} />
+                    <p className="text-caption text-muted-foreground">A JSON object for that workflow&apos;s input. A value that uses a placeholder is exactly that placeholder: {placeholdersFor(rowSteps, index).join(", ")}.</p>
+                    <Problems messages={paramErrors[row.key] ? [paramErrors[row.key]] : undefined} />
+                  </div>
+                </>
+              ) : null}
+
+              {row.kind === "sleep" ? (
+                <div className="grid gap-3 sm:grid-cols-[minmax(0,12rem)_minmax(0,1fr)]">
+                  <div className="space-y-1">
+                    <label htmlFor={`${row.key}-mode`} className={labelClass}>Wait</label>
+                    <Select id={`${row.key}-mode`} value={row.mode} onValueChange={(v) => patchRow(row.key, { mode: v === "until" ? "until" : "duration", value: "" } as Partial<WfRow>)} className={field}>
+                      <option value="duration">For a duration</option>
+                      <option value="until">Until a time</option>
+                    </Select>
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor={`${row.key}-value`} className={labelClass}>{row.mode === "until" ? "Time" : "Duration"}</label>
+                    <input id={`${row.key}-value`} value={row.value} onChange={(e) => patchRow(row.key, { value: e.target.value } as Partial<WfRow>)} spellCheck={false} aria-describedby={`${row.key}-value-help`} className={`${field} font-mono`} />
+                    <p id={`${row.key}-value-help`} className="text-caption text-muted-foreground">
+                      {row.mode === "until"
+                        ? "A time with an offset, such as 2026-12-01T09:00:00+08:00 (at most 30 days ahead), or one placeholder."
+                        : "ISO 8601, such as PT30M or P3D, or a number of seconds (1 second to 30 days), or one placeholder."}
+                    </p>
+                    <Problems messages={paramErrors[row.key] ? [paramErrors[row.key]] : undefined} />
+                  </div>
+                </div>
+              ) : null}
+
               {row.kind === "parallel" ? (
                 <div className="space-y-3">
                   {row.branches.map((branch, b) => (
@@ -382,7 +426,7 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
           );
         })}
         <div className="flex flex-wrap gap-2">
-          {(["agent", "parallel", "tool"] as const).map((kind) => (
+          {(["agent", "parallel", "tool", "workflow", "sleep"] as const).map((kind) => (
             <Button key={kind} variant="secondary" size="sm" disabled={rows.length >= MAX_WORKFLOW_STEPS} onClick={() => addRow(kind)}>
               <Plus strokeWidth={ICON_STROKE_WIDTH} aria-hidden="true" />{`Add ${kind} step`}
             </Button>

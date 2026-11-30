@@ -79,13 +79,14 @@ def test_workflow_history_and_the_verbatim_rule_are_available_in_the_registry():
 def test_the_capability_tools_call_the_control_planes_registry(monkeypatch):
     calls = []
 
-    async def fake(tenant_id, run_id, name, args):
+    async def fake(tenant_id, run_id, name, args, **bounds):
         calls.append((tenant_id, run_id, name, args))
         return {"entries": [], "snapshot_hash": "h"}
 
     monkeypatch.setattr(control_bridge, "call_control", fake)
     assert run(list_capabilities("t1", "r1", kind="step", status="available", query="loop"))["snapshot_hash"] == "h"
-    assert run(list_capabilities("t1", "r1")) == {"entries": [], "snapshot_hash": "h"}
+    empty = run(list_capabilities("t1", "r1"))
+    assert (empty["entries"], empty["next_offset"], empty["snapshot_hash"]) == ([], None, "h")
     run(get_capability("t1", "r1", "step.foreach"))
     assert calls == [
         ("t1", "r1", "capability.list", {"kind": "step", "status": "available", "query": "loop"}),
@@ -97,7 +98,7 @@ def test_the_capability_tools_call_the_control_planes_registry(monkeypatch):
 def test_the_registered_tool_functions_read_the_run_identity(monkeypatch):
     seen = []
 
-    async def fake(tenant_id, run_id, name, args):
+    async def fake(tenant_id, run_id, name, args, **bounds):
         seen.append((tenant_id, run_id, name, args))
         return {"ok": True}
 

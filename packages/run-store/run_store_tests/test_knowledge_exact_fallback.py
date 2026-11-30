@@ -90,3 +90,24 @@ def test_exact_search_does_not_use_the_hnsw_index(crowded):
     store, tenant, kb = crowded
     plan = store.explain_search(tenant, [kb["id"]], vec(DIMS, 1), embedding_model=MODEL, top_k=5, exact=True)
     assert f"ix_kb_chunks_embedding_{DIMS}" not in plan, plan
+
+
+def test_the_active_chunk_count_is_bounded_and_filters_by_tenant_and_kind(isolated_store):
+    store = isolated_store
+    tenant = f"kb_c_{uuid.uuid4().hex[:8]}"
+    kb = make_kb(store, tenant, name="counted", model=MODEL, dims=DIMS)
+    _ingest_many(store, tenant, kb, "doc", [vec(DIMS, i, 50 + i) for i in range(3)])
+
+    def count(limit, kind=None, as_tenant=tenant):
+        statements: list[str] = []
+        event.listen(store.engine, "before_cursor_execute", lambda *a: statements.append(a[2]))
+        with store.Session() as session:
+            found = store._active_chunk_count(session, {"t": as_tenant, "kb_ids": [kb["id"]]}, limit, kind)
+        return found, statements[-1]
+
+    assert count(10)[0] == 3
+    assert count(1)[0] == 2  # counted up to limit + 1 only
+    assert count(10, as_tenant="kb_other_tenant")[0] == 0
+    assert count(10, "image")[0] == 0
+    found, statement = count(10, "text")
+    assert found == 3 and "kind = 'text'" in statement  # in the statement itself: a kind's partial index can match

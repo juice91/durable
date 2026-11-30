@@ -7,6 +7,7 @@ from typing import Any
 
 from eap_api import model_discovery
 from eap_schemas.models_policy import ModelPolicy
+from eap_schemas.tool_calling import tool_calling_support
 
 # The worker's scripted test models (eap_worker.models; any other `test:` name echoes the prompt).
 SCRIPTED_TEST_MODELS: tuple[tuple[str, str], ...] = (
@@ -38,12 +39,14 @@ def model_items(policy: ModelPolicy) -> list[dict[str, Any]]:
                         "id": f"{provider}:{found}", "provider": provider, "name": found, "wildcard": False,
                         "source": entry_found.source, "description": None,
                         "capabilities": entry_found.capabilities.public(),
+                        "function_calling": tool_calling_support(provider, found, entry_found.function_calling),
                     })
                 continue
             items.append({
                 "id": entry, "provider": provider, "name": name, "wildcard": True,
                 "source": "allowlist", "description": None,
                 "discovery_error": status.error or "the provider lists no models",
+                "function_calling": tool_calling_support(provider, name),
             })
             continue
         seen.add(entry)
@@ -51,6 +54,9 @@ def model_items(policy: ModelPolicy) -> list[dict[str, Any]]:
             "id": entry, "provider": provider, "name": name, "wildcard": name == "*",
             "source": "allowlist", "description": None,
             **({} if name == "*" else {"capabilities": model_discovery.capabilities_for(provider, name).public()}),
+            # A wildcard names no model: only a declaration of the whole provider says anything.
+            "function_calling": tool_calling_support(
+                provider, name, None if name == "*" else model_discovery.reported_tool_calling(provider, name)),
         })
     listed = set(policy.entries)
     for name, description in SCRIPTED_TEST_MODELS:
@@ -60,5 +66,6 @@ def model_items(policy: ModelPolicy) -> list[dict[str, Any]]:
                 "id": model_id, "provider": "test", "name": name, "wildcard": False,
                 "source": "scripted", "description": description,
                 "capabilities": model_discovery.capabilities_for("test", name).public(),
+                "function_calling": tool_calling_support("test", name),
             })
     return items

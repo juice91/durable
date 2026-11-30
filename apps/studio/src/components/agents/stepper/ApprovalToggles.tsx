@@ -3,7 +3,7 @@
 /**
  * The Tools step's approvals (AC.13).
  * - `ApprovalToggle` is the "Require approval" checkbox in each selected tool's own row: built-in
- *   rows in ToolsStep, MCP rows through McpToolPicker's `renderSelectedExtra`. It carries a
+ *   rows in toolsPicker/BuiltinToolsSection, MCP tools in McpToolPicker. It carries a
  *   suggestion mark only where there is evidence of a side effect.
  * - `ApprovalSettings` holds the timeout (once any tool is gated) and any entries that name no tool
  *   of the agent.

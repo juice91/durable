@@ -28,6 +28,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
+import anyio
+import anyio.to_thread
 from pydantic import ValidationError
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
@@ -61,7 +63,9 @@ class ExplainerPorts(Protocol):
         """The tenant's explainer agent id, seeding the agent when missing. Raises 409 `no_model` when no model
         is available."""
 
-    def run_drafter(self, explainer_id: str, prompt: str) -> tuple[dict[str, Any], list[str], str, str, str | None]:
+    async def run_drafter(
+        self, explainer_id: str, prompt: str
+    ) -> tuple[dict[str, Any], list[str], str, str, str | None]:
         """One run of the agent and its answer: `(parsed object, assumptions, raw, run_id, model)`."""
 
 
@@ -172,11 +176,43 @@ class WorkflowExplanationService(AccessBound):
             raise refuse(404, "No explanation has been generated for this version yet.", code="explanation_missing")
         return _present(stored)
 
-    def explain(
+    async def explain(
         self, tenant_id: str, user_id: str, workflow_id: uuid.UUID, *, version: int | None, locale: str,
         refresh: bool, ports: ExplainerPorts,
     ) -> dict[str, Any]:
         """Generate (or, with a stored one and `refresh` false, return) the explanation of a published version."""
+        prepared = await anyio.to_thread.run_sync(
+            self._prepare, tenant_id, user_id, workflow_id, version, locale, refresh, ports
+        )
+        if isinstance(prepared, dict):
+            return prepared
+        spec, number, explainer_id, prompt = prepared
+        try:
+            parsed, _, raw, _, model = await ports.run_drafter(explainer_id, prompt)
+        except DefinitionError as exc:
+            if exc.code in _RELABEL:
+                detail = exc.detail.replace("drafter", "workflow explainer").replace("definition", "explanation")
+                raise type(exc)(detail, code=_RELABEL[exc.code], **exc.extra) from None
+            raise
+        return await anyio.to_thread.run_sync(
+            self._store_answer, tenant_id, workflow_id, number, locale, spec, parsed, raw, model
+        )
+
+    def _prepare(
+        self, tenant_id: str, user_id: str, workflow_id: uuid.UUID, version: int | None, locale: str,
+        refresh: bool, ports: ExplainerPorts,
+    ) -> dict[str, Any] | tuple[dict[str, Any], int, str, str]:
+        """Everything before the explainer runs (blocking): the stored explanation, or `(spec, version, explainer
+        agent id, prompt)`. It leaves no transaction open, so the wait for the run holds no connection."""
+        try:
+            return self._read_target(tenant_id, user_id, workflow_id, version, locale, refresh, ports)
+        finally:
+            self._db.close()
+
+    def _read_target(
+        self, tenant_id: str, user_id: str, workflow_id: uuid.UUID, version: int | None, locale: str,
+        refresh: bool, ports: ExplainerPorts,
+    ) -> dict[str, Any] | tuple[dict[str, Any], int, str, str]:
         acl.require(self._access, "read", "workflow", str(workflow_id))
         if version is not None and version < 1:
             raise refuse(422, "version must be 1 or more.", code="invalid_version")
@@ -186,21 +222,34 @@ class WorkflowExplanationService(AccessBound):
             if stored is not None:
                 return _present(stored)
         spec: dict[str, Any] = row.spec
+        number: int = row.version
+        self._db.close()  # seeding takes its own connection
         explainer_id = ports.ensure_explainer(tenant_id, user_id)
+        return spec, number, explainer_id, self.build_prompt(tenant_id, spec, locale)
+
+    def _store_answer(
+        self, tenant_id: str, workflow_id: uuid.UUID, version: int, locale: str, spec: dict[str, Any],
+        parsed: dict[str, Any], raw: str, model: str | None,
+    ) -> dict[str, Any]:
+        """Validate the explainer's answer and store it (blocking)."""
         try:
-            parsed, _, raw, _, model = ports.run_drafter(explainer_id, self.build_prompt(tenant_id, spec, locale))
-        except DefinitionError as exc:
-            if exc.code in _RELABEL:
-                detail = exc.detail.replace("drafter", "workflow explainer").replace("definition", "explanation")
-                raise type(exc)(detail, code=_RELABEL[exc.code], **exc.extra) from None
-            raise
+            return self._upsert_answer(tenant_id, workflow_id, version, locale, spec, parsed, raw, model)
+        finally:
+            # Released here, not at the request's teardown: that needs a thread, and the threads may all be waiting
+            # for this connection.
+            self._db.close()
+
+    def _upsert_answer(
+        self, tenant_id: str, workflow_id: uuid.UUID, version: int, locale: str, spec: dict[str, Any],
+        parsed: dict[str, Any], raw: str, model: str | None,
+    ) -> dict[str, Any]:
         try:
             answer, dropped = finalize_explanation(parsed, step_ids(spec))
         except ValidationError as exc:
             raise refuse(422, "The workflow explainer's answer is not shaped as asked.", code="explanation_invalid",
                          raw=raw[:2000], problems=[f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()][:10]) from None
         values = {
-            "id": str(uuid.uuid4()), "tenant_id": tenant_id, "workflow_id": str(workflow_id), "version": row.version,
+            "id": str(uuid.uuid4()), "tenant_id": tenant_id, "workflow_id": str(workflow_id), "version": version,
             "locale": locale, "body": answer, "model": model,
         }
         statement = insert(WorkflowExplanationModel).values(**values).on_conflict_do_update(
@@ -209,7 +258,7 @@ class WorkflowExplanationService(AccessBound):
         )
         self._db.execute(statement)
         self._db.commit()
-        stored = self._stored(tenant_id, workflow_id, row.version, locale)
+        stored = self._stored(tenant_id, workflow_id, version, locale)
         assert stored is not None
         self._db.refresh(stored)
         return {**_present(stored), "dropped": dropped}

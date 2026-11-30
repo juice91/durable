@@ -8,6 +8,7 @@ import uuid
 import pytest
 from sqlalchemy import text
 
+from eap_schemas.run_queue import run_queue_target
 from worker_tests.conftest import APP_VERSION, event_rows, wait_terminal
 from worker_tests.workflow_run_helpers import canonical, cleanup_definitions, publish_workflow
 
@@ -31,7 +32,7 @@ def _start(worker, client, tenant, workflow_id, version_id, *, trigger_id=None, 
     input_json = canonical({"repo": "acme/api"})
     worker.run_store.create_workflow_run(tenant, workflow_id, 1, input_json, run_id, trigger_id=trigger_id)
     client.enqueue(
-        {"queue_name": "eap-agent-runs", "workflow_name": "eap.workflow_run", "workflow_id": str(run_id), "app_version": APP_VERSION},
+        {**run_queue_target(tenant), "workflow_name": "eap.workflow_run", "workflow_id": str(run_id), "app_version": APP_VERSION},
         str(run_id), tenant, version_id, input_json,
     )
     return run_id

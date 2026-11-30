@@ -23,6 +23,7 @@ from sqlalchemy import text
 from worker_tests.conftest import APP_VERSION, enqueue_run, ticket_spec, wait_terminal
 from worker_tests.test_ac18_no_values_in_telemetry import texts
 from worker_tests.test_secrets_request import FAKE, everything_recorded
+from worker_tests.test_secrets_request import approve as approve_calls
 from worker_tests.test_telemetry import telemetry  # noqa: F401 - fixture
 from worker_tests.test_tool_approval import events, gated_spec, start, wait_waiting
 from worker_tests.test_workflow_run_acceptance import auth_header, workflow_api
@@ -88,6 +89,7 @@ def test_request_put_approve_use_and_the_value_stays_out_of_every_record(
     assert tickets(worker, tenant) == []
     use_id = start(worker, client, tenant, ticket_spec(tools=("tickets.create",), model="approval"),
                    json.dumps({"tool": "tickets.create", "args": {"title": REF, "body": "uses the stored token"}}))
+    approve_calls(worker, client, tenant, use_id)  # the model chose the reference: a person approves the call
     assert wait_terminal(worker.run_store, tenant, use_id)["status"] == "completed"
     assert tickets(worker, tenant) == [FAKE]
 
@@ -112,6 +114,7 @@ def test_a_second_tenant_cannot_resolve_the_reference(worker, client, api, tenan
     spec = ticket_spec(tools=("tickets.create",), model="approval")
     run_id = enqueue_run(client, worker.run_store, tenant_id=other, spec=spec, app_version=APP_VERSION,
                          input_text=json.dumps({"tool": "tickets.create", "args": {"title": REF, "body": "b"}}))
+    approve_calls(worker, client, other, run_id)
     run = wait_terminal(worker.run_store, other, run_id)
     assert "secret_not_found" in (run["output"] or "") + (run["error"] or ""), run
     assert tickets(worker, other) == []
@@ -119,5 +122,6 @@ def test_a_second_tenant_cannot_resolve_the_reference(worker, client, api, tenan
     # The owner's own reference still works.
     own = enqueue_run(client, worker.run_store, tenant_id=tenant, spec=spec, app_version=APP_VERSION,
                       input_text=json.dumps({"tool": "tickets.create", "args": {"title": REF, "body": "b"}}))
+    approve_calls(worker, client, tenant, own)
     assert wait_terminal(worker.run_store, tenant, own)["status"] == "completed"
     assert tickets(worker, tenant) == [FAKE]

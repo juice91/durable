@@ -300,12 +300,14 @@ def test_an_architect_run_is_decided_for_its_person_with_their_roles(fga):
     assert _run(policy.check(run_for(person=None), "read", R("agent", "a"))).reason == "deny:no_subject"
 
 
-def test_an_api_key_abstains_and_its_subject_can_still_own_a_resource(fga):
+def test_a_tenant_key_is_decided_by_its_scopes_and_its_subject_can_still_own_a_resource(fga):
     policy, client, _ = fga
-    key = Principal(tenant_id=T, kind="api_key", subject="apikey:pos_Ab12cd34", provider="api-key", on_behalf_of=PERSON)
+    key = Principal(tenant_id=T, kind="api_key", subject="apikey:pos_Ab12cd34", provider="api-key", on_behalf_of=PERSON,
+                    scopes=frozenset({"mcp"}))
     _run(policy.register_resource(R("agent", "k"), creator=key.subject))
     client.stats.calls.clear()
-    assert _run(policy.check(key, "read", R("agent", "k"))).reason == "abstain:constraints" and not client.stats.count()
+    assert _run(policy.check(key, "read", R("agent", "k"))).reason == "allow:key_scope" and not client.stats.count()
+    assert not _run(policy.check(key, "publish", R("agent", "k"))).allowed
     assert [g.subject for g in _run(policy.list_grants(R("agent", "k")))] == [key.subject]
 
 

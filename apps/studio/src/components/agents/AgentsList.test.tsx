@@ -187,3 +187,38 @@ describe("AgentsListUI published summary", () => {
     expect(within(row).queryByText("草稿未發佈")).toBeNull();
   });
 });
+
+describe("AgentsListUI Bots", () => {
+  const rows = [
+    { id: "n", name: "News", latest_version: 1, bot: { icon: "\u{1F4F0}", summary: "Reads the feeds" } },
+    { id: "b", name: "Blank", latest_version: null, bot: {} },
+    { id: "p", name: "Plain", latest_version: 1, bot: null },
+  ];
+  const botsOnly = () => screen.getByRole("checkbox", { name: "Bots only" });
+
+  it("marks Bots with their icon and a chip", () => {
+    render(<AgentsListUI agents={rows} />);
+    expect(screen.getAllByTestId("bot-badge")).toHaveLength(2);
+    expect(screen.getByRole("link", { name: "News" }).closest("tr")).toHaveTextContent("\u{1F4F0}");
+  });
+
+  it("filters to the Bots and back", async () => {
+    render(<AgentsListUI agents={rows} />);
+    fireEvent.click(botsOnly());
+    await waitFor(() => expect(screen.queryByText("Plain")).not.toBeInTheDocument());
+    expect(screen.getByText("News")).toBeInTheDocument();
+    expect(screen.getByText("Blank")).toBeInTheDocument();
+    expect(screen.getByTestId("agents-count")).toHaveTextContent("2 of 3 agents");
+    fireEvent.click(botsOnly());
+    expect(await screen.findByText("Plain")).toBeInTheDocument();
+    expect(screen.getByTestId("agents-count")).toHaveTextContent("3 agents");
+  });
+
+  it("filters the compact view too, and says when there is no Bot", () => {
+    render(<AgentsListUI agents={[rows[2]]} />);
+    fireEvent.click(screen.getByRole("radio", { name: "Compact" }));
+    fireEvent.click(botsOnly());
+    expect(screen.queryByTestId("agent-card")).not.toBeInTheDocument();
+    expect(screen.getByText("No Bots")).toBeInTheDocument();
+  });
+});

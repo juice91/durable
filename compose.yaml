@@ -43,6 +43,8 @@ x-platform: &platform
   EAP_ALLOWED_MODELS: ${EAP_ALLOWED_MODELS:-anthropic:*,openai:*,litellm:*}
   EAP_ALLOWED_EMBEDDING_MODELS: ${EAP_ALLOWED_EMBEDDING_MODELS:-openai:text-embedding-3-small=1536}
   EAP_ALLOWED_TOOLS:
+  EAP_SCORING_JUDGE_DAILY_CALLS:
+  EAP_SCORING_JUDGE_DAILY_COST_USD:
   OPENAI_API_KEY:
   OPENAI_BASE_URL:
   ANTHROPIC_API_KEY:
@@ -124,6 +126,9 @@ services:
       <<: [*secret-files, *iam, *platform]
       EAP_LOCAL_AUTH_SIGNING_KEY_FILE: /run/eap-secrets/local_auth_signing_key
       EAP_STUDIO_URL: ${EAP_STUDIO_URL:-http://localhost:${EAP_STUDIO_PORT:-3000}}
+      # API processes and where their limits are counted (docs/configuration.md); passed on only when you set them.
+      EAP_API_WORKERS:
+      EAP_RATE_LIMIT_BACKEND:
       # Off: inbound webhooks and external agents need a host others can reach (docs/expose.md).
       EAP_WEBHOOKS_ENABLED: "false"
       EAP_EXTERNAL_ACCESS_ENABLED: "false"
@@ -149,6 +154,9 @@ services:
       # Stable across restarts: the worker recovers the runs the previous container owned.
       EAP_EXECUTOR_ID: worker-1
       EAP_API_INTERNAL_URL: http://api:8000
+      # Runs at once, in all and per tenant; unset keeps the defaults (32 and 16, docs/configuration.md).
+      EAP_RUN_QUEUE_WORKER_CONCURRENCY:
+      EAP_RUN_QUEUE_TENANT_CONCURRENCY:
       # Managed (containerised) MCP servers need Kubernetes; remote MCP servers work.
       EAP_MCP_RUNTIME_SWEEP_SCHEDULE: "off"
     volumes:

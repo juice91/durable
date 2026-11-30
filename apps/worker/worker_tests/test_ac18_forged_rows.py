@@ -27,6 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from eap_run_store import RunNotFound
 from eap_run_store.approvals import ApprovalStore, tool_approval_topic
 from eap_run_store.evals import EvalStore
+from eap_schemas.run_queue import run_queue_target
 from worker_tests.conftest import APP_VERSION, cleanup_tenant, event_rows, wait_terminal
 from worker_tests.eval_run_helpers import JUDGE, child_runs, cleanup_evals, create_suite, usage_keys
 from worker_tests.test_tool_approval import TICKET_ARGS, decide, gated_spec, side_effects, start, wait_waiting
@@ -60,7 +61,7 @@ def test_an_eval_run_naming_another_tenants_agent_runs_nothing(worker, client, t
     with worker.engine.begin() as conn:  # the forged row: tenant A's eval run pointing at B's agent
         conn.execute(text("UPDATE runs SET agent_id = :a WHERE id = :r AND tenant_id = :t"),
                      {"a": theirs, "r": str(run_id), "t": tenant})
-    client.enqueue({"queue_name": "eap-agent-runs", "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
+    client.enqueue({**run_queue_target(tenant), "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
                     "app_version": APP_VERSION}, str(run_id), tenant, snapshot.canonical_json())
     run = wait_terminal(worker.run_store, tenant, run_id, timeout=60)
     assert run["status"] == "failed", run

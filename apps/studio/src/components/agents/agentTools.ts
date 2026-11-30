@@ -4,8 +4,8 @@
  * shapes and limits follow eap_schemas `agent_tools.py` (`AgentToolRef`).
  *
  * Hash stability (the spec contract): the key is left out of the spec while empty, and inside every
- * ref a default is left out (`name`, `description`, `version: "latest"`, `timeout_seconds: 300`,
- * `max_calls_per_run: 5`), so a saved and reloaded draft is the same JSON as the one sent and the API's
+ * ref a default is left out (`name`, `description`, `version: "latest"`, `mode: "wait"`,
+ * `timeout_seconds: 300`, `max_calls_per_run: 5`), so a saved and reloaded draft is the same JSON as the one sent and the API's
  * canonical dump.
  */
 import type { AgentSpec } from "@/lib/api";
@@ -27,6 +27,8 @@ export interface AgentToolRefSpec {
   description?: string;
   /** "latest" is left out; a number pins that published version. */
   version?: number | string;
+  /** "wait" is left out; "background" starts the agent and returns at once (it can then be messaged). */
+  mode?: "wait" | "background";
   timeout_seconds?: number | string;
   max_calls_per_run?: number | string;
 }
@@ -70,6 +72,7 @@ export function normalizeAgentToolRef(ref: AgentToolRefSpec): AgentToolRefSpec {
   if (typeof ref.name === "string" && ref.name !== "") out.name = ref.name;
   if (typeof ref.description === "string" && ref.description.trim() !== "") out.description = ref.description;
   if (ref.version !== undefined && ref.version !== "latest") out.version = ref.version;
+  if (ref.mode === "background") out.mode = ref.mode;
   if (ref.timeout_seconds !== undefined && ref.timeout_seconds !== DEFAULT_TIMEOUT_SECONDS) out.timeout_seconds = ref.timeout_seconds;
   if (ref.max_calls_per_run !== undefined && ref.max_calls_per_run !== DEFAULT_MAX_CALLS_PER_RUN) out.max_calls_per_run = ref.max_calls_per_run;
   return out;

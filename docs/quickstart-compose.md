@@ -71,6 +71,9 @@ Defaults: one built-in admin account ([IAM](iam.md)) plus tenant API keys; every
 `openaccess` policy, which is what a single account is); inbound webhooks and external agents are off. Managed MCP
 servers need Kubernetes and are not available; remote MCP servers work.
 
+There is no connection pooler here: the API and the worker connect to Postgres directly (`max_connections` 200). The
+Kubernetes deployment puts PgBouncer in front ([Configuration](configuration.md), "Database connections").
+
 The API runs in production mode, which refuses a policy that makes every signed-in user admin unless
 `EAP_IAM_ALLOW_TRANSITIONAL=1` says that is intended: `compose.yaml` sets it because there is one admin account under
 `openaccess`, and after a switch to ZITADEL for several users with OpenFGA as the policy ([IAM](iam.md)) you remove it.

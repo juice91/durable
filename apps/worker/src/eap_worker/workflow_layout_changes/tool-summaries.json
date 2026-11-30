@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "ToolDeclaration gained an optional human-facing summary for Studio; no recorded operation or value reads it and tool input schemas and descriptions are unchanged"
+}

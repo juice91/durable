@@ -57,12 +57,15 @@ from sqlalchemy.exc import IntegrityError
 from eap_run_store import RevisionMismatch, ScheduleNameConflict, ScheduleStore, definitions
 from eap_run_store.definition_errors import DefinitionError
 from eap_runtime import RunDeps, ToolRegistry, run_side_effect
-from eap_schemas import reserved_tool_name_conflicts
+from eap_schemas.secrets import SecretArguments
+from eap_worker.guarded_call import agent_call_key
+from eap_schemas import AgentSpec, reserved_tool_name_conflicts
 from eap_schemas.workflows import MAX_STEPS
 from eap_schemas.architect import (
     ARCHITECT_GATED_TOOL_IDS,
     RESERVED_AGENT_IDS,
     Allowlist,
+    ARCHITECT_STATED_SECTIONS,
     ArchitectAgentSpec,
     ArchitectWorkflowSpec,
     compile_agent,
@@ -75,6 +78,7 @@ from eap_schemas.architect import (
 from eap_worker import architect_evals
 from eap_worker.architect_allowlist import approved_for_tenant
 from eap_worker.read_only import is_read_only, refusal
+from eap_worker.tool_calling_reports import tool_calling_reports
 from eap_worker.system_context import snapshot_hash_of
 
 log = logging.getLogger("eap_worker.architect_tools")
@@ -152,6 +156,36 @@ STEP_KINDS: list[dict[str, Any]] = [
         "output is the tool's result: steps.<id>.output.<field>.",
     },
     {
+        "kind": "workflow",
+        "fields": {
+            "id": "step id", "workflow": "id of a workflow from list_approved_tools.workflows (published ones)",
+            "params": "object of that workflow's input, as its input_schema says; values as in input_values",
+            "version": "optional: pin a published version; absent means the latest one when the run starts",
+            "next": "optional: a step id, or \"end\"; absent means the following step",
+            "on_error": "optional: \"fail\" (default) or \"continue\" (a failed or cancelled child is kept as the "
+            "output {error: {code}} and the run goes on)",
+            "timeout": "optional: how long to wait for the child, seconds or ISO 8601 up to \"P90D\" (or give "
+            "deadline, a time with an offset); at it the child is cancelled",
+            "on_timeout": "optional, with timeout or deadline: \"fail\" (default) or \"continue\", which needs "
+            "timeout_next (a step id) and outputs {timed_out: true}",
+        },
+        "description": "Run another published workflow as a child run and wait for it. The step's output is the "
+        "child run's output. It cannot run this workflow itself, directly or through another.",
+    },
+    {
+        "kind": "sleep",
+        "fields": {
+            "id": "step id",
+            "duration": "seconds or ISO 8601 (\"PT90M\", \"P3D\"), 1 s to 30 days; exactly one of duration and until",
+            "until": "an ISO 8601 date and time with an offset (\"2026-12-01T09:00:00+08:00\"), at most 30 days ahead; "
+            "a past time continues at once",
+            "next": "optional: a step id, or \"end\"; absent means the following step",
+        },
+        "description": "Wait, then continue. The wait is durable (a restart waits only for the rest) and cancelling the "
+        "run ends it. duration and until may be a placeholder, $ref or $template. Output: wake_at, woke_at. Use it for "
+        "any wait over two minutes; clock.sleep only paces within a step.",
+    },
+    {
         "kind": "branch",
         "fields": {
             "id": "step id",
@@ -171,6 +205,8 @@ LIMITS = {
     "steps": f"1 to {MAX_STEPS}; they run in list order unless a step has next or a branch chooses",
     "branches": "2 to 4 per parallel step",
     "loops_conditions_code": "loops and code steps are not supported; conditions are branch steps",
+    "max_run_duration": "optional, beside steps: how long one run may live (seconds or ISO 8601, at most \"P365D\"). "
+    "Without it a run gets the platform's default plus its longest single wait; no step or wait outlives it",
 }
 INPUT_VALUES = {
     "where": "an agent step's input, a tool step's params, and every value inside them",
@@ -336,7 +372,9 @@ def _list_created(engine: Engine, tenant_id: str, kind: _Kind) -> list[dict[str,
         for row in conn.execute(kind.listing, {"t": tenant_id}).mappings().all():
             history = conn.execute(kind.history, {"d": row["id"], "t": tenant_id}).mappings().all()
             latest = conn.execute(kind.latest, {"d": row["id"], "t": tenant_id}).mappings().first()
+            draft = row["draft_spec"] or {}
             out.append({
+                **{k: draft[k] for k in ARCHITECT_STATED_SECTIONS if k in draft},  # an agent's `bot`, `supervision`
                 "id": row["slug"],
                 "uuid": str(row["id"]),
                 "name": row["name"],
@@ -372,9 +410,11 @@ def _list_versions(engine: Engine, tenant_id: str, kind: _Kind, slug: str) -> di
 
 def _save(
     engine: Engine, tenant_id: str, kind: _Kind, *, slug: str | None, derived_from: str, name: str,
-    spec_json: dict[str, Any], confirm: bool, before_write: Callable[[int], None] | None = None,
+    build: Callable[[dict[str, Any] | None], dict[str, Any]], confirm: bool,
+    before_write: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
-    """Write the draft of one definition (blocking). `slug` None derives one from the name.
+    """Write the draft of one definition (blocking). `slug` None derives one from the name. `build` makes the spec
+    to write from the row's draft (None: a new row); its ValueError is the tool error of its code.
 
     Optimistic concurrency (eap_run_store.revisions): the write is guarded by the revision this call read, so
     a person or another run that saved the same draft in between is never silently overwritten. On a
@@ -385,11 +425,14 @@ def _save(
     for attempt in (1, 2):
         try:
             return _save_once(
-                engine, tenant_id, kind, slug=slug, derived_from=derived_from, name=name, spec_json=spec_json,
+                engine, tenant_id, kind, slug=slug, derived_from=derived_from, name=name, build=build,
                 confirm=confirm, before_write=(lambda: before_write(attempt)) if before_write else None,
             )
         except RevisionMismatch as exc:
             mismatch = exc
+        except ValueError as exc:  # raised before anything was written: the transaction rolls back
+            code, message = _code(exc)
+            return error(code, message)
     assert mismatch is not None
     label = "agent" if kind is AGENTS else "workflow"
     return error(
@@ -402,10 +445,10 @@ def _save(
 
 def _save_once(
     engine: Engine, tenant_id: str, kind: _Kind, *, slug: str | None, derived_from: str, name: str,
-    spec_json: dict[str, Any], confirm: bool, before_write: Callable[[], None] | None,
+    build: Callable[[dict[str, Any] | None], dict[str, Any]], confirm: bool,
+    before_write: Callable[[], None] | None,
 ) -> dict[str, Any]:
     label = "agent" if kind is AGENTS else "workflow"
-    spec_text = json.dumps(spec_json)
     with engine.begin() as conn:
         row = None
         if slug is not None and as_uuid(slug) is not None:
@@ -428,7 +471,7 @@ def _save_once(
                 if found is None:
                     slug = candidate
                     break
-                if found["draft_spec"] == spec_json and found["name"] == name and not found["builtin"]:
+                if found["name"] == name and not found["builtin"] and found["draft_spec"] == build(None):
                     slug, row = candidate, found  # the same draft again: a retried call
                     break
             if slug is None:
@@ -447,6 +490,7 @@ def _save_once(
                     "message": f"The latest version of {slug!r} (v{latest['version']}) was made or edited by hand. "
                     "Tell the person, and call this tool again with confirm: true only after they say yes.",
                 }
+            spec_text = json.dumps(build(row["draft_spec"]))
             if before_write is not None:
                 before_write()
             written = conn.execute(kind.update, {
@@ -463,6 +507,7 @@ def _save_once(
                 raise RevisionMismatch(int(current), int(row["revision"]))
             revision = int(written)
         else:
+            spec_text = json.dumps(build(None))
             try:
                 with conn.begin_nested():
                     conn.execute(kind.insert, {
@@ -529,17 +574,19 @@ async def save_agent(
     if problem is not None:
         return problem
     allowlist = allowlist or await approved_for_tenant(engine, tenant_id)
-    try:
-        compiled = compile_agent(spec, allowlist)
-    except ValueError as exc:
-        code, message = _code(exc)
-        return error(code, message)
+    written: list[AgentSpec] = []  # what the last `build` made: the spec the save wrote
+
+    def build(draft: dict[str, Any] | None) -> dict[str, Any]:
+        written.append(compile_agent(spec, allowlist, draft))
+        return written[-1].model_dump(mode="json")
+
     result = await asyncio.to_thread(
-        _save, engine, tenant_id, AGENTS, slug=None if is_generic_id(spec.id) else spec.id, derived_from=spec.name, name=compiled.name,
-        spec_json=compiled.model_dump(mode="json"), confirm=confirm,
+        _save, engine, tenant_id, AGENTS, slug=None if is_generic_id(spec.id) else spec.id, derived_from=spec.name,
+        name=spec.name, build=build, confirm=confirm,
     )
     if "error" in result or result.get("status") != "draft":
         return result
+    compiled = written[-1]
     warnings = [f"{name!r} is a reserved platform tool name" for name in reserved_tool_name_conflicts(compiled)]
     if compiled.approvals is not None:
         warnings.append("A person approves each call of: " + ", ".join(compiled.approvals.tools))
@@ -561,9 +608,10 @@ async def save_workflow(
     except ValueError as exc:
         code, message = _code(exc)
         return error(code, message)
+    spec_json = compiled.model_dump(mode="json")
     result = await asyncio.to_thread(
-        _save, engine, tenant_id, WORKFLOWS, slug=None if is_generic_id(spec.id) else spec.id, derived_from=spec.name, name=compiled.name,
-        spec_json=compiled.model_dump(mode="json"), confirm=confirm,
+        _save, engine, tenant_id, WORKFLOWS, slug=None if is_generic_id(spec.id) else spec.id, derived_from=spec.name,
+        name=compiled.name, build=lambda _draft: spec_json, confirm=confirm,
     )
     if "error" in result or result.get("status") != "draft":
         return result
@@ -625,9 +673,12 @@ def _published(slug: str, result: definitions.Published) -> dict[str, Any]:
 
 
 def publish_agent_sync(engine: Engine, tenant_id: str, id: str, run_id: str | None = None) -> dict[str, Any]:
+    tool_calling = tool_calling_reports()  # before the transaction: no provider is asked while a row is locked
+
     def op(conn: Connection, row: Any) -> dict[str, Any]:
         result = definitions.publish_agent(
-            conn, tenant_id, str(row["id"]), created_by=ARCHITECT_ACTOR, created_via=_via(run_id)
+            conn, tenant_id, str(row["id"]), created_by=ARCHITECT_ACTOR, created_via=_via(run_id),
+            tool_calling=tool_calling,
         )
         return _published(id, result)
 
@@ -637,10 +688,12 @@ def publish_agent_sync(engine: Engine, tenant_id: str, id: str, run_id: str | No
 def restore_agent_version_sync(
     engine: Engine, tenant_id: str, id: str, version: int, discard_draft: bool = False, run_id: str | None = None
 ) -> dict[str, Any]:
+    tool_calling = tool_calling_reports()
+
     def op(conn: Connection, row: Any) -> dict[str, Any]:
         result = definitions.restore_agent_version(
             conn, tenant_id, str(row["id"]), version, created_by=ARCHITECT_ACTOR, created_via=_via(run_id),
-            discard_draft=discard_draft,
+            discard_draft=discard_draft, tool_calling=tool_calling,
         )
         return {**_published(id, result), "status": "restored", "restored_from": version}
 
@@ -959,6 +1012,8 @@ def approval_summary_text(engine: Engine, tenant_id: str, tool_id: str, args: di
     kind = AGENTS if "agent" in tool_id else WORKFLOWS
     label = "agent" if kind is AGENTS else "workflow"
     facts: list[str] = []
+    agent_publish = kind is AGENTS and ("publish" in tool_id or "restore" in tool_id)
+    tool_calling = {"tool_calling": tool_calling_reports()} if agent_publish else {}  # not under the dry run's lock
 
     def dry(conn: Connection) -> None:
         row, err = _resolve(conn, kind, tenant_id, slug)
@@ -970,7 +1025,10 @@ def approval_summary_text(engine: Engine, tenant_id: str, tool_id: str, args: di
         try:
             if tool_id.endswith("publish_agent") or tool_id.endswith("publish_workflow"):
                 fn = definitions.publish_agent if kind is AGENTS else definitions.publish_workflow
-                result = fn(conn, tenant_id, row_id, created_by=ARCHITECT_ACTOR, created_via=ARCHITECT_MARKER_PREFIX)
+                result = fn(
+                    conn, tenant_id, row_id, created_by=ARCHITECT_ACTOR, created_via=ARCHITECT_MARKER_PREFIX,
+                    **tool_calling,
+                )
                 new = result.version["version"]
                 facts.append(f"Publishes {label} {name!r} as version {new}.")
                 facts.append(_warnings_text(result.warnings))
@@ -980,7 +1038,7 @@ def approval_summary_text(engine: Engine, tenant_id: str, tool_id: str, args: di
                     return
                 result = fn(
                     conn, tenant_id, row_id, version, created_by=ARCHITECT_ACTOR, created_via=ARCHITECT_MARKER_PREFIX,
-                    discard_draft=bool(args.get("discard_draft")),
+                    discard_draft=bool(args.get("discard_draft")), **tool_calling,
                 )
                 new = result.version["version"]
                 facts.append(
@@ -1026,7 +1084,7 @@ def _engine() -> Engine:
 
 async def _list_approved_tools(ctx: RunContext[RunDeps]) -> dict[str, Any]:
     """What a created agent or workflow may use: tools (with requires_approval), MCP servers and their
-    tools, knowledge bases, models, and agents a workflow step may run. Offer only these."""
+    tools, knowledge bases, models, and the agents and published workflows a workflow step may run. Offer only these."""
     return await list_approved_tools(_engine(), ctx.deps.tenant_id)
 
 
@@ -1066,15 +1124,73 @@ def mark_stale(result: dict[str, Any], seen_hash: str | None) -> dict[str, Any]:
     return {**result, "snapshot_stale": True, "snapshot_hash_now": current, "snapshot_hash_at_run_start": seen_hash}
 
 
+# The registry's raw listing is far larger than a tool result may be (about 81 KB), so it is read whole here and
+# handed to the model summarised, in pages that each fit.
+MAX_REGISTRY_BYTES = 4 * 1024 * 1024
+SUMMARY_CHARS = 100
+_PAGE_MARGIN = 1024  # room for `mark_stale`'s fields
+_SENTENCE_END = re.compile(r"(?<=[.;:])\s")
+
+
+def _summary(entry: dict[str, Any]) -> str:
+    """The first sentence of a capability's description (its title without one), one line, at most SUMMARY_CHARS."""
+    flat = " ".join(str(entry.get("description") or entry.get("title") or entry["id"]).split())
+    first = _SENTENCE_END.split(flat, maxsplit=1)[0].rstrip(".;: ")
+    return first if len(first) <= SUMMARY_CHARS else first[: SUMMARY_CHARS - 1].rstrip() + "…"
+
+
+def _summarised(entry: dict[str, Any]) -> dict[str, Any]:
+    """One line of the listing: the id, status and summary, and only what differs from an ordinary capability."""
+    line: dict[str, Any] = {"id": entry["id"], "status": entry.get("status"), "summary": _summary(entry)}
+    if not str(entry["id"]).startswith(f"{entry.get('kind')}."):
+        line["kind"] = entry.get("kind")
+    if entry.get("requires_approval"):
+        line["requires_approval"] = True
+    if entry.get("writable_by_architect") is False:
+        line["writable_by_architect"] = False
+    if entry.get("status") != "available" and entry.get("status_reason"):
+        line["status_reason"] = str(entry["status_reason"])[:SUMMARY_CHARS]
+    return line
+
+
+def capability_page(answer: dict[str, Any], offset: int = 0) -> dict[str, Any]:
+    """The page of the registry's listing that starts at `offset`: as many summarised entries as a tool result
+    holds, and `next_offset` (None after the last). The known gaps come with the first page. Pure."""
+    from eap_worker.control_bridge import MAX_RESULT_BYTES
+
+    entries = answer["entries"]
+    offset = max(offset, 0)
+    page: dict[str, Any] = {k: v for k, v in answer.items() if k not in ("entries", "known_gaps")}
+    if offset == 0 and "known_gaps" in answer:
+        page["known_gaps"] = [{k: v for k, v in gap.items() if v not in (None, [])} for gap in answer["known_gaps"]]
+    page |= {"entries": [], "next_offset": None,
+             "details": "get_capability(id) for one entry in full; offset=next_offset for the next page"}
+    room = MAX_RESULT_BYTES - _PAGE_MARGIN - len(json.dumps(page, default=str).encode())
+    for position in range(offset, len(entries)):
+        line = _summarised(entries[position])
+        room -= len(json.dumps(line, default=str).encode()) + 2  # the separator
+        if room < 0 and page["entries"]:
+            page["next_offset"] = position
+            break
+        page["entries"].append(line)
+    return page
+
+
 async def list_capabilities(
     tenant_id: str, run_id: str, kind: str | None = None, status: str | None = None, query: str | None = None,
-    *, seen_hash: str | None = None,
+    *, offset: int = 0, seen_hash: str | None = None,
 ) -> dict[str, Any]:
-    """The platform's capability registry through the control plane's `capability.list` (the API owns it)."""
+    """The platform's capability registry through the control plane's `capability.list` (the API owns it), as one
+    summarised page."""
     from eap_worker import control_bridge
 
     args = {k: v for k, v in (("kind", kind), ("status", status), ("query", query)) if v}
-    return mark_stale(await control_bridge.call_control(tenant_id, run_id, "capability.list", args), seen_hash)
+    answer = await control_bridge.call_control(
+        tenant_id, run_id, "capability.list", args, max_bytes=MAX_REGISTRY_BYTES
+    )
+    if "entries" in answer:
+        answer = capability_page(answer, offset)
+    return mark_stale(answer, seen_hash)
 
 
 async def get_capability(tenant_id: str, run_id: str, id: str, *, seen_hash: str | None = None) -> dict[str, Any]:
@@ -1085,15 +1201,19 @@ async def get_capability(tenant_id: str, run_id: str, id: str, *, seen_hash: str
 
 
 async def _list_capabilities(
-    ctx: RunContext[RunDeps], kind: str | None = None, status: str | None = None, query: str | None = None
+    ctx: RunContext[RunDeps], kind: str | None = None, status: str | None = None, query: str | None = None,
+    offset: int = 0,
 ) -> dict[str, Any]:
-    """What the platform can do right now: each capability's id, kind, status (available, designed_not_built,
-    disabled), requires_approval, limits and whether you can write it (writable_by_architect), plus the known gaps
-    (what is designed but not built, or cannot be written by you). Filter by kind (tool, step, trigger, feature, ...),
+    """What the platform can do right now, one line per capability: id, status (available, designed_not_built,
+    disabled), a summary, and requires_approval or writable_by_architect false where they apply; the first page also
+    has the known gaps (what is designed but not built, or cannot be written by you). A long listing comes in pages:
+    while next_offset is not null, call again with offset=next_offset before you conclude something is not listed.
+    get_capability(id) gives one entry's schemas and limits. Filter by kind (tool, step, trigger, feature, ...),
     status or a query word. This is the only source of availability: never claim a capability that is not listed
     available here, and say so when a request needs one that is a gap."""
     return await list_capabilities(
-        ctx.deps.tenant_id, str(ctx.deps.run_id), kind, status, query, seen_hash=snapshot_hash_of(ctx.deps)
+        ctx.deps.tenant_id, str(ctx.deps.run_id), kind, status, query, offset=offset,
+        seen_hash=snapshot_hash_of(ctx.deps),
     )
 
 
@@ -1134,7 +1254,7 @@ async def _gated(
         return refusal()
     if ctx.tool_call_id is None:
         raise ValueError("tool_call_id is required for the Architect's gated tools")
-    key = f"architect:{ctx.deps.run_id}:{ctx.tool_call_id}"
+    key = agent_call_key(ctx, f"architect:{ctx.deps.run_id}:{ctx.tool_call_id}", "architect")
     tenant_id, run_id = ctx.deps.tenant_id, str(ctx.deps.run_id)
 
     def call() -> dict[str, Any]:
@@ -1277,13 +1397,17 @@ def register_architect_tools(registry: ToolRegistry) -> None:
     listed in the Architect's `approvals.tools` by the seed and carry a pure approval summary (the card
     shows `approval_summary_text` when the worker can read the facts)."""
     for tool_id, func in _TOOLS:
-        registry.register(tool_id, func, description=(func.__doc__ or tool_id).strip(), side_effect=False)
+        # They read and write definitions: a reference in one is part of the definition, never resolved.
+        registry.register(tool_id, func, description=(func.__doc__ or tool_id).strip(), side_effect=False,
+                          secret_args=SecretArguments(only=()))
     for tool_id, func in _GATED:
         registry.register(
             tool_id,
             func,
             description=(func.__doc__ or tool_id).strip(),
             side_effect=True,
+            own_ledger=True,  # `_gated`
+            secret_args=SecretArguments(only=()),
             approval_summary=lambda args, _id=tool_id: _pure_summary(_id, args),
         )
 

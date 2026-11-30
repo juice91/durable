@@ -139,7 +139,10 @@ class MembershipSource(Protocol):
 
     # The member operations behind Studio's Members page (design 7.3). The change is made in the source (the IdP),
     # the single source of truth; a read-only source (`mutable` False) refuses the three writers with
-    # `MembershipError("unavailable", ...)`. The last admin can never be demoted or removed (`last_admin`).
+    # `MembershipError("unavailable", ...)`. The last admin can never be demoted or removed (`last_admin`). A source
+    # may check that read-then-write: the API calls the three writers under a per-tenant lock shared by its replicas
+    # (`eap_api.services.member_lock`), and any other caller must serialise them itself. Its list may also lag behind its
+    # writes: the API additionally refuses to rely on an admin it has just taken away (`eap_api.services.members`).
     async def list_members(self, tenant_id: str) -> list[Member]: ...
 
     async def invite(self, tenant_id: str, email: str, role: str) -> Member: ...

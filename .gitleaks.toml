@@ -69,3 +69,17 @@ paths = [
   '''plugins/iam-openfga/iam_openfga_tests/test_integration\.py''',
   '''apps/studio/src/components/externalAccess/ExternalAccessPage\.test\.tsx''',
 ]
+
+[[allowlists]]
+description = "Not a credential: a workflow layout fingerprint (16 hex characters of a SHA-256 over a function's source; the rule fires on 'key' in the function name, e.g. image_blob_key). Matched by shape because every layout regeneration can change the value."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''apps/worker/src/eap_worker/workflow_layout\.json$''']
+regexes = ['''^[0-9a-f]{16}$''']
+
+[[allowlists]]
+description = "Not a credential: the name of a setting (EAP_BLOB_S3_SECRET_KEY) in the parametrized list of names that must be marked secret; the file holds no value for it."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''packages/shared-schemas/tests/test_settings\.py$''']
+regexes = ['''^EAP_BLOB_S3_SECRET_KEY$''']

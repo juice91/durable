@@ -198,9 +198,9 @@ def test_platform_policies_reach_into_iam_and_every_older_policy_stays():
         assert to["namespaceSelector"]["matchLabels"] == {"kubernetes.io/metadata.name": "iam"}
         assert to["podSelector"]["matchLabels"] == {"app.kubernetes.io/name": target}
         assert [p["port"] for p in spec["egress"][0]["ports"]] == ports
-    # The platform's own Postgres ingress is untouched: the iam peers are a separate policy.
+    # The platform's own Postgres ingress holds no iam peer: those are a separate policy.
     old = {p["podSelector"]["matchLabels"]["app.kubernetes.io/name"] for p in pol["postgres-ingress"]["ingress"][0]["from"]}
-    assert old == {"api", "worker", "migrate", "postgres-backup"}
+    assert old == {"api", "worker", "migrate", "postgres-backup", "pgbouncer"}
     assert {"default-deny", "allow-dns-and-otlp", "api-ingress-worker", "api-ingress-studio"} <= set(pol)
 
 
@@ -235,7 +235,7 @@ def test_backup_job_dumps_the_identity_databases_when_their_passwords_are_presen
     script = (K8S_DIR / "backup-job.sh").read_text()
     assert 'publish_dump zitadel zitadel "$ZITADEL_DB_PASSWORD"' in script
     assert 'publish_dump openfga openfga "$OPENFGA_DB_PASSWORD"' in script
-    assert "for db in eap_app eap_dbos zitadel openfga; do" in script
+    assert "for db in eap_app eap_dbos zitadel openfga cluster; do" in script
     cron = next(d for d in kustomize_docs() if d["kind"] == "CronJob" and d["metadata"]["name"] == "postgres-backup")
     env = {e["name"]: e for e in next(c for c in containers(cron) if c["name"] == "pg-dump")["env"]}
     for key in ("ZITADEL_DB_PASSWORD", "OPENFGA_DB_PASSWORD"):

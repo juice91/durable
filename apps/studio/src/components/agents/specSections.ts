@@ -9,6 +9,7 @@ import { apiErrorFromResponse, apiHeaders, BASE_URL, type AgentSpec } from "@/li
 import type { ModelCapabilities } from "@/lib/attachments";
 import type { JsonSchema } from "@/lib/tools";
 import { agentToolProblems, agentToolsOf, isAgentToolsError } from "./agentTools";
+import { isWorkflowToolsError, workflowToolProblems, workflowToolsOf } from "./workflowTools";
 import {
   approvalProblems,
   approvalsOf,
@@ -19,6 +20,8 @@ import {
   limitsOf,
   limitsProblems,
 } from "./agentCapabilities";
+import { supervisionProblems } from "./supervision";
+import { botOf, botProblems } from "./bot";
 
 export type ProcessorPhase = "input" | "step" | "stream" | "output";
 export type ProcessorType = "pii_redact" | "regex_blocklist" | "max_length" | "moderation";
@@ -67,6 +70,8 @@ export type AgentSpecWithSections = AgentSpec & {
   stream_processors?: ProcessorSpec[];
   output_processors?: ProcessorSpec[];
   context_fields?: ContextField[];
+  /** AG-UI context entries that name no context field reach the model (left out while off). */
+  accept_client_context?: boolean;
 };
 
 export interface SpecSections {
@@ -123,6 +128,8 @@ export interface ModelOption {
   capabilities?: ModelCapabilities;
   /** On a wildcard entry whose provider's model list could not be loaded: why. */
   discovery_error?: string | null;
+  /** Whether the model calls tools; null when nothing says. */
+  function_calling?: boolean | null;
 }
 
 export const MAX_CONTEXT_FIELDS = 32;
@@ -179,6 +186,11 @@ export function normalizeContextField(field: ContextField): Required<ContextFiel
     max_length: field.type === "string" && field.max_length != null ? field.max_length : null,
     values: field.type === "enum" ? (field.values ?? []).filter((v) => v.length > 0) : [],
   };
+}
+
+/** The spec takes the free-form AG-UI context. */
+export function acceptsClientContext(spec: AgentSpec | null | undefined): boolean {
+  return (spec as AgentSpecWithSections | null | undefined)?.accept_client_context === true;
 }
 
 /** Add the sections to a spec, leaving each list out entirely while it is empty. */
@@ -335,12 +347,13 @@ export function stepStatus(stepId: string, spec: AgentSpec | null | undefined): 
       const ok = Boolean(spec?.name?.trim() && spec.model?.provider?.trim() && spec.model?.name?.trim());
       if (!ok) return { text: "Required", valid: false };
       // AC.13: limits and fallback models live in this step's "Limits and fallback models" group.
-      const problems = limitsProblems(spec).length + fallbackProblems(spec).length;
+      const problems = limitsProblems(spec).length + fallbackProblems(spec).length + botProblems(spec).length;
       if (problems > 0) return { text: plural(problems, "problem"), valid: false };
       const parts = [`${spec!.model.provider}:${spec!.model.name}`];
       const fallbacks = fallbackModelsOf(spec).length;
       if (fallbacks > 0) parts.push(`fallback ×${fallbacks}`);
       if (limitsOf(spec)) parts.push("limits");
+      if (botOf(spec)) parts.push("Bot");
       return { text: parts.join(" · "), valid: true };
     }
     case "instructions": {
@@ -351,9 +364,10 @@ export function stepStatus(stepId: string, spec: AgentSpec | null | undefined): 
       return { text: plural(text.trim().split(/\s+/).length, "word"), valid: true };
     }
     case "tools": {
-      const problems = approvalProblems(spec).length + agentToolProblems(spec).length;
+      const problems =
+        approvalProblems(spec).length + agentToolProblems(spec).length + workflowToolProblems(spec).length + supervisionProblems(spec).length;
       if (problems > 0) return { text: plural(problems, "problem"), valid: false };
-      const count = (spec?.tools?.length ?? 0) + (spec?.mcp_tools?.length ?? 0) + agentToolsOf(spec).length;
+      const count = (spec?.tools?.length ?? 0) + (spec?.mcp_tools?.length ?? 0) + agentToolsOf(spec).length + workflowToolsOf(spec).length;
       if (count === 0) return { text: "None", valid: true };
       const gated = approvalsOf(spec)?.tools.length ?? 0;
       return { text: gated > 0 ? `${plural(count, "tool")} · ${gated} ${gated === 1 ? "needs" : "need"} approval` : plural(count, "tool"), valid: true };
@@ -362,7 +376,12 @@ export function stepStatus(stepId: string, spec: AgentSpec | null | undefined): 
       const fields = sections.context_fields;
       const problems = fields.reduce((sum, field, index) => sum + contextFieldErrors(field, index, fields).length, 0);
       if (problems > 0) return { text: plural(problems, "problem"), valid: false };
-      return { text: fields.length === 0 ? "None" : plural(fields.length, "field"), valid: true };
+      const parts = [
+        ...(fields.length > 0 ? [plural(fields.length, "field")] : []),
+        ...(acceptsClientContext(spec) ? ["page context"] : []),
+      ];
+      const text = parts.join(", ");
+      return { text: text ? text.charAt(0).toUpperCase() + text.slice(1) : "None", valid: true };
     }
     case "processors": {
       const count = sections.input_processors.length + sections.step_processors.length + sections.stream_processors.length + sections.output_processors.length;
@@ -388,8 +407,10 @@ export function stepForErrorMessage(message: string): CoreStepId | null {
   // is on, fixed on the Tools step (at save it arrives as a pydantic "Value error, ...").
   // AC.13: `approvals.tools[i]: ...` (the Tools step's approval toggles) and `limits` /
   // `fallback_models[i]: ...` (the Identity step's group); at save they arrive as "Value error, ...".
-  if (isApprovalError(message) || isAgentToolsError(message)) return "tools";
+  if (isApprovalError(message) || isAgentToolsError(message) || isWorkflowToolsError(message)) return "tools";
+  if (/^(Value error, )?supervision(\.[a-z_]+)*[.:\s]/.test(message)) return "tools";
   if (isIdentityCapabilityError(message)) return "identity";
+  if (/^(Value error, )?bot(\.[a-z_]+)*[.:\s]/.test(message)) return "identity";
   if (/^(mcp_tools|tools)(\[\d+\])?[.:\s]/.test(message) || /^MCP server '[^']*'/.test(message) || /^(Value error, )?tool name '[^']*' is reserved/.test(message)) return "tools";
   if (/^(name|model|model_settings)(\.[a-z_]+)*[:\s]/.test(message) || /^Model [^\s]+ is not/.test(message)) return "identity";
   // The spec and ModelRef validators at save (pydantic "Value error, ..."): the agent's name, or the

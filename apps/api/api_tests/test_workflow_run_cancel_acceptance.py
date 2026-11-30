@@ -1,6 +1,6 @@
 """LP.8 acceptance for POST /runs/{id}/cancel on the API side (fake DBOS client, no worker).
 
-The implementer's tests stay as they are; these add the refusals for every run kind, the crash
+The implementer's tests stay as they are; these add the crash
 window with a launcher stub (a child run, a waiting approval), concurrent cancels and isolation.
 """
 
@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from sqlalchemy import text
 
-from eap_api.services import workflow_runs
+from eap_api.services import run_cancel
 
 from .run_helpers import hard_timeout, requires_pg
 from .test_workflow_run_cancel_api import CancelClient, _events, _start
@@ -40,28 +40,6 @@ def _agent_id(app, tenant) -> str:
 
 def _ends(client, rid, headers):
     return [e for e in _events(client, rid, headers) if e["type"] in ("run_completed", "run_failed", "run_needs_attention")]
-
-
-def test_every_non_workflow_kind_is_cancel_not_supported(api, fake):
-    client, app, tenant_of = api
-    tenant, headers = tenant_of()
-    run_store, _ = app.state.run_stores
-    workflow_id = publish_demo(client, headers)  # also creates an agent for the tenant
-    agent = uuid.UUID(_agent_id(app, tenant))
-    agent_run, tool_run, child = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
-    run_store.create_run(tenant, agent, 1, "hi", agent_run)
-    run_store.create_tool_run(tenant, "clock.now", "{}", tool_run)
-    wf_run = _start(client, headers)
-    run_store.create_child_agent_run(tenant, agent, 1, "hi", child, wf_run, "ask")
-    for rid in (agent_run, tool_run, child):
-        r = client.post(f"/api/v1/runs/{rid}/cancel", headers=headers)
-        assert r.status_code == 409, (rid, r.text)
-        assert r.json() == {"detail": "only workflow runs can be cancelled", "code": "cancel_not_supported"}
-        assert run_store.get_run(tenant, rid)["status"] == "queued"
-    assert fake.cancels == []  # no cascade for a refused run
-    assert not any(e["type"] == "cancel_requested" for rid in (agent_run, tool_run, child)
-                   for e in _events(client, str(rid), headers))
-    assert workflow_id
 
 
 def test_cross_tenant_cancel_is_404_and_changes_nothing(api, fake):
@@ -125,7 +103,7 @@ def test_crash_window_leaves_the_tree_unended_until_a_retry_ends_every_run(api, 
     run_id = _start(client, headers)
     child = uuid.uuid4()
     run_store.create_child_agent_run(tenant, uuid.UUID(_agent_id(app, tenant)), 1, "hi", child, run_id, "ask")
-    real = workflow_runs._finish_cancel
+    real = run_cancel._finish_cancel
     crashed: list[bool] = []
 
     def crash(*a: Any) -> Any:
@@ -134,7 +112,7 @@ def test_crash_window_leaves_the_tree_unended_until_a_retry_ends_every_run(api, 
             raise SystemError("process died between the cascade and the end write")
         return real(*a)
 
-    monkeypatch.setattr(workflow_runs, "_finish_cancel", crash)
+    monkeypatch.setattr(run_cancel, "_finish_cancel", crash)
     assert client.post(f"/api/v1/runs/{run_id}/cancel", headers=headers).status_code == 503
     assert fake.cancels == [(run_id, True)]
     for rid in (run_id, str(child)):

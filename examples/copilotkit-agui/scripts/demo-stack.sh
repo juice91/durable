@@ -129,6 +129,7 @@ cat <<EOF
    ?agent=pydanticosAgent     MCP tool:            type  {"tool": "lookup_order", "args": {"order_id": "42"}}
    ?agent=browserTools        useFrontendTool:     type  {"tool": "set_theme_color", "args": {"color": "teal"}}
                               useHumanInTheLoop:   type  {"tool": "confirm_with_user", "args": {"question": "Ship it?"}}
+   ?agent=pageAware           useAgentContext:     pick a page, then type anything
    ?agent=gatedTickets        tool approval:       type  {"tool": "tickets.create", "args": {"title": "Printer", "body": "On fire"}}
    ?agent=pydanticosWorkflow  workflow approval:   type  {"q": "refund order 42"}
    Ctrl-C stops everything and removes the database.

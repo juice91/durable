@@ -22,6 +22,7 @@ from eap_api.request_guard import GuardedJsonRoute
 from eap_api.schemas import ErrorDetail
 from eap_api.service_deps.agents import ToolCatalogDep, ToolRunServiceDep
 from eap_api.services.tools import MAX_TOOL_INPUT_BYTES, safe_errors as _safe_errors  # noqa: F401 - re-exported
+from eap_schemas.run_ids import ClientRunId
 
 router = APIRouter(prefix="/tools", tags=["tools"], route_class=GuardedJsonRoute)
 
@@ -53,7 +54,7 @@ class ToolRunCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     input: dict[str, Any]
-    run_id: uuid.UUID | None = None
+    run_id: ClientRunId | None = None
 
 
 async def _tool_run_body(request: Request) -> ToolRunCreate:

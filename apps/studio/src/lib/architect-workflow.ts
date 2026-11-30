@@ -39,13 +39,40 @@ export interface WfToolStep {
   params: Record<string, unknown>;
 }
 
-export type WfStep = WfAgentStep | WfParallelStep | WfToolStep;
+/** Exactly one of `duration` (seconds or ISO 8601) and `until` (a time with an offset). */
+export interface WfSleepStep {
+  kind: "sleep";
+  id: string;
+  duration?: unknown;
+  until?: unknown;
+  next?: string | null;
+}
+
+/** Run another published workflow as a child run (`workflow` is its id in the options). */
+export interface WfCallStep {
+  kind: "workflow";
+  id: string;
+  workflow: string;
+  params: Record<string, unknown>;
+  version?: number | null;
+  on_error?: "fail" | "continue";
+  next?: string | null;
+  /** How long to wait for the child (seconds or ISO 8601), or `deadline`; "continue" goes to `timeout_next`. */
+  timeout?: number | string | Record<string, unknown>;
+  deadline?: string | Record<string, unknown>;
+  on_timeout?: "fail" | "continue";
+  timeout_next?: string;
+}
+
+export type WfStep = WfAgentStep | WfParallelStep | WfToolStep | WfSleepStep | WfCallStep;
 
 export interface WfSpec {
   name: string;
   id?: string | null;
   description: string;
   input_description: string;
+  /** How long one run may live (seconds or ISO 8601), when a draft set it. */
+  max_run_duration?: number | string | null;
   steps: WfStep[];
 }
 
@@ -53,6 +80,8 @@ export interface WfSpec {
 export interface WfOptions {
   tools: { id: string; title: string; description?: string; requires_approval?: boolean }[];
   agents: { id: string; name: string }[];
+  /** The published workflows a workflow step may run. */
+  workflows?: { id: string; name: string; published_version: number }[];
 }
 
 /** One item of GET /architect `agents` (what the form needs of it). */
@@ -100,6 +129,8 @@ export function allStepIds(steps: readonly WfStep[]): string[] {
 
 export function newStep(kind: WfStep["kind"], steps: readonly WfStep[], defaultAgent = ""): WfStep {
   if (kind === "tool") return { kind, id: nextStepId(steps, "tool"), tool: "", params: {} };
+  if (kind === "workflow") return { kind, id: nextStepId(steps, "call"), workflow: "", params: {} };
+  if (kind === "sleep") return { kind, id: nextStepId(steps, "wait"), duration: "PT1H" };
   if (kind === "parallel") {
     const first = nextStepId(steps, "branch");
     const second = nextStepId([...steps, { kind: "agent", id: first, agent: "", prompt: "" }], "branch");
@@ -121,17 +152,34 @@ export function newStep(kind: WfStep["kind"], steps: readonly WfStep[], defaultA
 export type WfRow =
   | { key: string; kind: "agent"; id: string; agent: string; prompt: string }
   | { key: string; kind: "parallel"; id: string; branches: { key: string; id: string; agent: string; prompt: string }[] }
-  | { key: string; kind: "tool"; id: string; tool: string; paramsText: string };
+  | { key: string; kind: "tool"; id: string; tool: string; paramsText: string }
+  /** `rest`: the fields the form does not edit (version, on_error, next, the deadline's), kept for the save. */
+  | { key: string; kind: "workflow"; id: string; workflow: string; paramsText: string; rest: Pick<WfCallStep, "version" | "on_error" | "next" | "timeout" | "deadline" | "on_timeout" | "timeout_next"> }
+  /** `value` is the duration or the time as typed; a $ref or $template stays JSON text. */
+  | { key: string; kind: "sleep"; id: string; mode: "duration" | "until"; value: string; next?: string | null };
 
 let rowSeq = 0;
 const rowKey = () => `row-${(rowSeq += 1)}`;
 
+function paramsText(params: Record<string, unknown> | undefined): string {
+  return Object.keys(params ?? {}).length === 0 ? "" : JSON.stringify(params, null, 2);
+}
+
 export function rowsFromSteps(steps: readonly WfStep[]): WfRow[] {
   return steps.map((step): WfRow => {
     if (step.kind === "agent") return { key: rowKey(), kind: "agent", id: step.id, agent: step.agent, prompt: step.prompt };
+    if (step.kind === "sleep") {
+      const mode = step.until !== undefined && step.until !== null ? "until" : "duration";
+      const raw = step[mode];
+      const value = typeof raw === "string" ? raw : raw === undefined || raw === null ? "" : JSON.stringify(raw);
+      return { key: rowKey(), kind: "sleep", id: step.id, mode, value, ...(step.next != null ? { next: step.next } : {}) };
+    }
     if (step.kind === "tool") {
-      const empty = Object.keys(step.params ?? {}).length === 0;
-      return { key: rowKey(), kind: "tool", id: step.id, tool: step.tool, paramsText: empty ? "" : JSON.stringify(step.params, null, 2) };
+      return { key: rowKey(), kind: "tool", id: step.id, tool: step.tool, paramsText: paramsText(step.params) };
+    }
+    if (step.kind === "workflow") {
+      const { kind, id, workflow, params, ...rest } = step;
+      return { key: rowKey(), kind, id, workflow, paramsText: paramsText(params), rest };
     }
     return {
       key: rowKey(),
@@ -153,6 +201,19 @@ export function stepsFromRows(rows: readonly WfRow[]): RowsResult {
   const errors: Record<string, string> = {};
   const steps = rows.map((row): WfStep => {
     if (row.kind === "agent") return { kind: "agent", id: row.id, agent: row.agent, prompt: row.prompt };
+    if (row.kind === "sleep") {
+      const text = row.value.trim();
+      let value: unknown = text;
+      if (row.mode === "duration" && /^\d+$/.test(text)) value = Number(text);
+      else if (text.startsWith("{") && !text.startsWith("{{")) {
+        try {
+          value = JSON.parse(text);
+        } catch {
+          errors[row.key] = "The value is not valid JSON.";
+        }
+      }
+      return { kind: "sleep", id: row.id, [row.mode]: value, ...(row.next != null ? { next: row.next } : {}) };
+    }
     if (row.kind === "parallel") {
       return { kind: "parallel", id: row.id, branches: row.branches.map((b) => ({ kind: "agent", id: b.id, agent: b.agent, prompt: b.prompt })) };
     }
@@ -166,6 +227,7 @@ export function stepsFromRows(rows: readonly WfRow[]): RowsResult {
         errors[row.key] = "Parameters are not valid JSON.";
       }
     }
+    if (row.kind === "workflow") return { kind: "workflow", id: row.id, workflow: row.workflow, params, ...row.rest };
     return { kind: "tool", id: row.id, tool: row.tool, params };
   });
   return { steps, errors };
@@ -178,7 +240,7 @@ export function stepsFromRows(rows: readonly WfRow[]): RowsResult {
 export function placeholdersFor(steps: readonly WfStep[], index: number): string[] {
   const out = [PLACEHOLDER_INPUT];
   const before = steps.slice(0, index);
-  const last = before[before.length - 1];
+  const last = before.filter((step) => step.kind !== "sleep").pop(); // a sleep step is never {{previous}}
   if (last && last.kind !== "parallel") out.push(PLACEHOLDER_PREVIOUS);
   for (const step of before) {
     if (step.kind === "parallel") out.push(...step.branches.map((b) => `{{steps.${b.id}}}`));
@@ -208,6 +270,11 @@ export function compilePreview(spec: Pick<WfSpec, "name" | "description" | "step
       steps.push({ id: step.id, type: "agent", agent_id: step.agent || "(choose an agent)", input: {}, next: following });
     } else if (step.kind === "tool") {
       steps.push({ id: step.id, type: "tool", tool_id: step.tool || "(choose a tool)", input: {}, next: following });
+    } else if (step.kind === "workflow") {
+      steps.push({ id: step.id, type: "workflow", workflow_id: step.workflow || "(choose a workflow)", version: step.version ?? null, input: {}, next: step.next === "end" ? null : (step.next ?? following), ...(step.timeout_next ? { on_timeout: "continue" as const, timeout_next: step.timeout_next } : {}) });
+    } else if (step.kind === "sleep") {
+      const when = step.until !== undefined ? { until: step.until as string } : { duration: step.duration as string };
+      steps.push({ id: step.id, type: "sleep", ...when, next: step.next === "end" ? null : (step.next ?? following) });
     } else {
       if (following === null) problems.push({ stepId: step.id, message: "A parallel step joins at the step after it, so it cannot be the last step." });
       steps.push({ id: step.id, type: "parallel", branches: step.branches.map((b) => b.id), join: following ?? "" });
@@ -305,9 +372,17 @@ export function toApiSpec(spec: WfSpec): Record<string, unknown> {
     name: spec.name.trim(),
     description: spec.description,
     input_description: spec.input_description,
-    steps: spec.steps.map((step) => (step.kind === "tool" && Object.keys(step.params).length === 0 ? { kind: "tool", id: step.id, tool: step.tool } : step)),
+    steps: spec.steps.map((step) => {
+      if (step.kind === "tool" && Object.keys(step.params).length === 0) return { kind: "tool", id: step.id, tool: step.tool };
+      if (step.kind === "workflow" && Object.keys(step.params).length === 0) {
+        const { params: _none, ...rest } = step;
+        return rest;
+      }
+      return step;
+    }),
   };
   if (spec.id && spec.id.trim()) out.id = spec.id.trim();
+  if (spec.max_run_duration != null && spec.max_run_duration !== "") out.max_run_duration = spec.max_run_duration;
   return out;
 }
 
@@ -320,7 +395,7 @@ export interface StepProblems {
   general: string[];
 }
 
-function findStepIds(steps: readonly WfStep[], match: (s: WfAgentStep | WfToolStep) => boolean): string[] {
+function findStepIds(steps: readonly WfStep[], match: (s: WfAgentStep | WfToolStep | WfSleepStep | WfCallStep) => boolean): string[] {
   const ids: string[] = [];
   for (const step of steps) {
     if (step.kind === "parallel") ids.push(...step.branches.filter(match).map((b) => b.id));
@@ -375,6 +450,11 @@ export function problemsFor(error: ArchitectApiError, spec: WfSpec): StepProblem
       if (named.length === 0) result.general.push(message);
       break;
     }
+    case "workflow_not_allowed": {
+      const id = detail.trim();
+      add(findStepIds(steps, (s) => s.kind === "workflow" && s.workflow === id), `The workflow "${id}" is not offered here: it must be published and not archived.`);
+      break;
+    }
     case "tool_not_allowed": {
       const id = detail.trim();
       add(findStepIds(steps, (s) => s.kind === "tool" && s.tool === id), `The tool "${id}" is not offered here.`);
@@ -383,14 +463,14 @@ export function problemsFor(error: ArchitectApiError, spec: WfSpec): StepProblem
     case "unknown_placeholder": {
       const token = /\{\{[^{}]*\}\}/.exec(detail)?.[0];
       add(
-        token ? findStepIds(steps, (s) => (s.kind === "agent" ? s.prompt.includes(token) : JSON.stringify(s.params).includes(token))) : [],
+        token ? findStepIds(steps, (s) => (s.kind === "agent" ? s.prompt.includes(token) : JSON.stringify(s.kind === "tool" || s.kind === "workflow" ? s.params : s).includes(token))) : [],
         message.replace(/^unknown_placeholder: /, "Unknown placeholder: "),
       );
       break;
     }
     case "placeholder_not_whole_value": {
       const param = /param '([^']+)'/.exec(detail)?.[1];
-      add(param ? findStepIds(steps, (s) => s.kind === "tool" && param in s.params) : [], "A parameter that uses a placeholder must be exactly that one placeholder, nothing else.");
+      add(param ? findStepIds(steps, (s) => (s.kind === "tool" || s.kind === "workflow") && param in (s.params ?? {})) : [], "A parameter that uses a placeholder must be exactly that one placeholder, nothing else.");
       break;
     }
     case "parallel_needs_following_step": {

@@ -6,13 +6,15 @@ import { CopyableText } from "@/components/ui/CopyableText";
 import React, { useEffect, useRef, useState } from "react";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { ApiError } from "@/lib/api";
-import { announceToolDecided, decideToolApproval, MAX_TOOL_APPROVAL_COMMENT, parseSecretRequest, noteApprovalDecided, refreshPendingApprovals } from "@/lib/approvals";
+import { announceToolDecided, decideToolApproval, MAX_TOOL_APPROVAL_COMMENT, parseAgentQuestion, parseSecretRequest, noteApprovalDecided, refreshPendingApprovals, type AskedBy } from "@/lib/approvals";
+import { TraceLink } from "@/components/traces/TraceLink";
 import { putSecret } from "@/lib/secrets";
 import { decideApproval, MAX_APPROVAL_COMMENT, resumeStep } from "@/lib/workflows";
 import { JsonSchemaForm } from "@/components/tools/JsonSchemaForm";
 import { ProvenanceFooter } from "@/components/architect/ProvenanceFooter";
 import { isPublishTool, PublishGrantsLine } from "./PublishGrantsLine";
 import { serverFieldErrors, validateAgainstSchema } from "@/lib/schemaValidation";
+import { deadlineCountdown, timeoutActionText } from "@/lib/workflowDeadlines";
 import type { JsonSchema } from "@/lib/tools";
 
 // The one approval card (AC.14, moved from components/workflows/): a workflow approval step (the
@@ -25,7 +27,7 @@ export const TOOL_NOT_WAITING_MESSAGE =
   "This tool call is no longer waiting for approval (already decided, timed out, or the run ended). The view was refreshed.";
 
 export type ApprovalTarget =
-  | { kind: "tool"; runId: string; toolCallId: string; toolName: string; args: unknown; deadline: string | null; /** What the call would do, in words (a tool with a registry summariser). */ summary?: string | null }
+  | { kind: "tool"; runId: string; toolCallId: string; toolName: string; args: unknown; deadline: string | null; /** What the call would do, in words (a tool with a registry summariser). */ summary?: string | null; /** A child run's question: who asks and why. */ askedBy?: AskedBy | null }
   | {
       kind: "step";
       runId: string;
@@ -37,6 +39,13 @@ export type ApprovalTarget =
       resumeSchema?: JsonSchema | null;
       /** A step-by-step pause: titled "Paused after step", with Continue (approve) and Stop (reject). */
       pause?: boolean;
+      /** What happens at the deadline (absent: the run fails), where `continue` goes, and "run" when the run's own
+       * deadline is the one that counts. */
+      onTimeout?: string | null;
+      timeoutNext?: string | null;
+      deadlineReason?: string | null;
+      /** When the wait's reminder was recorded. */
+      remindedAt?: string | null;
     };
 
 /** What an approval belongs to: its workflow, else its agent. The server's `approve` on it decides who may decide. */
@@ -74,25 +83,12 @@ function publishedKind(approval: ApprovalTarget): "agent" | "workflow" | null {
   return null;
 }
 
+export { deadlineCountdown };
+
 export function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   const date = new Date(iso);
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
-}
-
-/** "in 59 min", "in 2 h 5 min", "in 30 s", or "passed" for a deadline; null when unknown. */
-export function deadlineCountdown(iso: string | null | undefined, now: number): string | null {
-  if (!iso) return null;
-  const at = Date.parse(iso);
-  if (Number.isNaN(at)) return null;
-  const seconds = Math.round((at - now) / 1000);
-  if (seconds <= 0) return "passed";
-  if (seconds < 60) return `in ${seconds} s`;
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `in ${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  const rest = minutes % 60;
-  return rest ? `in ${hours} h ${rest} min` : `in ${hours} h`;
 }
 
 /** The current time, re-read every `ms` while mounted (the countdown). */
@@ -113,6 +109,33 @@ function prettyJson(value: unknown): string {
   }
 }
 
+const WHY_A_PERSON: Record<string, string> = {
+  deadline: "The parent did not answer in time",
+  parent_gone: "The parent run has ended",
+  needs_person: "It asked for a person",
+  forbidden: "The parent could not be woken: not allowed",
+  rate_limited: "The parent could not be woken: too many turns this hour",
+};
+
+/** Who asks a child run's question, for what task, who started it and why a person is asked. */
+function AskedByContext({ askedBy, testId }: { askedBy: AskedBy; testId: string }) {
+  const link = "text-primary underline-offset-4 hover:underline";
+  return (
+    <div data-testid={testId} className="space-y-1 text-xs text-muted-foreground">
+      <p>
+        Asked by <span className="font-medium text-foreground">{askedBy.child_agent_name ?? "a child run"}</span>
+        {askedBy.parent_agent_name ? <>, started by <span className="font-medium text-foreground">{askedBy.parent_agent_name}</span></> : null}.{" "}
+        {WHY_A_PERSON[askedBy.reason ?? ""] ?? "A person is asked"}.
+      </p>
+      {askedBy.task ? <p className="line-clamp-4 whitespace-pre-wrap break-words">Task: {askedBy.task}</p> : null}
+      <p className="flex flex-wrap gap-3">
+        <TraceLink runId={askedBy.child_run_id} className={link}>Open the asking run</TraceLink>
+        {askedBy.parent_run_id ? <TraceLink runId={askedBy.parent_run_id} className={link}>Open the parent run</TraceLink> : null}
+      </p>
+    </div>
+  );
+}
+
 /**
  * A waiting approval: the step's prompt, or the tool and its arguments; the deadline with a
  * countdown; an optional comment; Approve, and Reject (step) or Deny (tool) after a confirm.
@@ -123,7 +146,8 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
   const tool = approval.kind === "tool";
   const key = tool ? `tool-${approval.toolCallId}` : approval.stepId;
   const pause = approval.kind === "step" && approval.pause === true;
-  const denyLabel = tool ? "Deny" : pause ? "Stop" : "Reject";
+  const asksQuestion = approval.kind === "tool" && approval.toolName === "ask_parent";
+  const denyLabel = asksQuestion ? "Decline" : tool ? "Deny" : pause ? "Stop" : "Reject";
   const maxComment = tool ? MAX_TOOL_APPROVAL_COMMENT : MAX_APPROVAL_COMMENT;
   const resumeSchema = approval.kind === "step" ? approval.resumeSchema ?? null : null;
   const [formValue, setFormValue] = useState<Record<string, unknown>>({});
@@ -137,6 +161,8 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
   // A secrets__request call: the typed value goes to PUT /secrets/{name} only, never to the decision.
   const secretRequest = approval.kind === "tool" ? parseSecretRequest(approval.toolName, approval.args) : null;
   const [secretValue, setSecretValue] = useState("");
+  // A child run's question: the person's comment is the answer the run reads.
+  const question = approval.kind === "tool" ? parseAgentQuestion(approval.toolName, approval.args) : null;
   const [dialogError, setDialogError] = useState<string | null>(null);
   const tooLong = comment.length > maxComment;
   const commentId = `approval-comment-${key}`;
@@ -231,7 +257,7 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
     >
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h3 className="min-w-0 break-words font-semibold text-foreground">
-          {tool ? "Approve tool call: " : pause ? "Paused after step: " : resumeSchema ? "Waiting for input: " : "Waiting for approval: "}
+          {question !== null ? "A run asks: " : tool ? "Approve tool call: " : pause ? "Paused after step: " : resumeSchema ? "Waiting for input: " : "Waiting for approval: "}
           <span className="font-mono">{pause ? subject.replace(/_pause$/, "") : subject}</span>
         </h3>
         <p className="text-xs text-muted-foreground">
@@ -246,6 +272,17 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
           ) : null}
         </p>
       </div>
+      {approval.kind === "step" && !pause && (approval.onTimeout || approval.deadlineReason === "run") ? (
+        <p data-testid={`approval-on-timeout-${key}`} className="text-xs text-muted-foreground">
+          At the deadline:{" "}
+          {approval.deadlineReason === "run" ? "The run fails: its own deadline comes first" : timeoutActionText(approval.onTimeout, approval.timeoutNext)}
+        </p>
+      ) : null}
+      {approval.kind === "step" && approval.remindedAt ? (
+        <p data-testid={`approval-reminded-${key}`} className="text-xs text-warning-text">
+          Reminder recorded <time dateTime={approval.remindedAt}>{formatDateTime(approval.remindedAt)}</time>
+        </p>
+      ) : null}
       {tool && secretRequest && mayDecide ? (
         <div className="space-y-2">
           {approval.summary ? (
@@ -274,6 +311,15 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
           <p id={`approval-secret-note-${key}`} className="text-xs text-muted-foreground">
             Stored encrypted and never shown again. The agent receives only a reference to it, not the value.
           </p>
+        </div>
+      ) : question !== null ? (
+        <div className="space-y-2">
+          {approval.kind === "tool" && approval.askedBy ? <AskedByContext askedBy={approval.askedBy} testId={`approval-asked-by-${key}`} /> : null}
+          <CopyableText label="question" copyText={question}>
+            <p data-testid={`approval-question-${key}`} className="whitespace-pre-wrap break-words pr-8 text-sm text-foreground">
+              {question}
+            </p>
+          </CopyableText>
         </div>
       ) : tool ? (
         <div>
@@ -313,7 +359,7 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
       {mayDecide ? (
         <div className="space-y-1">
           <label htmlFor={commentId} className="block text-sm font-medium text-foreground">
-            Comment (optional{tool ? "; a denial's comment is shown to the model" : ""})
+            {question !== null ? "Your answer (the run reads it)" : `Comment (optional${tool ? "; a denial's comment is shown to the model" : ""})`}
           </label>
           <textarea
             id={commentId}
@@ -344,7 +390,7 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
             aria-busy={busy === "approve"}
             className="rounded-md bg-primary px-4 py-1.5 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {resumeSchema ? "Submit" : pause ? "Continue" : "Approve"}
+            {question !== null ? "Answer" : resumeSchema ? "Submit" : pause ? "Continue" : "Approve"}
           </button>
           <button
             type="button"
@@ -363,9 +409,11 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
       ) : null}
       {confirmDeny ? (
         <ConfirmDialog
-          title={tool ? `Deny ${approval.toolName}?` : pause ? "Stop this run?" : `Reject step ${approval.stepId}?`}
+          title={question !== null ? "Decline to answer?" : tool ? `Deny ${approval.toolName}?` : pause ? "Stop this run?" : `Reject step ${approval.stepId}?`}
           description={
-            tool
+            question !== null
+              ? "The run is told you declined (with your comment) and must not do what it asked about."
+              : tool
               ? "The tool does not run. The model is told the call was denied (with your comment) and carries on."
               : pause
                 ? "Stopping ends the run as cancelled. This cannot be undone."

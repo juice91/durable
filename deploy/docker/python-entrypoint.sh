@@ -4,7 +4,8 @@ set -eu
 usage() {
   cat <<'EOF'
 Usage: eap-entrypoint {api|worker|migrate|setup-link|run} [arguments]
-  api      Run the API on 0.0.0.0:8000 (no proxy headers: the dev bearer trusts the TCP peer only)
+  api      Run the API on 0.0.0.0:8000 (no proxy headers: the dev bearer trusts the TCP peer only), in
+           EAP_API_WORKERS processes (default: sized for the CPU limit)
   worker   Run the durable worker
   migrate  Upgrade the application database to the Alembic head
   setup-link  Print the link that creates the built-in admin account (at EAP_STUDIO_URL)
@@ -68,7 +69,17 @@ esac
 
 case "$command_name" in
   api)
-    exec uvicorn eap_api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-access-log --no-proxy-headers "$@"
+    # Several processes (EAP_API_WORKERS, else sized for the CPU limit). A refused value stops the start here.
+    workers=$(python -m eap_api.server_workers) || exit $?
+    # Several processes count rate limits and concurrency caps in the database, unless the operator chose otherwise.
+    if [ "$workers" -gt 1 ] && [ -z "${EAP_RATE_LIMIT_BACKEND:-}" ]; then
+      export EAP_RATE_LIMIT_BACKEND=shared
+    fi
+    # When this server started: what a start does once (the localadmin setup code) is not repeated by each process.
+    EAP_SERVER_STARTED_AT=$(date +%s)
+    export EAP_SERVER_STARTED_AT
+    exec uvicorn eap_api.app:create_app --factory --host 0.0.0.0 --port 8000 --no-access-log --no-proxy-headers \
+      --workers "$workers" "$@"
     ;;
   worker)
     exec python -m eap_worker "$@"

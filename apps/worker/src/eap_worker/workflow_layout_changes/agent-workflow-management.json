@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Every new operation (the eap.workflow_assess step, the workflows__* tool calls, the approval wait they raise) happens only for a run whose spec lists the new tool workflows.manage, which no earlier build knew, so no recorded run has it: a run without it builds the same toolset (the new member is None), takes the same hooks and records the same operations. The eap.tool_approval_begin step reads one extra summary only for a workflows__ tool name. AgentSpec.supervision is omitted from specs while unset."
+}

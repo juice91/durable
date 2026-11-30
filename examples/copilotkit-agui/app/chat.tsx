@@ -6,6 +6,7 @@
 // - approvals (useInterrupt): a gated server tool or a workflow approval step ends the AG-UI run
 //   with an interrupt; answering it resumes the same durable run on the server;
 // - server tool calls (MCP and built-in) shown with CopilotKit's default tool card;
+// - a readable (useAgentContext) that fills one agent's `page` context field;
 // - a workflow's read-only state (STATE_SNAPSHOT / STATE_DELTA) in the side panel.
 //
 // Neither client tool ever runs on the server: PydanticOS ends the turn with the call pending, and
@@ -15,6 +16,7 @@ import {
   CopilotKitProvider,
   UseAgentUpdate,
   useAgent,
+  useAgentContext,
   useDefaultRenderTool,
   useFrontendTool,
   useHumanInTheLoop,
@@ -62,6 +64,7 @@ export function Chat({
           </button>
         </header>
         {current.kind === "agent" ? <ClientTools agentId={current.name} /> : null}
+        {current.name === PAGE_AGENT ? <PageContext /> : null}
         <Approvals agentId={current.name} />
         <ServerToolCards />
         <div className="main">
@@ -72,6 +75,33 @@ export function Chat({
         </div>
       </div>
     </CopilotKitProvider>
+  );
+}
+
+// The agent seed.mjs publishes with a `page` context field.
+const PAGE_AGENT = "pageAware";
+const PAGES = ["orders", "billing", "settings"] as const;
+
+function PageContext() {
+  // A readable: CopilotKit sends it as AG-UI `context` with every run. Its description is the name
+  // of the agent's context field, so PydanticOS validates the value and puts it into the agent's
+  // instructions ({{context.page}}). A readable that names no field reaches the model only for an
+  // agent with accept_client_context.
+  const [page, setPage] = useState<(typeof PAGES)[number]>("orders");
+  useAgentContext({ description: "page", value: page });
+  return (
+    <p className="status">
+      <label>
+        Page the user is on:{" "}
+        <select value={page} onChange={(event) => setPage(event.target.value as (typeof PAGES)[number])}>
+          {PAGES.map((name) => (
+            <option key={name} value={name}>
+              {name}
+            </option>
+          ))}
+        </select>
+      </label>
+    </p>
   );
 }
 

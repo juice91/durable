@@ -395,6 +395,27 @@ def test_processor_spans_and_moderation_usage(engine, run_store, event_log, tena
     assert (totals["input_tokens"], totals["output_tokens"], totals["cost_usd"]) == (37, 15, "0.0035000000")
 
 
+def test_a_page_context_processor_span_finds_its_own_moderation_row(engine, run_store, event_log, tenant):
+    """The input processors run twice for an AG-UI turn with page context; the second pass has keys
+    ending `:context`, and its moderation request its own usage row."""
+    run_id = uuid4()
+    run_store.create_run(tenant, uuid4(), 1, "hi", run_id)
+    check = {"phase": "input", "index": 0, "processor_type": "moderation", "action": "allow", "match_counts": {}}
+    _seed(engine, event_log, tenant, run_id, [
+        ("start", "run_started", {"input": "hi"}),
+        ("processor:input:0", "processor_result", check),
+        ("processor:input:0:context", "processor_result", {**check, "action": "block"}),
+        ("end", "run_failed", {"status": "failed", "error": "InputBlocked: x", "error_code": "input_blocked"}),
+    ], {"processor:input:0": _usage("moderation:input:0", 3, 1, "0.0001", model="test:moderation"),
+        "processor:input:0:context": _usage("moderation:input:0:context", 9, 2, "0.0004", model="test:moderation")})
+    _finish(engine, run_store, tenant, run_id, status="failed")
+    spans = _by_id(TraceReader(engine).read(tenant, run_id))
+    message, page = spans[f"{run_id}:processor:input:0"], spans[f"{run_id}:processor:input:0:context"]
+    assert message["attributes"]["request_key"] == "moderation:input:0"
+    assert page["attributes"]["request_key"] == "moderation:input:0:context" and page["status"] == "error"
+    assert page["attributes"]["usage"]["input_tokens"] == 9 and page["attributes"]["index"] == 0
+
+
 def test_model_span_covers_the_time_up_to_its_output_processor_events(engine, run_store, event_log, tenant):
     """Output processor events sit between a response and its model:{n}:final; the request's span
     starts at the previous non-output-processor event, not at the last processor check."""
@@ -420,3 +441,26 @@ def test_model_span_covers_the_time_up_to_its_output_processor_events(engine, ru
     # From `start` (T0 + 0 s), not from the last check (T0 + 2 s), to model:0:final (T0 + 3 s).
     assert at(model["start"]) == T0 and at(model["end"]) == T0 + timedelta(seconds=3)
     assert at(model["start"]) < at(first_check["start"]) == T0 + timedelta(seconds=1) <= at(model["end"])
+
+
+def test_a_sleep_step_span_waits_with_its_wake_up_time_then_ends_ok(engine, run_store, event_log, tenant):
+    run_id = uuid4()
+    run_store.create_workflow_run(tenant, uuid4(), 1, "{}", run_id)
+    rid = str(run_id)
+    wake = "2099-01-01T00:00:00+00:00"
+    _seed(engine, event_log, tenant, run_id, [
+        ("start", "run_started", {"kind": "workflow", "input": {}}),
+        ("step:nap:started", "step_started", {"step_id": "nap", "step_type": "sleep", "input": {"duration": "P3D"}}),
+        ("step:nap:sleeping", "step_sleeping", {"step_id": "nap", "wake_at": wake}),
+    ])
+    run_store.mark_running(tenant, run_id)
+    run_store.heartbeat(tenant, run_id)
+    trace = TraceReader(engine).read(tenant, run_id)
+    assert trace["run"]["display_status"] == "sleeping"
+    assert _by_id(trace)[f"run:{rid}"]["status"] == "waiting"
+    span = _by_id(trace)[f"{rid}:step:nap"]
+    assert span["status"] == "waiting" and span["attributes"]["sleep"]["wake_at"] == wake
+
+    event_log.append(tenant, run_id, "step:nap:completed", "step_completed", {"step_id": "nap", "output": {}})
+    span = _by_id(TraceReader(engine).read(tenant, run_id))[f"{rid}:step:nap"]
+    assert span["status"] == "ok" and span["attributes"]["sleep"]["wake_at"] == wake

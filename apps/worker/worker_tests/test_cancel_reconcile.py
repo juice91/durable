@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 import pytest
 from sqlalchemy import text
 
+from eap_schemas.run_queue import run_queue_target
+
 # Imported at collection, so the workflow is registered before the session worker launches DBOS.
 from eap_worker.cancel_reconcile import (
     CANCEL_RECONCILE_SCHEDULE_NAME,
@@ -72,7 +74,7 @@ def test_sweep_finishes_an_unfinished_cancel_and_its_dbos_tree(worker, client, t
     worker.run_store.create_child_agent_run(tenant, uuid.uuid4(), 1, "hi", child_id, run_id, "ask")
     # The run's DBOS workflow, enqueued for an app version no worker serves: it stays ENQUEUED.
     client.enqueue(
-        {"queue_name": "eap-agent-runs", "workflow_name": "eap.workflow_run", "workflow_id": str(run_id),
+        {**run_queue_target(tenant), "workflow_name": "eap.workflow_run", "workflow_id": str(run_id),
          "app_version": "never-served"},
         str(run_id), tenant, str(uuid.uuid4()), "{}",
     )

@@ -3,7 +3,7 @@
 // walk that follows each step's targets in declaration order). Pure; no React Flow types here.
 import { isLoopStep, type Expression, type LoopKindStep, type WorkflowSpec, type WorkflowStep } from "./workflows";
 
-export type EdgeKind = "next" | "case" | "default" | "fork" | "join";
+export type EdgeKind = "next" | "case" | "default" | "fork" | "join" | "timeout";
 
 export interface GraphNode {
   id: string;
@@ -122,6 +122,13 @@ export function stepEdges(step: WorkflowStep): GraphEdge[] {
       ];
     case "parallel":
       return [...step.branches.map((b, i) => edge(b, "fork", i)), edge(step.join, "join", 0, "join")];
+    case "approval":
+    case "input":
+    case "workflow":
+      return [
+        ...(step.next ? [edge(step.next, "next", 0)] : []),
+        ...(step.timeout_next ? [edge(step.timeout_next, "timeout", 0, "on timeout")] : []),
+      ];
     default:
       return step.next ? [edge(step.next, "next", 0)] : [];
   }

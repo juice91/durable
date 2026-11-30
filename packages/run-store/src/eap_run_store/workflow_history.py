@@ -25,7 +25,10 @@ MAX_RESULT_BYTES = 30 * 1024  # a step's output is capped at 32 KiB; stay under 
 _CALLER = text("SELECT workflow_id FROM runs WHERE tenant_id = :t AND id = :r AND kind = 'workflow'")
 _RUNS = text(
     "SELECT output FROM runs WHERE tenant_id = :t AND workflow_id = :wf AND kind = 'workflow' "
-    "AND parent_run_id IS NULL AND id <> :r AND status = ANY(:st) AND created_at >= :since "
+    # Its own top-level runs and the ones another workflow ran as a step; never an eval case's.
+    "AND (parent_run_id IS NULL OR EXISTS (SELECT 1 FROM runs p WHERE p.tenant_id = runs.tenant_id "
+    "AND p.id = runs.parent_run_id AND p.kind = 'workflow')) "
+    "AND id <> :r AND status = ANY(:st) AND created_at >= :since "
     "AND output IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT :n"
 )
 

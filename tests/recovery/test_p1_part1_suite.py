@@ -41,7 +41,7 @@ BATCH = 4
 WORKER_ENV = {**rm_matrix.WORKER_ENV, "EAP_KB_EMBED_BATCH_CHUNKS": str(BATCH)}
 TOOL_RUN_STEPS = [
     "eap.start_tool_run", "eap.append_event", "eap.check_tool", "eap.append_event", "eap.tool_call",
-    "eap.append_event", "eap.append_event", "eap.finish_run",
+    "eap.append_event", "eap.append_event", "eap.finish_run", "eap.record_spans",
 ]
 SPLIT_STEPS = {"eap.kb_embed_call", "eap.kb_embed_write"}
 
@@ -243,6 +243,7 @@ def test_h1_hostile_corpus_end_to_end(p1: Harness, other_tenant: dict[str, str],
         assert search["status"] == "completed", search
         hit_keys = {hit["document_key"] for hit in search["result"]["hits"]}
         assert hit_keys and hit_keys <= {"before.md", "directives.rst", "after.pdf", "after.yaml"}, hit_keys
+        h.wait_workflow_ended(search["run_id"])  # the API answers as soon as the run row is terminal
         assert step_names(h, search["run_id"]) == TOOL_RUN_STEPS
 
         # Another tenant: 404 on every route of this knowledge base, and its own search never sees it.

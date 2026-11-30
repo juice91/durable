@@ -110,7 +110,9 @@ class LocalAdminProvider:
 
     def _announce_setup_code(self) -> None:
         code = tokens.new_setup_code()
-        if self.store.save_setup_code(tokens.setup_code_hash(code)):
+        # Every API process of a server runs this: the first one's code stands for that server start.
+        started = self.settings.server_started_at
+        if self.store.save_setup_code(tokens.setup_code_hash(code), unless_issued_since=started):
             # Standard error, not the logger: the logger may also ship to a log store that more people read.
             print(tokens.setup_code_line(code, self.settings.studio_url), file=sys.stderr, flush=True)
 

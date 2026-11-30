@@ -26,7 +26,7 @@ class RequestContextService:
         self.db = db
         self.agents = AgentService(db)
 
-    def _spec(self, tenant_id: str, agent_id: uuid.UUID, requested: int | str | None) -> tuple[uuid.UUID, int | None, AgentSpec]:
+    def spec_of(self, tenant_id: str, agent_id: uuid.UUID, requested: int | str | None) -> tuple[uuid.UUID, int | None, AgentSpec]:
         """(agent id, version, spec) whose context fields a context is checked against: a published version
         (latest when None) or, for `"draft"`, the draft as a parsed spec (version None). Only the spec's shape
         is needed here, so the draft is not held to the publish policy."""
@@ -46,7 +46,7 @@ class RequestContextService:
 
     def fields(self, tenant_id: str, agent_id: uuid.UUID, requested: int | str | None) -> dict[str, Any]:
         """{"agent_id", "version" (null for the draft), "draft", "fields": [...], "schema": {...}}."""
-        found_id, resolved, spec = self._spec(tenant_id, agent_id, requested)
+        found_id, resolved, spec = self.spec_of(tenant_id, agent_id, requested)
         return {
             "agent_id": str(found_id),
             "version": resolved,
@@ -59,5 +59,5 @@ class RequestContextService:
         self, tenant_id: str, agent_id: uuid.UUID, requested: int | str | None, request_context: dict[str, Any] | None
     ) -> dict[str, Any]:
         """The accepted context (declared fields only); InvalidInput with the field errors otherwise."""
-        _, _, spec = self._spec(tenant_id, agent_id, requested)
+        _, _, spec = self.spec_of(tenant_id, agent_id, requested)
         return {"valid": True, "request_context": validate_context(spec, request_context)}

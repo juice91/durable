@@ -70,3 +70,44 @@ def test_draft_turn_and_published_turn(run_store, engine, tenant):
     run_store.create_turn(tenant, conv["id"], None, "two", second, draft_spec={"name": "A"},
                           request_context={"x": 1})
     assert tuple(_nulls(engine, second))[:3] == (False, False, None)
+
+
+# --------------------------------------------------------------------------- client context (0047)
+
+ENTRIES = [{"description": "cart", "value": "3 items"}]
+
+
+def _client_context(engine, run_id) -> tuple:
+    with engine.connect() as conn:
+        return tuple(conn.execute(
+            text("SELECT client_context IS NULL, client_context FROM runs WHERE id = :r"), {"r": str(run_id)}
+        ).one())
+
+
+def test_a_turn_stores_its_client_context_and_sql_null_without_one(run_store, engine, tenant):
+    conv, _ = run_store.create_conversation(tenant, uuid4(), None, None)
+    first, second = uuid4(), uuid4()
+    run_store.create_turn(tenant, conv["id"], 1, "one", first, client_context=ENTRIES)
+    run_store.finish_with_end(tenant, first, "completed", output="ok")
+    run_store.create_turn(tenant, conv["id"], 1, "two", second, client_context=[])
+    assert _client_context(engine, first) == (False, ENTRIES)
+    assert run_store.get_run(tenant, first)["client_context"] == ENTRIES
+    assert _client_context(engine, second) == (True, None)
+    assert run_store.get_run(tenant, second)["client_context"] is None
+
+
+def test_a_clone_keeps_the_client_context_and_a_delete_clears_it(run_store, engine, tenant):
+    from eap_run_store import MemoryStore
+
+    conv, _ = run_store.create_conversation(tenant, uuid4(), None, None)
+    run_id = uuid4()
+    run_store.create_turn(tenant, conv["id"], 1, "one", run_id, client_context=ENTRIES)
+    run_store.finish_with_end(tenant, run_id, "completed", output="ok")
+    clone = run_store.clone_conversation(tenant, conv["id"], None)
+    with engine.connect() as conn:
+        copied = conn.execute(
+            text("SELECT client_context FROM runs WHERE conversation_id = :c"), {"c": clone["id"]}
+        ).scalar_one()
+    assert copied == ENTRIES
+    assert MemoryStore(engine).delete_conversation(tenant, conv["id"])
+    assert _client_context(engine, run_id) == (True, None)

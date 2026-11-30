@@ -7,10 +7,12 @@ to its approval wait; on the wake-up `send` (after `decide` recorded the decisio
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -20,6 +22,7 @@ from sqlalchemy import text
 
 from eap_api.ag_ui.conformance import events_of, lifecycle_errors, parse_frames, schema_errors
 from eap_api.app import create_app
+from eap_api.deps import get_wake_source
 from eap_api.launcher import DBOSRunLauncher, LauncherSettings, get_run_launcher
 from eap_api.routes.ag_ui import AgUiRouteSettings, get_agui_settings
 from eap_api.routes.ag_ui_workflows import derive_workflow_run_id
@@ -374,6 +377,22 @@ def test_workflow_steps_state_and_the_step_interrupt(ag, tenant, script):
     assert [m["id"] for m in thread["messages"]] == ["r1-ask-m0"]
 
 
+def test_the_workflow_stream_subscribes_to_the_root_runs_wake_ups(ag, tenant, script):
+    client, app = ag
+    subscribed: list[str] = []
+
+    @asynccontextmanager
+    async def recording(run_id: str):
+        subscribed.append(run_id)
+        yield asyncio.Event()
+
+    app.dependency_overrides[get_wake_source] = lambda: recording
+    h = get_auth_header(tenant, "alice")
+    wf = publish(client, h, script)
+    assert post(client, wf_url(wf), body("th", "r1", input={"q": "hi"}), h)[0] == 200
+    assert subscribed == [derive_workflow_run_id(tenant, wf, "th")]
+
+
 def test_resume_records_once_wakes_the_run_and_streams_from_the_waiting_seq(ag, tenant, script):
     client, app = ag
     h = get_auth_header(tenant, "alice")
@@ -422,7 +441,7 @@ def test_cancelled_is_a_rejection_and_the_payload_rules(ag, tenant, script):
     for payload, code in (
         ({"approved": True, "editedArgs": {"a": 1}}, "edited_args_unsupported"),
         ({"approved": "yes"}, "resume_payload_invalid"),
-        ({"approved": True, "reason": "x" * 501}, "resume_payload_invalid"),
+        ({"approved": True, "reason": "x" * 2001}, "resume_payload_invalid"),
         (None, "resume_payload_invalid"),
     ):
         entry: dict[str, Any] = {"interruptId": iid, "status": "resolved"}
@@ -869,3 +888,48 @@ def test_thread_and_run_ids_must_be_addressable_url_path_segments(ag, tenant, sc
         body_ = r.read()
         assert r.status_code == 200, (url, body_)
     assert client.get(f"{wf_url(wf)}/threads/a..b", headers=h).status_code == 404
+
+
+# --------------------------------------------------------------------------- context (workflows read none)
+
+
+def test_a_workflow_run_ignores_context_entries(ag, tenant, script):
+    """The agent routes read `context`; a workflow's input stays forwardedProps.pydanticos.input, so
+    entries named like identity or context fields, and large ones, change and refuse nothing."""
+    client, app = ag
+    h = get_auth_header(tenant, "alice")
+    workflow_id = publish(client, h, script)
+    payload = body("ctx-thread", "r1", input={"q": "hi"})
+    payload["context"] = [
+        {"description": "user_id", "value": "mallory"},
+        {"description": "q", "value": "from-context"},
+        {"description": "blob", "value": "x" * 20_000},
+    ]
+    status, error, frames = post(client, wf_url(workflow_id), payload, h)
+    assert status == 200, error
+    with app.state.database_engine.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT input, request_context, client_context FROM runs WHERE tenant_id = :t AND kind = 'workflow'"
+        ), {"t": tenant}).all()
+    assert len(rows) == 1
+    assert json.loads(rows[0][0]) == {"q": "hi"} and tuple(rows[0][1:]) == (None, None)
+
+
+@pytest.mark.parametrize("what", ["other_workflow", "child_run"])
+def test_a_thread_does_not_adopt_a_run_it_did_not_start(ag, tenant, script, what):
+    client, app = ag
+    h = get_auth_header(tenant, "alice")
+    wf = publish(client, h, script)
+    store = RunStore(app.state.database_engine)
+    run_id = uuid.UUID(derive_workflow_run_id(tenant, wf, "th-1"))
+    if what == "other_workflow":
+        store.create_workflow_run(tenant, uuid.uuid4(), 1, '{"q":"hi"}', run_id)
+    else:
+        parent = uuid.uuid4()
+        store.create_workflow_run(tenant, wf, 1, '{"q":"hi"}', parent)
+        store.create_child_workflow_run(tenant, wf, 1, '{"q":"hi"}', run_id, parent, "sub")
+
+    status, detail, _ = post(client, wf_url(wf), body("th-1", "r1", input={"q": "hi"}), h)
+
+    assert status == 409, detail
+    assert script.enqueues == [] and agui_rows(app, tenant) == []

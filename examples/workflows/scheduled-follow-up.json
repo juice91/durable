@@ -1,0 +1,30 @@
+{
+  "description": "Open a ticket at a chosen time, wait three days, then open the follow-up. Neither wait holds a worker.",
+  "agents": {},
+  "input": {"topic": "Renew the certificate", "start_at": "2026-12-01T09:00:00+08:00"},
+  "spec": {
+    "name": "Scheduled follow-up",
+    "input_schema": {
+      "type": "object",
+      "properties": {"topic": {"type": "string"}, "start_at": {"type": "string", "format": "date-time"}},
+      "required": ["topic", "start_at"],
+      "additionalProperties": false
+    },
+    "start": "wait_start",
+    "steps": [
+      {"id": "wait_start", "type": "sleep", "until": {"$ref": "input.start_at"}, "next": "open_ticket"},
+      {
+        "id": "open_ticket", "type": "tool", "tool_id": "tickets.create",
+        "input": {"title": {"$ref": "input.topic"}, "body": "Opened at the time you chose."}, "next": "wait_review"
+      },
+      {"id": "wait_review", "type": "sleep", "duration": "P3D", "next": "follow_up"},
+      {
+        "id": "follow_up", "type": "tool", "tool_id": "tickets.create",
+        "input": {
+          "title": {"$template": "Follow up: {{ input.topic }}"},
+          "body": {"$template": "Three days after {{ steps.wait_start.output.woke_at }}."}
+        }
+      }
+    ]
+  }
+}

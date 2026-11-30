@@ -626,19 +626,21 @@ def test_workflow_drafter_schema_and_filter_are_pure():
     schema = workflow_drafter_output_schema()
     assert schema == workflow_drafter_output_schema() and "pattern" not in json.dumps(schema)
     step = schema["properties"]["steps"]["items"]  # flat: the output subset has no unions
-    assert step["properties"]["kind"]["enum"] == ["agent", "parallel", "tool"]
-    assert {"agent", "prompt", "tool", "params", "branches"} <= set(step["properties"])
+    assert step["properties"]["kind"]["enum"] == ["agent", "parallel", "tool", "sleep"]
+    assert {"agent", "prompt", "tool", "params", "branches", "duration", "until"} <= set(step["properties"])
     assert "anyOf" not in json.dumps(schema) and schema["properties"]["steps"]["maxItems"] == 8
     flat = {"name": "F", "assumptions": [], "steps": [
         {"kind": "agent", "id": "a", "agent": "xa", "prompt": "p", "tool": None, "params": {}, "branches": []},
         {"kind": "parallel", "id": "p", "agent": None, "prompt": None, "tool": None, "params": {},
          "branches": [{"id": "b1", "agent": "xa", "prompt": "p"}, {"id": "b2", "agent": "ya", "prompt": "q"}]},
         {"kind": "tool", "id": "t", "agent": None, "prompt": None, "tool": "clock.now", "params": {}, "branches": []},
+        {"kind": "sleep", "id": "w", "agent": None, "prompt": None, "tool": None, "params": {}, "branches": [],
+         "duration": "P1D", "until": None},
     ]}
     from eap_schemas.architect_seed import normalize_workflow_draft
     flat.pop("assumptions")
     restricted = ArchitectWorkflowSpec.model_validate(normalize_workflow_draft(flat))
-    assert [type(x).__name__ for x in restricted.steps] == ["ArchitectAgentStep", "ArchitectParallelStep", "ArchitectToolStep"]
+    assert [type(x).__name__ for x in restricted.steps] == ["ArchitectAgentStep", "ArchitectParallelStep", "ArchitectToolStep", "ArchitectSleepStep"]
     assert normalize_workflow_draft(flat)["steps"][0] == {"kind": "agent", "id": "a", "agent": "xa", "prompt": "p"}
 
     allow = Allowlist(

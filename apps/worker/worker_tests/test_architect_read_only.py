@@ -90,8 +90,8 @@ def test_the_read_tools_are_exactly_the_ones_that_change_nothing():
     (person("editor"), False),
     (person("admin"), False),
     (RunActor("user", "stranger", on_behalf_of="stranger", roles=()), True),
-    (RunActor("api_key", "key-1", on_behalf_of="u-viewer"), False),  # keys and services: unchanged
-    (RunActor("service", "schedule-1"), False),
+    (RunActor("api_key", "key-1", on_behalf_of="u-admin"), True),  # a key's run asks about the key: there is none
+    (RunActor("service", "schedule-1"), False),  # services: unchanged
     (None, False),
 ])
 def test_only_a_person_without_write_is_read_only(worker, tenant, who, expected):

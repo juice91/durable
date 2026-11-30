@@ -23,6 +23,7 @@ from sqlalchemy import text
 from eap_run_store import ChunkInput, KnowledgeStore, SearchHit
 from eap_schemas import AgentSpec
 from eap_schemas.knowledge import MAX_RETRIEVE_RESULT_BYTES
+from eap_schemas.run_queue import run_queue_target
 from eap_worker.models import hash_embedding
 from eap_worker.platform_tools import (
     KB_GONE_ALL,
@@ -403,7 +404,7 @@ def test_knowledge_search_tool_run_returns_hits_and_records_usage(worker, client
     input_json = json.dumps(args, sort_keys=True, separators=(",", ":"))
     worker.run_store.create_tool_run(kb_tenant, "knowledge.search", input_json, run_id, knowledge_base_id=kb["id"])
     client.enqueue(
-        {"queue_name": "eap-agent-runs", "workflow_name": "eap.tool_run", "workflow_id": str(run_id),
+        {**run_queue_target(kb_tenant), "workflow_name": "eap.tool_run", "workflow_id": str(run_id),
          "app_version": APP_VERSION},
         str(run_id), kb_tenant, "knowledge.search", input_json,
     )
@@ -423,7 +424,7 @@ def test_knowledge_search_tool_run_returns_hits_and_records_usage(worker, client
         input_json = json.dumps({**args, "knowledge_base_id": foreign["id"]}, sort_keys=True, separators=(",", ":"))
         worker.run_store.create_tool_run(kb_tenant, "knowledge.search", input_json, run_id)
         client.enqueue(
-            {"queue_name": "eap-agent-runs", "workflow_name": "eap.tool_run", "workflow_id": str(run_id),
+            {**run_queue_target(kb_tenant), "workflow_name": "eap.tool_run", "workflow_id": str(run_id),
              "app_version": APP_VERSION},
             str(run_id), kb_tenant, "knowledge.search", input_json,
         )

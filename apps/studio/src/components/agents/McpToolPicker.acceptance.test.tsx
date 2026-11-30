@@ -116,13 +116,10 @@ describe("Agent MCP tool picker acceptance", () => {
     fireEvent.click(within(picker).getByRole("button", { name: "Load tools" }));
     fireEvent.click(await screen.findByLabelText("docs/search"));
 
-    expect(screen.getByTestId("mcp-selected-tool")).toHaveTextContent("docs/search");
+    expect(screen.getByTestId("mcp-selected-tool")).toHaveAttribute("data-tool-ref", "docs/search");
     fireEvent.change(screen.getByLabelText("Tool name on docs"), { target: { value: "fetch_page" } });
     fireEvent.click(within(picker).getByRole("button", { name: "Add" }));
-    expect(screen.getAllByTestId("mcp-selected-tool").map((chip) => chip.textContent)).toEqual([
-      expect.stringContaining("docs/search"),
-      expect.stringContaining("docs/fetch_page"),
-    ]);
+    expect(screen.getAllByTestId("mcp-selected-tool").map((row) => row.getAttribute("data-tool-ref"))).toEqual(["docs/search", "docs/fetch_page"]);
 
     fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
     await waitFor(() => expect(api.agents.update).toHaveBeenCalled());
@@ -136,8 +133,8 @@ describe("Agent MCP tool picker acceptance", () => {
     renderAgent(spec([{ server: "docs", tool: "search" }, { server: "docs", tool: "fetch_page" }]));
     await screen.findByDisplayValue("Test Agent");
     await openToolsStep();
-    fireEvent.click(await screen.findByRole("button", { name: "Remove docs/search" }));
-    fireEvent.click(screen.getByRole("button", { name: "Remove docs/fetch_page" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "docs/search" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "docs/fetch_page" }));
     expect(screen.queryByTestId("mcp-selected-tool")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
@@ -151,7 +148,7 @@ describe("Agent MCP tool picker acceptance", () => {
     const tools = [{ server: "docs", tool: "search" }];
     renderAgent(spec(tools));
     await screen.findByDisplayValue("Test Agent");
-    expect(await screen.findByTestId("mcp-selected-tool")).toHaveTextContent("docs/search");
+    expect(await screen.findByTestId("mcp-selected-tool")).toHaveAttribute("data-tool-ref", "docs/search");
     fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
     await waitFor(() => expect(api.agents.update).toHaveBeenCalled());
     expect(vi.mocked(api.agents.update).mock.calls[0][1].mcp_tools).toEqual(tools);
@@ -167,9 +164,9 @@ describe("Agent MCP tool picker acceptance", () => {
     // The servers list loads separately from the agent; the warnings appear once it has settled.
     expect(await screen.findByText(/No enabled MCP servers/)).toBeInTheDocument();
     await waitFor(() => {
-      const chips = screen.getAllByTestId("mcp-selected-tool");
-      expect(chips.find((chip) => chip.textContent?.includes("docs/search"))).toHaveTextContent("server disabled");
-      expect(chips.find((chip) => chip.textContent?.includes("ghost/lookup"))).toHaveTextContent("server not registered");
+      const [docsGroup, ghostGroup] = screen.getAllByTestId("mcp-picker-server");
+      expect(docsGroup).toHaveTextContent("server disabled");
+      expect(ghostGroup).toHaveTextContent("server not registered");
     });
     expect(screen.queryByLabelText("Tool name on docs")).not.toBeInTheDocument();
   });

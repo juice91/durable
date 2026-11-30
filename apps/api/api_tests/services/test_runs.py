@@ -1,5 +1,6 @@
 """RunService, SpanService, TraceService, MetricsService and LogService with fake stores."""
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
@@ -30,12 +31,21 @@ def stored_run(**over):
     return {**run, **over}
 
 
+def run_store_mock() -> MagicMock:
+    """A mock RunStore: the store bound to the request's connection (`within`) is the same mock."""
+    store = MagicMock()
+    store.within.return_value = store
+    return store
+
+
 def service(run_store=None, launcher=None):
-    return RunService(MagicMock(), run_store or MagicMock(), MagicMock(), launcher or MagicMock())
+    events = MagicMock()
+    events.append.return_value.dropped = False  # the run has not ended: a cancel request is recorded
+    return RunService(MagicMock(), run_store or run_store_mock(), events, launcher or MagicMock())
 
 
 def test_read_run_json_is_the_api_shape_and_refuses_an_unknown_run():
-    store = MagicMock()
+    store = run_store_mock()
     store.get_run.return_value = None
     with pytest.raises(NotFound):
         service(store).read_run_json(TENANT, uuid.uuid4())
@@ -49,21 +59,48 @@ def test_read_run_json_is_the_api_shape_and_refuses_an_unknown_run():
 
 
 def test_wait_for_run_returns_the_terminal_row_and_cancels_the_tree_on_timeout():
-    store = MagicMock()
+    store = run_store_mock()
     done = stored_run(status="completed")
     store.get_run.side_effect = [stored_run(), done]
-    assert service(store).wait_for_run(TENANT, done["id"], timeout=5, poll_interval=0) is done
+    assert asyncio.run(service(store).wait_for_run(TENANT, done["id"], timeout=5, poll_interval=0)) is done
     store.get_run.side_effect = None
     store.get_run.return_value = stored_run()
     rid = uuid.uuid4()
+    launcher = MagicMock()
     with pytest.raises(RunWaitTimeout):
-        service(store).wait_for_run(TENANT, rid, timeout=0, poll_interval=0)
+        asyncio.run(service(store, launcher).wait_for_run(TENANT, rid, timeout=0, poll_interval=0))
+    launcher.cancel_workflow_tree.assert_called_once_with(workflow_id=str(rid))
     store.cancel_run_tree.assert_called_once_with(TENANT, rid)
+
+
+def test_a_cancelled_wait_cancels_the_run_tree():
+    store = run_store_mock()
+    store.get_run.return_value = stored_run()
+    rid = uuid.uuid4()
+
+    async def scenario():
+        waiting = asyncio.create_task(service(store).wait_for_run(TENANT, rid, timeout=60, poll_interval=0.01))
+        while not store.get_run.called:
+            await asyncio.sleep(0.01)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+    asyncio.run(scenario())
+    store.cancel_run_tree.assert_called_once_with(TENANT, rid)
+
+
+def test_starting_an_agent_run_leaves_no_transaction_open(monkeypatch):
+    db = MagicMock()
+    runs = RunService(db, MagicMock(), MagicMock(), MagicMock())
+    monkeypatch.setattr(runs, "start_run", lambda *a, **k: (stored_run(), True))
+    runs.start_agent_run(TENANT, uuid.uuid4(), input_text="p")
+    db.close.assert_called_once_with()
 
 
 def test_a_failed_hand_off_is_unavailable_and_marks_an_owned_run_failed(monkeypatch):
     monkeypatch.setattr(runs_module, "version_row", lambda *a: type("V", (), {"spec": {"model": 1}})())
-    store = MagicMock()
+    store = run_store_mock()
     launcher = MagicMock()
     launcher.launch.side_effect = RuntimeError("dbos down")
     run = stored_run()
@@ -73,7 +110,7 @@ def test_a_failed_hand_off_is_unavailable_and_marks_an_owned_run_failed(monkeypa
 
 
 def test_a_superseded_turn_whose_enqueue_failed_is_a_conflict():
-    store = MagicMock()
+    store = run_store_mock()
     store.requeue_after_enqueue_failure.return_value = False
     store.get_run.return_value = stored_run(status="failed", error=ENQUEUE_FAILED_ERROR, conversation_id="c")
     with pytest.raises(Conflict):
@@ -84,7 +121,7 @@ def test_start_run_conflicts(monkeypatch):
     agent = MagicMock(archived=False)
     monkeypatch.setattr(runs_module, "lock_agent", lambda *a: agent)
     monkeypatch.setattr(runs_module, "resolve_run_options", lambda *a, **k: MagicMock(store_kwargs=lambda: {}))
-    store = MagicMock()
+    store = run_store_mock()
     store.get_run.return_value = None
     store.create_run.side_effect = RunIdConflict("x")
     with pytest.raises(Conflict) as exc:

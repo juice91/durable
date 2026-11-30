@@ -56,6 +56,13 @@ describe("the dump shape", () => {
   });
 });
 
+describe("background mode", () => {
+  it("is kept in the dump and `wait`, the default, is left out", () => {
+    expect(normalizeAgentToolRef({ agent_id: A, mode: "background" })).toEqual({ agent_id: A, mode: "background" });
+    expect(normalizeAgentToolRef({ agent_id: A, mode: "wait" })).toEqual({ agent_id: A });
+  });
+});
+
 describe("agentToolProblems", () => {
   it("none for a good list or no list", () => {
     expect(agentToolProblems(spec(undefined))).toEqual([]);

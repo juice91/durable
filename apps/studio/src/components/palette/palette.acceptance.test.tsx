@@ -852,16 +852,18 @@ describe("Settings: storage failures and the data table", () => {
     return render(<FrameHarness><SettingsPage /></FrameHarness>);
   };
   const row = (id: string) => screen.getByTestId("browser-data-table").querySelector(`[data-browser-data="${id}"]`) as HTMLElement;
+  // A made-up stored value that the page must never show.
+  const STORED_VALUE = "stored-value-that-stays-hidden";
 
   test("the table lists every registry entry, in order, with no key names or values", async () => {
-    store.setItem(`${SAVED_CONTEXT_PREFIX}c1:${WEATHER_ID}`, JSON.stringify({ token: SECRET }));
-    store.setItem(`${AGENT_LAYOUT_PREFIX}${BILLING_ID}`, SECRET);
+    store.setItem(`${SAVED_CONTEXT_PREFIX}c1:${WEATHER_ID}`, JSON.stringify({ token: STORED_VALUE }));
+    store.setItem(`${AGENT_LAYOUT_PREFIX}${BILLING_ID}`, STORED_VALUE);
     renderPage();
     await waitFor(() => expect(row("request-context")).toHaveTextContent("1 saved"));
     const ids = Array.from(screen.getByTestId("browser-data-table").querySelectorAll("[data-browser-data]")).map((r) => r.getAttribute("data-browser-data"));
     expect(ids).toEqual(BROWSER_DATA.map((entry) => entry.id));
     const text = document.body.textContent ?? "";
-    for (const hidden of [SECRET, WEATHER_ID, BILLING_ID, SAVED_CONTEXT_PREFIX, AGENT_LAYOUT_PREFIX]) expect(text, hidden).not.toContain(hidden);
+    for (const hidden of [STORED_VALUE, WEATHER_ID, BILLING_ID, SAVED_CONTEXT_PREFIX, AGENT_LAYOUT_PREFIX]) expect(text, hidden).not.toContain(hidden);
   });
 
   test("each row reports its stored keys accurately: Not set, Saved, or N saved", async () => {

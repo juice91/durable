@@ -20,11 +20,12 @@ from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.errors import Conflict, InvalidInput, NotFound, Unavailable
 from eap_api.services.run_filters import plain_refusals
+from eap_iam import enforcement_requested, grant_set_document
 from eap_observability.context import current_trace_context
 from eap_observability.redaction import log_failure
 from eap_run_store import ENQUEUE_FAILED_ERROR, RunIdConflict, RunStore
 from eap_run_store.workflow_checks import allowed_tool_ids as _allowed_tool_ids
-from eap_schemas.tools import TOOL_DECLARATIONS, ToolDeclaration
+from eap_schemas.tools import TOOL_DECLARATIONS, ToolDeclaration, tool_summary
 
 log = logging.getLogger("eap_api")
 
@@ -64,6 +65,7 @@ def tool_response(declaration: ToolDeclaration, allowed_tools: frozenset[str] | 
         "id": declaration.id,
         "title": declaration.title,
         "description": declaration.description,
+        "summary": tool_summary(declaration.description, declaration.summary),
         "side_effect": declaration.side_effect,
         "external_idempotent": declaration.external_idempotent,
         "input_schema": declaration.input_json_schema(),
@@ -74,7 +76,7 @@ def tool_response(declaration: ToolDeclaration, allowed_tools: frozenset[str] | 
 @plain_refusals
 class ToolService(AccessBound):
     """The platform tool registry: any member reads it (`read` on the tenant); running one directly is the tenant's
-    `run` (editors)."""
+    `run` (editors). Under grant enforcement a direct run may use only the secrets its starter may grant."""
 
     def __init__(
         self, run_store: RunStore | None = None, launcher: RunLauncher | None = None, access: Access | None = None
@@ -82,6 +84,25 @@ class ToolService(AccessBound):
         self._access = access  # None: no caller to check
         self.run_store = run_store
         self.launcher = launcher
+
+    def _may_grant(self, name: str) -> bool:
+        assert self._access is not None
+        return self._access.allowed("grant_use", "secret", name)
+
+    def _start_grant_set(self, tool_id: str, tool_input: dict[str, Any], run_id: uuid.UUID) -> dict[str, Any] | None:
+        """What a direct run of this call may use, to store on the run: of the secrets it names, those the caller
+        holds `grant_use` on. None when it names none or grants are not enforced (a run with no stored set may use
+        nothing gated while the worker enforces them)."""
+        declaration = TOOL_DECLARATIONS.get(tool_id)  # a hidden platform tool has none here: it takes no reference
+        if declaration is None or self._access is None:
+            return None
+        if not (enforcement_requested() and self._access.supports_grants):
+            return None
+        names = declaration.secret_args.names(tool_input)
+        if not names:
+            return None
+        granted = [name for name in names if self._may_grant(name)]
+        return grant_set_document("run", str(run_id), str(run_id), [], granted)
 
     def list(self) -> list[dict]:
         """Platform tool declarations and their current allowlist state (tenant-agnostic)."""
@@ -102,9 +123,9 @@ class ToolService(AccessBound):
         """Run one tool call as a durable, tenant-scoped run; the answer is the 202 body.
 
         NotFound for an unknown tool; InvalidInput for a tool not in EAP_ALLOWED_TOOLS, an input the tool
-        rejects or one over 32 KiB; Conflict when `run_id` is already used by a different request. A retry
-        with the same `run_id` and input answers again and re-enqueues (DBOS attaches it to the existing
-        workflow).
+        rejects or one over 32 KiB; Conflict when `run_id` is already used by a different request, or by a run
+        that may use a secret this caller may not grant. A retry with the same `run_id` and input answers again
+        and re-enqueues (DBOS attaches it to the existing workflow).
 
         A failed hand-off is Unavailable. The run this request created (or re-queued) is then marked
         failed with ENQUEUE_FAILED_ERROR, if it is still queued, so it is not left queued with no
@@ -121,15 +142,18 @@ class ToolService(AccessBound):
             raise InvalidInput(
                 f"tool '{tool_id}' is not allowed on this platform (not in the EAP_ALLOWED_TOOLS allowlist)"
             )
-        input_json = canonical_json(validated_input(declaration, tool_input))
+        arguments = validated_input(declaration, tool_input)
+        input_json = canonical_json(arguments)
         if len(input_json.encode("utf-8")) > MAX_TOOL_INPUT_BYTES:
             raise InvalidInput(f"input must be at most {MAX_TOOL_INPUT_BYTES // 1024} KiB as JSON")
 
         new_id = run_id or uuid.uuid4()
         trace_id, traceparent = current_trace_context()
+        grant_set = self._start_grant_set(tool_id, arguments, new_id)
         try:
             _, created = run_store.create_tool_run(
-                tenant_id, tool_id, input_json, new_id, trace_id=trace_id, traceparent=traceparent
+                tenant_id, tool_id, input_json, new_id, trace_id=trace_id, traceparent=traceparent,
+                **({} if grant_set is None else {"grant_set": grant_set}),
             )
         except RunIdConflict:
             raise Conflict(RUN_ID_IN_USE) from None
@@ -138,6 +162,11 @@ class ToolService(AccessBound):
             raise NotFound("Run not found")
         if not created and (run["kind"] != "tool" or run["tool_id"] != tool_id or run["input"] != input_json):
             raise Conflict(RUN_ID_DIFFERENT)
+        if not created and grant_set is not None:
+            # The run keeps the set of whoever created it; only someone who may grant all of it may start it again.
+            stored = run_store.get_grant_set(tenant_id, new_id) or {}
+            if not all(self._may_grant(name) for name in stored.get("secrets") or ()):
+                raise Conflict(RUN_ID_DIFFERENT)
         # This request owns the hand-off of a row it created, or of one an earlier failed hand-off left
         # failed and it re-queues now; it never touches a run some workflow already drives.
         owns_handoff = created or run_store.requeue_after_enqueue_failure(tenant_id, new_id)

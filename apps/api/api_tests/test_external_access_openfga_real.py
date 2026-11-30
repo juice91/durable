@@ -1,6 +1,6 @@
 """External access over a REAL OpenFGA (CI Heavy): the relations `can_manage_external_access` and
 `can_read_external_access` as the bootstrapped model answers them for `zitadel:<sub>` people, and a `run` key, which
-the engine abstains on, bounded by its scope and allowlist.
+the engine decides by its scope, bounded by its allowlist.
 
 Needs Postgres and an OpenFGA: skipped unless `EAP_TEST_OPENFGA_URL` or `EAP_TEST_OPENFGA_DOCKER=1`."""
 
@@ -25,11 +25,11 @@ from a2a.types.a2a_pb2 import (
     TaskState,
 )
 from a2a.utils.errors import InvalidParamsError
+from eap_db.testing import delete_tenant_rows
 from eap_iam import RequestView
 from google.protobuf import json_format
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
-from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from eap_api.deps import iam_of
@@ -60,8 +60,10 @@ def external(world: World):  # noqa: F811
     world.app.state.run_launcher = world.app.dependency_overrides[get_run_launcher]()
     yield world
     with world.app.state.database_engine.begin() as conn:
-        for table in ("external_runs", "external_endpoints", "api_keys", "workflow_exports", "external_clients"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": world.tenant})
+        delete_tenant_rows(
+            conn, world.tenant,
+            "external_runs", "external_endpoints", "api_keys", "workflow_exports", "external_clients",
+        )
 
 
 def publish(world: World, name: str) -> str:
@@ -104,7 +106,7 @@ def test_admins_manage_editors_read_and_a_run_key_stays_inside_its_allowlist(ext
     assert world.client.get(BASE, headers=world.h("eve")).json()["can_manage"] is False
     assert world.client.get(BASE, headers=world.h("ann")).json()["can_manage"] is True
 
-    # The external side: the key is decided by its constraints; the real engine abstains.
+    # The external side: the key is decided by its scope and allowlist.
     monkeypatch.setenv("EAP_EXTERNAL_ACCESS_ENABLED", "true")
     chain = iam_of(world.app).chain.chain  # the real chain under the test's ZITADEL wrapper (a key is not a person)
     principal = asyncio.run(chain.authenticate(RequestView(
@@ -120,7 +122,7 @@ def test_admins_manage_editors_read_and_a_run_key_stays_inside_its_allowlist(ext
 
 
 def test_the_mcp_surface_over_the_real_engine(external: World, monkeypatch):
-    """The official client on `/api/v1/external/mcp`: the real engine abstains for the `run` key, whose scope and
+    """The official client on `/api/v1/external/mcp`: the real engine decides the `run` key, whose scope and
     allowlist decide; the control endpoint refuses it."""
     world = external
     one, two = publish(world, "one"), publish(world, "two")
@@ -166,7 +168,7 @@ def test_the_mcp_surface_over_the_real_engine(external: World, monkeypatch):
 
 
 def test_the_a2a_surface_over_the_real_engine(external: World, monkeypatch):
-    """Only an admin makes the endpoint (editors read it); then the official A2A client on it: the real engine abstains
+    """Only an admin makes the endpoint (editors read it); then the official A2A client on it: the real engine decides by scope
     for the `run` key, whose scope and allowlist decide."""
     world = external
     one, two = publish(world, "one"), publish(world, "two")

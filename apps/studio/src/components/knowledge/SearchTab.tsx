@@ -7,6 +7,7 @@ import { TraceLink } from "@/components/traces/TraceLink";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
+import { KbImage } from "./KbImage";
 import { isSafeHttpUrl, parseFilter, searchKnowledgeBase, type SearchHit, type SearchOutcome } from "@/lib/knowledge";
 import { routes } from "@/lib/routes";
 import { alertClass, fieldClass, hintClass, labelClass } from "./knowledgeUi";
@@ -22,7 +23,7 @@ function headingPath(hit: SearchHit): string | null {
 /**
  * The search tester: the same retrieval an agent's `retrieve` tool runs (a priced tool run of
  * `knowledge.search`), with the query, top_k, min score and a metadata filter. Results show the
- * score, title, anchor link and the section text.
+ * score, title, anchor link and the section text; an image result shows its thumbnail and caption.
  */
 export function SearchTab({ kbId }: { kbId: string }) {
   const mayRun = useKnowledgePermissions(kbId).can("run");
@@ -143,6 +144,12 @@ export function SearchTab({ kbId }: { kbId: string }) {
                       </Link>
                     )}
                   </p>
+                  {hit.kind === "image" && hit.image ? (
+                    <div className="mt-2 flex min-w-0 flex-col gap-1" data-testid="knowledge-search-image">
+                      <Badge variant="neutral" className="self-start">Image{hit.page ? ` · page ${hit.page}` : ""}</Badge>
+                      <KbImage path={hit.image.url} alt={hit.image.caption || text || hit.title} />
+                    </div>
+                  ) : null}
                   {text ? (
                     <p className="mt-2 line-clamp-6 min-w-0 whitespace-pre-wrap break-words text-label text-foreground">
                       {text.slice(0, SNIPPET_CHARS)}{text.length > SNIPPET_CHARS || hit.content_truncated ? "…" : ""}

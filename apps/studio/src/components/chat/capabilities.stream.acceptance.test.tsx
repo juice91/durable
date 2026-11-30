@@ -188,12 +188,19 @@ describe("fallback badge and limit errors", () => {
     [{ error_code: "fallback_exhausted", cause: "provider_error" }, "first failure: provider_error"],
     [{ error_code: "output_mode_unsupported" }, "does not support native structured output"],
     [{ error_code: "output_invalid" }, "did not match the agent's output schema"],
+    [{ error_code: "model_timeout" }, "The model did not respond in time"],
   ])("shows the capability failure %j", async (data, text) => {
     openConversation("failed", [ev(0, "run_started", { input: "x" }), ev(1, "run_failed", { status: "failed", error: "raw provider text", ...data })]);
     const el = await screen.findByTestId("turn-capability-error");
     expect(el).toHaveTextContent(text);
     expect(el).toHaveAttribute("data-code", data.error_code);
     expect(screen.queryByText("raw provider text")).toBeNull();
+  });
+
+  it("unlocks the composer after a turn that timed out", async () => {
+    openConversation("failed", [ev(0, "run_started", { input: "x" }), ev(1, "run_failed", { status: "failed", error: "ModelRequestTimeout: the model did not respond in time", error_code: "model_timeout" })]);
+    await screen.findByTestId("turn-capability-error");
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Message" })).toBeEnabled());
   });
 });
 

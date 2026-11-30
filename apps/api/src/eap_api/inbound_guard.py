@@ -1,11 +1,13 @@
 """The guard of the public routes, inbound webhooks (design 4.1, 4.2 steps 1 and 3, 8.2) and the external agent surface
 (external design 8): protocol-level, no business rules.
 
-- per-IP, per-trigger and per-key token buckets (in memory, per API process: with several replicas the effective rate is the limit
-  times the replica count, a guard against a runaway sender, not billing);
+- per-IP, per-trigger and per-key token buckets, a guard against a runaway sender, not billing. They are this process's;
+  with `EAP_RATE_LIMIT_BACKEND=shared` a request they admit then takes a token of the bucket every API process shares
+  (`eap_api.shared_limits`);
 - counters, not rows, for unauthenticated noise (bad signatures, missing headers, unknown ids): an attacker on the
-  public internet must not write to the database at the rate of their bandwidth. Counters are in memory (since the
-  process started), bounded in keys;
+  public internet must not write to the database at the rate of their bandwidth (a shared rate bucket is one row per
+  sender, written at most at the sender's limit per process). Counters are in memory (since the process started),
+  bounded in keys;
 - the uniform answers: 404 `{"detail": "not found"}`, 401 `{"detail": "invalid signature"}`;
 - the startup rules: `EAP_WEBHOOK_BASE_URL` is https (http only for a loopback host), and a deployment that exposes the
   hook path publicly (`EAP_WEBHOOK_PUBLIC=true`) is refused under `EAP_AUTH_MODE=dev`, whose bearer is forgeable.
@@ -21,6 +23,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Mapping
+from typing import Protocol
 from urllib.parse import urlsplit
 
 MAX_BUCKETS = 10_000
@@ -114,9 +117,16 @@ def dummy_work() -> None:
     hmac.compare_digest(hmac.new(_DUMMY_KEY, _DUMMY_BUFFER, hashlib.sha256).digest(), _DUMMY_DIGEST)
 
 
+class SharedBuckets(Protocol):
+    def acquire(self, key: str, per_minute: int) -> float | None: ...
+
+
 class InboundGuard:
-    def __init__(self, ip_per_minute: int, clock=time.monotonic) -> None:  # noqa: ANN001
+    """The `acquire_*` methods block on the database with `shared`: call them off the event loop."""
+
+    def __init__(self, ip_per_minute: int, clock=time.monotonic, shared: SharedBuckets | None = None) -> None:  # noqa: ANN001
         self._ip_rate = ip_per_minute
+        self._shared = shared
         self._clock = clock
         self._lock = threading.Lock()
         self._buckets: dict[str, tuple[float, float]] = {}
@@ -125,6 +135,12 @@ class InboundGuard:
     def _acquire(self, key: str, per_minute: int) -> float | None:
         if per_minute <= 0:
             return None
+        wait = self._acquire_local(key, per_minute)
+        if wait is None and self._shared is not None:
+            return self._shared.acquire(key, per_minute)
+        return wait
+
+    def _acquire_local(self, key: str, per_minute: int) -> float | None:
         now = self._clock()
         rate = per_minute / 60.0
         with self._lock:

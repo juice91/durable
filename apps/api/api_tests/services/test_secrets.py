@@ -8,7 +8,7 @@ import pytest
 
 from eap_api.mcp_servers import managed
 from eap_api.services import secrets as secrets_module
-from eap_api.services.errors import InvalidInput, NotFound
+from eap_api.services.errors import Conflict, InvalidInput, NotFound
 from eap_api.services.secrets import SecretInUse, SecretService
 from eap_run_store.definition_errors import DefinitionInvalid
 
@@ -23,6 +23,9 @@ class FakeSecretStore:
 
     def delete(self, tenant_id, name):
         return self.deleted
+
+    def reserved(self, tenant_id, names):
+        return set(names) & {"kept"}
 
 
 class FakeRuntime:
@@ -102,7 +105,8 @@ def test_delete_of_a_missing_secret_is_not_found(monkeypatch):
     monkeypatch.setattr(managed, "servers_using", lambda db, tenant: {})
     monkeypatch.setattr(secrets_module, "SecretStore", lambda engine, ring: FakeSecretStore())
     svc, store = service()
-    monkeypatch.setattr(secrets_module, "SecretStore", lambda engine, ring: SimpleNamespace(delete=lambda t, n: False))
+    monkeypatch.setattr(secrets_module, "SecretStore", lambda engine, ring: SimpleNamespace(
+        delete=lambda t, n: False, reserved=lambda t, names: set()))
     with pytest.raises(NotFound) as raised:
         svc.delete("t", "gone")
     assert raised.value.code == "secret_not_found"
@@ -114,3 +118,14 @@ def test_delete_refuses_a_secret_a_webhook_trigger_uses(monkeypatch):
     with pytest.raises(SecretInUse) as raised:
         svc.delete("t", "token")
     assert raised.value.triggers == [{"trigger_id": "t1", "name": "hook"}] and raised.value.servers == []
+
+
+def test_delete_refuses_a_secret_the_platform_reserves(monkeypatch):
+    monkeypatch.setattr(managed, "servers_using", lambda db, tenant: {})
+    store = FakeSecretStore()
+    monkeypatch.setattr(secrets_module, "SecretStore", lambda engine, ring: store)
+    svc, _ = service(store)
+    with pytest.raises(Conflict) as raised:
+        svc.delete("t", "kept")
+    assert raised.value.code == "secret_in_use"
+

@@ -2,6 +2,7 @@
 
 import React, { Suspense, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
+import { RunSubscriptions } from "@/components/workflows/RunSubscriptions";
 import { WorkflowHeader } from "@/components/workflows/WorkflowHeader";
 import { WorkflowSchedules } from "@/components/workflows/WorkflowSchedules";
 import { ApiError } from "@/lib/api";
@@ -49,7 +50,12 @@ function WorkflowSchedulesTab() {
       <div className="min-w-0 p-4">
         {notFound ? <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-body text-destructive-text">Workflow not found.</p> : null}
         {error ? <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-body text-destructive-text">{error}</p> : null}
-        {workflow ? <WorkflowSchedules workflowId={id} target={workflow.name} spec={spec} onCountChange={setCount} /> : null}
+        {workflow ? (
+          <div className="flex min-w-0 flex-col gap-6">
+            <WorkflowSchedules workflowId={id} target={workflow.name} spec={spec} onCountChange={setCount} />
+            <RunSubscriptions workflowId={id} />
+          </div>
+        ) : null}
         {!workflow && !notFound && !error ? <p className="text-muted-foreground">Loading workflow…</p> : null}
       </div>
     </div>

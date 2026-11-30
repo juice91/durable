@@ -14,6 +14,7 @@ import yaml
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
+from eap_api import eval_format
 from eap_api.app import create_app
 from eap_api.eval_format import (
     EvalFormatError,
@@ -31,7 +32,7 @@ from eap_schemas.evals import EvalCase
 from .conftest import get_auth_header
 from .run_helpers import PG_URL, cleanup_tenant, hard_timeout, requires_pg
 from .test_workflow_runs_api import FakeClient
-from .timing import best_of_3, cap
+from .timing import assert_scales_linearly
 
 API = "/api/v1"
 AGENT_SPEC = {"name": "Evaluated", "instructions": "Help.", "model": {"provider": "test", "name": "echo"}}
@@ -423,7 +424,7 @@ def test_eval_run_creation_is_idempotent_and_enqueues(api, fake):
                                 "message": "Tool tickets.create has side effects; every case that calls it runs it for real"}]
     options, args = fake.calls[-1]
     assert options["workflow_name"] == EVAL_WORKFLOW_NAME and options["workflow_id"] == run_id
-    assert options["queue_name"] == "eap-agent-runs"
+    assert options["queue_name"] == "eap-agent-runs-fair"
     assert args[0] == run_id and args[1] == tenant
     snapshot = json.loads(args[2])
     assert snapshot["suite_id"] == suite_id and [c["name"] for c in snapshot["cases"]] == ["a", "b"]
@@ -656,35 +657,60 @@ HOSTILE = {
 }
 
 
-def _cpu(fn):
-    start = time.process_time()
+def _parsed_or_refusal(text: str):
     try:
-        return fn(), time.process_time() - start
+        return parse_file(text, "yaml")
     except EvalFormatError as exc:
-        return exc, time.process_time() - start
+        return exc
 
 
 @pytest.mark.parametrize("name", sorted(HOSTILE))
-def test_hostile_yaml_fails_fast(name):
-    result, cpu = _cpu(lambda: parse_file(HOSTILE[name], "yaml"))
-    assert isinstance(result, EvalFormatError), name
-    assert cpu < 0.5, (name, cpu)
+def test_hostile_yaml_fails_fast(name, monkeypatch):
+    """Counted work, not time: the file is refused by the scan before the loader, or by the loader at its first anchor."""
+    composed = []
+    original = eval_format._JsonYamlLoader.compose_node
+
+    def compose_node(self, parent, index):
+        composed.append(1)
+        return original(self, parent, index)
+
+    monkeypatch.setattr(eval_format._JsonYamlLoader, "compose_node", compose_node)
+    assert isinstance(_parsed_or_refusal(HOSTILE[name]), EvalFormatError), name
+    assert len(composed) <= 5, (name, len(composed))
 
 
-def test_worst_case_yaml_within_the_caps_parses_under_two_seconds():
-    """Files just inside every prescan cap (the most expensive ones the import will parse)."""
-    n = 99_000
-    worst = {
-        "flow mapping": "cases: []\nx: {" + ",".join(f"k{i}: 1" for i in range(n)) + "}",
-        "flow list": "cases: [" + ",".join(['"' + "a" * 6 + '"'] * n) + "]",
-        "block mapping": "cases: []\nx:\n" + "".join(f"  k{i}: {'v' * 10}\n" for i in range(49_000)),
-        "block flow maps": "cases: []\nx:\n" + "".join(f"  - {{a: {i}}}\n" for i in range(40_000)),
-    }
-    for name, text in worst.items():
-        assert len(text.encode()) <= MiB, name
-        result, cpu = best_of_3(lambda: _cpu(lambda: parse_file(text, "yaml"))[0])
-        assert not isinstance(result, EvalFormatError), (name, result)
-        assert cpu < cap(2.0), (name, cpu)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        lambda n: "cases: " + "[" * n + "]" * n,
+        lambda n: "cases:\n" + "- " * n + "x\n",
+        lambda n: "cases: [" + ",".join(["1"] * n) + "]",
+        lambda n: "cases:\n" + "- 1\n" * n,
+    ],
+    ids=["flow nesting", "dash nesting", "flat flow", "flat block"],
+)
+def test_the_scan_that_refuses_hostile_yaml_is_linear(shape):
+    assert_scales_linearly(_parsed_or_refusal, shape(30_000), shape(240_000), growth=8)
+
+
+def _worst(kind: str, divide: int = 1) -> str:
+    """Files just inside every prescan cap (the most expensive ones the import will parse), or a fraction of one."""
+    n = 99_000 // divide
+    if kind == "flow mapping":
+        return "cases: []\nx: {" + ",".join(f"k{i}: 1" for i in range(n)) + "}"
+    if kind == "flow list":
+        return "cases: [" + ",".join(['"' + "a" * 6 + '"'] * n) + "]"
+    if kind == "block mapping":
+        return "cases: []\nx:\n" + "".join(f"  k{i}: {'v' * 10}\n" for i in range(49_000 // divide))
+    return "cases: []\nx:\n" + "".join(f"  - {{a: {i}}}\n" for i in range(40_000 // divide))
+
+
+@pytest.mark.parametrize("kind", ["flow mapping", "flow list", "block mapping", "block flow maps"])
+def test_worst_case_yaml_within_the_caps_parses_in_linear_time(kind):
+    large = _worst(kind)
+    assert len(large.encode()) <= MiB
+    assert not isinstance(_parsed_or_refusal(large), EvalFormatError)
+    assert_scales_linearly(lambda text: parse_file(text, "yaml"), _worst(kind, 8), large, growth=8)
 
 
 def _suite_file(n_cases: int = 500, prompt_chars: int = 1800) -> str:
@@ -699,12 +725,12 @@ def _suite_file(n_cases: int = 500, prompt_chars: int = 1800) -> str:
     )
 
 
-def test_normal_500_case_suite_parses_quickly():
+def test_normal_500_case_suite_parses_in_linear_time():
     text = _suite_file()
     assert 0.8 * MiB < len(text.encode()) < MiB
-    result, cpu = _cpu(lambda: read_dataset(parse_file(text, "yaml")))
-    assert not isinstance(result, EvalFormatError), result
-    assert len(result[0]) == 500 and cpu < 1.0
+    cases, _ = read_dataset(parse_file(text, "yaml"))
+    assert len(cases) == 500
+    assert_scales_linearly(lambda t: read_dataset(parse_file(t, "yaml")), _suite_file(62), text, growth=8)
 
 
 def test_prescan_counts_only_flow_commas():
@@ -837,11 +863,11 @@ def test_import_of_a_500_case_suite_and_a_hostile_file(api):
     assert (r.json()["created"], r.json()["updated"]) == (500, 0)
     assert r.json()["suite"]["case_count"] == 500
     assert time.monotonic() - start < 30  # includes the database writes on the shared dev Postgres
-    for name in ("flow nesting 40 KB", "flat flow 1 MiB", "alias bomb"):
-        start = time.monotonic()
+    # Refused by the scan or at the first anchor, not after the file was loaded (test_hostile_yaml_fails_fast).
+    for name, refusal in (("flow nesting 40 KB", "levels deep"), ("flat flow 1 MiB", "values"), ("alias bomb", "anchors")):
         r = client.post(url, content=HOSTILE[name].encode(), headers=h)
         assert r.status_code == 422, (name, r.text[:300])
-        assert time.monotonic() - start < 2, name
+        assert refusal in r.text, (name, r.text[:300])
     assert client.get(f"{API}/eval-suites/{suite_id}", headers=h).json()["case_count"] == 500
 
 

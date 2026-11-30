@@ -4,7 +4,7 @@
 Transport-independent: a method takes plain values and the principal's tenant id, returns plain data and
 refuses with the existing `DefinitionError` family (so every body stays what the routes always answered:
 `{"detail", ...}` with no `code` unless one was set) or a `ServiceError`. Collaborators (the knowledge store,
-the run store and the run launcher) come through the constructor."""
+the run store, the run launcher and, for knowledge base images, the blob store) come through the constructor."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from eap_api.ports import RunLauncher
+from eap_blob_store import BlobNotFound, BlobStore
 from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.schemas import DocumentPut, document_key_problem
@@ -78,26 +79,43 @@ from eap_run_store.knowledge import (
     KnowledgeStore,
     ReindexInProgress,
 )
+from eap_schemas import settings as platform_settings
 from eap_schemas import KnowledgeBaseNotFound
 from eap_schemas.knowledge import (
     EXTRACTION_ERROR_MESSAGES,
+    IMAGE_SHA256_PATTERN,
     INGEST_FAILURE_CODES,
+    MAX_IMAGE_BYTES,
     ChunkingConfig,
     ExtractConfig,
+    image_blob_key,
+    image_extraction_stamp,
 )
-from eap_schemas.embedding_policy import EmbeddingModel, EmbeddingModelNotAllowed, EmbeddingModelPolicy
+from eap_schemas.embedding_policy import (
+    EmbeddingModel,
+    EmbeddingModelNotAllowed,
+    EmbeddingModelPolicy,
+    check_model_list,
+    model_listed,
+)
 from eap_schemas.tools import KNOWLEDGE_SEARCH_TOOL_ID, KnowledgeSearchInput
 
 log = logging.getLogger("eap_api")
 
 KB_MAX_DOCUMENT_BYTES_ENV = "EAP_KB_MAX_DOCUMENT_BYTES"
-DEFAULT_KB_MAX_DOCUMENT_BYTES = 5 * 1024 * 1024
+DEFAULT_KB_MAX_DOCUMENT_BYTES = platform_settings.default(KB_MAX_DOCUMENT_BYTES_ENV)
 KB_MAX_INGEST_TOKENS_ENV = "EAP_KB_MAX_INGEST_TOKENS"
-DEFAULT_KB_MAX_INGEST_TOKENS = 2_000_000
+DEFAULT_KB_MAX_INGEST_TOKENS = platform_settings.default(KB_MAX_INGEST_TOKENS_ENV)
 DEADLOCK_SQLSTATE = "40P01"
 
 KB_NOT_FOUND = "Knowledge base not found"
 DOCUMENT_NOT_FOUND = "Document not found"
+IMAGE_NOT_FOUND = "Image not found"
+IMAGE_GONE = "The image's file is no longer available"
+IMAGE_STORE_DOWN = "image storage is unavailable"
+IMAGE_EMBEDDING_MODELS_ENV = "EAP_IMAGE_EMBEDDING_MODELS"
+PDF_MIME = "application/pdf"
+_IMAGE_SHA256 = re.compile(IMAGE_SHA256_PATTERN)
 
 
 def too_large_detail(limit: int) -> str:
@@ -119,12 +137,12 @@ def _env_int(name: str, default: int) -> int:
 
 def max_document_bytes() -> int:
     """EAP_KB_MAX_DOCUMENT_BYTES: the upload route's request body cap (default 5 MiB)."""
-    return _env_int(KB_MAX_DOCUMENT_BYTES_ENV, DEFAULT_KB_MAX_DOCUMENT_BYTES)
+    return platform_settings.get(KB_MAX_DOCUMENT_BYTES_ENV)
 
 
 def max_ingest_tokens() -> int:
     """EAP_KB_MAX_INGEST_TOKENS: the per-run embedding budget the worker enforces (default 2,000,000)."""
-    return _env_int(KB_MAX_INGEST_TOKENS_ENV, DEFAULT_KB_MAX_INGEST_TOKENS)
+    return platform_settings.get(KB_MAX_INGEST_TOKENS_ENV)
 
 
 BINARY_UPLOAD_CONCURRENCY_ENV = "EAP_KB_BINARY_UPLOAD_CONCURRENCY"
@@ -212,6 +230,7 @@ def check_knowledge_configuration() -> None:
     check_exact_search_max_chunks()
     extract_limits()
     binary_upload_concurrency()
+    check_model_list(IMAGE_EMBEDDING_MODELS_ENV, platform_settings.get(IMAGE_EMBEDDING_MODELS_ENV))
 
 
 def _policy() -> EmbeddingModelPolicy:
@@ -229,6 +248,35 @@ def _resolve_model(model_id: str) -> EmbeddingModel:
         return _policy().resolve(model_id)
     except EmbeddingModelNotAllowed as exc:
         raise refusal(422, str(exc))
+
+
+def image_capable(model_id: str) -> bool:
+    return model_listed(platform_settings.get(IMAGE_EMBEDDING_MODELS_ENV), model_id)
+
+
+def _require_image_model(model_id: str, status_code: int) -> None:
+    """`image_model_required`: images need a model EAP_IMAGE_EMBEDDING_MODELS lists."""
+    if not image_capable(model_id):
+        raise refusal(
+            status_code,
+            f"{EXTRACTION_ERROR_MESSAGES['image_model_required']} '{model_id}' is not listed in "
+            f"{IMAGE_EMBEDDING_MODELS_ENV}.",
+            code="image_model_required",
+        )
+
+
+def _takes_images(kb: dict[str, Any]) -> bool:
+    """Whether the knowledge base's models (the current one and a reindex's pending one) all take images:
+    the condition for turning `pdf_images` on."""
+    return all(m is None or image_capable(m) for m in (kb["embedding_model"], kb["pending_embedding_model"]))
+
+
+def _images_wanted(chunking: Any) -> str | None:
+    """The image extraction stamp a knowledge base's stored chunking asks for, or None."""
+    extract_config = (chunking or {}).get("extract") or {}
+    if extract_config.get("pdf_images") in (None, "off"):
+        return None
+    return image_extraction_stamp(ExtractConfig(pdf_images=extract_config["pdf_images"]))
 
 
 def _kb_or_404(store: KnowledgeStore, tenant_id: str, kb_id: str) -> dict[str, Any]:
@@ -762,12 +810,14 @@ class KnowledgeService(AccessBound):
     through it (`read` to see, `edit` to change, `run` to search), so no tuple is written per document."""
 
     def __init__(
-        self, store: KnowledgeStore, run_store: RunStore, launcher: RunLauncher, access: Access | None = None
+        self, store: KnowledgeStore, run_store: RunStore, launcher: RunLauncher, access: Access | None = None,
+        blobs: BlobStore | None = None,
     ) -> None:
         self.store = store
         self.run_store = run_store
         self.launcher = launcher
         self._access = access  # None: no caller to check (see eap_api.services.access)
+        self.blobs = blobs  # knowledge base images (None: this caller neither serves nor removes them)
 
     def _require(self, action: str, kb_id: str) -> None:
         acl.require(self._access, action, "knowledge_base", str(kb_id))
@@ -802,6 +852,8 @@ class KnowledgeService(AccessBound):
     ) -> dict[str, Any]:
         acl.require(self._access, "create", "knowledge_base", None)
         model = _resolve_model(embedding_model)
+        if image_extraction_stamp(chunking.extract) is not None:
+            _require_image_model(model.id, 422)
         try:
             kb = self.store.create_knowledge_base(
                 tenant_id, name=name, description=description, embedding_model=model.id,
@@ -815,19 +867,29 @@ class KnowledgeService(AccessBound):
     def get_knowledge_base(self, tenant_id: str, kb_id: str) -> dict[str, Any]:
         self._require("read", kb_id)
         kb = _kb_or_404(self.store, tenant_id, kb_id)
-        return {**kb, **ingest_totals(self.store, tenant_id, kb["id"])}
+        return {**kb, **ingest_totals(self.store, tenant_id, kb["id"]), "image_capable": _takes_images(kb)}
 
     def update_knowledge_base(self, tenant_id: str, kb_id: str, fields: dict[str, Any]) -> dict[str, Any]:
         self._require("edit", kb_id)
+        fields = dict(fields)
+        pdf_images = fields.pop("pdf_images", None)
+        if pdf_images not in (None, "off"):
+            kb = _kb_or_404(self.store, tenant_id, kb_id)
+            for model_id in (kb["embedding_model"], kb["pending_embedding_model"]):
+                if model_id is not None:
+                    _require_image_model(model_id, 422)
         try:
             self.store.update_knowledge_base(tenant_id, kb_id, **fields)
+            if pdf_images is not None:
+                self.store.set_pdf_images(tenant_id, kb_id, pdf_images)
         except KnowledgeBaseNotFound:
             raise refusal(404, KB_NOT_FOUND)
         except KnowledgeBaseNameConflict as exc:
             raise refusal(409, str(exc))
         return _kb_or_404(self.store, tenant_id, kb_id)
 
-    def delete_knowledge_base(self, tenant_id: str, kb_id: str, force: bool = False) -> None:
+    def delete_knowledge_base(self, tenant_id: str, kb_id: str, force: bool = False) -> list[str]:
+        """Delete it. Returns the blob keys of its images, for `purge_blobs`."""
         self._require("archive", kb_id)
         store = self.store
         kb = _kb_or_404(store, tenant_id, kb_id)
@@ -841,9 +903,53 @@ class KnowledgeService(AccessBound):
                     "detach it or delete with force=true",
                     agents=agents,
                 )
+        images = [image_blob_key(tenant_id, kb["id"], sha) for sha in store.image_hashes(tenant_id, kb["id"])]
         if not _retry_deadlock_once(lambda: store.delete_knowledge_base(tenant_id, kb["id"])):
             raise refusal(404, KB_NOT_FOUND)
         acl.unregister(self._access, "knowledge_base", str(kb["id"]))
+        return images
+
+    async def purge_blobs(self, keys: list[str]) -> None:
+        """Remove the image blobs of a deleted knowledge base: best effort, logged (the rows, and
+        with them every way to reach the bytes, are gone)."""
+        if self.blobs is None:
+            return
+        for key in keys:
+            try:
+                await self.blobs.delete(key)
+            except Exception as exc:  # noqa: BLE001 - one blob left behind must not fail the delete
+                log_failure(log, "knowledge base image delete failed", exc, code="kb_image_delete_failed",
+                            level=logging.WARNING)
+
+    # ------------------------------------------------------------------ images
+
+    def image_record(self, tenant_id: str, kb_id: str, sha256: str) -> dict[str, Any]:
+        """The image an active chunk of the knowledge base references (`ChunkImage` as stored), for
+        someone who may read the knowledge base. 404 otherwise."""
+        self._require("read", kb_id)
+        kb = _kb_or_404(self.store, tenant_id, kb_id)
+        found = self.store.find_image(tenant_id, [kb["id"]], sha256) if _IMAGE_SHA256.fullmatch(sha256) else None
+        if found is None:
+            raise refusal(404, IMAGE_NOT_FOUND)
+        return {**found["image"], "storage_key": image_blob_key(tenant_id, kb["id"], sha256)}
+
+    async def image_bytes(self, record: dict[str, Any]) -> bytes:
+        """The bytes of an `image_record`: 410 when its blob is missing, 503 when the store fails."""
+        if self.blobs is None:
+            raise refusal(503, IMAGE_STORE_DOWN)
+        data = bytearray()
+        try:
+            async for part in self.blobs.open(record["storage_key"]):
+                data += part
+                if len(data) > MAX_IMAGE_BYTES:
+                    raise ValueError("the stored image is over the byte cap")
+        except BlobNotFound:
+            raise refusal(410, IMAGE_GONE, code="image_gone")
+        except Exception as exc:  # noqa: BLE001 - the object store is unreachable or answered nonsense
+            log_failure(log, "knowledge base image read failed", exc, code="kb_image_read_failed",
+                        level=logging.ERROR)
+            raise refusal(503, IMAGE_STORE_DOWN)
+        return bytes(data)
 
     # ------------------------------------------------------------------ documents
 
@@ -1065,6 +1171,17 @@ class KnowledgeService(AccessBound):
                 d for d in store.list_documents(tenant_id, kb["id"])
                 if format_set is None or ((spec := _spec_or_none(d["mime_type"])) is not None and spec.format in format_set)
             ]
+        stamp = _images_wanted(kb.get("chunking"))
+        if only_outdated and not change_chunker and stamp is not None and image_capable(kb["embedding_model"]):
+            # Also the PDFs whose active version has not had its images extracted with this setting.
+            if format_set is None or format_for_mime(PDF_MIME).format in format_set:
+                known = {d["id"] for d in selected}
+                missing = store.documents_missing_images(
+                    tenant_id, kb["id"], stamp, [PDF_MIME], orphan_after_seconds=ORPHAN_AFTER_SECONDS
+                )
+                selected = sorted(
+                    [*selected, *(d for d in missing if d["id"] not in known)], key=lambda d: d["document_key"]
+                )
 
         def answer(refs: list[dict[str, Any]], *, chunker: int, changed: bool, started: int, failed: int,
                    dry: bool = False) -> dict[str, Any]:
@@ -1141,6 +1258,10 @@ class KnowledgeService(AccessBound):
         store, run_store, launcher = self.store, self.run_store, self.launcher
         model = _resolve_model(embedding_model)
         kb = _kb_or_404(store, tenant_id, kb_id)
+        if not image_capable(model.id) and (
+            _images_wanted(kb.get("chunking")) is not None or store.has_image_chunks(tenant_id, [kb["id"]])
+        ):
+            _require_image_model(model.id, 409)
 
         if dry_run:
             try:

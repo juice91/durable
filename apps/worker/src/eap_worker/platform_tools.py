@@ -42,6 +42,12 @@ they were before platform tools existed.
   fixed RETRIEVE_INSTRUCTION. Structured sources `{n, numbering: "run", title, url, ref, kb_id, document_id,
   document_key, chunk_id, doc_version, score}` travel in the ToolReturn's metadata (not sent to the
   model); the workflow copies them into the `tool_result` event as `sources`.
+- Images (docs/knowledge/images.md): where a searched knowledge base has image chunks, at most a
+  quarter of the results (at least 1) are images, each picture once. An image source shows its
+  caption and the authorised link `/api/v1/knowledge-bases/{id}/images/{sha256}`, and its record
+  adds `kind: "image"` and `image`. A run whose model EAP_VISION_MODELS lists is also offered
+  `view_knowledge_image(image)`, which attaches such a picture to the conversation; the run's
+  stored messages keep a note instead of the bytes (strip_knowledge_images).
 - The tool is read-only: the call step's result is checkpointed by DBOS, so a replay returns the
   identical result; a re-executed step searches again. The crash point `after_tool_call` (crash.py)
   also fires here, after the search and before that checkpoint.
@@ -61,12 +67,12 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any
 
 from pydantic import Field
-from pydantic_ai import RunContext, ToolFailed
+from pydantic_ai import BinaryContent, RunContext, ToolFailed
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturn, ToolReturnPart
 from pydantic_ai.tools import ToolDefinition
@@ -78,13 +84,24 @@ from eap_observability import log_failure
 from eap_run_store import KnowledgeStore, MemoryStore, SearchHit, SearchResult
 from eap_runtime import RunDeps, ToolRegistry, UnknownToolError
 from eap_schemas import AgentSpec, EmbeddingDimensionMismatch, EmbeddingModelNotAllowed, KnowledgeBaseNotFound
-from eap_schemas.knowledge import MAX_RETRIEVE_RESULT_BYTES, RESERVED_METADATA_KEY
+from eap_schemas import settings as platform_settings
+from eap_schemas.embedding_policy import model_listed
+from eap_schemas.knowledge import (
+    CHUNK_KIND_IMAGE,
+    IMAGE_SHA256_PATTERN,
+    MAX_IMAGE_BYTES,
+    MAX_RETRIEVE_RESULT_BYTES,
+    RESERVED_METADATA_KEY,
+    image_blob_key,
+    image_path,
+)
 from eap_schemas.tools import (
     HIDDEN_TOOL_DECLARATIONS,
     KNOWLEDGE_SEARCH_DECLARATION,
     MAX_SEARCH_QUERY_CHARS,
     RETRIEVE_TOOL_NAME,
     TOOL_DECLARATIONS,
+    VIEW_KNOWLEDGE_IMAGE_TOOL_NAME,
 )
 from eap_worker.crash import crash_point
 from eap_worker.embeddings import EmbeddingCall, embed_query, is_retryable, record_embedding
@@ -106,6 +123,13 @@ EMBEDDING_NOT_ALLOWED = "The knowledge base search is unavailable: its embedding
 RETRIEVE_MAX_ARG_RETRIES = 2  # schema (type) errors only: other argument problems are tool errors
 EMBED_ATTEMPTS = 3
 EMBED_BACKOFF_S = 0.5
+# At most one result in this many is an image (and always room for one).
+IMAGE_RESULT_SHARE = 4
+# The identifier prefix of an attached knowledge base image, by which history drops its bytes.
+KB_IMAGE_IDENTIFIER = "kbimg-"
+KB_IMAGE_NOTE = "[A knowledge base image was shown here. Call view_knowledge_image again to see it.]"
+IMAGE_NOT_FOUND = "No such image in the attached knowledge bases. Pass the image link of a source exactly as shown."
+IMAGE_UNAVAILABLE = "The image could not be read. Answer from its caption and cite its link."
 MAX_DESCRIPTION_CHARS = 300  # per knowledge base, in the tool description
 MAX_SOURCE_TITLE_CHARS = 200
 MAX_SEARCH_HIT_CONTENT_CHARS = 4000  # per hit in a knowledge.search result
@@ -125,7 +149,8 @@ class PlatformTool:
     max_retries: int = 0
     args_validator: SchemaValidator
 
-    async def definition(self, ctx: RunContext[Any]) -> ToolDefinition:  # pragma: no cover - abstract
+    async def definition(self, ctx: RunContext[Any]) -> ToolDefinition | None:  # pragma: no cover - abstract
+        """None: the run is not offered this tool."""
         raise NotImplementedError
 
     def args_check(self, tool_def: ToolDefinition) -> Callable[..., None] | None:
@@ -169,7 +194,8 @@ class PlatformToolset(AbstractToolset[Any]):
         )
 
     async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
-        return {name: self._toolset_tool(tool, await tool.definition(ctx)) for name, tool in self.tools.items()}
+        defined = {name: await tool.definition(ctx) for name, tool in self.tools.items()}
+        return {name: self._toolset_tool(self.tools[name], d) for name, d in defined.items() if d is not None}
 
     async def get_tool_for_tool_def(self, tool_def: ToolDefinition, ctx: RunContext[Any]) -> ToolsetTool[Any]:
         """Rebuild from the definition the get_tools step recorded: no I/O."""
@@ -197,16 +223,33 @@ def platform_toolset_for_run(
     turn's context (`MemoryWorkerDeps.memory`, from the recorded `eap.load_memory` output) with
     writable working memory and a scope key: never for a spec without memory, a standalone run, a
     `read_only` config, or a resource-scoped note of a conversation without a resource id."""
+    from eap_worker.agent_messages import (  # eap_worker.agent_messages imports this module
+        AskParentTool,
+        ReplyToChildTool,
+        SendToChildTool,
+    )
     from eap_worker.memory import working_memory_tool  # eap_worker.memory imports this module
 
     spec: AgentSpec = deps.spec
     tools: list[PlatformTool] = []
     if spec.knowledge_bases:
         tools.append(RetrieveTool(spec.knowledge_bases, knowledge))
+        # Always built (a recorded call must find it); offered only where it can work (its definition).
+        tools.append(ViewImageTool(spec.knowledge_bases, knowledge))
     wm_tool = None if getattr(deps, "read_only", False) else working_memory_tool(deps, memory)
     if wm_tool is not None:
         tools.append(wm_tool)
+    if spec.has_background_agents() and not getattr(deps, "read_only", False):
+        tools.append(SendToChildTool())
+        tools.append(ReplyToChildTool())
+    if getattr(deps, "ask_parent", False) and _free_name(spec, AskParentTool.name):
+        tools.append(AskParentTool())
     return PlatformToolset(tools) if tools else None
+
+
+def _free_name(spec: AgentSpec, name: str) -> bool:
+    """No tool the spec names itself already carries `name` (a version published before the name was reserved)."""
+    return all(ref.name != name for ref in (*spec.agent_tools, *spec.workflow_tools))
 
 
 def check_no_hidden_tools(spec: AgentSpec) -> None:
@@ -235,6 +278,20 @@ def _filter_key(value: Mapping[str, Any] | None) -> str:
         {k: list(v) if isinstance(v, (list, tuple)) else v for k, v in (value or {}).items()},
         sort_keys=True, separators=(",", ":"),
     )
+
+
+def image_quota(top_k: int) -> int:
+    return max(1, top_k // IMAGE_RESULT_SHARE)
+
+
+def merge_hits(texts: Iterable[SearchHit], images: Iterable[SearchHit], limit: int) -> list[SearchHit]:
+    """At most `limit` hits: the best images (at most image_quota(limit); cross-modal scores run low,
+    so they are not ranked against text) and the best text for the rest, in score order."""
+    def best(found: Iterable[SearchHit]) -> list[SearchHit]:
+        return sorted(found, key=lambda h: (-h.score, h.chunk_id))
+
+    chosen = best(images)[: image_quota(limit)] if limit else []
+    return best([*best(texts)[: max(0, limit - len(chosen))], *chosen])
 
 
 def plan_searches(
@@ -310,6 +367,7 @@ async def search_knowledge(
     a failed retry (e.g. the new model no longer allowed) keeps the first pass's hits, logged."""
     plan = plan_searches(targets, models)
     hits: dict[str, SearchHit] = {}
+    images: dict[str, SearchHit] = {}  # by picture: the same one in two documents is one result
     vectors: dict[str, list[float]] = {}
     limit = 0
     several = len(plan) > 1
@@ -334,10 +392,15 @@ async def search_knowledge(
                 store.search_snapshot, tenant_id, kb_ids, vector, embedding_model=model,
                 top_k=settings_of.top_k, min_score=settings_of.min_score,
                 metadata_filter=dict(settings_of.filter) if settings_of.filter else None,
+                images_top_k=image_quota(settings_of.top_k),
             )
             for hit in result.hits:
                 if hit.chunk_id not in hits or hits[hit.chunk_id].score < hit.score:
                     hits[hit.chunk_id] = hit
+            for hit in result.images:
+                picture = str((hit.image or {}).get("sha256"))
+                if picture not in images or images[picture].score < hit.score:
+                    images[picture] = hit
             moved_now.update(result.moved)
         return moved_now
 
@@ -356,8 +419,7 @@ async def search_knowledge(
             except Exception as exc:  # noqa: BLE001 - logged with a code only
                 log_failure(log, "retrieve retry under the new embedding model failed", exc,
                             code=_failure_message(exc)[0], run_id=run_id, tenant_id=tenant_id)
-    ordered = sorted(hits.values(), key=lambda h: (-h.score, h.chunk_id))
-    return ordered[:limit]
+    return merge_hits(hits.values(), images.values(), limit)
 
 
 # ------------------------------------------------------------------------------- formatting
@@ -441,7 +503,35 @@ def source_record(n: int, hit: SearchHit, *, run_numbered: bool = True) -> dict[
         "chunk_id": hit.chunk_id,
         "doc_version": hit.doc_version,
         "score": round(hit.score, 6),
-    } | source_pages(hit)
+    } | source_pages(hit) | source_image(hit)
+
+
+def source_image(hit: SearchHit) -> dict[str, Any]:
+    """`kind` and `image` of an image source (its authorised link, size and caption); empty for a text
+    source, so its shape is unchanged."""
+    if hit.kind != CHUNK_KIND_IMAGE or not hit.image:
+        return {}
+    return {
+        "kind": CHUNK_KIND_IMAGE,
+        "image": {
+            "sha256": hit.image["sha256"],
+            "url": image_path(hit.kb_id, hit.image["sha256"]),
+            "media_type": hit.image["media_type"],
+            "width": hit.image["width"],
+            "height": hit.image["height"],
+            "caption": hit.image.get("caption"),
+        },
+    }
+
+
+def _body(hit: SearchHit) -> str:
+    """A source's quoted text: the section, or an image's caption and link."""
+    image = source_image(hit).get("image")
+    if image is None:
+        return quote_section(hit.content)
+    page = source_pages(hit).get("page")
+    heading = f"[Image on page {page}]" if page else "[Image]"
+    return quote_section(f"{heading} {hit.content}\nImage: {image['url']}")
 
 
 def format_results(
@@ -461,23 +551,33 @@ def format_results(
     blocks: list[str] = []
     sources: list[dict[str, Any]] = []
     used = 0
-    for hit in hits:
-        n = offset + len(blocks) + 1
-        head = f"[{n}] {source_title(hit)} — {source_ref(hit)}\n"
-        sep = 2 if blocks else 0
-        body = quote_section(hit.content)
-        block = head + body
-        size = len(block.encode("utf-8")) + sep
-        if used + size <= budget:
-            blocks.append(block)
-            sources.append(source_record(n, hit))
-            used += size
-            continue
-        room = budget - used - sep - len(head.encode("utf-8")) - len("…".encode("utf-8"))
-        if room >= 200 or (not blocks and room > 0):
-            blocks.append(head + _cut_utf8(body, room) + "…")
-            sources.append(source_record(n, hit))
-        break
+    # Image sources are short and come last in score order: their room is set aside first, so long
+    # sections cannot push every picture out of the result.
+    held = sum(
+        len(f"[00] {source_title(h)} — {source_ref(h)}\n{_body(h)}".encode("utf-8")) + 2
+        for h in hits if h.kind == CHUNK_KIND_IMAGE
+    )
+    images = [h for h in hits if h.kind == CHUNK_KIND_IMAGE]
+    texts = [h for h in hits if h.kind != CHUNK_KIND_IMAGE]
+    for group, limit in ((texts, budget - held), (images, budget)):
+        for hit in group:
+            n = offset + len(blocks) + 1
+            head = f"[{n}] {source_title(hit)} — {source_ref(hit)}\n"
+            sep = 2 if blocks else 0
+            body = _body(hit)
+            block = head + body
+            size = len(block.encode("utf-8")) + sep
+            if used + size <= limit:
+                blocks.append(block)
+                sources.append(source_record(n, hit))
+                used += size
+                continue
+            room = limit - used - sep - len(head.encode("utf-8")) - len("…".encode("utf-8"))
+            if hit.kind != CHUNK_KIND_IMAGE and (room >= 200 or (not blocks and room > 0)):
+                blocks.append(head + _cut_utf8(body, room) + "…")
+                sources.append(source_record(n, hit))
+                used += sep + len(blocks[-1].encode("utf-8"))
+            break
     if not blocks:  # pragma: no cover - only with an absurdly small max_bytes
         return NO_RESULTS_TEXT, []
     text = "\n\n".join(blocks) + suffix
@@ -680,6 +780,116 @@ class RetrieveTool(PlatformTool):
         return ToolReturn(return_value=text, metadata={"sources": sources})
 
 
+# ------------------------------------------------------------------------------- view_knowledge_image
+
+
+_VIEW_ARGS = SchemaValidator(
+    core_schema.typed_dict_schema(
+        {"image": core_schema.typed_dict_field(core_schema.str_schema())}, extra_behavior="forbid"
+    )
+)
+_IMAGE_REF = re.compile(
+    r"^(?:/api/v1/knowledge-bases/(?P<kb>[0-9a-fA-F-]{36})/images/)?(?P<sha>" + IMAGE_SHA256_PATTERN[1:-1] + r")$"
+)
+
+
+def can_view_images(model_id: str) -> bool:
+    return model_listed(platform_settings.get("EAP_VISION_MODELS"), model_id)
+
+
+class ViewImageTool(PlatformTool):
+    """`view_knowledge_image(image)`: one image source of the spec's knowledge bases, attached for the
+    model to look at. Offered only to a run whose model takes images (EAP_VISION_MODELS) and whose
+    knowledge bases have some."""
+
+    name = VIEW_KNOWLEDGE_IMAGE_TOOL_NAME
+    max_retries = RETRIEVE_MAX_ARG_RETRIES
+    args_validator = _VIEW_ARGS
+
+    def __init__(self, refs: Sequence[Any], knowledge: Callable[[], KnowledgeStore]) -> None:
+        self.refs = tuple(refs)
+        self._knowledge = knowledge
+
+    async def definition(self, ctx: RunContext[Any]) -> ToolDefinition | None:
+        if not can_view_images(getattr(ctx.deps, "model_id", "")):
+            return None
+        store = self._knowledge()
+        if not await asyncio.to_thread(store.has_image_chunks, ctx.deps.tenant_id, [r.id for r in self.refs]):
+            return None
+        return ToolDefinition(
+            name=VIEW_KNOWLEDGE_IMAGE_TOOL_NAME,
+            description=(
+                "Look at an image that retrieve returned (a figure, diagram or page of a document). Use it when "
+                "the caption is not enough to answer. Cite the image's source number as usual."
+            ),
+            parameters_json_schema={
+                "type": "object",
+                "properties": {"image": {"type": "string", "description": "The image link of a source, as shown."}},
+                "required": ["image"],
+                "additionalProperties": False,
+            },
+        )
+
+    async def call(self, args: dict[str, Any], ctx: RunContext[Any], tool_def: ToolDefinition) -> Any:
+        from eap_worker.attachments import blob_store
+
+        match = _IMAGE_REF.match(str(args.get("image") or "").strip())
+        allowed = [r.id for r in self.refs]
+        if match is not None and match["kb"] is not None:
+            allowed = [i for i in allowed if i == match["kb"].lower()]
+        tenant_id: str = ctx.deps.tenant_id  # trusted: never a model argument
+        found = None
+        if match is not None and allowed:
+            found = await asyncio.to_thread(self._knowledge().find_image, tenant_id, allowed, match["sha"])
+        if found is None:
+            raise ToolFailed(IMAGE_NOT_FOUND)
+        image = found["image"]
+        try:
+            data = bytearray()
+            async for part in blob_store().open(image_blob_key(tenant_id, found["kb_id"], image["sha256"])):
+                data += part
+                if len(data) > MAX_IMAGE_BYTES:
+                    raise ValueError("the stored image is over the byte cap")
+        except Exception as exc:  # noqa: BLE001 - a model-visible error, never exception text
+            log_failure(log, "view_knowledge_image failed", exc, code="image_unavailable",
+                        run_id=str(ctx.deps.run_id), tenant_id=tenant_id)
+            raise ToolFailed(IMAGE_UNAVAILABLE) from None
+        title = _one_line(found["document_title"] or found["document_key"], MAX_SOURCE_TITLE_CHARS)
+        caption = _one_line(image.get("caption"), MAX_DESCRIPTION_CHARS)
+        return ToolReturn(
+            return_value=f"Attached the image from {title}, page {image['page']}." + (f" {caption}" if caption else ""),
+            content=[BinaryContent(
+                data=bytes(data), media_type=image["media_type"],
+                identifier=f"{KB_IMAGE_IDENTIFIER}{image['sha256'][:16]}",
+            )],
+        )
+
+
+def strip_knowledge_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A run's new messages (JSON) with every attached knowledge base image replaced by a note: the
+    bytes live in the blob store, never in Postgres. Pure."""
+    def clean(item: Any) -> Any:
+        if (
+            isinstance(item, dict) and item.get("kind") == "binary"
+            and str(item.get("identifier", "")).startswith(KB_IMAGE_IDENTIFIER)
+        ):
+            return KB_IMAGE_NOTE
+        return item
+
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        parts = message.get("parts") if isinstance(message, dict) else None
+        if message.get("kind") != "request" or not isinstance(parts, list):
+            out.append(message)
+            continue
+        out.append({**message, "parts": [
+            {**part, "content": [clean(item) for item in part["content"]]}
+            if isinstance(part, dict) and isinstance(part.get("content"), list) else part
+            for part in parts
+        ]})
+    return out
+
+
 def retrieve_definition(kbs: Sequence[Mapping[str, Any]]) -> ToolDefinition:
     """The model-visible definition for the tenant's live knowledge bases among the spec's (in spec
     order). With none left the tool is still offered without a `knowledge_base` parameter: its call
@@ -803,6 +1013,9 @@ def register_platform_tools(registry: ToolRegistry) -> None:
     """Register the hidden platform tools (tool runs only) in the worker's registry."""
     registry.register(KNOWLEDGE_SEARCH_DECLARATION, knowledge_search)
     registry.register(TOOL_DECLARATIONS["secrets.request"], secrets_request, approval_summary=secrets_request_summary)
+    from eap_worker.workflow_management import register_workflow_management_tools
+
+    register_workflow_management_tools(registry)
     from eap_worker.architect_tools import register_architect_tools
 
     register_architect_tools(registry)

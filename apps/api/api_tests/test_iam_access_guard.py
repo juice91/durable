@@ -31,6 +31,8 @@ from .test_iam_p2b_wave1 import PG_URL
 
 # Services a route may reach without an Access, with the reason. Keep this list small.
 ACCESS_FREE_SERVICES: dict[str, str] = {
+    "AgentWorkflowService": "an agent run's workflow management: it builds the Access of the run's root principal itself "
+                            "(a person's current rights, or the starting API key's limits) and binds it to every service it calls",
     "AuthzService": "the policy interface itself (capabilities ask what the caller may do; it decides nothing)",
     "IamCapabilitiesService": "reports the caller's own capabilities (`me`), computed through the policy engine",
     "PersonalApiKeyService": "person-only keys of the caller; checks the tenant membership through AuthzService itself",
@@ -46,8 +48,16 @@ ACCESS_FREE_SERVICES: dict[str, str] = {
     "ProvenanceService": "records the Architect run's own provenance and refuses every other principal (architect_only)",
     "CapabilityRegistryService": "the platform's capability registry; its dynamic entries (MCP server names and statuses) go "
                                  "through a pluggable EntryPolicy that P2c points at the engine (listed as left in docs/iam.md)",
+    "RunSubscriptionAuthorizationService": "the worker's check before a delivery: no caller but the worker's token; it "
+                                           "asks the membership source and AuthzService about the subscription's "
+                                           "creator and returns only the answer",
+    "AgentMessageAuthorizationService": "the worker's check before a message starts a turn: no caller but the worker's "
+                                        "token; it asks the membership source and AuthzService about the sender's "
+                                        "identity and returns only the answer",
     "WebhookIngestService": "the public hook route has no person to check: the authority is the trigger a person approved, "
                             "proven by its HMAC signature (the tenant comes from the trigger row)",
+    "ConnectCallbackService": "the identity provider's redirect takes no credential: a single-use state names the connect "
+                              "attempt, and nothing is connected until the signed-in starter completes it",
     "AgUiService": "the AG-UI entry points ask require_access in the handler (test_every_agui_handler_asks_the_policy)",
     "AgUiWorkflowService": "the AG-UI workflow entry points ask require_access in the handler (same test)",
 }
@@ -97,7 +107,7 @@ def test_every_route_reaches_its_resource_services_through_an_access(routes):
     for route in routes:
         calls = list(_walk(route.dependant))
         names = {getattr(c, "__name__", "") for c in calls}
-        has_access = bool(names & {"get_access", "get_key_access"})
+        has_access = bool(names & {"get_access", "get_key_access", "get_agui_access"})
         for call in calls:
             ret = _provider_return(call)
             if ret is None:
@@ -172,9 +182,9 @@ def _calls(node: ast.AST, names: set[str]) -> bool:
 
 @pytest.mark.parametrize("module", sorted(AGUI_MODULES))
 def test_every_agui_handler_asks_the_policy(module):
-    """An AG-UI handler runs, reads or decides for a key or the dev bearer: it asks `require_access` (the key's own scope
-    and allowlists are constraints evaluated in the same call), or is in AGUI_WITHOUT_ACCESS with its reason."""
-    missing = [h.name for h in _handlers(module) if not _calls(h, {"require_access"}) and h.name not in AGUI_WITHOUT_ACCESS]
+    """An AG-UI handler runs, reads or decides for a key or the dev bearer: it asks `require_access`, or for a new agent
+    turn `require_converse_access` (the key's own scope and allowlists are constraints evaluated in the same call), or is in AGUI_WITHOUT_ACCESS with its reason."""
+    missing = [h.name for h in _handlers(module) if not _calls(h, {"require_access", "require_converse_access"}) and h.name not in AGUI_WITHOUT_ACCESS]
     assert not missing, f"{module}: handlers that never ask require_access: {missing}"
     assert list(_handlers(module)), "the guard found no handlers: it reads the module wrongly"
 

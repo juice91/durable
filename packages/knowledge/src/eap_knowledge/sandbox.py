@@ -23,8 +23,8 @@ Before anything else (before the payload is read and before any parser is import
    ``chmod``, ``chown``, ``truncate``, ``utime``, ``shutil.*``; ``mkfifo``/``mknod`` are removed).
 
 This is defence in depth inside the interpreter, not an OS sandbox: native code in a parser could
-still bypass it. Before Pillow or pypdfium2 (native decoders) land in part 2, OS-level network and
-file isolation is the gate (see the RAG P1 plan, P1.B1).
+still bypass it. The only native decoder, PDFium (``--render``), therefore runs only in a child the
+kernel restricts (``eap_knowledge.isolation``).
 
 Payload::
 
@@ -38,6 +38,12 @@ Payload::
 
 Result: ``{"ok": true, "document": {...}, "pages"?: N, "image_only_pages"?: [n, ...]}`` or
 ``{"ok": false, "code": "<extraction error code>", "detail": "<for logs; never document text>"}``.
+
+Images (``"extractor": "pdf_images"``, ``"images": {"mode", "max_images", "max_total_bytes",
+"cpu_seconds"}``; docs/knowledge/images.md) answer ``{"ok": true, "pages", "images": [{"data" (base64),
+"media_type", "width", "height", "page", "bbox", "source", "caption"}], "skipped", "warnings"}``.
+Rendering pages needs the ``--render`` argument: the child then loads PDFium and restricts itself in
+the kernel (``eap_knowledge.isolation``) before it reads anything; without both, nothing is rendered.
 An unknown exception is ``extract_failed`` with its type name only; MemoryError is ``extract_memory``
 (exit status MEMORY_EXIT when even the result cannot be written).
 
@@ -151,11 +157,15 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
             raise PermissionError(errno.EACCES, f"refused by the extraction sandbox: import {args[0]}")
 
 
-def install_audit_hook() -> None:
+def install_audit_hook(*, keep_native: bool = False) -> None:
     """Install the hook (it cannot be removed). Refused modules already imported would bypass the
-    import refusal, so they are dropped from sys.modules first (none is, in practice)."""
+    import refusal, so they are dropped from sys.modules first (none is, in practice).
+
+    `keep_native` (the rendering child, restricted by the kernel first): `ctypes`, which PDFium's
+    bindings are made of, stays imported and may read its own buffers; loading further libraries is
+    still refused."""
     for name in list(sys.modules):
-        if name.split(".")[0] in _REFUSED_IMPORTS:
+        if name.split(".")[0] in _REFUSED_IMPORTS and not keep_native:
             del sys.modules[name]
     import _posixsubprocess
     import subprocess
@@ -167,7 +177,54 @@ def install_audit_hook() -> None:
         for module in (os, sys.modules.get("posix")):
             if module is not None and hasattr(module, name):
                 delattr(module, name)
-    sys.addaudithook(_audit)
+    sys.addaudithook(_audit_native if keep_native else _audit)
+
+
+def _audit_native(event: str, args: tuple[Any, ...]) -> None:
+    if event != "ctypes.cdata":
+        _audit(event, args)
+
+
+# The PDFium module, set by `prepare_rendering` once the process is restricted; None: no rendering.
+_pdfium: Any = None
+
+
+def prepare_rendering() -> bool:
+    """Load PDFium and then restrict this process (eap_knowledge.isolation), before any input is
+    read. False (nothing is kept, nothing will render) when either fails."""
+    global _pdfium
+    try:
+        import pypdfium2
+
+        from eap_knowledge import isolation
+
+        isolation.restrict()
+    except Exception:  # noqa: BLE001 - no isolation or no library: no native code runs on input
+        return False
+    _pdfium = pypdfium2
+    return True
+
+
+def _renderer(data: bytes) -> Any:
+    if _pdfium is None:
+        return None
+    try:
+        document = _pdfium.PdfDocument(data)
+    except Exception:  # noqa: BLE001 - PDFium cannot open what pypdf could: no rendering
+        return None
+
+    def render(index: int, scale: float) -> tuple[int, int, int, int, bytes]:
+        page = document[index]
+        try:
+            bitmap = page.render(scale=scale, rev_byteorder=True)
+            try:
+                return bitmap.width, bitmap.height, bitmap.stride, bitmap.n_channels, bytes(bitmap.buffer)
+            finally:
+                bitmap.close()
+        finally:
+            page.close()
+
+    return render
 
 
 def _parse_args(argv: list[str]) -> tuple[int, int]:
@@ -178,6 +235,49 @@ def _parse_args(argv: list[str]) -> tuple[int, int]:
         elif flag == "--memory":
             memory = int(value)
     return cpu, memory
+
+
+def _pdf_bytes(content: str) -> bytes:
+    from eap_knowledge.errors import ExtractionFailed
+    from eap_knowledge.formats import has_pdf_signature
+
+    try:
+        data = base64.b64decode(content, validate=True)
+    except (binascii.Error, ValueError):
+        raise ExtractionFailed("extract_failed", "the stored PDF is not valid base64") from None
+    if not has_pdf_signature(data):
+        raise ExtractionFailed("unsupported_content", "no %PDF- signature")
+    return data
+
+
+def _image_result(payload: dict[str, Any], data: bytes, max_pages: int) -> dict[str, Any]:
+    from eap_knowledge.formats.pdf_images import ImageLimits, extract_pdf_images
+
+    spec = payload.get("images") or {}
+    mode = str(spec.get("mode"))
+    cpu = spec.get("cpu_seconds")
+    out = extract_pdf_images(
+        data, mode=mode, max_pages=max_pages, render=_renderer(data) if mode == "pages" else None,
+        limits=ImageLimits(
+            max_images=int(spec.get("max_images") or ImageLimits.max_images),
+            max_total_bytes=int(spec.get("max_total_bytes") or ImageLimits.max_total_bytes),
+            cpu_seconds=float(cpu) if cpu else None,
+        ),
+    )
+    return {
+        "ok": True,
+        "pages": out.pages,
+        "skipped": out.skipped,
+        "warnings": list(out.warnings),
+        "images": [
+            {
+                "data": base64.b64encode(i.data).decode("ascii"), "media_type": i.media_type, "width": i.width,
+                "height": i.height, "page": i.page, "source": i.source, "caption": i.caption,
+                "bbox": list(i.bbox) if i.bbox is not None else None,
+            }
+            for i in out.images
+        ],
+    }
 
 
 def _document_json(document: Any) -> dict[str, Any]:
@@ -208,16 +308,14 @@ def extract_payload(payload: dict[str, Any]) -> dict[str, Any]:
     limits = payload.get("limits") or {}
     max_tokens = int(payload.get("max_tokens") or 512)
     result: dict[str, Any] = {"ok": True}
+    if extractor == "pdf_images":
+        from eap_knowledge.formats.pdf import DEFAULT_MAX_PAGES
+
+        return _image_result(payload, _pdf_bytes(content), int(limits.get("max_pdf_pages") or DEFAULT_MAX_PAGES))
     if extractor == "pdf":
-        from eap_knowledge.formats import has_pdf_signature
         from eap_knowledge.formats.pdf import DEFAULT_MAX_PAGES, extract_pdf
 
-        try:
-            data = base64.b64decode(content, validate=True)
-        except (binascii.Error, ValueError):
-            raise ExtractionFailed("extract_failed", "the stored PDF is not valid base64") from None
-        if not has_pdf_signature(data):
-            raise ExtractionFailed("unsupported_content", "no %PDF- signature")
+        data = _pdf_bytes(content)
         pdf = extract_pdf(
             data, options, title=title, source_url=source_url,
             max_pages=int(limits.get("max_pdf_pages") or DEFAULT_MAX_PAGES),
@@ -267,6 +365,8 @@ def extract_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _test_hook(payload: dict[str, Any]) -> dict[str, Any]:
     mode, arg = payload["eap_test"], payload.get("arg")
+    if mode == "native":  # arg: "socket" | "connect_fs" | "fork"; calls libc directly, past the audit hook
+        return _native_probe(str(arg), payload.get("path"))
     if mode == "env":
         return {"ok": True, "env": dict(os.environ)}
     if mode == "write":  # "how": "open" (open(path, "wb")), "append", "os_open" (O_CREAT), "truncate" (O_TRUNC)
@@ -317,6 +417,31 @@ def _test_hook(payload: dict[str, Any]) -> dict[str, Any]:
     if mode == "crash":
         os._exit(CRASH_EXIT)
     return {"ok": False, "code": "extract_failed", "detail": "unknown test hook"}
+
+
+def _native_probe(operation: str, path: Any) -> dict[str, Any]:
+    """What the kernel answers a native call in a restricted (--render) child: tests only."""
+    if _pdfium is None:
+        return {"ok": True, "restricted": False}
+    import ctypes
+
+    from eap_knowledge import isolation
+
+    libc = isolation.libc
+    assert libc is not None  # prepare_rendering restricted the process through it
+    ctypes.set_errno(0)
+    if operation == "socket":
+        result = libc.socket(2, 1, 0)  # AF_INET, SOCK_STREAM
+        if result >= 0:  # macOS refuses at connect, not at socket()
+            address = (ctypes.c_ubyte * 16)(*((16, 2) if sys.platform == "darwin" else (2, 0)), 0, 9, 127, 0, 0, 1)
+            result = libc.connect(result, address, 16)
+    elif operation == "write":
+        result = libc.open(str(path).encode(), os.O_WRONLY | os.O_CREAT, 0o600)
+    else:
+        result = libc.fork()
+        if result == 0:  # pragma: no cover - the refusal failed: do not let the copy answer too
+            os._exit(0)
+    return {"ok": True, "restricted": True, "result": int(result), "errno": ctypes.get_errno()}
 
 
 def _probe_socket(path: Any) -> None:
@@ -377,7 +502,7 @@ def _probe_fs(name: str) -> Any:
             "rmdir": lambda: os.rmdir(p),
             "symlink": lambda: os.symlink(p, p + ".link"),
             "link": lambda: os.link(p, p + ".hard"),
-            "chmod": lambda: os.chmod(p, 0o777),
+            "chmod": lambda: os.chmod(p, 0o600),
             "truncate": lambda: os.truncate(p, 0),
             "utime": lambda: os.utime(p, (0, 0)),
             "rmtree": lambda: shutil.rmtree(p),
@@ -440,9 +565,12 @@ def run(raw: bytes) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    cpu, memory = _parse_args(sys.argv[1:] if argv is None else argv)
+    args = list(sys.argv[1:] if argv is None else argv)
+    render = "--render" in args
+    cpu, memory = _parse_args([a for a in args if a != "--render"])
     set_limits(cpu, memory)
-    install_audit_hook()
+    restricted = render and prepare_rendering()
+    install_audit_hook(keep_native=restricted)
     try:
         raw = sys.stdin.buffer.read()
         result = run(raw)

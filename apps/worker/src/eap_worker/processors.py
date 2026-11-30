@@ -23,7 +23,9 @@ workflow (eap_worker.workflow) writes one `processor_result` event per outcome.
 
 Steps exist only for specs that have processors, so specs without them keep their exact step layout.
 
-Scope: input processors apply to the turn's input only. Request-context values (rendered into the
+Scope: input processors apply to the turn's input: the user's text and, run a second time on its own,
+an AG-UI turn's free-form page context (eap_worker.client_context). Attached files are not
+processed. Request-context values (rendered into the
 instructions, P0.11) are NOT processed; validate them with the context fields' types and limits.
 Output processors check response text; thinking parts are never checked, so for a spec with output
 processors they are dropped from every stored response. Moderation checks only the final answer

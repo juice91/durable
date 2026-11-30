@@ -28,6 +28,25 @@ message ever contains key material or plaintext.
 The API validates the key at startup (malformed: startup fails; unset: a warning, and any request
 that stores or uses header secrets answers 503 with the message above).
 
+## Sensitive names and redaction (`eap_secrets.sensitive`, `eap_secrets.redaction`)
+
+One rule and one path; do not write another list or another cut.
+
+- `is_sensitive_key(name)`: whether a header or field name carries a credential. Used for a workflow tool step's
+  recorded headers, the run values and source configs the `platform.*` read tools return, and (from the same list,
+  `SENSITIVE_NAMES`, with word boundaries so `input_tokens` stays a count) by telemetry in `eap_observability`.
+  Add a name there.
+- `mask_stored_value(value)`: a stored run value as it may be shown. Masks by name at any depth, parses JSON held
+  in a string (run input and output are text columns) and masks secret references.
+- `result_content(result, variants)`: an MCP tool result, secret values scrubbed, at most `MAX_RESULT_CHARS`
+  characters; the worker and the API's direct tool run share it.
+- `cut_redacted(text, variants, limit)`: redact and cut with no part of a secret left at the cut (MCP results,
+  http.request text bodies).
+- `mask_log_text(text, mask)`: log lines and command-line flags; masks the value beside a credential name
+  (`name=value`, `name: value`, `--name value`) and after "bearer". Used by the managed MCP server log tail and by
+  the runtime adapter, which may import no platform code and so carries an identical copy of `sensitive.py`
+  (`eap_mcp_runtime/sensitive.py`; a test in `apps/api` fails when the two differ).
+
 ## Outbound policy (`eap_secrets.outbound`)
 
 The SSRF guard for tenant-supplied URLs (MCP servers):

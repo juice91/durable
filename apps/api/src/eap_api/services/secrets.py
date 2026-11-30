@@ -138,6 +138,8 @@ class SecretService(AccessBound):
         triggers = self._triggers_of(tenant_id, name)
         if users or triggers:
             raise SecretInUse(users, triggers)
+        if SecretStore(self._engine, None).reserved(tenant_id, [name]):
+            raise Conflict("secret is the client secret of an OAuth client", code=SECRET_IN_USE)
         if not SecretStore(self._engine, None).delete(tenant_id, name):
             raise NotFound("secret not found", code=SECRET_NOT_FOUND)
         acl.unregister(self._access, "secret", name)

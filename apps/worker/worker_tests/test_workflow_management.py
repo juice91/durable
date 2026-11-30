@@ -1,0 +1,315 @@
+"""The `workflows.manage` capability in the worker: the `workflows__*` tools over the real API (uvicorn thread, real
+Postgres), and the approval interrupt of a durable run (the in-process DBOS worker)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "api"))
+
+from api_tests.conftest import dev_auth_mode  # noqa: E402,F401 - autouse fixture
+from api_tests.mcp_control_helpers import secrets_key, world  # noqa: E402,F401 - fixtures
+from eap_run_store import AgentSupervisionStore, RunStore
+from eap_run_store.actor import RunActor
+from eap_runtime import InMemorySideEffectStore, ToolRegistry
+from eap_schemas import AgentSpec
+from eap_schemas.architect import Allowlist, AllowlistTool, ArchitectWorkflowSpec, compile_workflow
+from eap_schemas.supervision import WORKFLOW_MANAGEMENT_TOOL_NAMES
+from eap_worker import workflow_management as management
+from eap_worker.platform_tools import register_platform_tools
+from worker_tests.conftest import APP_VERSION, enqueue_run, event_rows, wait_terminal
+from worker_tests.test_tool_approval import decide, wait_waiting
+
+ALICE = RunActor(kind="user", subject="alice", on_behalf_of="alice", roles=("admin",))
+
+# The Architect's authoring format, which the tools accept: compiled against the tenant's allowlist.
+DRAFT = {"name": "Routine", "steps": [{"id": "done", "kind": "tool", "tool": "workflow.return",
+                                      "params": {"value": "ok"}}]}
+EDITED = {"name": "Routine", "steps": [{"id": "done", "kind": "tool", "tool": "workflow.return",
+                                       "params": {"value": "better"}}]}
+
+
+def bot_spec(model: str = "approval", supervision: dict[str, Any] | None = None, tools=("workflows.manage",)) -> dict:
+    spec: dict[str, Any] = {"name": "Bot", "instructions": "Supervise.", "model": {"provider": "test", "name": model},
+                            "tools": list(tools)}
+    if supervision:
+        spec["supervision"] = supervision
+    return spec
+
+
+@pytest.fixture
+def seam(world, secrets_key, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("EAP_API_INTERNAL_URL", world.base)
+    tenant, headers = world.tenant_of()
+    spec = bot_spec()
+    agent_id = world.publish_agent(headers, spec)
+    run_id = uuid.uuid4()
+    RunStore(world.app.state.database_engine).create_run(tenant, uuid.UUID(agent_id), 1, "hi", run_id, actor=ALICE)
+    yield SimpleNamespace(world=world, tenant=tenant, headers=headers, agent_id=agent_id, run_id=str(run_id),
+                          spec=AgentSpec.model_validate(spec))
+    for table in ("agent_workflows", "agent_action_assessments", "audit_log", "side_effects"):
+        world.sql(f"DELETE FROM {table} WHERE tenant_id = :t", t=tenant)
+
+
+def ctx_for(seam, call_id: str = "call_1", store: Any = None) -> Any:
+    deps = SimpleNamespace(
+        tenant_id=seam.tenant, run_id=uuid.UUID(seam.run_id), side_effects=store or InMemorySideEffectStore(),
+        spec=seam.spec,
+    )
+    return SimpleNamespace(deps=deps, tool_call_id=call_id)
+
+
+@pytest.fixture
+def engine_for_allowlist(seam, monkeypatch):
+    """The allowlist read of a save, without a launched worker runtime."""
+    async def allowlist(tenant_id: str) -> Allowlist:
+        return Allowlist(tools=(AllowlistTool(id="workflow.return", title="Return", description="Return"),))
+
+    monkeypatch.setattr(management, "_allowlist", allowlist)
+
+
+async def call(seam, name: str, args: dict[str, Any], call_id: str | None = None, store: Any = None) -> Any:
+    toolset = management.WorkflowManagementToolset()
+    ctx = ctx_for(seam, call_id or uuid.uuid4().hex, store)
+    tool = (await toolset.get_tools(ctx))[f"workflows__{name}"]
+    return await toolset.call_tool(tool.tool_def.name, args, ctx, tool)
+
+
+def test_only_a_spec_with_the_capability_gets_the_tools():
+    assert management.management_toolset_for_run(AgentSpec.model_validate(bot_spec(tools=("clock.now",)))) is None
+    assert management.management_toolset_for_run(AgentSpec.model_validate(bot_spec())) is not None
+
+
+def test_the_capability_is_a_registered_tool():
+    registry = ToolRegistry()
+    register_platform_tools(registry)
+    assert registry.get_declaration("workflows.manage").side_effect is False
+
+
+@pytest.mark.asyncio
+async def test_the_toolset_offers_one_tool_per_reserved_name(seam):
+    tools = await management.WorkflowManagementToolset().get_tools(ctx_for(seam))
+    assert set(tools) | {"workflows__manage"} == set(WORKFLOW_MANAGEMENT_TOOL_NAMES)
+    schema = tools["workflows__save_draft"].tool_def.parameters_json_schema
+    assert {"spec", "workflow_id", "confirm"} <= set(schema["properties"])
+    assert all(t.tool_def.kind == "function" for t in tools.values())  # the gate is per call, not per tool
+
+
+@pytest.mark.asyncio
+async def test_a_draft_is_compiled_saved_once_and_read_back(seam, engine_for_allowlist):
+    store = InMemorySideEffectStore()
+    saved = await call(seam, "save_draft", {"spec": DRAFT}, "save_1", store)
+    again = await call(seam, "save_draft", {"spec": DRAFT}, "save_1", store)  # a replayed call
+    assert saved["status"] == "draft" and again == saved
+    listed = await call(seam, "list", {})
+    assert [(w["id"], w["mine"]) for w in listed["workflows"]] == [(saved["id"], True)]
+    got = await call(seam, "get", {"workflow_id": saved["id"]})
+    assert got["draft_spec"]["steps"][0]["tool_id"] == "workflow.return"
+
+
+@pytest.mark.asyncio
+async def test_a_draft_the_allowlist_does_not_offer_is_refused_before_the_api(seam, engine_for_allowlist):
+    bad = {"name": "x", "steps": [{"id": "a", "kind": "tool", "tool": "http.request", "params": {}}]}
+    refused = await call(seam, "save_draft", {"spec": bad})
+    assert refused["error"]["code"] == "tool_not_allowed"
+    assert (await call(seam, "list", {}))["workflows"] == []
+
+
+@pytest.mark.asyncio
+async def test_the_api_refusal_reaches_the_model_with_its_code(seam, engine_for_allowlist):
+    saved = await call(seam, "save_draft", {"spec": DRAFT})
+    refused = await call(seam, "publish", {"workflow_id": saved["id"]})  # no approval card was ever decided
+    assert refused["error"]["code"] == "approval_required"
+    assert (await call(seam, "get", {"workflow_id": str(uuid.uuid4())}))["error"]["code"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_without_the_api_url_the_tools_say_so(seam, monkeypatch):
+    monkeypatch.delenv("EAP_API_INTERNAL_URL")
+    assert (await call(seam, "list", {}))["error"]["code"] == "management_unavailable"
+
+
+# ------------------------------------------------------------------------------- the durable run
+
+
+def start(seam, worker, client, tool: str, args: dict[str, Any], agent_id: str | None = None,
+          bot: dict[str, Any] | None = None) -> uuid.UUID:
+    """What the API does for a person's turn: the run row naming them, then the hand-off."""
+    run_id = uuid.uuid4()
+    agent_id = agent_id or seam.agent_id
+    prompt = json.dumps({"tool": f"workflows__{tool}", "args": args})
+    worker.run_store.create_run(seam.tenant, uuid.UUID(agent_id), 1, prompt, run_id, actor=ALICE)
+    return enqueue_run(client, worker.run_store, tenant_id=seam.tenant, spec=bot or bot_spec(), input_text=prompt,
+                       app_version=APP_VERSION, run_id=run_id, agent_id=uuid.UUID(agent_id), create_row=False)
+
+
+def live_run(seam, agent_id: str | None = None) -> str:
+    """A run row of a person's turn that no worker drives: set-up calls the API with its token."""
+    run_id = uuid.uuid4()
+    RunStore(seam.world.app.state.database_engine).create_run(
+        seam.tenant, uuid.UUID(agent_id or seam.agent_id), 1, "hi", run_id, actor=ALICE)
+    return str(run_id)
+
+
+def drafted(seam, steps: dict[str, Any] = DRAFT, workflow_id: str | None = None, agent_id: str | None = None) -> str:
+    """A draft the agent saved (compiled as the tool compiles it)."""
+    allowlist = Allowlist(tools=tuple(AllowlistTool(id=t, title=t, description=t) for t in ("workflow.return", "tickets.create")))
+    spec = compile_workflow(ArchitectWorkflowSpec.model_validate(steps), allowlist).model_dump(mode="json")
+    args = {"spec": spec, **({"workflow_id": workflow_id} if workflow_id else {})}
+    saved = asyncio.run(management.call_api(seam.tenant, live_run(seam, agent_id), "save_draft", args, uuid.uuid4().hex))
+    assert saved.get("status") == "draft", saved
+    return saved["id"]
+
+
+def published(seam, worker, workflow_id: str, agent_id: str | None = None) -> None:
+    """A publish a person approved, without a durable run: the assessment, the card, the decision, the call."""
+    run_id, call_id, args = live_run(seam, agent_id), uuid.uuid4().hex, {"workflow_id": workflow_id}
+    asyncio.run(management.call_api(seam.tenant, run_id, "publish/assess", args, call_id))
+    worker.event_log.append_approval_waiting(seam.tenant, run_id, "tool", call_id, {
+        "tool_call_id": call_id, "tool_name": "workflows__publish", "args": args, "workflow_id": run_id,
+        "deadline": "2099-01-01T00:00:00+00:00"})
+    worker.event_log.append_tool_decision(
+        seam.tenant, run_id, call_id, "tool_approved", {"tool_call_id": call_id, "decided_by": "alice"})
+    done = asyncio.run(management.call_api(seam.tenant, run_id, "publish", args, call_id))
+    assert done.get("status") == "published", done
+
+
+@pytest.fixture
+def durable(seam, worker, client, monkeypatch):
+    """One management call as a durable run of the worker."""
+    monkeypatch.setenv("EAP_APPROVAL_POLL_SECONDS", "0.3")
+
+    def run(tool: str, args: dict[str, Any], **kw: Any) -> uuid.UUID:
+        return start(seam, worker, client, tool, args, **kw)
+
+    return run
+
+
+def versions(seam, wid: str) -> int:
+    return seam.world.sql("SELECT count(*) FROM workflow_versions WHERE workflow_id = :w", w=wid)[0][0]
+
+
+def asked(worker, run_id: uuid.UUID) -> list[dict[str, Any]]:
+    return [d for _s, _k, type_, d in event_rows(worker.engine, run_id) if type_ == "tool_approval_waiting"]
+
+
+def finish(seam, worker, run_id: uuid.UUID) -> dict[str, Any]:
+    run = wait_terminal(worker.run_store, seam.tenant, run_id)
+    assert run["status"] == "completed", run["error"]
+    return run
+
+
+def test_publish_interrupts_the_run_and_publishes_after_approval(seam, durable, worker, client):
+    wid = drafted(seam)
+    run_id = durable("publish", {"workflow_id": wid})
+    (card,) = wait_waiting(worker, run_id)
+    assert card["tool_name"] == "workflows__publish" and card["args"] == {"workflow_id": wid}
+    assert "Publish workflow 'Routine' as version 1" in card["summary"]
+    assert "asks before every change" in card["summary"]
+    assert versions(seam, wid) == 0
+    assert decide(worker, client, seam.tenant, run_id, card["tool_call_id"]) == "created"
+    run = finish(seam, worker, run_id)
+    assert "outcome=success" in run["output"] and "published" in run["output"], run["output"]
+    assert versions(seam, wid) == 1
+    kept = AgentSupervisionStore(worker.engine).assessment(seam.tenant, str(run_id), card["tool_call_id"])
+    assert kept is not None and kept.needs_approval
+    audit = seam.world.sql(
+        "SELECT outcome, run_id FROM audit_log WHERE tenant_id = :t AND action = 'agent_workflow.publish'", t=seam.tenant)
+    assert [tuple(r) for r in audit] == [("success", str(run_id))]
+
+
+def test_a_denied_publish_publishes_nothing(seam, durable, worker, client):
+    wid = drafted(seam)
+    run_id = durable("publish", {"workflow_id": wid})
+    (card,) = wait_waiting(worker, run_id)
+    decide(worker, client, seam.tenant, run_id, card["tool_call_id"], approve=False, comment="not yet")
+    assert "outcome=denied" in finish(seam, worker, run_id)["output"]
+    assert versions(seam, wid) == 0
+
+
+def trusted_bot(seam) -> dict[str, Any]:
+    spec = bot_spec(supervision={"change_approval": "first_publish"})
+    return {"agent_id": seam.world.publish_agent(seam.headers, spec), "bot": spec}
+
+
+def test_first_publish_applies_a_later_edit_without_a_card(seam, durable, worker, client):
+    kw = trusted_bot(seam)
+    wid = drafted(seam, agent_id=kw["agent_id"])
+    published(seam, worker, wid, kw["agent_id"])
+    drafted(seam, EDITED, wid, kw["agent_id"])
+    run_id = durable("publish", {"workflow_id": wid}, **kw)
+    finish(seam, worker, run_id)
+    assert asked(worker, run_id) == [] and versions(seam, wid) == 2
+
+
+def test_a_wider_edit_interrupts_under_first_publish(seam, durable, worker, client):
+    kw = trusted_bot(seam)
+    wid = drafted(seam, agent_id=kw["agent_id"])
+    published(seam, worker, wid, kw["agent_id"])
+    wider = {"name": "Routine", "steps": [{
+        "id": "post", "kind": "tool", "tool": "tickets.create", "params": {"title": "t", "body": "b"}}]}
+    drafted(seam, wider, wid, kw["agent_id"])
+    run_id = durable("publish", {"workflow_id": wid}, **kw)
+    (card,) = wait_waiting(worker, run_id)
+    assert "uses a new tool: tickets.create" in card["summary"]
+    assert versions(seam, wid) == 1
+    decide(worker, client, seam.tenant, run_id, card["tool_call_id"])
+    finish(seam, worker, run_id)
+    assert versions(seam, wid) == 2
+
+
+def schedules_of(seam) -> list[tuple[str, bool]]:
+    return [(str(r[0]), r[1]) for r in seam.world.sql(
+        "SELECT id, active FROM workflow_schedules WHERE tenant_id = :t", t=seam.tenant)]
+
+
+def test_creating_a_schedule_interrupts_the_run(seam, durable, worker, client):
+    wid = drafted(seam)
+    published(seam, worker, wid)
+    run_id = durable("schedule_create", {"workflow_id": wid, "name": "daily", "cron": "0 9 * * *",
+                                         "input": {"input": "go"}})
+    (card,) = wait_waiting(worker, run_id)
+    assert "Create schedule 'daily'" in card["summary"] and schedules_of(seam) == []
+    decide(worker, client, seam.tenant, run_id, card["tool_call_id"])
+    finish(seam, worker, run_id)
+    assert [active for _id, active in schedules_of(seam)] == [True]
+
+
+def a_schedule(seam, workflow_id: str) -> str:
+    with seam.world.rest() as c:
+        made = c.post(f"/workflows/{workflow_id}/schedules", headers=seam.headers,
+                      json={"name": "daily", "cron": "0 9 * * *", "input": {"input": "go"}})
+    assert made.status_code == 201, made.text
+    return made.json()["id"]
+
+
+def test_pausing_does_not_interrupt_and_resuming_does(seam, durable, worker, client):
+    wid = drafted(seam)
+    published(seam, worker, wid)
+    sid = a_schedule(seam, wid)
+    pause = durable("schedule_pause", {"schedule_id": sid})
+    finish(seam, worker, pause)
+    assert asked(worker, pause) == [] and schedules_of(seam) == [(sid, False)]
+    resume = durable("schedule_resume", {"schedule_id": sid})
+    (card,) = wait_waiting(worker, resume)
+    assert card["tool_name"] == "workflows__schedule_resume" and schedules_of(seam) == [(sid, False)]
+    decide(worker, client, seam.tenant, resume, card["tool_call_id"])
+    finish(seam, worker, resume)
+    assert schedules_of(seam) == [(sid, True)]
+
+
+def test_deleting_a_schedule_does_not_interrupt(seam, durable, worker, client):
+    wid = drafted(seam)
+    published(seam, worker, wid)
+    sid = a_schedule(seam, wid)
+    run_id = durable("schedule_delete", {"schedule_id": sid})
+    finish(seam, worker, run_id)
+    assert asked(worker, run_id) == [] and schedules_of(seam) == []

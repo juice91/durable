@@ -8,6 +8,7 @@ from decimal import Decimal
 
 import pytest
 
+from eap_schemas.run_queue import run_queue_target
 from eap_worker.eval_run import eval_child_run_id
 from worker_tests.conftest import APP_VERSION, event_rows, wait_terminal
 from worker_tests.eval_run_helpers import (
@@ -184,7 +185,7 @@ def test_a_row_without_a_suite_hash_fails_closed(worker, client, tenant, defs):
     worker.run_store.create_eval_run(tenant, agent_id, 1, suite_id, snapshot_json, run_id)
     with worker.engine.begin() as conn:  # a row not made by create_eval_run
         conn.execute(text("UPDATE runs SET eval_suite_hash = NULL WHERE id = :r"), {"r": str(run_id)})
-    client.enqueue({"queue_name": "eap-agent-runs", "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
+    client.enqueue({**run_queue_target(tenant), "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
                     "app_version": APP_VERSION}, str(run_id), tenant, snapshot_json)
     run = wait_terminal(worker.run_store, tenant, run_id, timeout=60)
     assert run["status"] == "failed"
@@ -207,7 +208,7 @@ def test_suite_edits_after_creation_do_not_change_the_run(worker, client, tenant
 
     run_id = uuid.uuid4()
     worker.run_store.create_eval_run(tenant, agent_id, 1, suite_id, snapshot_json, run_id)
-    client.enqueue({"queue_name": "eap-agent-runs", "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
+    client.enqueue({**run_queue_target(tenant), "workflow_name": "eap.eval_run", "workflow_id": str(run_id),
                     "app_version": APP_VERSION}, str(run_id), tenant, snapshot_json)
     assert wait_terminal(worker.run_store, tenant, run_id, timeout=120)["status"] == "completed"
     rows = results(worker.engine, tenant, run_id)

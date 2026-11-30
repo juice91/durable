@@ -35,6 +35,22 @@ FLOCK_STUB = (
 )
 
 
+# Writes the three files of `pg_basebackup --format=tar --wal-method=stream --compress=client-gzip` into --pgdata.
+PG_BASEBACKUP_STUB = (
+    "#!/bin/sh\n"
+    '[ -z "${STUB_CALLS:-}" ] || printf "pg_basebackup %s\\n" "$*" >>"$STUB_CALLS"\n'
+    '[ -z "${STUB_PASSWORDS:-}" ] || printf "cluster %s\\n" "${PGPASSWORD-}" >>"$STUB_PASSWORDS"\n'
+    'for arg; do case "$arg" in --pgdata=*) dir=${arg#--pgdata=} ;; esac; done\n'
+    'mkdir -p "$dir"\n'
+    'printf base | gzip >"$dir/base.tar.gz"\n'
+    'if [ -n "${STUB_BASEBACKUP_FAIL:-}" ]; then exit 1; fi\n'
+    'printf wal | gzip >"$dir/pg_wal.tar.gz"\n'
+    'if [ -n "${STUB_BASEBACKUP_CORRUPT:-}" ]; then printf truncated >"$dir/pg_wal.tar.gz"; fi\n'
+    'if [ -n "${STUB_BASEBACKUP_TABLESPACE:-}" ]; then printf x | gzip >"$dir/16999.tar.gz"; fi\n'
+    "printf '{}' >\"$dir/backup_manifest\"\n"
+)
+
+
 def _bins(tmp: Path) -> Path:
     bindir = tmp / "bin"
     bindir.mkdir()
@@ -50,9 +66,11 @@ def _bins(tmp: Path) -> Path:
         "for arg in \"$@\"; do\n"
         "  case \"$arg\" in\n"
         "    --file=*) file=${arg#--file=} ;;\n"
+        "    --dbname=*) db=${arg#--dbname=} ;;\n"
         "    --file) prev=1 ;;\n"
         "    *) if [ \"$prev\" = 1 ]; then file=$arg; prev=; fi ;;\n"
         "  esac\ndone\n"
+        "[ -z \"${STUB_PASSWORDS:-}\" ] || printf '%s %s\\n' \"$db\" \"${PGPASSWORD-}\" >>\"$STUB_PASSWORDS\"\n"
         ": >\"$file\"\n"
         "if [ -n \"${STUB_PG_DUMP_FAIL:-}\" ]; then exit 1; fi\n"
         "printf 'PGDMP' >\"$file\"\n"
@@ -67,6 +85,7 @@ def _bins(tmp: Path) -> Path:
         "exit 0\n"
     )
     (bindir / "flock").write_text(FLOCK_STUB)
+    (bindir / "pg_basebackup").write_text(PG_BASEBACKUP_STUB)
     for path in bindir.iterdir():
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
     return bindir
@@ -78,6 +97,8 @@ def _env(tmp: Path, bindir: Path, extra: dict[str, str] | None = None) -> dict[s
     env["BACKUP_DIR"] = str(tmp / "backups")
     env["EAP_APP_DATABASE_PASSWORD"] = "stub"
     env["EAP_DBOS_DATABASE_PASSWORD"] = "stub"
+    env["POSTGRES_PASSWORD"] = "stub"
+    env["COPYFILE_DISABLE"] = "1"  # macOS tar: no AppleDouble members, as in the job's Linux image
     if extra:
         env.update(extra)
     return env
@@ -105,6 +126,33 @@ def test_publish_renames_only_after_pg_restore_list(tmp_path: Path):
     assert [p.name.split("-", 1)[0] for p in dumps] == ["eap_app", "eap_dbos"]
     assert all(p.stat().st_size > 0 for p in dumps)
     assert "stub" not in proc.stdout + proc.stderr
+
+
+def test_each_dump_and_the_cluster_backup_use_their_own_password(tmp_path: Path):
+    """2026-11-30: publish_dump kept its password in a global that main() also used, so eap_app got the DBOS one."""
+    record = tmp_path / "passwords"
+    env = _env(
+        tmp_path,
+        _bins(tmp_path),
+        {
+            "STUB_PASSWORDS": str(record),
+            "EAP_APP_DATABASE_PASSWORD": "fake-app",
+            "EAP_DBOS_DATABASE_PASSWORD": "fake-dbos",
+            "ZITADEL_DB_PASSWORD": "fake-zitadel",
+            "OPENFGA_DB_PASSWORD": "fake-openfga",
+            "POSTGRES_PASSWORD": "fake-cluster",
+        },
+    )
+    proc = _run(env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert dict(line.split(" ", 1) for line in record.read_text().splitlines()) == {
+        "eap_dbos": "fake-dbos",
+        "eap_app": "fake-app",
+        "zitadel": "fake-zitadel",
+        "openfga": "fake-openfga",
+        "cluster": "fake-cluster",
+    }
+    assert "fake-" not in proc.stdout + proc.stderr
 
 
 def test_failed_pg_dump_leaves_no_partial_or_empty_backup(tmp_path: Path):
@@ -290,7 +338,7 @@ def test_a_job_that_cannot_get_the_lock_fails_without_touching_the_running_one(t
 
 def test_a_failed_pg_dump_says_which_database_and_exit_code(tmp_path: Path):
     proc = _run(_env(tmp_path, _bins(tmp_path), {"STUB_PG_DUMP_FAIL": "1"}))
-    assert "pg_dump of eap_app failed (exit 1)" in proc.stderr
+    assert "pg_dump of eap_dbos failed (exit 1)" in proc.stderr
 
 
 def test_failed_backup_pods_are_kept():

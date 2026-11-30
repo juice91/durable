@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "WorkerSettings reads the model gateway and Cloudflare variables through the settings registry (surrounding whitespace stripped, blank means unset): process configuration, no recorded operation or value changes"
+}

@@ -1,5 +1,6 @@
 """ScorerSuggestionService with fake ports."""
 
+import asyncio
 import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -22,7 +23,7 @@ class Ports:
             raise self.error
         return "suggester-id", self.model
 
-    def run_drafter(self, suggester_id, prompt):
+    async def run_drafter(self, suggester_id, prompt):
         self.runs += 1
         return self.answer, [], "raw", "run-1", self.model
 
@@ -35,6 +36,10 @@ def make(row=SimpleNamespace(name="a", draft_spec={"instructions": "hi"})):
     return ScorerSuggestionService(db, run_store)
 
 
+def suggest(service, target, ports, include_runs=True):
+    return asyncio.run(service.suggest(TENANT, "u", "agent", target, max=3, include_runs=include_runs, ports=ports))
+
+
 @pytest.fixture(autouse=True)
 def _clean():
     clear_cache()
@@ -44,26 +49,26 @@ def _clean():
 
 def test_unknown_target_is_not_found():
     with pytest.raises(NotFound):
-        make(row=None).suggest(TENANT, "u", "agent", uuid.uuid4(), max=3, include_runs=True, ports=Ports())
+        suggest(make(row=None), uuid.uuid4(), Ports())
 
 
 def test_the_answer_is_cached_so_a_repeat_costs_no_run():
     service, ports, target = make(), Ports(), uuid.uuid4()
-    first = service.suggest(TENANT, "u", "agent", target, max=3, include_runs=False, ports=ports)
-    second = service.suggest(TENANT, "u", "agent", target, max=3, include_runs=False, ports=ports)
+    first = suggest(service, target, ports, include_runs=False)
+    second = suggest(service, target, ports, include_runs=False)
     assert first == second and ports.runs == 1
 
 
 def test_choose_model_becomes_no_model():
     error = refuse(409, "choose", code="choose_model")
     with pytest.raises(DefinitionError) as exc:
-        make().suggest(TENANT, "u", "agent", uuid.uuid4(), max=3, include_runs=True, ports=Ports(error=error))
+        suggest(make(), uuid.uuid4(), Ports(error=error))
     assert exc.value.code == "no_model"
 
 
 def test_an_answer_without_a_list_is_suggest_invalid():
     with pytest.raises(DefinitionError) as exc:
-        make().suggest(TENANT, "u", "agent", uuid.uuid4(), max=3, include_runs=True, ports=Ports(answer={"x": 1}))
+        suggest(make(), uuid.uuid4(), Ports(answer={"x": 1}))
     assert exc.value.code == "suggest_invalid"
 
 

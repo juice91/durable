@@ -16,6 +16,8 @@ from typing import Any
 import pytest
 from sqlalchemy import create_engine, text
 
+from eap_schemas.run_queue import run_queue_target
+
 APP_DB_URL = os.environ.get(
     "EAP_TEST_DATABASE_URL",
     os.environ.get("EAP_DATABASE_URL", "postgresql+psycopg://eap_app:eap_app_password@localhost:54329/eap_app"),
@@ -32,6 +34,10 @@ os.environ.setdefault("EAP_MODEL_PRICES_FILE", os.path.abspath(MODEL_PRICES_TEST
 os.environ.setdefault("EAP_MCP_CATALOG_SCHEDULE", "off")
 # ... nor sweep managed MCP runtimes (it would build the operator adapter and look for a cluster).
 os.environ.setdefault("EAP_MCP_RUNTIME_SWEEP_SCHEDULE", "off")
+# ... nor may a subprocess worker deliver other tests' run subscriptions (the tests that want it set a cron).
+os.environ.setdefault("EAP_RUN_SUBSCRIPTIONS_TICK", "off")
+# ... nor may it finish other tests' runs, whose workflows are in another DBOS schema.
+os.environ.setdefault("EAP_STRANDED_RUNS_SCHEDULE", "off")
 
 
 def pytest_configure(config):
@@ -102,14 +108,12 @@ def worker_settings():
 def worker(worker_settings) -> Iterator[Any]:
     """An in-process worker: DBOS launched in this pytest process against the private schema."""
     os.environ["EAP_QUEUE_POLL_SECONDS"] = "0.2"
-    from dbos import DBOS
-
-    from eap_worker.app import launch
+    from eap_worker.app import launch, shutdown
     from eap_worker.runtime import get_runtime
 
     launch(worker_settings)
     yield get_runtime()
-    DBOS.destroy(destroy_registry=False)
+    shutdown()
 
 
 @pytest.fixture(scope="session")
@@ -146,6 +150,8 @@ def cleanup_tenant(engine, tenant_id: str) -> None:
         conn.execute(text("DELETE FROM fake_external_ticket_calls WHERE tenant_id = :t"), {"t": tenant_id})
         conn.execute(text("DELETE FROM spans WHERE tenant_id = :t"), {"t": tenant_id})
         conn.execute(text("DELETE FROM run_model_requests WHERE tenant_id = :t"), {"t": tenant_id})
+        conn.execute(text("DELETE FROM agent_messages WHERE tenant_id = :t"), {"t": tenant_id})
+        conn.execute(text("DELETE FROM agent_links WHERE tenant_id = :t"), {"t": tenant_id})
         conn.execute(text("DELETE FROM runs WHERE tenant_id = :t"), {"t": tenant_id})
         conn.execute(text("DELETE FROM conversations WHERE tenant_id = :t"), {"t": tenant_id})
         conn.execute(text("DELETE FROM side_effects WHERE tenant_id = :t"), {"t": tenant_id})
@@ -200,7 +206,7 @@ def enqueue_run(client, run_store, *, tenant_id: str, spec: dict[str, Any], inpu
         run_store.create_run(tenant_id, agent_id, version, input_text, run_id)
     client.enqueue(
         {
-            "queue_name": "eap-agent-runs",
+            **run_queue_target(tenant_id),
             "workflow_name": "eap.agent_run",
             "workflow_id": str(run_id),
             "app_version": app_version,

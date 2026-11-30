@@ -55,7 +55,7 @@ def test_score_on_demand_enqueues_and_rejects_unfinished_runs(pg, tenant_of, fak
         assert r.status_code == 202, r.text
         assert r.json() == {"run_id": done, "scorer_ids": [s1, s2], "already_scored": []}
         [(options, args)] = fake_dbos.calls[queued:]
-        assert options["workflow_name"] == "eap.score_run_on_demand" and options["queue_name"] == "eap-agent-runs"
+        assert options["workflow_name"] == "eap.score_run_on_demand" and options["queue_name"] == "eap-agent-runs-fair"
         assert options["workflow_id"] != done and done in options["workflow_id"]  # never the run's own workflow
         assert args == (done, tenant, [s1, s2])
 

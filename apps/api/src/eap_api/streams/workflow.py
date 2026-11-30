@@ -13,6 +13,9 @@ no event can later appear before one already seen. The stream reads
 order, live and on any replay alike, with no clock and no grace window. A position is the event's
 `root_order` (events recorded before 0016 have negative positions, in (ts, run_id, seq) order).
 
+The root run's wake-up (a child's notification wakes its parent too) brings the next read forward;
+`poll_interval` is the fallback, as in `eap_api.streams.native`.
+
 Deltas are transient (never replayed): they are forwarded as they arrive, except that a child's
 deltas wait until that child's first durable item has been emitted.
 
@@ -33,6 +36,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from eap_api.streams.native import (
+    MAX_PENDING_DELTAS,
     TERMINAL_EVENT_TYPES,
     TERMINAL_STATUSES,
     ChildScope,
@@ -44,6 +48,9 @@ from eap_api.streams.native import (
     Status,
     StreamItem,
     StreamSettings,
+    WakeMarker,
+    WakeSource,
+    no_wakeups,
 )
 from eap_schemas import RunEvent
 
@@ -103,7 +110,9 @@ class WorkflowItemStream:
         settings: StreamSettings,
         scopes: Mapping[str, ChildScope] | None = None,
         stop_after: int | None = None,
+        wake_source: WakeSource = no_wakeups,
     ) -> None:
+        self.wake_source = wake_source
         self.run_id = str(run_id)
         self.after = after
         self.load_ordered = load_ordered
@@ -117,7 +126,9 @@ class WorkflowItemStream:
     async def __aiter__(self) -> AsyncIterator[StreamItem]:  # noqa: C901 - one loop
         settings = self.settings
         expires_at = time.monotonic() + settings.max_lifetime
-        deltas: asyncio.Queue[tuple[ChildScope | None, dict[str, Any]]] = asyncio.Queue(maxsize=1000)
+        # (scope, delta payload) pairs (bounded: dropped when full) and the one wake marker.
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        marker = WakeMarker()
         held_deltas: dict[str, list[dict[str, Any]]] = {}
         started: set[str] = set()  # child runs whose first durable item was emitted
         subscribed: set[str] = set()
@@ -135,12 +146,14 @@ class WorkflowItemStream:
                 async def pump() -> None:
                     with suppress(Exception):
                         async for delta in stream:
-                            if delta.get("run_id") == run_id and not deltas.full():
-                                deltas.put_nowait((scope, delta))
+                            if delta.get("run_id") == run_id and queue.qsize() < MAX_PENDING_DELTAS:
+                                queue.put_nowait((scope, delta))
 
                 tasks.append(asyncio.create_task(pump()))
 
             try:
+                wake = await stack.enter_async_context(self.wake_source(self.run_id))
+                tasks.append(asyncio.create_task(marker.pump(wake, queue)))
                 await subscribe(self.run_id, None)
                 for child_id, scope in self.scopes.items():
                     await subscribe(child_id, scope)
@@ -155,6 +168,7 @@ class WorkflowItemStream:
                     if time.monotonic() >= expires_at:
                         self.end_reason = "expired"
                         return
+                    last_read = time.monotonic()
                     # The run row first, then the events: the worker writes the end event before
                     # the terminal status, so a terminal status read here means every event is in
                     # the read below.
@@ -193,16 +207,20 @@ class WorkflowItemStream:
                     if run["display_status"] != shown_status:
                         shown_status = run["display_status"]
                         yield Status(run)
-                    poll_at = time.monotonic() + settings.poll_interval
+                    poll_at = min(time.monotonic() + settings.poll_interval, expires_at)
                     while (now := time.monotonic()) < poll_at:
                         if now >= next_heartbeat:
                             yield Heartbeat()
                             yield Status(run)
                             next_heartbeat = now + settings.heartbeat_interval
                         try:
-                            scope, payload = await asyncio.wait_for(deltas.get(), min(poll_at, next_heartbeat) - now)
+                            item = await asyncio.wait_for(queue.get(), min(poll_at, next_heartbeat) - now)
                         except TimeoutError:
                             continue
+                        if item is marker:
+                            poll_at = marker.take(last_read, settings, poll_at)
+                            continue
+                        scope, payload = item
                         run_of = str(payload.get("run_id"))
                         if scope is not None and run_of not in started:
                             held = held_deltas.setdefault(run_of, [])

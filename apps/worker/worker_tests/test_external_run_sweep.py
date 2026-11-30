@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from eap_db.testing import delete_tenant_rows
 from sqlalchemy import text
 
 # Imported at collection, so the workflow is registered before the session worker launches DBOS.
@@ -20,6 +21,7 @@ from eap_worker.external_run_sweep import (
     external_run_sweep,
 )
 from eap_run_store.external_access import ClaimLimits, ExternalAccessStore
+from eap_schemas.run_queue import RUN_QUEUE_NAME, run_queue_target
 from worker_tests.conftest import APP_VERSION, event_rows, wait_for, wait_terminal
 from worker_tests.workflow_run_helpers import canonical, cleanup_definitions, publish_workflow
 
@@ -61,7 +63,7 @@ class Ext:
             self.worker.run_store.create_workflow_run(self.tenant, workflow_id, 1, input_json, run_id)
         if enqueue_with is not None:
             enqueue_with.enqueue(
-                {"queue_name": "eap-agent-runs", "workflow_name": "eap.workflow_run", "workflow_id": str(run_id),
+                {**run_queue_target(self.tenant), "workflow_name": "eap.workflow_run", "workflow_id": str(run_id),
                  "app_version": APP_VERSION}, str(run_id), self.tenant, version_id, input_json,
             )
         return run_id
@@ -76,8 +78,7 @@ class Ext:
 def ext(worker, tenant):
     yield Ext(worker, tenant)
     with worker.engine.begin() as conn:
-        for table in ("external_runs", "workflow_exports", "external_clients"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+        delete_tenant_rows(conn, tenant, "external_runs", "workflow_exports", "external_clients")
     cleanup_definitions(worker.engine, tenant)
 
 
@@ -140,12 +141,14 @@ def test_a_run_inside_its_deadline_is_left_alone(worker, client, ext):
     DBOS.cancel_workflow(str(run_id), cancel_children=True)
 
 
-def test_a_run_whose_hand_off_was_lost_is_started_once(worker, ext):
+def test_a_run_whose_hand_off_was_lost_is_started_once(worker, client, ext):
     run_id = ext.run()  # claim and run row, never enqueued: the API died
     with worker.engine.begin() as conn:
         conn.execute(text("UPDATE runs SET created_at = now() - interval '10 minutes' WHERE id = :r"), {"r": str(run_id)})
     assert sweep()["started"] >= 1
     assert wait_terminal(worker.run_store, ext.tenant, run_id)["status"] == "completed"
+    (queued,) = client.list_workflows(workflow_ids=[str(run_id)])
+    assert (queued.queue_name, queued.queue_partition_key) == (RUN_QUEUE_NAME, ext.tenant)
     sweep()
     assert len([e for e in event_rows(worker.engine, str(run_id)) if e[2] == "run_started"]) == 1
 

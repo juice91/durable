@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "persistence steps retry transient database errors (one recorded result per step, so no operation is added, removed or reordered); the attachment and loop reads share the classifier; eap.stranded_runs is a new scheduled workflow no older run replays"
+}

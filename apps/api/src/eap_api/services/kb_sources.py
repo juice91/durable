@@ -28,6 +28,7 @@ from eap_run_store.definition_errors import DefinitionError
 from eap_run_store.kb_source_launch import LaunchFailed, SourceLaunchError, launch_sync, source_view
 from eap_run_store.kb_sources import SOURCE_KINDS, ConnectionStore, Source, SourceNameConflict, SourceStore, SyncStore
 from eap_run_store.knowledge import KnowledgeStore
+from eap_schemas.run_ids import ClientRunId
 from eap_run_store.platform_reads import sync_view  # the shape the Architect's platform.* tools return too
 
 # The example workflow Studio publishes on request (the repository ships `examples/` in the image).
@@ -64,7 +65,7 @@ class SyncCreate(BaseModel):
     mode: Literal["targeted", "incremental", "full"]
     part_numbers: list[str] = Field(default_factory=list, max_length=1000)
     restart: StrictBool = False  # full / incremental: a new walk instead of resuming the stored cursor
-    run_id: uuid.UUID | None = None
+    run_id: ClientRunId | None = None
 
 
 def parse_payload(payload: Any, model: type[BaseModel]) -> Any:

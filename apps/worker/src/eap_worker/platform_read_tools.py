@@ -27,6 +27,7 @@ from sqlalchemy.engine import Engine
 from eap_observability import redact
 from eap_run_store import platform_reads as reads
 from eap_runtime import RunDeps, ToolRegistry
+from eap_schemas.secrets import SecretArguments
 from eap_schemas.architect import ARCHITECT_PLATFORM_TOOL_IDS, CONTROL_LIST_TOOL_ID
 
 # `platform.list_capabilities` is the control-plane bridge's (eap_worker.control_bridge); the rest are these.
@@ -198,7 +199,8 @@ assert tuple(t for t, _ in _TOOLS) == TOOL_IDS
 def register_platform_read_tools(registry: ToolRegistry) -> None:
     """Register the `platform.*` read tools (no side effect, so no approval)."""
     for tool_id, func in _TOOLS:
-        registry.register(tool_id, func, description=(func.__doc__ or tool_id).strip(), side_effect=False)
+        registry.register(tool_id, func, description=(func.__doc__ or tool_id).strip(), side_effect=False,
+                          secret_args=SecretArguments(only=()))
     from eap_worker.control_bridge import register_control_tools
 
     register_control_tools(registry)

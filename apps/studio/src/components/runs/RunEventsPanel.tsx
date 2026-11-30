@@ -3,6 +3,7 @@
 import React, { useId } from "react";
 import { buildLogsLink, buildTraceLink } from "@/lib/grafana";
 import { Button } from "@/components/ui/Button";
+import { BackgroundChildren, hasBackgroundChildren } from "./BackgroundChildren";
 import { EventTimeline } from "./EventTimeline";
 import { useKnowledgeBaseNames } from "@/components/knowledge/useKnowledgeBaseNames";
 import { RunSubject } from "./RunSubject";
@@ -80,6 +81,8 @@ export function RunEventsPanel({ runId }: { runId: string }) {
           {run.error || (status === "needs_attention" ? "This run needs attention before it can continue." : "The run failed.")}
         </div>
       ) : null}
+
+      {hasBackgroundChildren(events) ? <BackgroundChildren runId={runId} /> : null}
 
       <section aria-labelledby={headingId} className="rounded-lg border border-border bg-card p-4">
         <h3 id={headingId} className="mb-4 text-sm font-semibold text-card-foreground">Event Timeline</h3>

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -266,6 +269,14 @@ def test_hosted_path_filters_skip_unaffected_jobs():
     assert "tests/deploy/**" in filters
 
 
+def test_the_python_job_always_runs_the_ci_script_tests():
+    ci = _load("ci.yml")
+    step = _steps(ci["jobs"]["python"])["CI script tests"]
+    assert step["run"] == "uv run pytest -p no:eap_db -q tests/ci"
+    assert "if" not in step  # tests/ci belongs to no workspace member, so no affected-test selection may skip it
+    assert "'tests/ci/**'" in ci["jobs"]["changes"]["steps"][1]["with"]["filters"]
+
+
 # Peeled commit of pnpm/action-setup v6.1.1. The 40-hex value currently in ci.yml is the
 # annotated tag object, which has no action.yml.
 PNPM_ACTION_COMMIT = "73e46992e05b19abd31f2f3c20e0e7370d762115"
@@ -336,7 +347,7 @@ def test_studio_test_shards_cache_the_vite_transform_cache_on_lockfile_and_confi
 # ---- CI round 3: pull requests run the affected tests, main runs everything ----------------------
 
 # Branch protection and the deploy gate key on these names; the selection must not rename them.
-CI_JOB_NAMES = ("changes", "python", "studio", "studio-test", "deploy-checks", "site")
+CI_JOB_NAMES = ("changes", "python", "studio", "studio-test", "studio-guards", "deploy-checks", "site")
 
 
 def _steps(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -379,6 +390,45 @@ def test_ci_studio_tests_use_vitest_changed_on_pull_requests_only():
     assert "--shard=" in shard["run"]
     # Lint and tsc stay behind the studio path filter (they never ran for a Python-only change).
     assert _load("ci.yml")["jobs"]["studio"]["if"].endswith("needs.changes.outputs.studio == 'true'")
+
+
+def test_studio_guard_tests_run_on_every_pull_request():
+    """The tests `vitest --changed` cannot select run in their own job, behind no path filter."""
+    job = _load("ci.yml")["jobs"]["studio-guards"]
+    assert "needs" not in job
+    assert job["if"] == PULL_REQUEST_SAME_REPO  # false off pull requests, and for forks
+    runs = [step.get("run", "") for step in job["steps"]]
+    assert "pnpm install --frozen-lockfile" in runs and runs[-1] == "bash scripts/ci/studio-guards.sh"
+    assert job["timeout-minutes"] == "15"
+
+
+def _studio_guards(studio: Path | None = None) -> subprocess.CompletedProcess:
+    env = {**os.environ, **({"STUDIO_DIR": str(studio)} if studio else {})}
+    script = ROOT / "scripts" / "ci" / "studio-guards.sh"
+    return subprocess.run(["bash", str(script), "--check"], env=env, capture_output=True, text=True)
+
+
+def test_the_studio_guard_lists_name_every_repo_scan():
+    result = _studio_guards()
+    assert result.returncode == 0, result.stderr
+    script = (ROOT / "scripts" / "ci" / "studio-guards.sh").read_text()
+    for name in ("src/test/no-hardcoded-colors.test.tsx", "src/test/a11y.guard.test.ts"):
+        assert name in script
+
+
+def test_a_new_or_renamed_studio_guard_fails_the_check(tmp_path: Path):
+    studio = tmp_path / "studio"
+    shutil.copytree(ROOT / "apps" / "studio" / "src", studio / "src")
+    assert _studio_guards(studio).returncode == 0
+    (studio / "src" / "new.guard.test.ts").write_text('fs.readdirSync("src");\n')
+    chat = studio / "src" / "components" / "agentPage" / "chat.acceptance.test.tsx"
+    chat.write_text(chat.read_text().replace("no hard-coded colours in the chat", "renamed"))
+    (studio / "src" / "test" / "a11y.guard.test.ts").unlink()
+    result = _studio_guards(studio)
+    assert result.returncode == 1
+    assert "src/new.guard.test.ts walks the source tree" in result.stderr
+    assert 'has no describe("no hard-coded colours in the chat")' in result.stderr
+    assert "src/test/a11y.guard.test.ts does not exist" in result.stderr
 
 
 def test_selection_reads_labels_and_is_full_by_default_off_pull_requests():

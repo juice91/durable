@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date, datetime, timezone
+from collections.abc import Callable
 from typing import Any
 
 from pydantic import ValidationError
@@ -29,6 +30,7 @@ from eap_processors import processor_errors
 from eap_run_store.definition_errors import refuse
 from eap_run_store.knowledge import KnowledgeStore
 from eap_schemas import AgentSpec, canonical_spec_hash, reserved_tool_name_conflicts
+from eap_schemas.agent_messages import ASK_PARENT_TOOL_NAME, MESSAGING_TOOL_NAMES
 from eap_schemas.agent_tools import (
     AGENT_TOOL_AGENT_ARCHIVED,
     AGENT_TOOL_CYCLE,
@@ -45,7 +47,18 @@ from eap_schemas.model_settings_support import unsupported_settings
 from eap_schemas.models_policy import ModelPolicy
 from eap_schemas.processors import processor_models
 from eap_schemas.request_context import placeholder_errors
+from eap_schemas.tool_calling import TOOL_CALLING_MODELS_ENV, spec_tool_uses, tool_calling_support
 from eap_schemas.tools import HIDDEN_TOOL_DECLARATIONS, RESERVED_TOOL_NAMES, builtin_tool_name
+from eap_schemas.workflow_tools import (
+    WORKFLOW_TOOL_ARCHIVED,
+    WORKFLOW_TOOL_INPUT_SCHEMA,
+    WORKFLOW_TOOL_NAME_CONFLICT,
+    WORKFLOW_TOOL_NOT_PUBLISHED,
+    WORKFLOW_TOOL_UNKNOWN_WORKFLOW,
+    WORKFLOW_TOOL_VERSION_NOT_FOUND,
+    tool_parameters_schema,
+    workflow_tool_default_name,
+)
 
 log = logging.getLogger("eap_api")
 
@@ -155,6 +168,7 @@ def check_publishable(
     if not draft_run:
         _check_knowledge_bases(conn, tenant_id, spec)
         check_agent_tools(conn, tenant_id, spec, agent_id)
+        check_workflow_tools(conn, tenant_id, spec)
 
 
 def _agent_tool_problem(status_code: int, code: str, detail: str):
@@ -204,6 +218,9 @@ def check_agent_tools(conn: Connection, tenant_id: str, spec: AgentSpec, agent_i
     taken = {builtin_tool_name(tool_id): tool_id for tool_id in spec.tools}
     taken.update({mcp_tool_name(r.server, r.tool): f"{r.server}/{r.tool}" for r in spec.mcp_tools})
     taken.update({name: name for name in RESERVED_TOOL_NAMES})
+    taken[ASK_PARENT_TOOL_NAME] = ASK_PARENT_TOOL_NAME  # any child run may be offered it
+    if spec.has_background_agents():
+        taken.update({name: name for name in MESSAGING_TOOL_NAMES})
     seen: dict[str, str] = {}
     for ref in refs:
         row = rows.get(ref.agent_id)
@@ -234,6 +251,100 @@ def check_agent_tools(conn: Connection, tenant_id: str, spec: AgentSpec, agent_i
         seen[name] = ref.agent_id
     if agent_id is not None:
         _check_agent_tool_cycle(conn, tenant_id, spec, str(agent_id), {r.id: r.name for r in rows.values()})
+
+
+def check_workflow_tools(conn: Connection, tenant_id: str, spec: AgentSpec) -> None:
+    """Workflows as tools (eap_schemas.workflow_tools), decided statically at publish and restore. 422 with a stable
+    `code`, naming the first problem:
+
+    - `workflow_tool_unknown_workflow`: the target is not a workflow of this tenant (another tenant's reads the same);
+    - `workflow_tool_workflow_archived`, `workflow_tool_not_published`, `workflow_tool_version_not_found`;
+    - `workflow_tool_input_schema`: the version's input schema is not an object, so it cannot be the tool's parameters;
+    - `workflow_tool_name_conflict`: the model-facing name is taken by another tool of the spec.
+
+    A recursion through a workflow's agent steps is bounded by the nesting depth cap at run time, not here."""
+    refs = spec.workflow_tools
+    if not refs:
+        return
+    rows = {
+        r.id: r
+        for r in conn.execute(
+            text("SELECT id, name, archived FROM workflows WHERE tenant_id = :t AND id = ANY(:ids)"),
+            {"t": tenant_id, "ids": [ref.workflow_id for ref in refs]},
+        )
+    }
+    taken = _taken_tool_names(conn, tenant_id, spec)
+    for ref in refs:
+        row = rows.get(ref.workflow_id)
+        if row is None:
+            raise _agent_tool_problem(
+                422, WORKFLOW_TOOL_UNKNOWN_WORKFLOW,
+                f"workflow tool: workflow {ref.workflow_id} does not exist in this tenant",
+            )
+        if row.archived:
+            raise _agent_tool_problem(
+                422, WORKFLOW_TOOL_ARCHIVED,
+                f"workflow tool: workflow '{row.name}' is archived; unarchive it or remove the tool",
+            )
+        version = None if ref.version == LATEST else ref.version
+        found = _workflow_version_spec(conn, tenant_id, ref.workflow_id, version)
+        if found is None:
+            if version is None:
+                raise _agent_tool_problem(
+                    422, WORKFLOW_TOOL_NOT_PUBLISHED, f"workflow tool: workflow '{row.name}' has no published version"
+                )
+            raise _agent_tool_problem(
+                422, WORKFLOW_TOOL_VERSION_NOT_FOUND, f"workflow tool: workflow '{row.name}' has no version {version}"
+            )
+        if tool_parameters_schema(found.get("input_schema", {})) is None:
+            raise _agent_tool_problem(
+                422, WORKFLOW_TOOL_INPUT_SCHEMA,
+                f"workflow tool: the input schema of workflow '{row.name}' is not an object, "
+                "so it cannot be a tool's parameters",
+            )
+        name = ref.name or workflow_tool_default_name(row.name, ref.workflow_id)
+        if name in taken:
+            raise _agent_tool_problem(
+                422, WORKFLOW_TOOL_NAME_CONFLICT,
+                f"workflow tool name '{name}' (workflow '{row.name}') is already used by '{taken[name]}'; "
+                "set a different name",
+            )
+        taken[name] = ref.workflow_id
+
+
+def _workflow_version_spec(
+    conn: Connection, tenant_id: str, workflow_id: str, version: int | None
+) -> dict[str, Any] | None:
+    """The spec of the workflow's published `version`, or of its latest one for None."""
+    params: dict[str, Any] = {"t": tenant_id, "w": workflow_id}
+    sql = "SELECT spec FROM workflow_versions WHERE tenant_id = :t AND workflow_id = :w"
+    if version is None:
+        sql += " ORDER BY version DESC LIMIT 1"
+    else:
+        sql += " AND version = :v"
+        params["v"] = version
+    row = conn.execute(text(sql), params).first()
+    return row[0] if row is not None else None
+
+
+def _taken_tool_names(conn: Connection, tenant_id: str, spec: AgentSpec) -> dict[str, str]:
+    """Model-facing names the spec already uses (built-in, MCP, reserved and agent tools) -> what uses them."""
+    taken = {builtin_tool_name(tool_id): tool_id for tool_id in spec.tools}
+    taken.update({mcp_tool_name(r.server, r.tool): f"{r.server}/{r.tool}" for r in spec.mcp_tools})
+    taken.update({name: name for name in RESERVED_TOOL_NAMES})
+    if spec.has_background_agents():
+        taken.update({name: name for name in MESSAGING_TOOL_NAMES})
+    if spec.agent_tools:
+        names = {
+            r.id: r.name
+            for r in conn.execute(
+                text("SELECT id, name FROM agents WHERE tenant_id = :t AND id = ANY(:ids)"),
+                {"t": tenant_id, "ids": [r.agent_id for r in spec.agent_tools]},
+            )
+        }
+        for r in spec.agent_tools:
+            taken[r.name or agent_tool_default_name(names.get(r.agent_id), r.agent_id)] = r.agent_id
+    return taken
 
 
 def _check_agent_tool_cycle(
@@ -300,6 +411,11 @@ def _check_fallback_models(policy: ModelPolicy, spec: AgentSpec) -> None:
 # responses, never a refusal. Each is {code, path, message}.
 WARNING_COST_CAP_UNPRICED = "cost_cap_unpriced_model"
 WARNING_REDACTION_FIXED_VALUES = "redaction_may_break_output_schema"
+WARNING_MODEL_CANNOT_CALL_TOOLS = "model_cannot_call_tools"
+WARNING_TOOL_CALLING_UNKNOWN = "model_tool_calling_unknown"
+
+# (provider, name) -> what the provider reports about the model's tool calling, None when it says nothing.
+ToolCallingReport = Callable[[str, str], bool | None]
 
 
 # _price_status: what the worker's price lookup (eap_pricing) says about one model.
@@ -400,9 +516,37 @@ def _redaction_warnings(spec: AgentSpec) -> list[dict[str, str]]:
     return warnings
 
 
-def publish_warnings(spec: AgentSpec) -> list[dict[str, str]]:
+def tool_calling_warnings(spec: AgentSpec, reported: ToolCallingReport | None = None) -> list[dict[str, str]]:
+    """For a spec that offers its model any tool, one warning per model of the chain (primary, then fallbacks) that
+    cannot call tools, or is not known to (eap_schemas.tool_calling). Without `reported`, only the operator's
+    declaration and the static table answer."""
+    uses = spec_tool_uses(spec)
+    if not uses:
+        return []
+    chain = [("model", spec.model)] + [(f"fallback_models[{i}]", ref) for i, ref in enumerate(spec.fallback_models)]
+    warnings: list[dict[str, str]] = []
+    for path, ref in chain:
+        support = tool_calling_support(
+            ref.provider, ref.name, None if reported is None else reported(ref.provider, ref.name))
+        if support:
+            continue
+        model_id = f"{ref.provider}:{ref.name}"
+        needs = f"this agent uses tools ({', '.join(uses)})"
+        if support is False:
+            code = WARNING_MODEL_CANNOT_CALL_TOOLS
+            message = (f"{path}: model '{model_id}' does not call tools, but {needs}; its runs would answer without "
+                       f"ever calling one. Choose a model that calls tools")
+        else:
+            code = WARNING_TOOL_CALLING_UNKNOWN
+            message = (f"{path}: it is not known whether model '{model_id}' calls tools, and {needs}. If it does, "
+                       f"add it to {TOOL_CALLING_MODELS_ENV}")
+        warnings.append({"code": code, "path": path, "message": message})
+    return warnings
+
+
+def publish_warnings(spec: AgentSpec, reported: ToolCallingReport | None = None) -> list[dict[str, str]]:
     """Publish-time advice for a spec that passed _check_publishable (publish and restore)."""
-    return cost_cap_warnings(spec) + _redaction_warnings(spec)
+    return cost_cap_warnings(spec) + _redaction_warnings(spec) + tool_calling_warnings(spec, reported)
 
 
 

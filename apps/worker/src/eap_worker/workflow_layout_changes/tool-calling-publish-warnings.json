@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "The Architect's publish and restore first read what the model providers report about tool calling (plain HTTP reads outside DBOS) and add publish warnings to their result. No step is added, removed, renamed or reordered; a call that already recorded its result replays it as stored."
+}

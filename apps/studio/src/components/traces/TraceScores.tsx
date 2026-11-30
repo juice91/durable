@@ -95,15 +95,19 @@ export function TraceScores({ runId, requested: request = null }: { runId: strin
       </>
     );
   }
+  // A judge the cap skipped may have judged the run since: the verdict replaces the skip.
+  const judged = new Set(scores.filter((s) => !s.skipped).map((s) => s.scorer_id));
+  const shown = scores.filter((s) => !s.skipped || !judged.has(s.scorer_id));
   return (
     <>
     {slowNotice}
     <ul data-testid="trace-scores" aria-label="Scores" className="flex min-w-0 flex-col divide-y divide-border rounded-md border border-border">
-      {scores.map((s) => (
+      {shown.map((s) => (
         <li key={s.scorer_id || s.seq} data-testid="trace-score" className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
           <span className="min-w-0 flex-1 truncate font-mono text-label" title={s.scorer}>{s.scorer}</span>
-          <Badge variant={s.passed ? "success" : "destructive"}>{s.passed ? "Passed" : "Failed"}</Badge>
+          {s.skipped ? <Badge variant="outline">Skipped</Badge> : <Badge variant={s.passed ? "success" : "destructive"}>{s.passed ? "Passed" : "Failed"}</Badge>}
           <span className="tabular-nums text-label text-muted-foreground" title="Score">{s.score === null ? "no score" : s.score.toFixed(2)}</span>
+          {s.model_id ? <span className="w-full text-caption text-muted-foreground">Judge {s.model_id}, {s.cost_usd ? `$${s.cost_usd}` : "cost unknown"} (scoring cost, not the run&apos;s)</span> : null}
           {s.reason ? <span className="w-full text-caption text-muted-foreground">{s.reason}</span> : null}
         </li>
       ))}

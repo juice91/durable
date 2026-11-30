@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 from eap_iam import IamConfigError
@@ -44,6 +45,16 @@ class Settings(AccountSettings):
     signing_key: bytes = field(repr=False, default=b"")
     initial_password: str | None = field(repr=False, default=None)
     session_hours: int = DEFAULT_SESSION_HOURS
+    # EAP_SERVER_STARTED_AT (Unix seconds, set by the image's entrypoint): when the server whose processes these are
+    # started. None: a single process.
+    server_started_at: datetime | None = None
+
+
+def _server_started_at(env: Mapping[str, str]) -> datetime | None:
+    raw = env.get("EAP_SERVER_STARTED_AT", "").strip()
+    if not raw.isdigit():
+        return None
+    return datetime.fromtimestamp(int(raw), timezone.utc)
 
 
 def load_account_settings(env: Mapping[str, str]) -> AccountSettings:
@@ -103,4 +114,5 @@ def load_settings(env: Mapping[str, str]) -> Settings:
         signing_key=key.encode(),
         initial_password=env.get("EAP_LOCAL_ADMIN_INITIAL_PASSWORD") or None,
         session_hours=hours,
+        server_started_at=_server_started_at(env),
     )

@@ -32,6 +32,8 @@ from eap_iam import (
     Principal,
     ResourceRef,
     UseGrant,
+    acting_key,
+    key_owner,
 )
 
 from eap_api.services.authz import AuthzService, GrantsUnsupported
@@ -110,8 +112,14 @@ class Access:
     def register(self, kind: str, resource_id: str, parent: tuple[str, str] | None = None) -> None:
         """Write the tenant link and the owner tuple of a resource the caller just created, before the response. One
         retry: a transient failure must not leave the creator unable to see what it made (the reconcile job heals the
-        rest). The creator is the principal's subject (for a run principal, the user it acts for)."""
-        creator = self.principal.on_behalf_of if self.principal.kind == "run" else self.principal.subject
+        rest). The creator is the principal's subject (for a run principal, the user it acts for; for a personal key
+        and its runs, the owner)."""
+        principal = self.principal
+        key = acting_key(principal)
+        if key is not None:  # a personal key (or its run) makes things for its owner, a tenant key for itself
+            creator = key_owner(principal) or key
+        else:
+            creator = principal.on_behalf_of if principal.kind == "run" else principal.subject
         parent_ref = None if parent is None else self._ref(*parent)
         for attempt in (1, 2):
             try:

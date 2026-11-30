@@ -8,9 +8,10 @@ request and before the terminal write, the run would stay "running" or "recoveri
 never recovers a CANCELLED workflow, so no worker would ever write its `end`. This sweep closes
 that gap:
 
-    eap.cancel_reconcile.find                    RunStore.find_unfinished_cancels: workflow runs
-                                                 whose `cancel` is older than the threshold and
-                                                 that (or one of whose child runs) have no `end`
+    eap.cancel_reconcile.find                    RunStore.find_unfinished_cancels: workflow, agent,
+                                                 tool and eval runs whose `cancel` is older than the
+                                                 threshold and that (or one of whose child runs) have
+                                                 no `end`
     per run, in that order:
       DBOS.cancelWorkflow (cancel_children=True) step 2 again (idempotent; DBOS records it)
       eap.cancel_reconcile.finish                step 3 again: RunStore.cancel_run_tree

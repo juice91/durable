@@ -6,13 +6,15 @@ import asyncio
 import json
 import time
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 
 from eap_api.mcp_control.routing import Ctx, McpToolError, call_service
-from eap_api.deps import approval_store_of, schedule_store_of
+from eap_api.deps import agent_message_store_of, approval_store_of, schedule_store_of
 from eap_api.ports import TERMINAL_RUN_STATUSES
 from eap_api.service_deps.runs import build_run_service
+from eap_api.services.agent_messages import RunMessageService
 from eap_api.services.approvals import ApprovalService
 from eap_api.services.schedules import ScheduleService
 from eap_api.services.workflow_runs import WorkflowRunService
@@ -103,7 +105,13 @@ def schedules(ctx: Ctx) -> Any:
 
 
 def approvals(ctx: Ctx) -> Any:
-    return lambda _db: ApprovalService(approval_store_of(ctx.app), ctx.stores[1], ctx.launcher, db=_db)
+    return lambda db: ApprovalService(
+        approval_store_of(ctx.app), ctx.stores[1], ctx.launcher, db=db, run_store=ctx.stores[0]
+    )
+
+
+def run_message_service(ctx: Ctx) -> Any:
+    return lambda db: RunMessageService(agent_message_store_of(ctx.app), ctx.stores[0])
 
 
 def workflow_runs(ctx: Ctx) -> Any:
@@ -125,13 +133,18 @@ async def tenant_run(ctx: Ctx, run_id: str, *, kind: str | None = None) -> dict[
 
 
 async def wait_for_run(ctx: Ctx, run_id: str, timeout_seconds: float, *, kind: str | None = None) -> tuple[dict[str, Any], bool]:
-    """Poll until the run ends or waits for an approval, at most `timeout_seconds` (<= MAX_WAIT_SECONDS).
-    Returns the row and whether it settled (terminal or waiting_approval)."""
+    """Poll until the run ends, waits for an approval or sleeps past this wait, at most `timeout_seconds`
+    (<= MAX_WAIT_SECONDS). Returns the row and whether it settled (terminal, waiting_approval, or sleeping
+    with a wake-up after the wait's deadline)."""
     timeout = max(0.0, min(float(timeout_seconds), MAX_WAIT_SECONDS))
     deadline = time.monotonic() + timeout
     while True:
         run = await tenant_run(ctx, run_id, kind=kind)
         if run["status"] in TERMINAL_RUN_STATUSES or run.get("display_status") == "waiting_approval":
+            return run, True
+        if run.get("display_status") == "sleeping" and (
+            (run["wake_at"] - datetime.now(timezone.utc)).total_seconds() > deadline - time.monotonic()
+        ):
             return run, True
         if time.monotonic() >= deadline:
             return run, False

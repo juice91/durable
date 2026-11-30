@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "AgentSpec gains an optional bot section that no workflow reads; it is left out of every dump while absent, so recorded specs and steps are unchanged"
+}

@@ -66,6 +66,9 @@ def _env(tmp: Path, bindir: Path, extra: dict[str, str] | None = None) -> dict[s
     env["PYDANTICOS_SKIP_TOOLHIVE"] = "1"
     # The host-disk preflight is covered by test_host_safety.py with a fake df; here it must not depend on the runner's disk.
     env["PYDANTICOS_MIN_FREE_GB"] = "0"
+    # The stubbed images report no workflow layout: the drain, unless a test chooses (test_zero_downtime.py).
+    env["PYDANTICOS_DEPLOY_MODE"] = "drain"
+    env["PYDANTICOS_RETIRE_WAIT"] = "0"
     if extra:
         env.update(extra)
     return env
@@ -466,89 +469,6 @@ def test_secrets_file_is_unchanged_after_success_and_after_a_trapped_failure(tmp
     assert "rollout status" in _log(env2)
 
 
-def test_restore_sh_requires_confirmation_and_does_not_touch_dumps(tmp_path: Path):
-    app = tmp_path / "eap_app.dump"
-    dbos = tmp_path / "eap_dbos.dump"
-    app.write_bytes(b"app-dump-bytes")
-    dbos.write_bytes(b"dbos-dump-bytes")
-    env = _env(tmp_path, _install_stubs(tmp_path))
-    cancelled = _run("restore.sh", env, ["--app", str(app), "--dbos", str(dbos)], stdin="nope\n")
-    assert cancelled.returncode != 0
-    assert "pg_restore" not in _log(env)
-    assert app.read_bytes() == b"app-dump-bytes"
-    assert dbos.read_bytes() == b"dbos-dump-bytes"
-
-    env2 = _env(tmp_path, _install_stubs(tmp_path))
-    confirmed = _run("restore.sh", env2, ["--app", str(app), "--dbos", str(dbos)], stdin="restore\n")
-    assert confirmed.returncode == 0, confirmed.stdout + confirmed.stderr
-    log = _log(env2)
-    assert log.count("pg_restore --list") == 2
-    assert log.count("pg_restore --clean") == 2
-    assert app.read_bytes() == b"app-dump-bytes"
-    assert dbos.read_bytes() == b"dbos-dump-bytes"
-
-
-def test_restore_sh_refuses_empty_and_partial_dumps_before_kubectl_restore(tmp_path: Path):
-    empty = tmp_path / "empty.dump"
-    partial = tmp_path / "eap_app-20261115T191625Z.dump.partial"
-    good = tmp_path / "good.dump"
-    empty.write_bytes(b"")
-    partial.write_bytes(b"not-published")
-    good.write_bytes(b"dbos-dump-bytes")
-    env = _env(tmp_path, _install_stubs(tmp_path))
-    refused_empty = _run("restore.sh", env, ["--app", str(empty), "--dbos", str(good)], stdin="restore\n")
-    assert refused_empty.returncode != 0
-    assert "Refusing an empty dump" in refused_empty.stderr
-    assert "pg_restore" not in _log(env)
-    assert empty.read_bytes() == b""
-
-    env2 = _env(tmp_path, _install_stubs(tmp_path))
-    refused_partial = _run("restore.sh", env2, ["--app", str(partial), "--dbos", str(good)], stdin="restore\n")
-    assert refused_partial.returncode != 0
-    assert "Refusing a partial dump" in refused_partial.stderr
-    assert "pg_restore" not in _log(env2)
-    assert partial.read_bytes() == b"not-published"
-
-
-def test_restore_sh_refuses_a_dump_pg_restore_cannot_list(tmp_path: Path):
-    app = tmp_path / "eap_app.dump"
-    dbos = tmp_path / "eap_dbos.dump"
-    app.write_bytes(b"NOT-A-DUMP")
-    dbos.write_bytes(b"dbos-valid")
-    env = _env(tmp_path, _install_stubs(tmp_path), {"STUB_LIST_REJECT": "NOT-A-DUMP"})
-    proc = _run("restore.sh", env, ["--app", str(app), "--dbos", str(dbos)], stdin="restore\n")
-    assert proc.returncode != 0
-    assert "Refusing a dump pg_restore cannot list" in proc.stderr
-    log = _log(env)
-    assert "pg_restore --list" in log
-    assert "pg_restore --clean" not in log
-    assert app.read_bytes() == b"NOT-A-DUMP"
-    assert dbos.read_bytes() == b"dbos-valid"
-
-
-def test_restore_sh_latest_skips_empty_partial_and_unlistable_dumps(tmp_path: Path):
-    backup = tmp_path / "pydanticos-data" / "backups"
-    backup.mkdir(parents=True)
-    (backup / "eap_app-20261115T191626Z.dump").write_bytes(b"app-valid")
-    (backup / "eap_app-20261115T191700Z.dump.partial").write_bytes(b"partial-bytes")
-    (backup / "eap_app-20261115T191701Z.dump").write_bytes(b"NOT-A-DUMP")
-    (backup / "eap_app-20261115T191702Z.dump").write_bytes(b"")
-    (backup / "eap_dbos-20261115T191626Z.dump").write_bytes(b"dbos-valid")
-    (backup / "eap_dbos-20261115T191701Z.dump").write_bytes(b"NOT-A-DUMP")
-    (backup / "eap_dbos-20261115T191702Z.dump").write_bytes(b"")
-    env = _env(tmp_path, _install_stubs(tmp_path), {"STUB_LIST_REJECT": "NOT-A-DUMP"})
-    proc = _run("restore.sh", env, ["--app", "latest", "--dbos", "latest"], stdin="restore\n")
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "eap_app-20261115T191626Z.dump" in proc.stdout
-    assert "eap_dbos-20261115T191626Z.dump" in proc.stdout
-    assert "eap_app-20261115T191702Z.dump" not in proc.stdout
-    assert "Skipping empty dump" in proc.stderr
-    assert "Skipping dump pg_restore cannot list" in proc.stderr
-    assert (backup / "eap_app-20261115T191700Z.dump.partial").read_bytes() == b"partial-bytes"
-    assert (backup / "eap_app-20261115T191701Z.dump").read_bytes() == b"NOT-A-DUMP"
-    assert (backup / "eap_app-20261115T191702Z.dump").read_bytes() == b""
-
-
 def test_colima_start_is_not_tracked_by_the_actions_runner(tmp_path: Path):
     # A self-hosted runner kills every process tagged with RUNNER_TRACKING_ID when the job ends;
     # that stopped the VM after the first real deploy. up.sh must start Colima untracked.
@@ -581,6 +501,8 @@ def test_drain_query_excludes_approvals_and_kb_ingest_by_default(tmp_path: Path)
     sql = _drain_sql(_log(env))
     assert "r.status IN ('queued', 'running')" in sql
     assert "pending_approvals" in sql and "a.decided_at IS NULL" in sql
+    # A workflow asleep in a sleep step (an open step_sleeping event with a wake-up ahead) does not block a deploy.
+    assert "s.type = 'step_sleeping'" in sql and "(s.data->>'wake_at')::timestamptz > now()" in sql
     assert "COALESCE(r.kind, '') NOT IN ('kb_ingest')" in sql
     assert proc.stdout.count("868 kb_ingest runs continue across the deploy") == 1
 

@@ -70,6 +70,7 @@ export function knowledgeTabs(kbId: string, active: KnowledgeTab, access = false
     { href: routes.knowledgeBase(kbId, { tab: "search" }), label: "Search", active: active === "search", testId: "knowledge-tab-search" },
     { href: routes.knowledgeBase(kbId, { tab: "runs" }), label: "Ingest runs", active: active === "runs", testId: "knowledge-tab-runs" },
     { href: routes.knowledgeBase(kbId, { tab: "sources" }), label: "Sources", active: active === "sources", testId: "knowledge-tab-sources" },
+    { href: routes.knowledgeBase(kbId, { tab: "settings" }), label: "Settings", active: active === "settings", testId: "knowledge-tab-settings" },
   ];
   // IAM P2c: only when the policy engine keeps grants, or while it is open.
   if (access || active === "access") {

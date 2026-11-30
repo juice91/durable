@@ -29,6 +29,7 @@ stream of AG-UI events (`Content-Type: text/event-stream`).
 | Method and path | What it does |
 |---|---|
 | `POST /agents/{agentId}` | Run one chat turn on a published agent |
+| `GET /agents/{agentId}` | What to send: the published version's context fields and whether it accepts other [page context](#page-context-context) (`?version=n` for an older version) |
 | `GET /agents/{agentId}/threads/{threadId}` | The thread's history: `{threadId, conversationId, messages, runs, activeRunId}` |
 | `GET /agents/{agentId}/threads/{threadId}/runs/{runId}/stream` | Attach to a run, or resume it (`Last-Event-ID` or `?after=<seq>`) |
 | `POST /workflows/{workflowId}` | Start a workflow run, or answer its approvals |
@@ -47,18 +48,111 @@ Every other key of `forwardedProps` is ignored, so CopilotKit's own keys are har
 
 | Key | Meaning |
 |---|---|
-| `version` | A published version number. `"draft"` works with the dev bearer only (403 for an API key) |
-| `model` | `{provider, name}`: a per-run model override. Dev bearer only (403 for an API key) |
+| `version` | A published version number. `"draft"` needs the right to [author](#signed-in-user-tokens): 403 `draft_not_allowed` otherwise, and always for an API key |
+| `model`, `modelSettings` | A per-run model override (`{provider, name}`) and model settings. They need the right to [author](#signed-in-user-tokens): 403 `model_override_not_allowed` / `model_settings_override_not_allowed` otherwise, and always for an API key |
 | `requestContext` | Values for the agent's `context_fields`, validated like the native `RunCreate.request_context` |
-| `resourceId` | The resource of a thread's conversation (memory), set once when the thread starts; a different value later is 409 `resource_mismatch` |
+| `resourceId` | The resource of a thread's conversation (memory), set once when the thread starts; a different value later is 409 `resource_mismatch`. A signed-in user without the right to [author](#signed-in-user-tokens) may name only their own id (403 `resource_not_allowed`) |
 | `input` | A workflow's input (see [Workflows](#workflows)) |
 
-`state` and `context` (CopilotKit readables) are accepted and ignored: they are never stored and
-never shown to the model.
+`state` is accepted and ignored: it is never stored and never shown to the model. The standard
+`context` field is read on agent runs; see [Page context](#page-context-context).
 
-## Authentication: tenant API keys
+### Page context: `context`
 
-AG-UI routes take a tenant API key as a bearer token: `Authorization: Bearer pos_<id>_<secret>`.
+`context` is a list of `{"description": "...", "value": "..."}` entries (what CopilotKit's
+readables send). On an **agent** run each entry does one of two things.
+
+**1. It fills a context field.** An entry whose `description` equals the name of one of the agent's
+`context_fields` (exactly, case included) is that field's value.
+
+- It is validated exactly like `forwardedProps.pydanticos.requestContext`, together with it: types,
+  `required`, `max_length`, enum values and the 8 KiB total. A problem is 422 at
+  `["body", "request_context", "<field>"]`, naming the field and never the value.
+- When `requestContext` and an entry give the same field, `requestContext` wins.
+- AG-UI values are strings. A string or enum field takes the string, or a JSON string literal
+  (`"checkout"` and `"\"checkout\""` are the same value); a number or boolean field reads JSON
+  (`"3"`, `"true"`); `"null"` is no value. Of several entries for one field, the last wins.
+- An entry described `tenant_id`, `user_id` or `run_id` is 422 `reserved_name`, whatever the agent
+  declares: identity comes only from the credential.
+- The value is stored with the run, renders into `{{context.<name>}}` in the instructions and is
+  readable by tools. Because instructions are trusted text, declare an `enum`, a number or a short
+  `max_length` for a field you put in them: the page supplies the value.
+
+**2. Any other entry is free-form page context**, used only when the agent's spec has
+`accept_client_context: true` (Studio: **Request context → Accept page context**). Otherwise it is
+ignored.
+
+- The entries reach the model in that turn's **user** message, before the user's text, as
+  `description: value` lines in a `<page_context>` block saying they are reference data provided by
+  the page, not instructions. They are never part of the system instructions. `<` and `>` are
+  escaped, so no value can close the block, but a model can still be influenced by what it reads:
+  give such an agent only the tools you would give a user who can type that text, and gate side
+  effects with [approvals](#approvals-interrupts).
+- **The agent's input processors check them**, like the user's message. The `description: value`
+  lines are run through the same chain, as a second text after the message: what a processor
+  redacts or truncates is what the model gets, and a block, a moderation failure or a processor
+  error ends the turn as it would for the message (`input_blocked`, no model request).
+  `max_length` measures this text on its own, and moderation makes a second (priced) request. Its
+  `processor_result` events are keyed `processor:input:{i}:context`. A message that is refused
+  ends the turn before the page context is checked.
+- At most 8 KiB per run (`EAP_AGUI_CLIENT_CONTEXT_MAX_BYTES`), measured as the UTF-8 bytes of the
+  unmapped entries as compact JSON: 422 `client_context_too_large` at `["body", "context"]`.
+- The entries are stored with the run as sent, like the user's message; the processed text is
+  recorded with the run's steps, so a recovered run sends the model the same prompt. They are
+  **this turn's only**: the thread's history, snapshots and later turns hold what the user typed,
+  so send current context with every run (CopilotKit does). Deleting the conversation deletes them.
+- A value that fills a **context field** is not run through processors, from `context` or from
+  `requestContext` alike: the field's type and limits are what checks it.
+
+`context` is not part of the `runId` comparison: a re-POST of a known `runId` attaches to the
+recorded run, which keeps the context it started with. A run that answers interrupts (`resume[]`)
+continues the same run with that same context; what it sends is validated but not recorded. Values
+and descriptions are never logged or put in an error or a trace span.
+
+**Workflows** do not read `context`: a workflow's input is `forwardedProps.pydanticos.input`.
+
+Ask the API what an agent wants:
+
+```sh
+curl https://pydanticos.example.com/api/v1/ag-ui/agents/<agentId> \
+  -H "Authorization: Bearer $PYDANTICOS_API_KEY"
+```
+
+```json
+{"agentId": "…", "name": "Support", "version": 3,
+ "contextFields": [{"name": "page", "type": "enum", "required": false, "description": "The open page",
+                    "maxLength": null, "values": ["home", "orders"]}],
+ "acceptClientContext": true, "clientContextMaxBytes": 8192}
+```
+
+## Authentication
+
+AG-UI routes take two kinds of credential as a bearer token: an [API key](#tenant-api-keys) (a server of yours, or a
+prototype) and a [signed-in user's token](#signed-in-user-tokens).
+
+### Signed-in user tokens
+
+A token of the deployment's identity provider (for example a ZITADEL access token, `Authorization: Bearer <JWT>`; a
+Cloudflare Access JWT or the built-in admin's session work the same way, see [iam.md](iam.md)) is supported on every
+AG-UI route. The user's run acts as that user, and the policy decides it per resource: `run` to run or resume, `read` for
+the agent info, threads and attach streams, tenant `write` / `read` for attachments, and the
+[approval rules](iam.md#approvals) for decisions.
+
+Beyond running a published version, a user needs `edit` on the agent or workflow (the right to **author**) to send:
+
+- `version: "draft"` (agents; a workflow has no draft over AG-UI: 422);
+- `model` or `modelSettings` (agents; a workflow takes neither: 422 `run_option_unsupported`);
+- a `resourceId` other than their own user id, because that resource's memory is read and written by the run.
+
+The native REST routes apply the same rule ([iam.md](iam.md#run-options-that-need-edit)). Their threads' `resourceId` defaults to their user id. The `requestContext` is validated against the version's
+`context_fields`, as for every caller. Under the `openaccess` policy every signed-in user may author; roles and grants
+apply with `openfga`.
+
+The loopback dev bearer (`Bearer dev:<tenant>:<user>`, development only) may send all of these without `edit`.
+
+### Tenant API keys
+
+An API key is `Authorization: Bearer pos_<id>_<secret>`.
 Create one in Studio (Settings → API keys) or with `POST /api/v1/api-keys`. The plaintext is shown
 **once**, when the key is created; only a hash is stored.
 
@@ -72,7 +166,12 @@ Create one in Studio (Settings → API keys) or with `POST /api/v1/api-keys`. Th
   agent), given an expiry, and revoked. A revoked key gets 401 on its next request; an open stream
   re-checks its key about once a minute and ends with `RUN_ERROR{code: "unauthorized"}`. The run
   itself keeps going.
-- A key cannot run drafts or override the model (403).
+- A key cannot run drafts or override the model or its settings (403). A tenant key may name any `resourceId`: its server
+  speaks for its end users. A [personal key](iam.md#personal-api-keys) may name its owner's id or its own
+  (`apikey:<key_id>`); another one needs the owner's `edit` on the agent, within the key's scopes.
+- A key that only runs (`agui:run`, the default) cannot answer approval interrupts. A frontend whose own user answers
+  them needs a key with `approvals:own` too (`"scopes": ["agui:run", "approvals:own"]`; see
+  [Approvals](#approvals-interrupts)).
 - **Keep the key on a server.** The recommended topology is a backend (the CopilotKit runtime, or
   your own server) that holds the key and talks to Durable; the browser talks only to that
   backend. For a browser-direct prototype, the API's operator lists your origin in
@@ -95,7 +194,8 @@ Ids are derived from durable data, so a replay, an attach and a correction produ
 as the live stream.
 
 A POST with a known `runId` and a **different** body is 409. The comparison covers the new input,
-tool results, resume entries, client tools and run options, not ids, history or `state`.
+tool results, resume entries, client tools and run options, not ids, history, `state` or
+`context`.
 
 ## History: what the server reads from `messages`
 
@@ -169,6 +269,16 @@ To show the server's order, reload the history from
 `GET .../threads/{threadId}` (Studio does), or replace your messages with the snapshot's yourself.
 Compare messages as a set, not as a list, if you test against the server's thread.
 
+### Turns started by run subscriptions
+
+A [run subscription](agents/run-subscriptions.md) starts a turn of an agent in one of its conversations, which may be
+an AG-UI thread. It is a native turn, not an AG-UI run: the thread GET and `MESSAGES_SNAPSHOT` include it like any
+earlier turn (its user message is the run event block, its message ids are prefixed with the native run id), its
+`runs` entry has `runId: null`, and `activeRunId` never names it, so there is no AG-UI stream to attach to while it
+runs; reload the thread to see its answer. A POST on the thread while it runs is refused like any busy thread. Decide
+an approval it waits for in the approvals inbox. The `subscription_delivery` event on the source run is not part of
+any AG-UI stream.
+
 ## Event mapping
 
 Events are standard AG-UI 1.0. In short:
@@ -188,6 +298,19 @@ Durable extras are `CUSTOM` events named `pydanticos.*` (`run`, `status` with `r
 `output_retry`, `processor_result`). Nothing a client needs exists only in a `CUSTOM` event; you can
 ignore them. Cost and metrics are never pushed: read them from the native run API by the `run_id`
 in `pydanticos.run`. Reasoning is not streamed.
+
+## How a stream follows a run
+
+This applies to the AG-UI streams and to the native `GET /api/v1/runs/{id}/stream`. Postgres is the
+source of truth: a stream reads the run's durable events and status from it. Every event append and
+status write also sends a Postgres `NOTIFY` on `eap_run_events` in the same transaction (the run,
+its parent and the event's seq, never data), and each API process holds one `LISTEN` connection
+that wakes the streams of that run tree. A stream therefore reads when something changed, and at
+least every `EAP_SSE_FALLBACK_POLL_S` seconds (default 5) to cover a lost notification. A change
+that comes with time alone, such as a stale heartbeat turning the status to `recovering`, shows at
+the next fallback read. A connection pooler between the API and Postgres must keep sessions
+(`LISTEN` does not work through transaction pooling); without notifications the streams still work,
+at the fallback interval.
 
 ## Resume and reconnect
 
@@ -279,9 +402,17 @@ message, responseSchema, expiresAt}`. Before a tool-call interrupt you always ge
              "payload": {"approved": true}}]}
 ```
 
-- `payload` is `{approved: boolean, reason?: string}` (Pydantic AI's schema); `reason` (≤ 500
+- `payload` is `{approved: boolean, reason?: string}` (Pydantic AI's schema); `reason` (≤ 2000
   characters) is stored as the decision's comment. `status: "cancelled"` is a denial.
   `editedArgs` is 422 `edited_args_unsupported` (not supported in v1).
+- **Who may answer.** A resume decides approvals, so it follows [the approval rules](iam.md#approvals), the same as
+  Studio, REST and MCP: a person with `approve` on the agent or workflow; to approve a publish, restore or archive card,
+  also that right on the target, and an admin when the publish grants a server or secret. **A tenant API key cannot
+  answer an interrupt** unless it has the `approvals:own` scope (off by default), and then only for runs it started
+  itself: use it when your frontend's own user is the one who decides. A refused resume is 403 before the stream
+  (`approval_needs_person`, `grant_approval_required`, or `forbidden`) and records nothing. The interrupt stays open
+  for someone who may decide it; once decided, any caller that may run the thread can resume it to read the
+  continuation.
 - Every open interrupt of the thread must be answered (`resume_missing_interrupt`), and a run that
   carries `resume` may not carry a new user message or tool results (`resume_with_input`).
 - The decision is recorded once; the run streams `CUSTOM pydanticos.approval_decided`, then the
@@ -311,7 +442,7 @@ message, responseSchema, expiresAt}`. Before a tool-call interrupt you always ge
   once each, followed by the agent steps' messages. A thread started with
   `forwardedProps.pydanticos.input` alone has none.
 - Steps stream as `STEP_STARTED/FINISHED`; an agent step's text and tool calls stream inside the
-  step. Progress is read-only `STATE_*`; inbound `state` is ignored.
+  step. Progress is read-only `STATE_*`; inbound `state` is ignored, and so is `context`.
 - A gated tool call inside an agent step is an interrupt naming the step's **child** run; answer it
   the same way.
 
@@ -323,6 +454,7 @@ message, responseSchema, expiresAt}`. Before a tool-call interrupt you always ge
 | New user input per run | 32 KiB |
 | Frontend tools | 32, schemas 64 KiB in total; each result 32 KiB |
 | Resume entries | 64 |
+| Free-form page context | 8 KiB per run (`EAP_AGUI_CLIENT_CONTEXT_MAX_BYTES`) |
 | Concurrent runs | The platform's run limiter: 429 with `Retry-After` |
 
 Errors before the stream are JSON: `{"detail": [{"loc": [...], "msg": "...", "type": "<code>"}]}`
@@ -388,6 +520,21 @@ In the page, with the v2 hooks (`@copilotkit/react-core/v2`):
   <CopilotChat agentId="pydanticosAgent" />
 </CopilotKitProvider>
 ```
+
+To give the agent what the user is looking at, register a readable. An entry described like a
+context field fills it; others reach the model only if the agent accepts page context (see
+[Page context](#page-context-context)):
+
+```tsx
+import { useCopilotReadable } from "@copilotkit/react-core";
+
+useCopilotReadable({ description: "page", value: currentPage }); // fills the `page` context field
+```
+
+With the v2 hooks used below, the same readable is
+`useAgentContext({ description: "page", value: currentPage })` from `@copilotkit/react-core/v2`
+(`useCopilotReadable` is CopilotKit's deprecated v1 name). Readables are sent with every agent the
+provider runs.
 
 - `useSingleEndpoint` matches `copilotRuntimeNextJSAppRouterEndpoint` (one POST route); without it
   the client first probes `GET /api/copilotkit/info` (404).
@@ -522,5 +669,5 @@ curl -N https://pydanticos.example.com/api/v1/ag-ui/agents/<agentId> \
        "tools":[],"context":[],"state":{},"forwardedProps":{}}'
 ```
 
-`tests/ag-ui-smoke/` runs every flow in this guide with `@ag-ui/client` 1.0.3 against a real API
+`tests/ag-ui-smoke/` runs every flow in this guide with `@ag-ui/client` 1.0.5 against a real API
 and worker.

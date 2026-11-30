@@ -38,6 +38,8 @@ const USERS = [
   "components/threads/ThreadsPage.tsx",
   // Round 2: the Spans tab list.
   "components/traces/SpansList.tsx",
+  // Run subscriptions, under a workflow's schedules.
+  "components/workflows/RunSubscriptions.tsx",
   // Round 1: the (empty) Schedules table.
   "components/workflows/WorkflowSchedules.tsx",
 ];

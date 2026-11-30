@@ -44,7 +44,7 @@ def _decl(name: str = "t", **kw) -> ClientToolDecl:
 
 
 def test_reserved_set_is_exactly_the_platform_names():
-    assert set(RESERVED_TOOL_NAMES) == {"final_result", "retrieve", "update_working_memory"}
+    assert set(RESERVED_TOOL_NAMES) == {"final_result", "retrieve", "update_working_memory", "view_knowledge_image"}
 
 
 @pytest.mark.parametrize("name", sorted(RESERVED_TOOL_NAMES))
@@ -433,7 +433,7 @@ ROOTS = ["eap_schemas", "eap_runtime", "eap_run_store", "eap_api", "eap_worker",
          "eap_secrets", "eap_processors", "eap_knowledge", "eap_pricing", "eap_mcp_runtime", "eap_kb_sources",
          "eap_iam", "eap_iam_apikey", "eap_iam_cfaccess", "eap_iam_devloopback", "eap_iam_localadmin",
          "eap_iam_openaccess", "eap_iam_openfga",
-         "eap_iam_webhook", "eap_iam_zitadel", "eap_inbound"]  # eap_pricing: the AC merge
+         "eap_iam_webhook", "eap_iam_zitadel", "eap_inbound", "eap_connected_accounts"]  # eap_pricing: the AC merge
 
 
 def _agui_contract() -> dict:

@@ -932,3 +932,25 @@ def test_message_ids_of_a_body_agent_child_run_are_per_iteration_distinct():
     ids = [e["messageId"] for e in events if e["type"] == "TEXT_MESSAGE_START"]
     assert ids == [f"wrun-1-each.{i}~triage-m0" for i in range(3)]
     assert len(set(ids)) == len(ids)  # distinct per iteration
+
+
+def test_a_sleeping_workflow_step_shows_sleeping_with_its_wake_up_time():
+    log = Log()
+    wake = "2026-11-30T00:00:00+00:00"
+    items = [log.add("run_started"), log.add("step_started", step_id="nap", step_type="sleep", input={"duration": "P3D"}),
+             log.add("step_sleeping", step_id="nap", wake_at=wake),
+             log.add("step_completed", step_id="nap", output={"wake_at": wake, "woke_at": wake}),
+             log.add("run_completed", output="{}", result={})]
+    events = check(drive(wf_ctx(), items)[0])
+    ops = [op for e in events if e["type"] == "STATE_DELTA" for op in e["delta"]]
+    assert {"op": "replace", "path": "/steps/nap/status", "value": "sleeping"} in ops
+    assert {"op": "add", "path": "/steps/nap/wake_at", "value": wake} in ops
+    assert events[-1]["outcome"] == {"type": "success"}
+
+
+def test_a_sleeping_body_step_adds_no_state_and_no_event():
+    log = Log()
+    items = [log.add("run_started"), log.add("step_started", step_id="each", step_type="foreach"),
+             log.add("step_started", step_id="nap", step_type="sleep", scope=[{"loop": "each", "index": 0}])]
+    sleeping = log.add("step_sleeping", step_id="nap", wake_at="2026-11-30T00:00:00+00:00", scope=[{"loop": "each", "index": 0}])
+    assert drive(wf_ctx(), [*items, sleeping])[0] == drive(wf_ctx(), items)[0]

@@ -1,5 +1,5 @@
 /**
- * AG-UI smoke test (AGUI.14): the official TypeScript client, `@ag-ui/client@1.0.3`, against a
+ * AG-UI smoke test (AGUI.14): the official TypeScript client, `@ag-ui/client@1.0.5`, against a
  * running PydanticOS API and worker with the scripted `test:*` models.
  *
  * Scenarios (EAP_SMOKE_SCENARIOS=a,b runs a subset):
@@ -9,6 +9,8 @@
  *   mcp_tool             an MCP tool call and result, executed once on the MCP server
  *   frontend_tool        a client tool: the turn ends pending, the client answers, the next run continues
  *   previous_turn        a plain `HttpAgent` drops its stream; the next message waits, heals, then runs
+ *   context              the standard `context`: one entry fills a context field, another reaches the model as
+ *                        page data; the agent info says what to send
  *   structured           a structured-output agent: `RUN_FINISHED.result` plus one JSON text message
  *   tool_approval        a gated agent tool: interrupt, resume (approve), the tool runs once on the server
  *   tool_approval_copilotkit  the same, with the tool message CopilotKit 1.83 adds to its resume body
@@ -43,6 +45,7 @@ interface Setup {
   frontend: string;
   structured: string;
   gated: string;
+  paged: string;
   workflow: string;
 }
 
@@ -364,6 +367,34 @@ const TRIAGE_SCHEMA = {
   additionalProperties: false,
 };
 
+async function context(): Promise<void> {
+  const info = await api.agentInfo(setup.paged, setup.key);
+  assert.equal(info.acceptClientContext, true);
+  assert.deepEqual((info.contextFields as Array<{ name: string }>).map((f) => f.name), ["page"]);
+  const wire = new Wire();
+  const threadId = `context-${randomUUID()}`;
+  const agent = plain(api.agentUrl(setup.paged), wire, threadId);
+  agent.addMessage(user("what is in my cart?"));
+  await agent.runAgent({
+    runId: randomUUID(),
+    context: [
+      { description: "page", value: "checkout" },
+      { description: "cart", value: "two mugs" },
+    ],
+  });
+  await conformant(wire);
+  assert.equal(outcome(only(wire.streams(), "stream")).type, "success");
+  // test:echo-style proof: the answer quotes the prompt the model got (the page data and the user's text).
+  const answer = textOf(agent.messages).at(-1) ?? "";
+  assert.match(answer, /<page_context>/);
+  assert.match(answer, /two mugs/);
+  assert.match(answer, /what is in my cart\?/);
+  assert.doesNotMatch(answer, /checkout/, "a mapped entry is a context field, not page data");
+  const view = await api.thread(setup.paged, threadId, setup.key);
+  const stored = view.messages.filter((m) => m.role === "user").map((m) => m.content);
+  assert.deepEqual(stored, ["what is in my cart?"], "the thread keeps what the user typed");
+}
+
 async function structured(): Promise<void> {
   const wire = new Wire();
   const agent = plain(api.agentUrl(setup.structured), wire, `structured-${randomUUID()}`);
@@ -513,6 +544,13 @@ async function prepare(): Promise<void> {
     tools: ["tickets.create"],
     approvals: { tools: ["tickets.create"] },
   });
+  const paged = await api.publishAgent({
+    name: "Smoke page context",
+    instructions: "The user is on {{context.page}}.",
+    model: { provider: "test", name: "echo" },
+    context_fields: [{ name: "page", type: "string", required: true }],
+    accept_client_context: true,
+  });
   const workflow = await api.publishWorkflow({
     name: "Smoke approval workflow",
     input_schema: { type: "object", properties: { q: { type: "string" } }, required: ["q"], additionalProperties: false },
@@ -523,7 +561,7 @@ async function prepare(): Promise<void> {
     ],
   });
   const key = await api.createApiKey("AG-UI smoke");
-  setup = { key, echo, mcp, frontend, structured: structuredAgent, gated, workflow };
+  setup = { key, echo, mcp, frontend, structured: structuredAgent, gated, paged, workflow };
 }
 
 const SCENARIOS: Record<string, () => Promise<void>> = {
@@ -533,6 +571,7 @@ const SCENARIOS: Record<string, () => Promise<void>> = {
   mcp_tool: mcpTool,
   frontend_tool: frontendTool,
   previous_turn: previousTurn,
+  context,
   structured,
   tool_approval: toolApproval,
   tool_approval_copilotkit: toolApprovalCopilotKit,

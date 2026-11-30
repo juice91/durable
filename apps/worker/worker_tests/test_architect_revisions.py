@@ -72,7 +72,7 @@ def test_a_concurrent_save_makes_the_tool_re_read_and_apply_its_change_on_the_fr
 
     result = architect_tools._save(
         engine, tenant, AGENTS, slug="helper", derived_from="Helper", name="Helper",
-        spec_json={**agents_rows(engine, tenant)[0]["draft_spec"], "instructions": "Ours."}, confirm=False,
+        build=lambda draft: {**draft, "instructions": "Ours."}, confirm=False,
         before_write=race,
     )
     assert attempts == [1, 2]
@@ -86,7 +86,7 @@ def test_a_second_conflict_is_the_tool_error_with_the_current_revision(engine, t
 
     result = architect_tools._save(
         engine, tenant, AGENTS, slug="helper", derived_from="Helper", name="Helper",
-        spec_json={**before, "instructions": "Ours."}, confirm=False,
+        build=lambda draft: {**draft, "instructions": "Ours."}, confirm=False,
         before_write=lambda attempt: someone_else_saves(engine, tenant, f"Theirs {attempt}."),
     )
     error = result["error"]

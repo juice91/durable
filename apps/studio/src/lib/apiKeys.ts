@@ -34,8 +34,9 @@ export interface ApiKeyCreated extends ApiKey {
 
 export interface ApiKeyCreate {
   name: string;
-  /** Omitted: `agui:run` only. `mcp` reads through the MCP endpoint; `manage` implies it and also changes things. */
-  scopes?: Array<"agui:run" | "mcp" | "manage" | "otlp">;
+  /** Omitted: `agui:run` only. `mcp` reads through the MCP endpoint; `manage` implies it and also changes things.
+   * `publish` and `approvals:own` are never implied (docs/iam.md, "API keys in the policy path"). */
+  scopes?: Array<"agui:run" | "mcp" | "manage" | "otlp" | "publish" | "approvals:own">;
   /** Leave both out for a tenant-wide key; giving one restricts the key on both. */
   agent_ids?: string[];
   workflow_ids?: string[];
@@ -88,6 +89,10 @@ export interface ApiKeyFormInput {
   manage?: boolean;
   /** Adds the `otlp` scope (send OpenTelemetry traces to POST /api/v1/otlp/v1/traces). */
   otlp?: boolean;
+  /** Adds the `publish` scope (publish and archive agents and workflows). */
+  publish?: boolean;
+  /** Adds the `approvals:own` scope (decide approvals of the runs this key starts). */
+  approvals?: boolean;
 }
 
 export type ApiKeyFormResult = { ok: true; body: ApiKeyCreate } | { ok: false; message: string };
@@ -104,7 +109,8 @@ export function buildApiKeyCreate(input: ApiKeyFormInput, now: Date = new Date()
   const body: ApiKeyCreate = { name };
   if (input.manage) body.scopes = ["agui:run", "mcp", "manage"];
   else if (input.mcp) body.scopes = ["agui:run", "mcp"];
-  if (input.otlp) body.scopes = [...(body.scopes ?? ["agui:run"]), "otlp"];
+  const extra = [input.otlp && "otlp", input.publish && "publish", input.approvals && "approvals:own"] as const;
+  for (const scope of extra) if (scope) body.scopes = [...(body.scopes ?? ["agui:run"]), scope];
   if (input.access === "some") {
     if (input.agentIds.length === 0 && input.workflowIds.length === 0) {
       return { ok: false, message: "Pick at least one agent or workflow, or allow all of them." };

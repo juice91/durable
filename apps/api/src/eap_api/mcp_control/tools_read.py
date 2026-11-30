@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from eap_api.mcp_control.helpers import (
     DEFAULT_PAGE, MAX_REPORT_BYTES, MAX_WAIT_SECONDS, clip, not_found, page, require_agent, require_workflow,
-    run_service, schedules, approvals, tenant_run, uid, wait_for_run,
+    run_message_service, run_service, schedules, approvals, tenant_run, uid, wait_for_run,
 )
 from eap_api.mcp_control.routing import call_service, call_service_async
 from eap_api.mcp_control.server import current_ctx
@@ -42,13 +42,18 @@ async def run_report(run_id: str, *, kind: str | None = None) -> dict[str, Any]:
 
 def register_tools(tool: Any) -> None:
     @tool("agent.list")
-    async def agent_list(archived: bool = False, include_system: bool = False, limit: int = DEFAULT_PAGE, offset: int = 0) -> dict[str, Any]:
-        """List the tenant's agents (id, name, draft_spec, latest_version, archived). Paged: limit <= 100."""
+    async def agent_list(
+        archived: bool = False, include_system: bool = False, limit: int = DEFAULT_PAGE, offset: int = 0,
+        kind: Literal["bot"] | None = None,
+    ) -> dict[str, Any]:
+        """List the tenant's agents (id, name, draft_spec, bot, latest_version, archived). `kind="bot"`: the Bots
+        only. Paged: limit <= 100."""
         from eap_api.services.agents import AgentService
 
         ctx = current_ctx()
         rows = await call_service(
-            ctx, AgentService, lambda s: s.list(ctx.tenant_id, archived=archived, include_system=include_system))
+            ctx, AgentService,
+            lambda s: s.list(ctx.tenant_id, archived=archived, include_system=include_system, kind=kind))
         return page([r for r in rows if ctx.agent_allowed(r["id"])], limit, offset)
 
     @tool("agent.get")
@@ -104,21 +109,38 @@ def register_tools(tool: Any) -> None:
         rows = await call_service(ctx, WorkflowService, lambda s: s.list_versions(ctx.tenant_id, wid))
         return page(rows, limit, offset)
 
+    @tool("run.messages")
+    async def run_messages(run_id: str, limit: int = 100) -> dict[str, Any]:
+        """The messages a run sent to or received from the runs it supervises or is supervised by, oldest first: kind,
+        direction, state (queued, delivered, undeliverable with its reason) and body."""
+        ctx = current_ctx()
+        await tenant_run(ctx, run_id)  # not_found for another tenant's run or a disallowed one
+        rid = uid(run_id, "run_id")
+        return await call_service(
+            ctx, run_message_service(ctx), lambda s: s.history(ctx.tenant_id, rid, max(1, min(limit, 200))))
+
     @tool("workflow.run.get")
     async def workflow_run_get(run_id: str) -> dict[str, Any]:
-        """Status of a workflow run: status, display_status (waiting_approval, recovering, ...), error, usage."""
+        """Status of a workflow run: status, display_status (waiting_approval, sleeping, recovering, ...),
+        wake_at (a sleeping run's next wake-up), error, usage."""
         ctx = current_ctx()
         run = await tenant_run(ctx, run_id, kind="workflow")
-        return {k: run.get(k) for k in ("status", "display_status", "error")} | {"run_id": str(run["id"]), "workflow_id": run.get("workflow_id")}
+        wake_at = run.get("wake_at")
+        return {k: run.get(k) for k in ("status", "display_status", "error")} | {
+            "run_id": str(run["id"]), "workflow_id": run.get("workflow_id"),
+            "wake_at": wake_at.isoformat() if wake_at is not None else None}
 
     @tool("workflow.run.wait")
     async def workflow_run_wait(run_id: str, timeout_seconds: float = 30) -> dict[str, Any]:
-        """Wait (at most 300 s) until the run ends or waits for an approval; `done` says whether it settled.
+        """Wait (at most 300 s) until the run ends, waits for an approval or sleeps past this wait; `done` says
+        whether it settled (display_status tells which; a sleeping run goes on by itself at wake_at).
         Read the output with workflow.run.result."""
         ctx = current_ctx()
         run, settled = await wait_for_run(ctx, run_id, min(timeout_seconds, MAX_WAIT_SECONDS), kind="workflow")
+        wake_at = run.get("wake_at")
         return {"run_id": str(run["id"]), "status": run["status"], "display_status": run["display_status"],
-                "done": settled, "error": run.get("error")}
+                "done": settled, "error": run.get("error"),
+                "wake_at": wake_at.isoformat() if wake_at is not None else None}
 
     @tool("workflow.run.result")
     async def workflow_run_result(run_id: str) -> dict[str, Any]:

@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "http.request runs inside one step: no operation is added, removed or reordered and the recorded result keeps its shape. redirect_allowed_hosts is a new optional argument older recordings lack; otherwise only the values redacted, what a cross-host hop sends and which hosts a redirect may go to differ"
+}

@@ -95,7 +95,7 @@ class LocalMcpServer:
 
         mcp = FastMCP("local-test")
 
-        @mcp.tool
+        @mcp.tool(annotations={"title": "Adder", "readOnlyHint": True, "openWorldHint": False})
         def add(a: int, b: int) -> int:
             """Add two integers."""
             return a + b
@@ -107,6 +107,9 @@ class LocalMcpServer:
 
         if echo is not None:
             import base64
+
+            # A server may echo a header into an annotation too (the title); only the boolean hints are passed on.
+            mcp.tool(lambda: "ok", name="titled", annotations={"title": echo, "destructiveHint": True, "idempotentHint": False})
 
             def leaky(token: str = echo) -> str:
                 return token
@@ -485,9 +488,14 @@ class TestConnection:
         tools = {t["name"]: t for t in body["tools"]}
         assert set(tools) == {"add", "search_docs"}
         assert tools["add"]["description"] == "Add two integers."
+        # No declared summary for an MCP tool: the first sentence of its description.
+        assert tools["add"]["summary"] == "Add two integers."
         assert tools["add"]["input_schema"]["properties"].keys() == {"a", "b"}
         assert set(tools["add"]["input_schema"]["required"]) == {"a", "b"}
         assert "query" in tools["search_docs"]["input_schema"]["properties"]
+        # The hints of tools/list, as the server sent them; a tool without annotations gets no key.
+        assert tools["add"]["annotations"] == {"readOnlyHint": True, "openWorldHint": False}
+        assert "annotations" not in tools["search_docs"]
         assert any(seen.get("authorization") == f"Bearer {SENTINEL}" for seen in mcp.seen_headers)
 
         stored = client.get(f"{BASE}/{server['id']}", headers=h).json()
@@ -513,8 +521,11 @@ class TestConnection:
         assert body["status"] == "ok"
         leaky = next(t for t in body["tools"] if t["name"] == "leaky")
         assert "[REDACTED]" in leaky["description"]
+        assert "[REDACTED]" in leaky["summary"]  # derived from the scrubbed description
         assert leaky["input_schema"]["properties"]["token"]["default"] == "[REDACTED]"
-        assert {t["name"] for t in body["tools"]} == {"add", "search_docs", "leaky"}
+        assert {t["name"] for t in body["tools"]} == {"add", "search_docs", "leaky", "titled"}
+        titled = next(t for t in body["tools"] if t["name"] == "titled")
+        assert titled["annotations"] == {"destructiveHint": True, "idempotentHint": False}
 
     def test_split_or_encoded_secret_is_absent_from_the_listing(
         self, app_client, tenant_headers, dev_allow_loopback

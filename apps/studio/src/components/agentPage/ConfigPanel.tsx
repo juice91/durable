@@ -11,7 +11,7 @@ import { Badge } from "@/components/ui/Badge";
 import { AccessSection } from "@/components/access/AccessSection";
 import { DraftDirtyBadge } from "@/components/agents/DraftDirtyBadge";
 import { Button, focusRing } from "@/components/ui/Button";
-import { sectionsOf, type CoreStepId } from "@/components/agents/specSections";
+import { acceptsClientContext, sectionsOf, type CoreStepId } from "@/components/agents/specSections";
 import type { VersionRef } from "@/components/chat/runOptions";
 import type { RunStatus } from "@/lib/runs";
 import { configCounts, effectiveConfig, instructionSegments } from "./agentPageModel";
@@ -31,6 +31,7 @@ import {
   outputOf,
   schemaTypeLabel,
 } from "@/components/agents/agentCapabilities";
+import { supervisionOf, supervisionSummary, WORKFLOW_MANAGEMENT_TOOL } from "@/components/agents/supervision";
 
 /** Editor steps the "Edit" links open (the stepper's `?step=` ids, `stepper/registry.ts`). */
 export type ConfigStep = CoreStepId | (string & {});
@@ -248,6 +249,18 @@ export function ConfigPanel({ agent, versions, versionRef = null, turnStatus = n
             ) : null}
           </Section>
 
+          {spec.tools.includes(WORKFLOW_MANAGEMENT_TOOL) || "supervision" in spec ? (
+            <Section id="supervision" title="Supervision" editHref={edit("tools")}>
+              <ul className="space-y-0.5 text-caption" data-testid="config-supervision">
+                {supervisionSummary(supervisionOf(spec)).map((line) => (
+                  <li key={line} className="break-words">
+                    {line}
+                  </li>
+                ))}
+              </ul>
+            </Section>
+          ) : null}
+
           <Section id="context-fields" title="Request context fields" count={counts.contextFields} editHref={edit("request-context")}>
             {sections.context_fields.length === 0 ? (
               <p className={muted}>None</p>
@@ -260,6 +273,11 @@ export function ConfigPanel({ agent, versions, versionRef = null, turnStatus = n
                 ))}
               </ul>
             )}
+            {acceptsClientContext(spec) ? (
+              <p className={cn("mt-1 text-caption", muted)} data-testid="config-client-context">
+                Accepts page context from AG-UI clients
+              </p>
+            ) : null}
           </Section>
 
           <Section id="processors" title="Processors" count={counts.processors} editHref={edit("processors")}>
