@@ -16,6 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import MemoryStore
 from eap_run_store.memory import TurnText
 
@@ -62,8 +63,9 @@ def mem_tenant(pg, tenant_of):
     yield make
     with pg[1].state.database_engine.begin() as conn:
         for t in made:
-            for table in ("message_embeddings", "memory_observations", "working_memories", "memory_forget_watermarks"):
-                conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": t})
+            delete_tenant_rows(
+                conn, t, "message_embeddings", "memory_observations", "working_memories", "memory_forget_watermarks",
+            )
 
 
 def memory_store(pg) -> MemoryStore:

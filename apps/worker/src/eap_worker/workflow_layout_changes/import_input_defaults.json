@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Input defaults are applied only to specs that carry x-eap-apply-default; no spec published before this build has it, so recovered runs read the same values."
+}

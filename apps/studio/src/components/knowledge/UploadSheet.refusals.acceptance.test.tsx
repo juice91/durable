@@ -4,6 +4,7 @@ import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { detectBinaryType } from "@/lib/knowledge";
+import { DEFAULT_UPLOAD_LIMITS, uploadCapsRead } from "@/test/uploadLimits";
 import { UploadSheet } from "./UploadSheet";
 
 let puts: Array<{ path: string; body: Record<string, unknown> }>;
@@ -21,6 +22,7 @@ beforeEach(() => {
       const body = status >= 400 ? { detail: "boom" } : { document: { id: "d1", latest_version: 1 }, run_id: "r1" };
       return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     }
+    if (path === "/knowledge-upload-limits") return new Response(JSON.stringify(DEFAULT_UPLOAD_LIMITS), { status: 200, headers: { "content-type": "application/json" } });
     return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "content-type": "application/json" } });
   }));
 });
@@ -81,6 +83,7 @@ describe("UploadSheet refusals", () => {
 
   it("labels each refusal chip: Not supported, Empty, Too large, Can't read", async () => {
     const sheet = open();
+    await uploadCapsRead(sheet);
     const big = new File(["x"], "big.md");
     Object.defineProperty(big, "size", { value: 6 * 1024 * 1024 });
     drop(sheet, [new File(["x"], "a.docx"), new File([], "e.md"), big, new File([bytes(0x23, 0x20, 0xff, 0xfe)], "l.md")]);

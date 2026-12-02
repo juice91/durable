@@ -363,7 +363,7 @@ def _touch(session: Session, key_id: str) -> datetime | None:
         .where(
             ApiKeyModel.id == key_id,
             ApiKeyModel.last_used_at.is_(None)
-            | (ApiKeyModel.last_used_at < func.now() - text(f"interval '{LAST_USED_THROTTLE_SECONDS} seconds'")),
+            | (ApiKeyModel.last_used_at < func.now() - timedelta(seconds=LAST_USED_THROTTLE_SECONDS)),
         )
         .values(last_used_at=func.now())
         .returning(ApiKeyModel.last_used_at)

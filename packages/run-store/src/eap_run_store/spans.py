@@ -25,6 +25,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Mapped, mapped_column, sessionmaker
 
 from eap_run_store.cursor import MAX_CURSOR_LENGTH
+from eap_run_store.statement_timeout import set_local_statement_timeout
 from eap_run_store.store import Base, RunModel, run_filter_conditions, visible_runs_condition
 
 
@@ -130,7 +131,7 @@ def _execute(session: Any, statement: Any, slow: bool, timeout_ms: int | None) -
 
     ms = int(timeout_ms or DEFAULT_STATEMENT_TIMEOUT_MS)
     try:
-        session.execute(text(f"SET LOCAL statement_timeout = {ms}"))
+        set_local_statement_timeout(session, ms)
         return session.execute(statement)
     except DBAPIError as exc:
         if getattr(getattr(exc, "orig", None), "sqlstate", None) == "57014":  # query_canceled

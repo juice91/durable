@@ -19,6 +19,7 @@ from typing import Any
 
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import ChunkInput, KnowledgeStore, MemoryStore
 from eap_run_store.memory import TurnText
 
@@ -201,9 +202,9 @@ def cleanup_rm(engine, tenants: list[str]) -> None:
     and conversations; knowledge bases are referenced by kb_ingest runs)."""
     with engine.begin() as conn:
         for tenant in tenants:
-            for table in ("message_embeddings", "memory_observations", "working_memories",
-                          "memory_forget_watermarks"):
-                conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+            delete_tenant_rows(
+                conn, tenant, "message_embeddings", "memory_observations", "working_memories", "memory_forget_watermarks",
+            )
             run_ids = [r[0] for r in conn.execute(text("SELECT id FROM runs WHERE tenant_id = :t"), {"t": tenant})]
             for run_id in run_ids:
                 conn.execute(text("DELETE FROM execution_events WHERE run_id = :r"), {"r": run_id})

@@ -51,7 +51,7 @@ async function openClassify() {
   return screen.getByTestId("step-io-panel");
 }
 
-describe("WorkflowRunView step 說明", () => {
+describe("WorkflowRunView step explanation", () => {
   it("shows the cached note in the step panel", async () => {
     cached = true;
     const panel = await openClassify();
@@ -59,7 +59,7 @@ describe("WorkflowRunView step 說明", () => {
     expect(methods).not.toContain("POST");
   });
 
-  it("offers 產生說明 when missing; one POST on click, then the note", async () => {
+  it("offers Generate explanation when missing; one POST on click, then the note", async () => {
     cached = false;
     const panel = await openClassify();
     const button = await within(panel).findByTestId("step-explanation-generate");

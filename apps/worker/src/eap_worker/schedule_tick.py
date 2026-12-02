@@ -46,7 +46,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from dbos import DBOS
-from sqlalchemy import text
+from sqlalchemy import Text, any_, bindparam, column, select, table, text
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 
 from eap_run_store import DerivedRunMismatch, RunActor, ScheduleStore
@@ -222,12 +223,10 @@ def _dbos_engine_for(url: str) -> Any:
 def _with_workflow_status(ids: list[str]) -> set[str]:
     """Of `ids`, those that have a row in the DBOS system schema's workflow_status."""
     settings = get_runtime().settings
-    schema = settings.dbos_system_schema.replace('"', '""')
+    status = table("workflow_status", column("workflow_uuid"), schema=settings.dbos_system_schema)
+    wanted = bindparam("ids", ids, type_=ARRAY(Text))
     with _dbos_engine_for(settings.dbos_system_database_url).connect() as conn:
-        rows = conn.execute(
-            text(f'SELECT workflow_uuid FROM "{schema}".workflow_status WHERE workflow_uuid = ANY(:ids)'),
-            {"ids": ids},
-        ).all()
+        rows = conn.execute(select(status.c.workflow_uuid).where(status.c.workflow_uuid == any_(wanted))).all()
     return {r[0] for r in rows}
 
 

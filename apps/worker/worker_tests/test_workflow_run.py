@@ -409,3 +409,18 @@ def test_tool_step_non_error_results_are_unchanged(worker, client, tenant, defs,
             assert run["status"] == "completed", run["error"]
         else:
             assert event_rows(worker.engine, run_id)[-1][3]["error_code"] == "output_invalid"
+
+
+def test_a_marked_input_default_is_read_by_a_run_that_leaves_the_input_out(worker, client, tenant, defs):
+    spec = {
+        "name": f"defaults-{uuid.uuid4().hex[:8]}", "description": "d", "start": "done",
+        "input_schema": {"type": "object", "properties": {
+            "to": {"type": "string", "default": "fallback", "x-eap-apply-default": True}}},
+        "steps": [{"id": "done", "type": "tool", "tool_id": "workflow.return",
+                   "input": {"value": {"$ref": "input.to"}}}],
+    }
+    _, run_id = _start(worker, client, tenant, spec, {})
+    run = wait_terminal(worker.run_store, tenant, run_id)
+    assert run["status"] == "completed", run["error"]
+    assert run["output"] == '"fallback"'
+    assert event_rows(worker.engine, run_id)[0][3]["input"] == {}  # the run's input is recorded as given

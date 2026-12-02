@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import RevisionMismatch, ScheduleStore
 from eap_run_store.definitions import (
     publish_agent,
@@ -37,9 +38,9 @@ def tenant(engine):
     t = f"test_tenant_{uuid4().hex[:8]}"
     yield t
     with engine.begin() as conn:
-        for table in ("workflow_schedules", "eval_suites", "scorers", "kb_sources", "settings_connections",
-                      "agent_versions", "workflow_versions", "agents", "workflows"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": t})
+        delete_tenant_rows(
+            conn, t, "workflow_schedules", "eval_suites", "scorers", "kb_sources", "settings_connections", "agent_versions", "workflow_versions", "agents", "workflows",
+        )
 
 
 def test_check_expected_and_mismatch_carries_the_current_revision():

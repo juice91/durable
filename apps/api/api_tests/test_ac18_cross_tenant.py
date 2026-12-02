@@ -488,11 +488,16 @@ SECRET_ROUTES = {
     ("PUT", "/api/v1/secrets/{name}"),
     ("GET", "/api/v1/secrets"),
     ("DELETE", "/api/v1/secrets/{name}"),
+    ("PUT", "/api/v1/secrets/{name}/tags"),
+    ("GET", "/api/v1/secrets/{name}/usages"),
+    ("GET", "/api/v1/agents/{agent_id}/secrets-used"),
+    ("GET", "/api/v1/workflows/{workflow_id}/secrets-used"),
 }
 
 
 def test_secret_routes_are_in_the_inventory_and_closed_to_another_tenant(api, monkeypatch):
-    """Secret input: the three routes are exactly these; tenant B cannot list, delete or resolve A's secret."""
+    """Secret input: the secret routes are exactly these; tenant B cannot list, tag, trace, delete or resolve A's secret,
+    nor read which secrets A's agents and workflows use."""
     from eap_run_store.secrets import SecretStore
     from eap_secrets import KEY_ENV, generate_key, load_keyring
 
@@ -504,6 +509,20 @@ def test_secret_routes_are_in_the_inventory_and_closed_to_another_tenant(api, mo
     try:
         assert client.put(f"{API}/secrets/slack-token", json={"value": "fake-not-real"}, headers=h).status_code == 200
         assert client.get(f"{API}/secrets", headers=other).json() == []
+        assert client.get(f"{API}/secrets?usages=true&tag=theirs", headers=other).json() == []
+        assert client.put(f"{API}/secrets/slack-token/tags", json={"tags": ["theirs"]}, headers=other).status_code == 404
+        assert client.get(f"{API}/secrets/slack-token/usages", headers=other).status_code == 404
+        spec = {"name": "Uses", "input_schema": {"type": "object"}, "start": "a", "steps": [{
+            "id": "a", "type": "tool", "tool_id": "http.request",
+            "input": {"method": "GET", "url": "https://example.com/", "headers": {"A": "secret:slack-token"}}}]}
+        made = client.post(f"{API}/workflows", json={"spec": spec}, headers=h)
+        assert made.status_code == 201, made.text
+        agent = client.post(f"{API}/agents", json={"spec": {"name": "A", "model": {"provider": "test", "name": "echo"}}}, headers=h)
+        assert agent.status_code == 201, agent.text
+        for path in (f"workflows/{made.json()['id']}", f"agents/{agent.json()['id']}"):
+            assert client.get(f"{API}/{path}/secrets-used", headers=h).status_code == 200
+            assert client.get(f"{API}/{path}/secrets-used", headers=other).status_code == 404
+        assert client.get(f"{API}/secrets", headers=h).json()[0]["tags"] == []
         assert client.delete(f"{API}/secrets/slack-token", headers=other).status_code == 404
         assert [s["name"] for s in client.get(f"{API}/secrets", headers=h).json()] == ["slack-token"]
         store = SecretStore(app.state.database_engine, load_keyring())

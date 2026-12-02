@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import ScheduleStore
 from eap_run_store.api_keys import ApiKeyStore
 from eap_run_store.iam_catalog import RunStoreCatalog
@@ -23,8 +24,8 @@ def tenants(engine):
     a, b = f"cat_a_{uuid4().hex[:8]}", f"cat_b_{uuid4().hex[:8]}"
     yield a, b
     with engine.begin() as conn:
-        for table in TABLES:
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id IN (:a, :b)"), {"a": a, "b": b})
+        for tenant in (a, b):
+            delete_tenant_rows(conn, tenant, *TABLES)
 
 
 def _seed(engine, tenant: str, creator: str) -> dict[str, str]:

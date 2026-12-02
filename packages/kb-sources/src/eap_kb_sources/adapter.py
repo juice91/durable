@@ -16,6 +16,7 @@ depends on).
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -23,13 +24,15 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import quote
 
+from eap_knowledge.config import ExtractLimits
+from eap_schemas import settings as platform_settings
+
 Mode = Literal["targeted", "incremental", "full"]
 MODES: tuple[str, ...] = ("targeted", "incremental", "full")
 MAX_CURSOR_BYTES = 8 * 1024
 MAX_TARGETED_PARTS = 100
 MAX_SEGMENT_ERRORS = 50
 MAX_DOCUMENT_KEY_CHARS = 256
-DEFAULT_MAX_DOCUMENT_BYTES = 25 * 1024 * 1024  # the kb_ingest PDF cap
 DEFAULT_DOCUMENT_TYPES = ("datasheet",)
 # Relationships with one document per product (the key has no url hash); the others can have several.
 SINGLE_DOCUMENT_TYPES = frozenset({"datasheet"})
@@ -62,20 +65,33 @@ class ConnectionCheck:
     error_code: str | None = None
 
 
+def document_cap(cap_class: str) -> int:
+    """The knowledge base's configured size cap for a format's `cap_class` (`text`, `structured`, `binary`):
+    EAP_KB_MAX_DOCUMENT_BYTES, EAP_KB_MAX_STRUCTURED_BYTES and EAP_KB_MAX_BINARY_BYTES, as an upload applies them."""
+    text_cap = platform_settings.get("EAP_KB_MAX_DOCUMENT_BYTES")
+    return ExtractLimits.from_env(os.environ).max_bytes_for(cap_class, text_cap)
+
+
+def largest_document_cap() -> int:
+    """The most any document may weigh under the configured caps: the ceiling of a source's own `max_bytes`."""
+    return max(document_cap("text"), document_cap("binary"))
+
+
 @dataclass(frozen=True)
 class DocumentPolicy:
     types: tuple[str, ...] = DEFAULT_DOCUMENT_TYPES
-    max_bytes: int = DEFAULT_MAX_DOCUMENT_BYTES
+    max_bytes: int = field(default_factory=largest_document_cap)
 
     @classmethod
     def from_json(cls, value: Any) -> "DocumentPolicy":
         data = value if isinstance(value, Mapping) else {}
         types = data.get("types")
         kept = tuple(t for t in types if isinstance(t, str) and t) if isinstance(types, (list, tuple)) else ()
+        ceiling = largest_document_cap()
         max_bytes = data.get("max_bytes")
         if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0:
-            max_bytes = DEFAULT_MAX_DOCUMENT_BYTES
-        return cls(types=kept or DEFAULT_DOCUMENT_TYPES, max_bytes=min(max_bytes, DEFAULT_MAX_DOCUMENT_BYTES))
+            max_bytes = ceiling
+        return cls(types=kept or DEFAULT_DOCUMENT_TYPES, max_bytes=min(max_bytes, ceiling))
 
 
 @dataclass(frozen=True)
@@ -260,11 +276,11 @@ def document_key(source_id: str, entity_type: str, external_id: str, relationshi
     ext = _SAFE.sub(lambda m: "%%%02X" % ord(m.group()), ext)
     tail = ""
     if relationship not in SINGLE_DOCUMENT_TYPES:
-        tail = ":" + hashlib.sha1((url or "").encode("utf-8")).hexdigest()[:8]
+        tail = ":" + hashlib.sha1((url or "").encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
     head = f"source:{source_id}:{entity_type}:"
     suffix = f":{relationship}{tail}"
     room = MAX_DOCUMENT_KEY_CHARS - len(head) - len(suffix)
     if len(ext) > room:
-        digest = hashlib.sha1(external_id.encode("utf-8")).hexdigest()[:8]
+        digest = hashlib.sha1(external_id.encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
         ext = ext[: max(1, room - 9)] + "~" + digest
     return head + ext + suffix

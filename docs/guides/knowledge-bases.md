@@ -51,4 +51,8 @@ see [Images in knowledge bases](../knowledge/images.md).
 ## Limits
 
 - A text upload is capped at `EAP_KB_MAX_DOCUMENT_BYTES` (5 MiB by default).
+- YAML and JSON are capped at `EAP_KB_MAX_STRUCTURED_BYTES` (2 MiB by default), and never above the text cap.
+- A PDF is capped at `EAP_KB_MAX_BINARY_BYTES` (25 MiB by default).
+- `GET /api/v1/knowledge-upload-limits` answers the three caps in force (`text_bytes`, `structured_bytes`,
+  `binary_bytes`). Studio's upload sheet states and pre-checks these.
 - Each ingest run has a token budget, `EAP_KB_MAX_INGEST_TOKENS`.

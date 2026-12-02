@@ -11,6 +11,7 @@ from sqlalchemy import text
 from .run_helpers import requires_pg
 from .test_knowledge_api import API, MD, _create_kb, _put, kb_cleanup, _knowledge_env  # noqa: F401 - fixtures
 from .test_runs import SPEC, fake_dbos, pg, tenant_of, stream_settings, deltas  # noqa: F401 - fixtures
+from eap_db.testing import count_tenant_rows
 
 pytestmark = requires_pg
 
@@ -30,7 +31,7 @@ def _snapshot(client, headers, kb_id):
 def _counts(app, tenant):
     with app.state.database_engine.connect() as conn:
         return [
-            conn.execute(text(f"SELECT count(*) FROM {t} WHERE tenant_id = :t"), {"t": tenant}).scalar_one()
+            count_tenant_rows(conn, tenant, t)
             for t in ("knowledge_bases", "kb_documents", "runs")
         ]
 

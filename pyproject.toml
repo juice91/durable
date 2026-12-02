@@ -1,6 +1,6 @@
 [project]
 name = "pydanticos"
-version = "0.5.0"
+version = "0.6.0"
 description = "PydanticOS - Enterprise Agent Platform"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -26,7 +26,7 @@ eap-schemas = { workspace = true }
 eap-mcp-runtime = { workspace = true }
 
 [tool.importlinter]
-root_packages = ["eap_schemas", "eap_runtime", "eap_run_store", "eap_api", "eap_worker", "eap_observability", "eap_db", "eap_secrets", "eap_processors", "eap_knowledge", "eap_pricing", "eap_mcp_runtime", "eap_kb_sources", "eap_iam", "eap_iam_apikey", "eap_iam_cfaccess", "eap_iam_devloopback", "eap_iam_localadmin", "eap_iam_openaccess", "eap_iam_openfga", "eap_iam_webhook", "eap_iam_zitadel", "eap_inbound", "eap_connected_accounts"]
+root_packages = ["eap_schemas", "eap_runtime", "eap_run_store", "eap_api", "eap_worker", "eap_observability", "eap_db", "eap_secrets", "eap_processors", "eap_knowledge", "eap_pricing", "eap_mcp_runtime", "eap_kb_sources", "eap_iam", "eap_iam_apikey", "eap_iam_cfaccess", "eap_iam_devloopback", "eap_iam_localadmin", "eap_iam_openaccess", "eap_iam_openfga", "eap_iam_webhook", "eap_iam_zitadel", "eap_inbound", "eap_connected_accounts", "eap_workflow_import"]
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
@@ -56,7 +56,7 @@ forbidden_modules = ["eap_worker", "eap_runtime", "pydantic_ai"]
 [[tool.importlinter.contracts]]
 name = "Only eap_observability may import OpenTelemetry"
 type = "forbidden"
-source_modules = ["eap_schemas", "eap_runtime", "eap_run_store", "eap_api", "eap_worker", "eap_db", "eap_secrets", "eap_processors", "eap_knowledge", "eap_pricing", "eap_kb_sources", "eap_connected_accounts"]
+source_modules = ["eap_schemas", "eap_runtime", "eap_run_store", "eap_api", "eap_worker", "eap_db", "eap_secrets", "eap_processors", "eap_knowledge", "eap_pricing", "eap_kb_sources", "eap_connected_accounts", "eap_workflow_import"]
 forbidden_modules = ["opentelemetry"]
 # Direct imports only: the sanctioned path is eap_api/eap_worker -> eap_observability -> opentelemetry.
 # Every other root package is a source here, so any indirect chain must still end in a direct
@@ -98,6 +98,7 @@ type = "forbidden"
 source_modules = [
     "eap_schemas", "eap_runtime", "eap_run_store", "eap_api", "eap_worker", "eap_observability", "eap_db",
     "eap_secrets", "eap_processors", "eap_knowledge", "eap_pricing", "eap_mcp_runtime", "eap_kb_sources", "eap_connected_accounts", "eap_iam",
+    "eap_workflow_import",
 ]
 forbidden_modules = ["eap_iam_apikey", "eap_iam_cfaccess", "eap_iam_devloopback", "eap_iam_localadmin", "eap_iam_openaccess", "eap_iam_openfga", "eap_iam_webhook", "eap_iam_zitadel"]
 
@@ -166,7 +167,7 @@ type = "forbidden"
 # D19: ag-ui-protocol is used only inside eap_api.ag_ui; data reaching the run row and the worker
 # uses eap_schemas.client_tools. Direct imports only: the rest of eap_api reaches ag_ui through
 # eap_api.ag_ui (the sanctioned path), and the other roots may not import eap_api at all.
-source_modules = ["eap_schemas", "eap_runtime", "eap_run_store", "eap_api", "eap_worker", "eap_observability", "eap_db", "eap_secrets", "eap_processors", "eap_knowledge", "eap_pricing", "eap_mcp_runtime", "eap_kb_sources", "eap_iam", "eap_iam_apikey", "eap_iam_cfaccess", "eap_iam_devloopback", "eap_iam_localadmin", "eap_iam_openaccess", "eap_iam_openfga", "eap_iam_webhook", "eap_iam_zitadel", "eap_inbound", "eap_connected_accounts"]
+source_modules = ["eap_schemas", "eap_runtime", "eap_run_store", "eap_api", "eap_worker", "eap_observability", "eap_db", "eap_secrets", "eap_processors", "eap_knowledge", "eap_pricing", "eap_mcp_runtime", "eap_kb_sources", "eap_iam", "eap_iam_apikey", "eap_iam_cfaccess", "eap_iam_devloopback", "eap_iam_localadmin", "eap_iam_openaccess", "eap_iam_openfga", "eap_iam_webhook", "eap_iam_zitadel", "eap_inbound", "eap_connected_accounts", "eap_workflow_import"]
 forbidden_modules = ["ag_ui"]
 ignore_imports = ["eap_api.ag_ui -> ag_ui", "eap_api.ag_ui.** -> ag_ui"]
 unmatched_ignore_imports_alerting = "none"  # eap_api.ag_ui arrives with AGUI.4
@@ -216,7 +217,7 @@ name = "Only eap_worker imports pydantic_evals"
 type = "forbidden"
 # AC.11: the eval runtime uses pydantic_evals' evaluator classes standalone. The API validates suites
 # with eap_schemas.evals and reads and writes the dataset file format itself, without the library.
-source_modules = ["eap_schemas", "eap_runtime", "eap_run_store", "eap_api", "eap_observability", "eap_db", "eap_secrets", "eap_processors", "eap_knowledge", "eap_pricing"]
+source_modules = ["eap_schemas", "eap_runtime", "eap_run_store", "eap_api", "eap_observability", "eap_db", "eap_secrets", "eap_processors", "eap_knowledge", "eap_pricing", "eap_workflow_import"]
 forbidden_modules = ["pydantic_evals"]
 
 [[tool.importlinter.contracts]]
@@ -309,4 +310,15 @@ source_modules = ["eap_connected_accounts"]
 forbidden_modules = [
     "eap_runtime", "eap_run_store", "eap_api", "eap_worker", "eap_db", "eap_observability",
     "fastapi", "starlette", "sqlalchemy", "psycopg", "pydantic_ai", "fastmcp", "mcp", "dbos", "opentelemetry",
+]
+
+[[tool.importlinter.contracts]]
+name = "Workflow import is pure: eap_schemas, Pydantic and YAML, no platform, web, database, network or agent imports"
+type = "forbidden"
+# The API runs the converters on files from strangers: they read bytes and return drafts, nothing else.
+source_modules = ["eap_workflow_import"]
+forbidden_modules = [
+    "eap_runtime", "eap_run_store", "eap_api", "eap_worker", "eap_db", "eap_observability", "eap_secrets", "eap_iam",
+    "eap_connected_accounts", "eap_kb_sources", "fastapi", "starlette", "sqlalchemy", "psycopg", "pydantic_ai",
+    "fastmcp", "mcp", "dbos", "httpx", "httpx2", "requests", "opentelemetry", "anthropic", "openai",
 ]

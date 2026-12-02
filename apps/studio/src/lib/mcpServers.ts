@@ -26,6 +26,8 @@ export interface McpServer {
   env_names?: string[];
   /** Managed servers: the idle sweep never stops the runtime. */
   keep_warm?: boolean;
+  /** Managed servers: minutes unused before the platform stops the runtime; null when idle stop is off. */
+  idle_stop_minutes?: number | null;
   /** The optimistic-concurrency token (`ETag`); see revisions.ts. */
   revision?: number;
 }
@@ -178,6 +180,14 @@ const ERROR_MESSAGES: Record<string, string> = {
   runtime_starting: "The server is starting. Test again in a moment.",
   runtime_not_running: "The server's runtime is not running. Open the Runtime tab to see why.",
 };
+
+/** What happens to a managed server without "Keep running", from the deployment's idle stop setting (`idle_stop_minutes`:
+ *  null when it is off, absent when the API does not say). */
+export function idleStopHint(minutes: number | null | undefined): string {
+  if (minutes === null) return "Idle stop is off on this deployment: the platform does not stop idle servers, so this setting has no effect while it stays off.";
+  const after = typeof minutes === "number" ? `for ${minutes} ${minutes === 1 ? "minute" : "minutes"}` : "for a while";
+  return `Without this the platform stops the server after it has been idle ${after}, and the next test or agent run starts it again.`;
+}
 
 /** The success line of a test that had to start the server first (an idle sweep had stopped it). */
 export function describeStartedTest(runtime: McpTestRuntime | undefined): string | null {

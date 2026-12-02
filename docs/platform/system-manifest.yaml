@@ -78,11 +78,14 @@ generated:
   - architect.archive_agent
   - architect.archive_workflow
   - architect.attach_scorer
+  - architect.connect_mcp_server
   - architect.create_eval_suite
+  - architect.install_mcp_server
   - architect.publish_agent
   - architect.publish_workflow
   - architect.restore_agent_version
   - architect.restore_workflow_version
+  - architect.set_mcp_server_state
   - architect.set_workflow_schedule
   - architect.start_eval_run
   context_budget:
@@ -102,6 +105,7 @@ generated:
   - final_result
   - fs.
   - host.
+  - import.
   - kb.
   - knowledge.
   - knowledge_search
@@ -126,12 +130,8 @@ generated:
   - alternatives: []
     designed_in: null
     entry_ids:
-    - step.approval
-    - step.input
-    - step.foreach
-    - step.loop
     - step.evaluate
-    id: gap.architect_foreach_loop
+    id: gap.architect_evaluate
     status: architect_format
   - alternatives:
     - trigger.schedule
@@ -214,6 +214,10 @@ generated:
     - branch
     - sleep
     - workflow
+    - foreach
+    - loop
+    - approval
+    - input
     platform:
     - agent
     - tool
@@ -247,6 +251,11 @@ generated:
     scope: architect_only
     side_effect: true
     writable_by_architect: false
+  - id: architect.connect_mcp_server
+    requires_approval: true
+    scope: architect_only
+    side_effect: true
+    writable_by_architect: false
   - id: architect.create_eval_suite
     requires_approval: true
     scope: architect_only
@@ -261,6 +270,11 @@ generated:
     requires_approval: false
     scope: architect_only
     side_effect: false
+    writable_by_architect: false
+  - id: architect.install_mcp_server
+    requires_approval: true
+    scope: architect_only
+    side_effect: true
     writable_by_architect: false
   - id: architect.list_agent_versions
     requires_approval: false
@@ -288,6 +302,16 @@ generated:
     side_effect: false
     writable_by_architect: false
   - id: architect.list_eval_suites
+    requires_approval: false
+    scope: architect_only
+    side_effect: false
+    writable_by_architect: false
+  - id: architect.list_mcp_catalog
+    requires_approval: false
+    scope: architect_only
+    side_effect: false
+    writable_by_architect: false
+  - id: architect.list_mcp_servers
     requires_approval: false
     scope: architect_only
     side_effect: false
@@ -331,6 +355,11 @@ generated:
     requires_approval: false
     scope: architect_only
     side_effect: false
+    writable_by_architect: false
+  - id: architect.set_mcp_server_state
+    requires_approval: true
+    scope: architect_only
+    side_effect: true
     writable_by_architect: false
   - id: architect.set_workflow_schedule
     requires_approval: true

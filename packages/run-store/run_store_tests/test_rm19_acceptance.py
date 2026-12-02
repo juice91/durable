@@ -14,6 +14,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store.metrics import OPERATIONS, MetricsQuery, MetricsRangeError, MetricsStore
 
 BASE = datetime(2026, 6, 1, tzinfo=timezone.utc)
@@ -74,8 +75,7 @@ def insert_req(conn, tenant, run_id, key, op, inp=1, out=0, cost=None, model="te
 def cleanup(engine, *tenants):
     with engine.begin() as conn:
         for t in tenants:
-            for table in ("run_model_requests", "runs"):
-                conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": t})
+            delete_tenant_rows(conn, t, "run_model_requests", "runs")
             conn.execute(text("DELETE FROM knowledge_bases WHERE tenant_id = :t"), {"t": t})
 
 

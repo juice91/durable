@@ -156,11 +156,10 @@ An API key is `Authorization: Bearer pos_<id>_<secret>`.
 Create one in Studio (Settings → API keys) or with `POST /api/v1/api-keys`. The plaintext is shown
 **once**, when the key is created; only a hash is stored.
 
-- **Keys can only be created through a dev-mode API until enterprise auth exists.** The key
-  management routes (`/api/v1/api-keys`) take Studio's dev bearer, which only an API started with
-  `EAP_AUTH_MODE=dev` accepts. A production API runs with `EAP_AUTH_MODE=api_key`: there, API keys
-  on `/api/v1/ag-ui/*` are the only credential, every other route answers 401, and `/healthz` is
-  the only route without credentials. Create keys with a dev-mode API on the same database.
+- **A signed-in person manages keys.** The key management routes (`/api/v1/api-keys`) take a user of the configured
+  identity providers (or the dev bearer in dev mode), and the policy decides: with `openfga`, an admin. The deprecated
+  `EAP_AUTH_MODE=api_key` has no user provider: there, API keys on `/api/v1/ag-ui/*` are the only credential and every
+  other route answers 401, so create keys under `production` first.
 - A key works only on `/api/v1/ag-ui/*`. It can be limited to some agents and workflows (an agent
   outside the list is 404 `Agent not found`, the same answer as an unknown or another tenant's
   agent), given an expiry, and revoked. A revoked key gets 401 on its next request; an open stream
@@ -225,10 +224,29 @@ stream) is not run twice. Re-sending the latest recorded user message alone unde
   answers 410 `attachment_gone` when a row's blob is missing. Send it in a user
   message as `{"type": "image" | "document", "source": {"type": "url", "value": "/api/v1/attachments/{id}",
   "mimeType": ...}, "metadata": {"filename": ...}}`. Up to 5 per message; one attachment belongs to one
-  message. 422 `attachment_not_found`, `attachment_in_use`, `attachment_unsupported_by_model` (images and
-  PDFs need a model that takes them; text files are inlined for any model). Thread GET and snapshots
+  message. 422 `attachment_not_found`, `attachment_in_use`, `attachment_unsupported_by_model` (images
+  need a model [known to take them](guides/agents.md#models-and-images): a known family, your declaration or a
+  probe; the message names the model and how to enable it; a PDF and a text file are accepted for any model). Thread GET and snapshots
   return the same parts on the user message. `GET /api/v1/attachments/{id}` returns the bytes
   (tenant-scoped, `nosniff`).
+- **PDFs: the file or its text.** A model is sent the PDF itself only when its PDF input is known: a family
+  the platform knows (Claude on the `anthropic` provider, the scripted
+  test models) or a model you declare in `EAP_PDF_INPUT_MODELS` (`provider:name` or `provider:*`, comma
+  separated; [configuration](configuration.md)). What a LiteLLM gateway reports (`supports_pdf_input`)
+  is its own configuration and is not trusted for this: `capabilities.pdf` is `false` unless one of the two says yes. Every other model is sent the PDF's **text**,
+  extracted on the server in the sandbox that reads knowledge base documents (the same `EAP_KB_*` limits and
+  `EAP_KB_EXTRACT_CONCURRENCY` gate), as one text part: the file name, `[page N]` before each page's text,
+  and a note wherever something is missing. At most `EAP_CHAT_PDF_TEXT_MAX_PAGES` pages (default 200) are read
+  and `EAP_CHAT_PDF_TEXT_MAX_CHARS` characters (default 100,000) of each file are included. There is no OCR,
+  and pages are not sent as images, even to a model that takes images: a scanned PDF, or one that cannot be
+  read (password, damaged, over a limit), gives the model a note saying so, and the run goes on.
+  - The worker records the text once, as the result of a durable step: a recovered run gets the same text
+    without reading the file again. The text is stored with the run's messages, as a text file's content is
+    (so later turns of the conversation see it, within `EAP_MAX_HISTORY_BYTES`), and it is not logged.
+    Like text files, it does not pass the agent's input processors.
+  - Each converted file writes the run event `attachment_text` (`attachment_id`, `status` `extracted` |
+    `no_text` | `unreadable`, `reason`, `pages`, `pages_read`, `chars`, `truncated`; never text or the file
+    name), sent to AG-UI clients as the custom event `pydanticos.attachment_text` (without `chars`).
 - **Attachments with an API key.** The dev routes refuse a key, so a key uses their AG-UI twins, with the
   same limits and codes: `POST /api/v1/ag-ui/attachments` (multipart field `file`, scope `agui:run`)
   and `GET /api/v1/ag-ui/attachments/{id}`; after migration 0023 the key can also discard an unsent
@@ -295,7 +313,7 @@ Events are standard AG-UI 1.0. In short:
 
 Durable extras are `CUSTOM` events named `pydanticos.*` (`run`, `status` with `running` /
 `recovering` / `waiting_approval`, `waiting`, `approval_required`, `approval_decided`, `model`,
-`output_retry`, `processor_result`). Nothing a client needs exists only in a `CUSTOM` event; you can
+`output_retry`, `processor_result`, `attachment_text`). Nothing a client needs exists only in a `CUSTOM` event; you can
 ignore them. Cost and metrics are never pushed: read them from the native run API by the `run_id`
 in `pydanticos.run`. Reasoning is not streamed.
 

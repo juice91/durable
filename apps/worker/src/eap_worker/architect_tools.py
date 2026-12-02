@@ -10,7 +10,9 @@ Read tools (no approval): `architect.list_approved_tools`, `list_created_agents`
 waits for a person): `architect.publish_agent`, `restore_agent_version`, `archive_agent`,
 `publish_workflow`, `restore_workflow_version`, `archive_workflow`, `set_workflow_schedule`, and the test-suite
 tools `create_eval_suite`, `add_eval_case`, `attach_scorer`, `start_eval_run` (logic in `eap_worker.architect_evals`;
-`list_eval_suites` and `get_eval_run` are their ungated reads).
+`list_eval_suites` and `get_eval_run` are their ungated reads), and the MCP server tools `install_mcp_server`,
+`connect_mcp_server`, `set_mcp_server_state` (logic in `eap_worker.architect_mcp`, which calls the control plane;
+`list_mcp_catalog` and `list_mcp_servers` are their ungated reads).
 
 The gated tools hold no logic of their own: publish, restore and archive are the functions of
 `eap_run_store.definitions`, the same ones the API routes call, run in one transaction with the
@@ -50,17 +52,21 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic_ai import RunContext
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import text
+from sqlalchemy import false, not_, select, text
+from sqlalchemy import insert as sql_insert
+from sqlalchemy import update as sql_update
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.sql.expression import Insert, Select, Update
 
 from eap_run_store import RevisionMismatch, ScheduleNameConflict, ScheduleStore, definitions
 from eap_run_store.definition_errors import DefinitionError
+from eap_run_store.definition_tables import BY_KIND
 from eap_runtime import RunDeps, ToolRegistry, run_side_effect
 from eap_schemas.secrets import SecretArguments
 from eap_worker.guarded_call import agent_call_key
 from eap_schemas import AgentSpec, reserved_tool_name_conflicts
-from eap_schemas.workflows import MAX_STEPS
+from eap_schemas.workflows import MAX_LOOP_ITERATIONS, MAX_STEPS
 from eap_schemas.architect import (
     ARCHITECT_GATED_TOOL_IDS,
     RESERVED_AGENT_IDS,
@@ -68,6 +74,7 @@ from eap_schemas.architect import (
     ARCHITECT_STATED_SECTIONS,
     ArchitectAgentSpec,
     ArchitectWorkflowSpec,
+    added_todos,
     compile_agent,
     compile_workflow,
     as_uuid,
@@ -75,8 +82,9 @@ from eap_schemas.architect import (
     slugify,
 )
 
-from eap_worker import architect_evals
+from eap_worker import architect_evals, architect_mcp
 from eap_worker.architect_allowlist import approved_for_tenant
+from eap_worker.import_resolution import resolution_guard, resolution_of
 from eap_worker.read_only import is_read_only, refusal
 from eap_worker.tool_calling_reports import tool_calling_reports
 from eap_worker.system_context import snapshot_hash_of
@@ -97,6 +105,8 @@ TOOL_IDS = (
     "architect.save_workflow",
     "architect.list_eval_suites",
     "architect.get_eval_run",
+    "architect.list_mcp_catalog",
+    "architect.list_mcp_servers",
     "architect.publish_agent",
     "architect.restore_agent_version",
     "architect.archive_agent",
@@ -108,6 +118,9 @@ TOOL_IDS = (
     "architect.add_eval_case",
     "architect.attach_scorer",
     "architect.start_eval_run",
+    "architect.install_mcp_server",
+    "architect.connect_mcp_server",
+    "architect.set_mcp_server_state",
 )
 # The tools that go live: the seed lists them in the Architect's approvals.tools.
 GATED_TOOL_IDS = ARCHITECT_GATED_TOOL_IDS
@@ -139,8 +152,10 @@ STEP_KINDS: list[dict[str, Any]] = [
     },
     {
         "kind": "parallel",
-        "fields": {"id": "step id", "branches": "2 to 4 agent steps (id, agent, prompt) that run together"},
-        "description": "Run agent steps at the same time. The step after it starts when all have finished, "
+        "fields": {"id": "step id", "branches": "2 to 4 steps that run together: an agent step (id, agent, and prompt "
+                   "or input; kind may be left out), a tool, workflow or sleep step, or a todo kept from an import; "
+                   "none has a next"},
+        "description": "Run steps at the same time. The step after it starts when all have finished, "
         "so a parallel step cannot be last; that step reads each branch as {{steps.<branch id>}}.",
     },
     {
@@ -195,6 +210,71 @@ STEP_KINDS: list[dict[str, Any]] = [
         "description": "Go to one of several steps. A branch has no output and no next. Use it to end early: send the "
         "unwanted case to a workflow.return step, the rest to the following step.",
     },
+    {
+        "kind": "foreach",
+        "fields": {
+            "id": "step id",
+            "items": "the list: a whole-value placeholder such as {{steps.<id>}}, or {\"$ref\": \"input.<field>\"}",
+            "max_items": f"required, 1 to {MAX_LOOP_ITERATIONS}: a longer list fails the step",
+            "concurrency": "optional, 1 (default) to 8 items at once",
+            "on_item_error": "optional: \"fail\" (default) or \"collect\" (the error takes the item's place)",
+            "body": "{\"steps\": [...], \"start\": optional}: agent, tool, workflow, branch, sleep and todo steps, and "
+            "one level of nested foreach or loop; a body step reads the item as {\"$ref\": \"loop.<id>.item\"} and its "
+            "index as loop.<id>.index",
+            "next": "optional: a step id, or \"end\"; absent means the following step",
+        },
+        "description": "Run the body once per item. The output is the list of each item's last body output, in order; "
+        "steps after the loop read steps.<id>.output, never a body step. No approval, input or parallel step in a body.",
+    },
+    {
+        "kind": "loop",
+        "fields": {
+            "id": "step id",
+            "while": "a condition checked before each round, or",
+            "until": "a condition checked after each round; exactly one of while and until",
+            "max_iterations": f"required, 1 to {MAX_LOOP_ITERATIONS}",
+            "on_max_iterations": "optional: \"fail\" (default) or \"exit\"",
+            "state": "optional: the first round's state, read in the body as loop.<id>.state.<field>",
+            "carry": "optional: the next round's state, built from the body's outputs",
+            "body": "as in foreach",
+            "next": "optional: a step id, or \"end\"; absent means the following step",
+        },
+        "description": "Repeat the body. Output: iterations, exited, last, state.",
+    },
+    {
+        "kind": "approval",
+        "fields": {
+            "id": "step id",
+            "prompt": "what the person is asked to approve",
+            "timeout": "seconds or ISO 8601 up to \"P90D\" (or give deadline, a time with an offset); exactly one",
+            "on_timeout": "optional: \"fail\" (default), \"continue\" (needs timeout_next), \"approve\" or \"reject\"; "
+            "choose approve only when the person asked for that",
+            "next": "optional: a step id, or \"end\"; absent means the following step",
+        },
+        "description": "Wait for a person's approval; a rejection ends the run. {{previous}} stays the answer before it.",
+    },
+    {
+        "kind": "input",
+        "fields": {
+            "id": "step id",
+            "prompt": "what the person is asked for",
+            "resume_schema": "a JSON Schema object the submitted data must fit",
+            "timeout": "seconds or ISO 8601 up to \"P90D\" (or give deadline); exactly one",
+            "on_timeout": "optional: \"fail\" (default), \"continue\" (needs timeout_next) or \"default\" (needs "
+            "default_data)",
+            "next": "optional: a step id, or \"end\"; absent means the following step",
+        },
+        "description": "Wait for a person's data. Output: steps.<id>.output.data.<field>.",
+    },
+    {
+        "kind": "todo",
+        "fields": {
+            "id": "step id", "source_node_type": "the node type of the imported file", "reason": "a fixed code",
+            "next": "optional: a step id, or \"end\"; absent means the following step",
+        },
+        "description": "An unfinished part of an imported workflow. Never write a new one: keep it exactly as it is, or "
+        "replace it with real steps. The draft saves; publishing is refused while one remains.",
+    },
 ]
 PLACEHOLDERS = {
     "{{input}}": "the text the workflow was started with (only when the workflow has no input_schema)",
@@ -202,9 +282,12 @@ PLACEHOLDERS = {
     "{{steps.<id>}}": "the answer of an earlier step, or of a branch of an earlier parallel step",
 }
 LIMITS = {
-    "steps": f"1 to {MAX_STEPS}; they run in list order unless a step has next or a branch chooses",
+    "steps": f"1 to {MAX_STEPS} (parallel branches and loop body steps count); they run in list order unless a step has "
+    "next or a branch chooses",
     "branches": "2 to 4 per parallel step",
-    "loops_conditions_code": "loops and code steps are not supported; conditions are branch steps",
+    "loops": "foreach and loop steps nest at most two deep; no loop, approval or input step inside a parallel branch or "
+    "a loop body except a nested loop",
+    "code": "code and evaluate steps are not supported; conditions are branch steps and loop conditions",
     "max_run_duration": "optional, beside steps: how long one run may live (seconds or ISO 8601, at most \"P365D\"). "
     "Without it a run gets the platform's default plus its longest single wait; no step or wait outlives it",
 }
@@ -323,55 +406,97 @@ def _marked(created_via: str | None) -> bool:
 
 
 class _Kind:
-    """The SQL of one definition kind (agents or workflows); `table` and `versions` are fixed names."""
+    """The statements of one definition kind (agents or workflows), built on its tables."""
 
-    def __init__(self, table: str, versions: str, fk: str) -> None:
-        self.table, self.versions, self.fk = table, versions, fk
-        columns = f"id, slug, name, draft_spec, archived, revision, {'builtin' if table == 'agents' else 'false AS builtin'}"
-        self.by_slug = text(f"SELECT {columns} FROM {table} WHERE tenant_id = :t AND slug = :s")
-        # A reference may also be the row's UUID (`uuid` in the listings): only a definition with a slug is the
-        # Architect's, the same rule as by slug.
-        self.by_id = text(f"SELECT {columns} FROM {table} WHERE tenant_id = :t AND id = :s AND slug IS NOT NULL")
-        self.latest = text(
-            f"SELECT version, created_via, spec FROM {versions} WHERE {fk} = :d AND tenant_id = :t "
-            "ORDER BY version DESC LIMIT 1"
-        )
-        self.listing = text(
-            f"SELECT id, slug, name, draft_spec FROM {table} WHERE tenant_id = :t AND slug IS NOT NULL "
-            f"AND NOT archived{' AND NOT builtin' if table == 'agents' else ''} ORDER BY slug"
-        )
-        self.history = text(
-            f"SELECT version, created_via, created_at FROM {versions} WHERE {fk} = :d AND tenant_id = :t "
-            "ORDER BY version DESC"
-        )
-        self.insert = text(
-            f"INSERT INTO {table} (id, tenant_id, name, draft_spec, archived, slug, created_at, updated_at"
-            f"{', builtin' if table == 'agents' else ''}) VALUES (:id, :t, :name, CAST(:spec AS jsonb), false, "
-            f":s, :now, :now{', false' if table == 'agents' else ''})"
-        )
-        self.update = text(
-            f"UPDATE {table} SET name = :name, draft_spec = CAST(:spec AS jsonb), updated_at = :now, "
-            "revision = revision + 1 WHERE id = :id AND tenant_id = :t AND revision = :expected RETURNING revision"
+    def __init__(self, label: str) -> None:
+        self.label = label
+        tables = BY_KIND[label]
+        self.definitions, self._versions = tables.definitions, tables.versions
+        self._owner = tables.versions.c[tables.owner]
+
+    def _rows(self, tenant_id: str, *conditions: Any) -> Select:
+        d = self.definitions
+        builtin = d.c.builtin if "builtin" in d.c else false()
+        return select(
+            d.c.id, d.c.slug, d.c.name, d.c.draft_spec, d.c.archived, d.c.revision, builtin.label("builtin")
+        ).where(d.c.tenant_id == tenant_id, *conditions)
+
+    def by_slug(self, tenant_id: str, slug: str) -> Select:
+        return self._rows(tenant_id, self.definitions.c.slug == slug)
+
+    def by_id(self, tenant_id: str, row_id: str) -> Select:
+        """A reference may also be the row's UUID (`uuid` in the listings): only a definition with a slug is the
+        Architect's, the same rule as by slug."""
+        d = self.definitions
+        return self._rows(tenant_id, d.c.id == row_id, d.c.slug.is_not(None))
+
+    def _of(self, tenant_id: str, row_id: str, *columns: str) -> Select:
+        """`columns` of the definition's versions, newest first."""
+        v = self._versions
+        return (
+            select(*(v.c[name] for name in columns))
+            .where(self._owner == row_id, v.c.tenant_id == tenant_id)
+            .order_by(v.c.version.desc())
         )
 
+    def latest(self, tenant_id: str, row_id: str) -> Select:
+        return self._of(tenant_id, row_id, "version", "created_via", "spec").limit(1)
 
-AGENTS = _Kind("agents", "agent_versions", "agent_id")
-WORKFLOWS = _Kind("workflows", "workflow_versions", "workflow_id")
+    def history(self, tenant_id: str, row_id: str) -> Select:
+        return self._of(tenant_id, row_id, "version", "created_via", "created_at")
+
+    def listing(self, tenant_id: str) -> Select:
+        d = self.definitions
+        conditions = [d.c.tenant_id == tenant_id, d.c.slug.is_not(None), not_(d.c.archived)]
+        if "builtin" in d.c:
+            conditions.append(not_(d.c.builtin))
+        return select(d.c.id, d.c.slug, d.c.name, d.c.draft_spec).where(*conditions).order_by(d.c.slug)
+
+    def insert(
+        self, tenant_id: str, row_id: str, slug: str, name: str, spec: dict[str, Any], now: datetime
+    ) -> Insert:
+        d = self.definitions
+        values: dict[str, Any] = {
+            "id": row_id, "tenant_id": tenant_id, "name": name, "draft_spec": spec, "archived": False,
+            "slug": slug, "created_at": now, "updated_at": now,
+        }
+        if "builtin" in d.c:
+            values["builtin"] = False
+        return sql_insert(d).values(values)
+
+    def update(
+        self, tenant_id: str, row_id: str, name: str, spec: dict[str, Any], now: datetime, expected: int
+    ) -> Update:
+        """The guarded UPDATE of the draft; returns the new revision, or no row when it moved on."""
+        d = self.definitions
+        return (
+            sql_update(d).where(d.c.id == row_id, d.c.tenant_id == tenant_id, d.c.revision == expected)
+            .values(name=name, draft_spec=spec, updated_at=now, revision=d.c.revision + 1)
+            .returning(d.c.revision)
+        )
+
+    def revision(self, tenant_id: str, row_id: str) -> Select:
+        d = self.definitions
+        return select(d.c.revision).where(d.c.id == row_id, d.c.tenant_id == tenant_id)
+
+
+AGENTS = _Kind("agent")
+WORKFLOWS = _Kind("workflow")
 
 
 def _fetch(conn: Connection, kind: _Kind, tenant_id: str, ref: str) -> Any:
     """The Architect's definition named by `ref`, a slug or a UUID (the row's `uuid`); None when there is none."""
     as_id = as_uuid(ref)
-    statement, key = (kind.by_id, as_id) if as_id is not None else (kind.by_slug, ref)
-    return conn.execute(statement, {"t": tenant_id, "s": key}).mappings().first()
+    statement = kind.by_id(tenant_id, as_id) if as_id is not None else kind.by_slug(tenant_id, ref)
+    return conn.execute(statement).mappings().first()
 
 
 def _list_created(engine: Engine, tenant_id: str, kind: _Kind) -> list[dict[str, Any]]:
     out = []
     with engine.connect() as conn:
-        for row in conn.execute(kind.listing, {"t": tenant_id}).mappings().all():
-            history = conn.execute(kind.history, {"d": row["id"], "t": tenant_id}).mappings().all()
-            latest = conn.execute(kind.latest, {"d": row["id"], "t": tenant_id}).mappings().first()
+        for row in conn.execute(kind.listing(tenant_id)).mappings().all():
+            history = conn.execute(kind.history(tenant_id, row["id"])).mappings().all()
+            latest = conn.execute(kind.latest(tenant_id, row["id"])).mappings().first()
             draft = row["draft_spec"] or {}
             out.append({
                 **{k: draft[k] for k in ARCHITECT_STATED_SECTIONS if k in draft},  # an agent's `bot`, `supervision`
@@ -396,7 +521,7 @@ def _list_versions(engine: Engine, tenant_id: str, kind: _Kind, slug: str) -> di
         row = _fetch(conn, kind, tenant_id, slug)
         if row is None or row["builtin"]:
             return error("not_found", f"No definition made by the Architect has the id {slug!r}.")
-        history = conn.execute(kind.history, {"d": row["id"], "t": tenant_id}).mappings().all()
+        history = conn.execute(kind.history(tenant_id, row["id"])).mappings().all()
     return {
         "id": row["slug"],
         "uuid": str(row["id"]),
@@ -460,14 +585,14 @@ def _save_once(
         elif slug is not None:
             if slug in RESERVED_AGENT_IDS:
                 return error("reserved_id", f"{slug!r} is a built-in {label} id; choose another id.")
-            row = conn.execute(kind.by_slug, {"t": tenant_id, "s": slug}).mappings().first()
+            row = conn.execute(kind.by_slug(tenant_id, slug)).mappings().first()
         else:
-            base = slugify(derived_from, "agent" if kind.table == "agents" else "workflow")
+            base = slugify(derived_from, kind.label)
             for n in range(1, 50):
                 candidate = base if n == 1 else f"{base[:44]}-{n}"
                 if candidate in RESERVED_AGENT_IDS:
                     continue
-                found = conn.execute(kind.by_slug, {"t": tenant_id, "s": candidate}).mappings().first()
+                found = conn.execute(kind.by_slug(tenant_id, candidate)).mappings().first()
                 if found is None:
                     slug = candidate
                     break
@@ -481,7 +606,7 @@ def _save_once(
                 return error("builtin_agent", f"{slug!r} is a built-in agent; the Architect does not edit it.")
             if row["archived"]:
                 return error("archived", f"The {label} {slug!r} is archived; it cannot be edited.")
-            latest = conn.execute(kind.latest, {"d": row["id"], "t": tenant_id}).mappings().first()
+            latest = conn.execute(kind.latest(tenant_id, row["id"])).mappings().first()
             if latest is not None and not _marked(latest["created_via"]) and not confirm:
                 return {
                     "status": "needs_confirmation",
@@ -490,30 +615,23 @@ def _save_once(
                     "message": f"The latest version of {slug!r} (v{latest['version']}) was made or edited by hand. "
                     "Tell the person, and call this tool again with confirm: true only after they say yes.",
                 }
-            spec_text = json.dumps(build(row["draft_spec"]))
+            spec_json = build(row["draft_spec"])
             if before_write is not None:
                 before_write()
-            written = conn.execute(kind.update, {
-                "id": row["id"], "t": tenant_id, "name": name, "spec": spec_text, "now": _now(),
-                "expected": row["revision"],
-            }).scalar_one_or_none()
+            written = conn.execute(
+                kind.update(tenant_id, row["id"], name, spec_json, _now(), row["revision"])
+            ).scalar_one_or_none()
             if written is None:  # the row moved on since this call read it (or is gone)
-                current = conn.execute(
-                    text(f"SELECT revision FROM {kind.table} WHERE id = :id AND tenant_id = :t"),
-                    {"id": row["id"], "t": tenant_id},
-                ).scalar_one_or_none()
+                current = conn.execute(kind.revision(tenant_id, row["id"])).scalar_one_or_none()
                 if current is None:
                     return error("not_found", f"The {label} {slug!r} was deleted while this save ran.")
                 raise RevisionMismatch(int(current), int(row["revision"]))
             revision = int(written)
         else:
-            spec_text = json.dumps(build(None))
+            spec_json = build(None)
             try:
                 with conn.begin_nested():
-                    conn.execute(kind.insert, {
-                        "id": str(uuid.uuid4()), "t": tenant_id, "name": name, "spec": spec_text, "s": slug,
-                        "now": _now(),
-                    })
+                    conn.execute(kind.insert(tenant_id, str(uuid.uuid4()), slug, name, spec_json, _now()))
             except IntegrityError:
                 return error("id_conflict", f"The id {slug!r} was taken a moment ago; call again.")
             revision = 1
@@ -598,7 +716,9 @@ async def save_agent(
 async def save_workflow(
     engine: Engine, tenant_id: str, spec: ArchitectWorkflowSpec | dict[str, Any] | str, confirm: bool = False,
     *, allowlist: Allowlist | None = None, run_id: str | None = None,
+    guard: Callable[[dict[str, Any], dict[str, Any] | None], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """`guard(compiled, draft)` answers the spec to write, or refuses with a ValueError(`code: message`)."""
     spec, problem = coerce_spec(ArchitectWorkflowSpec, spec)
     if problem is not None:
         return problem
@@ -609,9 +729,18 @@ async def save_workflow(
         code, message = _code(exc)
         return error(code, message)
     spec_json = compiled.model_dump(mode="json")
+
+    def build(draft: dict[str, Any] | None) -> dict[str, Any]:
+        written = added_todos(spec_json, draft)
+        if written:
+            raise ValueError(
+                f"todo_not_writable: {', '.join(written)} (a todo step marks an unfinished part of an imported "
+                "workflow: keep one exactly as it is or replace it with real steps)")
+        return spec_json if guard is None else guard(spec_json, draft)
+
     result = await asyncio.to_thread(
         _save, engine, tenant_id, WORKFLOWS, slug=None if is_generic_id(spec.id) else spec.id, derived_from=spec.name,
-        name=compiled.name, build=lambda _draft: spec_json, confirm=confirm,
+        name=compiled.name, build=build, confirm=confirm,
     )
     if "error" in result or result.get("status") != "draft":
         return result
@@ -962,6 +1091,8 @@ def _pure_summary(tool_id: str, args: dict[str, Any]) -> str:
         return f"Archive workflow {ident!r}: it takes no new runs and its schedules are paused."
     if tool_id in EVAL_GATED_TOOL_IDS:
         return architect_evals.pure_summary(tool_id, args)
+    if tool_id in architect_mcp.GATED_IDS:
+        return architect_mcp.pure_summary(tool_id, args)
     if tool_id == "architect.set_workflow_schedule":
         action = args.get("action")
         target = f"workflow {args.get('workflow_id')!r}"
@@ -1002,6 +1133,8 @@ def approval_summary_text(engine: Engine, tenant_id: str, tool_id: str, args: di
         return None
     if tool_id in EVAL_GATED_TOOL_IDS:
         return architect_evals.approval_summary(engine, tenant_id, tool_id, args)
+    if tool_id in architect_mcp.GATED_IDS:
+        return architect_mcp.approval_summary(engine, tenant_id, tool_id, args)
     base = _pure_summary(tool_id, args)
     slug = args.get("id")
     version = args.get("version")
@@ -1240,7 +1373,21 @@ async def _save_workflow(
     """Save a workflow definition as a draft (not live). Same rules as save_agent."""
     if is_read_only(ctx.deps):
         return refusal()
-    return await save_workflow(_engine(), ctx.deps.tenant_id, spec, confirm, run_id=str(ctx.deps.run_id))
+    from eap_worker.runtime import get_runtime
+    from eap_worker.workflow_management import handoff_workflow_of
+
+    tenant_id, run_id = ctx.deps.tenant_id, str(ctx.deps.run_id)
+    resolution = await resolution_of(_engine(), tenant_id, run_id)
+    only = (resolution["workflow_slug"] if resolution is not None
+            else await handoff_workflow_of(get_runtime(), tenant_id, run_id))
+    if only is not None:  # a Bot (eap_worker.workflow_management) or an import's open items: one workflow only
+        parsed, problem = coerce_spec(ArchitectWorkflowSpec, spec)
+        if problem is not None:
+            return problem
+        if parsed.id != only:
+            return error("handoff_scope", f"This run may only save the workflow it was handed: use id {only!r}.")
+    guard = None if resolution is None else resolution_guard(_engine(), tenant_id, run_id, resolution)
+    return await save_workflow(_engine(), tenant_id, spec, confirm, run_id=run_id, guard=guard)
 
 
 async def _gated(
@@ -1363,6 +1510,56 @@ async def _start_eval_run(ctx: RunContext[RunDeps], suite_id: str, version: int 
     return await _gated(ctx, architect_evals.start_eval_run_sync, suite_id, version)
 
 
+async def _list_mcp_catalog(
+    ctx: RunContext[RunDeps], query: str | None = None, source: str | None = None, after: str | None = None,
+    limit: int = 10,
+) -> dict[str, Any]:
+    """Search the MCP catalog (query; source: toolhive | official). Each entry gives its name and version (what
+    install_mcp_server takes), its packages (package_index, registry_type, identifier, env variables with
+    required and secret) and remotes (remote_index, url). While next_after is set, call again with after=next_after
+    for more."""
+    return await architect_mcp.list_mcp_catalog(
+        ctx.deps.tenant_id, str(ctx.deps.run_id), query, source, after, limit)
+
+
+async def _list_mcp_servers(ctx: RunContext[RunDeps], offset: int = 0) -> dict[str, Any]:
+    """The tenant's MCP servers, enabled or not: id, name, runtime (external or managed), runtime_state, header and
+    variable names, and the tools a live tools/list returns (tools_note says why there are none). While next_offset
+    is set, call again with offset=next_offset."""
+    return await architect_mcp.list_mcp_servers(_engine(), ctx.deps.tenant_id, str(ctx.deps.run_id), offset)
+
+
+async def _install_mcp_server(
+    ctx: RunContext[RunDeps], catalog_name: str, version: str, package_index: int | None = None,
+    remote_index: int | None = None, name: str | None = None, env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Install an MCP catalog entry for the tenant, only when the person asked: a package becomes a server the
+    platform runs (started at once), a remote registers as an external one. catalog_name and version are the ones
+    list_mcp_catalog shows; give package_index or remote_index to choose (default: the first package). env sets the
+    entry's variables; a variable marked secret must be secret:<name> of a stored secret (call secrets__request
+    first when it is missing), never a value. A person approves each call."""
+    return await _gated(
+        ctx, architect_mcp.install_mcp_server_sync, catalog_name, version, package_index=package_index,
+        remote_index=remote_index, name=name, env=env,
+    )
+
+
+async def _connect_mcp_server(
+    ctx: RunContext[RunDeps], name: str, url: str, headers: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """Connect a remote MCP server that the catalog does not list, only when the person asked: an https Streamable
+    HTTP URL without user info or query; nothing is run. Each header value is secret:<name> (optionally after
+    "Bearer ", "Basic ", "Token " or "ApiKey ") of a stored secret, never a value; it is sent to that URL. A person
+    approves each call."""
+    return await _gated(ctx, architect_mcp.connect_mcp_server_sync, name, url, headers=headers)
+
+
+async def _set_mcp_server_state(ctx: RunContext[RunDeps], server: str, action: str) -> dict[str, Any]:
+    """Change one of the tenant's MCP servers (by name or id), only when the person asked: action enable | disable,
+    or for a server the platform runs start | stop | restart. It deletes nothing. A person approves each call."""
+    return await _gated(ctx, architect_mcp.set_mcp_server_state_sync, server, action)
+
+
 _TOOLS: tuple[tuple[str, Callable[..., Any]], ...] = (
     ("architect.list_approved_tools", _list_approved_tools),
     ("architect.list_created_agents", _list_created_agents),
@@ -1376,6 +1573,8 @@ _TOOLS: tuple[tuple[str, Callable[..., Any]], ...] = (
     ("architect.save_workflow", _save_workflow),
     ("architect.list_eval_suites", _list_eval_suites),
     ("architect.get_eval_run", _get_eval_run),
+    ("architect.list_mcp_catalog", _list_mcp_catalog),
+    ("architect.list_mcp_servers", _list_mcp_servers),
 )
 _GATED: tuple[tuple[str, Callable[..., Any]], ...] = (
     ("architect.publish_agent", _publish_agent),
@@ -1389,6 +1588,9 @@ _GATED: tuple[tuple[str, Callable[..., Any]], ...] = (
     ("architect.add_eval_case", _add_eval_case),
     ("architect.attach_scorer", _attach_scorer),
     ("architect.start_eval_run", _start_eval_run),
+    ("architect.install_mcp_server", _install_mcp_server),
+    ("architect.connect_mcp_server", _connect_mcp_server),
+    ("architect.set_mcp_server_state", _set_mcp_server_state),
 )
 
 

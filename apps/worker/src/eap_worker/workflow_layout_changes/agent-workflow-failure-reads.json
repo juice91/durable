@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Two read-only tools (workflows__runs, workflows__run_detail) are added to the workflows.manage toolset. A run in flight replays the tool definitions its eap-spec-tools get_tools step recorded; a call to either name happens only in a model response recorded by this build or later, and it adds no new kind of step: reads call the API inside the ordinary tool call step, with no side effect and no approval gate."
+}

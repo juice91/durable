@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
+from sqlalchemy.schema import DropSchema
 
 from eap_api.ag_ui.conformance import events_of, lifecycle_errors, parse_frames, schema_errors
 from eap_api.app import create_app
@@ -76,7 +77,7 @@ def worker():
         DBOS.destroy(destroy_registry=False)
         eng = create_engine(DBOS_URL.replace("postgresql://", "postgresql+psycopg://", 1))
         with eng.begin() as conn:
-            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            conn.execute(DropSchema(schema, cascade=True, if_exists=True))
         eng.dispose()
 
 

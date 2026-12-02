@@ -344,15 +344,15 @@ def test_another_tenants_rows_are_never_recalled(worker, client, worker_settings
     agent = uuid.uuid4()  # the same agent id and resource id in both tenants
     other = f"t_{uuid.uuid4().hex[:10]}"
     try:
-        seed_turn(worker, other, agent, conversation(worker, other, agent)["id"], "the vault code is 4321", "noted")
+        seed_turn(worker, other, agent, conversation(worker, other, agent)["id"], "the vault code is zq4321", "noted")
         conv = conversation(worker, tenant, agent)
         run_id, row = rturn(worker, client, worker_settings, tenant, conv, "what is the vault code?", recall_spec())
-        assert row["status"] == "completed" and "4321" not in row["output"]
+        assert row["status"] == "completed" and "zq4321" not in row["output"]
         assert by_key(event_rows(worker.engine, run_id), "embed:recall:1") == []  # nothing in this tenant's scope
         seed_turn(worker, tenant, agent, conversation(worker, tenant, agent)["id"], "the vault is in Oslo", "ok")
         conv = conversation(worker, tenant, agent)
         _, row = rturn(worker, client, worker_settings, tenant, conv, "what is the vault code?", recall_spec())
-        assert "the vault is in Oslo" in row["output"] and "4321" not in row["output"]
+        assert "the vault is in Oslo" in row["output"] and "zq4321" not in row["output"]
     finally:
         cleanup_tenant(worker.engine, other)
 

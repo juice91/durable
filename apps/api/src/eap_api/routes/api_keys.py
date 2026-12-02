@@ -6,7 +6,9 @@
                               never a secret or hash;
 - DELETE /api-keys/{key_id}   revoke (204, idempotent); another tenant's or an unknown key is 404.
 
-These management routes take the dev bearer only (`current_principal`): an API key gets 401. A key
+These management routes take a person (`current_principal`: any user identity provider, the dev bearer
+in dev mode included), and the policy engine decides what they may do (`services/api_keys.py`: an admin
+creates, lists and revokes): an API key gets 401. A key
 is accepted only by `eap_api.auth.agui_principal`, on `/api/v1/ag-ui/*`. Nothing here logs a key.
 """
 

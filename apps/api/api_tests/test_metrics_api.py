@@ -406,7 +406,7 @@ def test_usage_join_only_when_needed():
 
 
 def test_run_list_model_filter_runs_under_the_statement_timeout(seeded):
-    """Review fix: GET /runs with model/provider runs under SET LOCAL statement_timeout (default
+    """Review fix: GET /runs with model/provider runs under a transaction-local statement_timeout (default
     5000 ms); without them no timeout is set; a timeout answers 503."""
     from sqlalchemy import event
 
@@ -415,23 +415,27 @@ def test_run_list_model_filter_runs_under_the_statement_timeout(seeded):
     client, app, h, *_ = seeded
     ids = seeded[-1]
     engine = app.state.database_engine
-    seen: list[str] = []
+    seen: list[tuple] = []
 
-    def capture(conn, cursor, statement, *args):
-        seen.append(statement)
+    def capture(conn, cursor, statement, parameters, *args):
+        seen.append((statement, tuple(parameters.values()) if isinstance(parameters, dict) else ()))
+
+    def timeouts() -> list[str]:
+        """The values the captured statements set `statement_timeout` to."""
+        return [v for statement, values in seen if "set_config" in statement for v in values if str(v).isdigit()]
 
     event.listen(engine, "before_cursor_execute", capture)
     try:
         tenant = app.state.test_tenants[0]
         store = RunStore(engine)
         assert {r["id"] for r in store.list_runs(tenant, model="test:b")} == {ids["r2"]}
-        assert any("SET LOCAL statement_timeout = 5000" in s for s in seen)
+        assert timeouts() == ["5000"]
         seen.clear()
         store.list_runs(tenant, provider="test", statement_timeout_ms=1234)
-        assert any("SET LOCAL statement_timeout = 1234" in s for s in seen)
+        assert timeouts() == ["1234"]
         seen.clear()
         store.list_runs(tenant, status=["failed"])
-        assert not any("statement_timeout" in s for s in seen)
+        assert timeouts() == []
     finally:
         event.remove(engine, "before_cursor_execute", capture)
 

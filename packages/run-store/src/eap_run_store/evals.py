@@ -57,6 +57,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID, insert as pg_insert
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column, sessionmaker
 
@@ -719,6 +720,13 @@ class EvalStore:
     def __init__(self, engine):
         self.engine = engine
         self.Session = sessionmaker(bind=engine)
+
+    @classmethod
+    def in_transaction(cls, conn: Connection) -> "EvalStore":
+        """A store whose writes join the caller's transaction: each method's commit releases a savepoint only."""
+        store = cls(conn)
+        store.Session = sessionmaker(bind=conn, join_transaction_mode="create_savepoint")
+        return store
 
     # ------------------------------------------------------------------ suites
 

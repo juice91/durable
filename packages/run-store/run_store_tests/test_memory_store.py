@@ -640,11 +640,11 @@ def test_delete_conversation_drops_numeric_args_and_text_keyed_results(store, ru
     rid = run_of(engine, tenant, conv, 1)
     log = EventLog(engine)
     log.append(tenant, uuid.UUID(rid), "n0", "tool_call",
-               {"tool_name": "lookup", "tool_call_id": "t1", "args": {"phone": 5551234567, "card_last4": 4242}})
+               {"tool_name": "lookup", "tool_call_id": "t1", "args": {"phone": 5551234567, "card_last4": 424242424242}})
     log.append(tenant, uuid.UUID(rid), "n1", "tool_result",
                {"tool_name": "lookup", "tool_call_id": "t1", "content": {"Ada, ada@example.com": 1}})
     log.append(tenant, uuid.UUID(rid), "n2", "tool_result",
-               {"tool_name": "lookup", "tool_call_id": "t2", "content": 5551234567, "phone": 4242})
+               {"tool_name": "lookup", "tool_call_id": "t2", "content": 5551234567, "phone": 424242424242})
     log.append(tenant, uuid.UUID(rid), "n3", "embedding",
                {"stage": "index", "model_id": "test:hash", "inputs": 2, "input_tokens": 9, "dimensions": 1024,
                 "turn": 1, "inserted": 2, "existing": 0})
@@ -654,7 +654,7 @@ def test_delete_conversation_drops_numeric_args_and_text_keyed_results(store, ru
         rows = conn.execute(text("SELECT type, data FROM execution_events WHERE tenant_id = :t AND run_id = :r"
                                  " ORDER BY seq"), {"t": tenant, "r": rid}).all()
     dumped = json.dumps([r.data for r in rows])
-    for leak in ("5551234567", "4242", "ada@example.com", "Ada", "phone", "card_last4"):
+    for leak in ("5551234567", "424242424242", "ada@example.com", "Ada", "phone", "card_last4"):
         assert leak not in dumped
     assert rows[-1].data == {"stage": "index", "model_id": "test:hash", "inputs": 2, "input_tokens": 9,
                              "dimensions": 1024, "turn": 1, "inserted": 2, "existing": 0, "redacted": True}

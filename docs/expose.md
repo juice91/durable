@@ -27,8 +27,13 @@ setting is needed. OpenFGA, Postgres and the metrics stack are never published.
   `ZITADEL_EXTERNALDOMAIN` in `deploy/k8s/iam/zitadel.yaml` to your own host (`auth.example.com` here). Run the bootstrap
   with `--issuer https://auth.example.com --public-url https://studio.example.com`.
 - **Authentication mode.** The ConfigMap ships `EAP_AUTH_MODE: dev` and the `openaccess` policy, under which every
-  signed-in user is admin. On a reachable host use `EAP_AUTH_MODE: production`, remove `devloopback` from
-  `EAP_IAM_IDENTITY`, and switch to OpenFGA ([IAM](iam.md), "Switching to OpenFGA").
+  signed-in user is admin; the dev bearer of that mode has no secret. Before you publish anything set
+  `EAP_AUTH_MODE: production`, remove `devloopback` from `EAP_IAM_IDENTITY`, remove `EAP_STUDIO_LOOPBACK_DEV_BEARER` from
+  `deploy/k8s/studio.yaml`, and switch to OpenFGA ([IAM](iam.md), "Switching to OpenFGA"; until then production refuses
+  `openaccess` unless `EAP_IAM_ALLOW_TRANSITIONAL=1`). Set `EAP_WEBHOOK_PUBLIC: "true"` when the hook path is public, so
+  that a return to dev mode refuses to start. See [Production mode](iam.md#production-mode).
+- **No gate is required in front.** The platform identifies every caller itself. An authenticating proxy (Cloudflare
+  Access, an identity-aware proxy) is an optional extra layer; see "Paths that outside systems call".
 - **TLS only.** Terminate TLS at the ingress and redirect plain HTTP.
 
 ## Ingress example

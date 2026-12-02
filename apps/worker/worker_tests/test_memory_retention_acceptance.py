@@ -29,6 +29,7 @@ import pytest
 from dbos import DBOS, DBOSClient, SetWorkflowID
 from sqlalchemy import text
 
+from eap_db.testing import count_tenant_rows, delete_tenant_rows
 from eap_run_store import ChunkInput, KnowledgeStore, MemoryStore, RunStore, TurnText
 from eap_worker.retention import RETENTION_SCHEDULE_NAME, RetentionConfig, memory_retention
 from worker_tests.conftest import DBOS_DB_URL, cleanup_tenant, wait_for
@@ -48,8 +49,7 @@ ALL_DAYS = {"message_embeddings": 1, "observations": 1, "conversation_working_me
 def mem(tenant, worker):
     yield tenant
     with worker.engine.begin() as conn:
-        for table in TABLES:
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+        delete_tenant_rows(conn, tenant, *TABLES)
 
 
 def plant(engine, tenant: str, convs: int = 1, resource: str = SECRET) -> list[str]:
@@ -133,8 +133,7 @@ def test_workflow_deletes_exactly_the_old_rows_of_each_configured_kind(worker, m
         assert state(worker.engine, mem) == {"emb": 1, "obs": 1, "conv_wm": 0, "res_wm": 0}
     finally:
         with worker.engine.begin() as conn:
-            for table in TABLES:
-                conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": other})
+            delete_tenant_rows(conn, other, *TABLES)
         cleanup_tenant(worker.engine, other)
 
 
@@ -178,7 +177,7 @@ def plant_kb(engine, tenant: str) -> None:
 
 def kb_counts(engine, tenant: str) -> dict[str, int]:
     with engine.connect() as conn:
-        return {t: conn.execute(text(f"SELECT count(*) FROM {t} WHERE tenant_id = :t"), {"t": tenant}).scalar_one()
+        return {t: count_tenant_rows(conn, tenant, t)
                 for t in KB_TABLES}
 
 

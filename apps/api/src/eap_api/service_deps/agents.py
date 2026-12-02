@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import Depends
 from sqlalchemy.orm import Session
 
-from eap_api.deps import MemoryStoreDep, RunLauncherDep, SessionDep, StoresDep
+from eap_api.deps import EngineDep, MemoryStoreDep, RunLauncherDep, SessionDep, StoresDep
 from eap_api.ports import RunLauncher
 from eap_api.service_deps.iam import AccessDep
 from eap_api.services.access import Access
@@ -17,7 +17,7 @@ from eap_api.services.models import ModelService
 from eap_api.services.processors import ProcessorService
 from eap_api.services.request_context import RequestContextService
 from eap_api.services.tools import ToolService
-from eap_run_store import MemoryStore, RunStore
+from eap_run_store import MemoryStore, ModelProbeStore, RunStore
 
 
 def build_conversation_service(
@@ -73,8 +73,8 @@ def get_processor_service(db: SessionDep, access: AccessDep) -> ProcessorService
 ProcessorServiceDep = Annotated[ProcessorService, Depends(get_processor_service)]
 
 
-def get_model_service() -> ModelService:
-    return ModelService()
+def get_model_service(engine: EngineDep) -> ModelService:
+    return ModelService(ModelProbeStore(engine))
 
 
 ModelServiceDep = Annotated[ModelService, Depends(get_model_service)]

@@ -140,7 +140,7 @@ def test_a_start_failure_leaves_a_failed_runtime_without_exception_text(runtime_
     r = client.post(f"{BASE}/from-catalog", headers=h, json={"catalog_name": entry.name, "env": {"API_TOKEN": "x"}})
     assert r.status_code == 201
     assert r.json()["runtime_state"] == "failed" and r.json()["runtime_error"] == "start_failed: RuntimeError"
-    assert "abc123" not in r.text
+    assert "zq-start-token" not in r.text
 
 
 def test_remote_entries_register_without_a_runtime(runtime_world):

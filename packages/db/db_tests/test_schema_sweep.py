@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 from eap_db.testing import (
     SWEEP_NAME_RE,
@@ -89,9 +90,9 @@ def test_sweep_drops_old_keeps_recent_and_foreign():
     try:
         with admin.begin() as conn:
             for name, age in ((old, 9), (fresh, 0)):
-                conn.execute(text(f'CREATE SCHEMA "{name}"'))
+                conn.execute(CreateSchema(name))
                 conn.execute(text(f"COMMENT ON SCHEMA \"{name}\" IS '{_comment_real(age)}'"))
-            conn.execute(text(f'CREATE SCHEMA "{foreign}"'))
+            conn.execute(CreateSchema(foreign))
             conn.execute(text(f"COMMENT ON SCHEMA \"{foreign}\" IS '{_comment_real(99)}'"))
         dropped = sweep_stale_schemas(base, only=(old, fresh, foreign))
         with admin.connect() as conn:
@@ -106,7 +107,7 @@ def test_sweep_drops_old_keeps_recent_and_foreign():
     finally:
         with admin.begin() as conn:
             for name in (old, fresh, foreign):
-                conn.execute(text(f'DROP SCHEMA IF EXISTS "{name}" CASCADE'))
+                conn.execute(DropSchema(name, cascade=True, if_exists=True))
         admin.dispose()
 
 
@@ -127,5 +128,5 @@ def test_create_schema_records_a_comment():
         assert comment.startswith("eap-test created=") and f"pid={os.getpid()}" in comment
     finally:
         with admin.begin() as conn:
-            conn.execute(text(f'DROP SCHEMA IF EXISTS "{name}" CASCADE'))
+            conn.execute(DropSchema(name, cascade=True, if_exists=True))
         admin.dispose()

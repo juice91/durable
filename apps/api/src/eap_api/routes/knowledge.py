@@ -48,6 +48,7 @@ from eap_api.schemas import (
     DocumentPut,
     DocumentPutResponse,
     EmbeddingModelListResponse,
+    KnowledgeUploadLimitsResponse,
     EnqueueFailedResponse,
     ErrorDetail,
     IngestRunCreate,
@@ -148,6 +149,23 @@ def list_embedding_models(principal: PrincipalDep, service: KnowledgeServiceDep)
     name of that provider at those dimensions). Platform-wide; authentication is still required."""
     del principal
     return {"items": service.embedding_models()}
+
+
+# --------------------------------------------------------------------------------- upload limits
+
+
+@router.get(
+    "/knowledge-upload-limits",
+    response_model=KnowledgeUploadLimitsResponse,
+    responses={503: {"model": ErrorDetail}},
+)
+def get_upload_limits(principal: PrincipalDep, service: KnowledgeServiceDep) -> dict[str, int]:
+    """The document upload caps in force (EAP_KB_MAX_DOCUMENT_BYTES, EAP_KB_MAX_STRUCTURED_BYTES,
+    EAP_KB_MAX_BINARY_BYTES), in bytes of the file: `text_bytes` (also the cap on a text upload's request body),
+    `structured_bytes` (YAML and JSON, at most `text_bytes`) and `binary_bytes` (PDF, decoded). Platform-wide;
+    authentication is still required. 503 when a cap is misconfigured."""
+    del principal
+    return service.upload_limits()
 
 
 # ------------------------------------------------------------------------------ knowledge bases

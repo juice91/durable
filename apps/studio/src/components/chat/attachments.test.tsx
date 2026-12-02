@@ -89,32 +89,30 @@ describe("attachment rules", () => {
 const PDF = () => new File(["%PDF-1.4"], "doc.pdf", { type: "application/pdf" });
 
 describe("the attach button follows the model's capabilities", () => {
-  it("offers no PDF in the picker for a model without PDF input, and no images for a text-only model", () => {
-    const { rerender } = render(<Harness capabilities={{ image: true, pdf: false, source: "gateway" }} />);
+  it("offers no images for a text-only model, and always offers PDF", () => {
+    const { rerender } = render(<Harness capabilities={{ image: true, pdf: false, source: "declared" }} />);
     const input = screen.getByTestId("composer-attach-input");
-    expect(input.getAttribute("accept")).not.toContain("application/pdf");
+    expect(input.getAttribute("accept")).toContain("application/pdf");
     expect(input.getAttribute("accept")).toContain("image/png");
     rerender(<Harness capabilities={{ image: false, pdf: false, source: "static" }} />);
     expect(screen.getByTestId("composer-attach-input").getAttribute("accept")).not.toContain("image/");
-    rerender(<Harness capabilities={null} />);
     expect(screen.getByTestId("composer-attach-input").getAttribute("accept")).toContain("application/pdf");
   });
 
-  it("a dropped PDF for a gateway model that does not take it is refused before the upload", async () => {
-    render(<Harness capabilities={{ image: true, pdf: false, source: "gateway" }} />);
-    attach(PDF());
-    expect(await screen.findByRole("alert")).toHaveTextContent("This model does not accept PDF files");
-    expect(upload).not.toHaveBeenCalled();
-    expect(screen.queryByTestId("composer-attachment")).toBeNull();
-  });
-
-  it("an assumed 'no' warns ('may not accept') but still uploads and attaches", async () => {
-    render(<Harness capabilities={{ image: true, pdf: false, source: "assumed" }} />);
+  it("attaches a PDF for a model without PDF input and says it is sent as text", async () => {
+    render(<Harness capabilities={{ image: true, pdf: false, source: "declared" }} />);
     attach(PDF());
     expect(await screen.findByTestId("composer-attachment")).toHaveTextContent("doc.pdf");
     expect(upload).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("status")).toHaveTextContent("This model may not accept PDF files");
+    expect(screen.getByRole("status")).toHaveTextContent("This model is sent the PDF's text, not the file");
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("refuses an image for a model whose image input is not known, before uploading", async () => {
+    render(<Harness capabilities={{ image: false, pdf: false, source: "unknown" }} />);
+    attach(png());
+    expect(await screen.findByRole("alert")).toHaveTextContent("This model is not known to accept image files");
+    expect(upload).not.toHaveBeenCalled();
   });
 
   it("the adapter reads the capabilities as they are at the time of the drop, not as created", async () => {
@@ -126,15 +124,15 @@ describe("the attach button follows the model's capabilities", () => {
 });
 
 describe("the notice follows every way of adding a file", () => {
-  it("a PDF dropped (not picked) on an assumed model shows the 'may not accept' note", async () => {
-    render(<Harness capabilities={{ image: true, pdf: false, source: "assumed" }} />);
+  it("a PDF dropped (not picked) on a model without PDF input shows the note", async () => {
+    render(<Harness capabilities={{ image: true, pdf: false, source: "unknown" }} />);
     fireEvent.click(screen.getByTestId("drop"));
     expect(await screen.findByTestId("composer-attachment")).toHaveTextContent("dropped.pdf");
-    expect(screen.getByRole("status")).toHaveTextContent("This model may not accept PDF files");
+    expect(screen.getByRole("status")).toHaveTextContent("This model is sent the PDF's text");
   });
 
   it("a later file without a warning clears the note", async () => {
-    render(<Harness capabilities={{ image: true, pdf: false, source: "assumed" }} />);
+    render(<Harness capabilities={{ image: true, pdf: false, source: "unknown" }} />);
     fireEvent.click(screen.getByTestId("drop"));
     await screen.findByRole("status");
     attach(png());

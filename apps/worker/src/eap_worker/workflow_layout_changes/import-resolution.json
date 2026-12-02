@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "save_workflow reads the run's import resolution and may guard the write inside the same tool call, adding no DBOS operation or recorded value; architect_child_spec uses a shared constant with the same tool set; the new eap_schemas helpers are not called by a workflow"
+}

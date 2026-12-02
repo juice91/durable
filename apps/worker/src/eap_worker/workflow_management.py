@@ -16,15 +16,19 @@ Environment: `EAP_API_INTERNAL_URL` and `EAP_SECRETS_KEY`, as for the Architect'
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import uuid
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import httpx2
 from dbos import DBOS
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic_ai import RunContext
+from pydantic_ai import RunContext, ToolFailed
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
@@ -34,7 +38,12 @@ from eap_observability import log_failure
 from eap_run_store.run_tokens import mint_run_token, signing_key
 from eap_runtime import RunDeps, run_side_effect
 from eap_worker.guarded_call import agent_call_key
-from eap_schemas.architect import ArchitectWorkflowSpec, compile_workflow
+from eap_schemas.agent_tools import AgentToolRef, agent_tool_child_run_id
+from eap_schemas.architect import (
+    ARCHITECT_FIX_TOOL_IDS,
+    ArchitectWorkflowSpec,
+    compile_workflow,
+)
 from eap_schemas.supervision import (
     WORKFLOW_MANAGEMENT_TOOL_ID,
     WORKFLOW_MANAGEMENT_TOOL_PREFIX,
@@ -47,6 +56,10 @@ API_URL_ENV = "EAP_API_INTERNAL_URL"
 API_PATH = "/api/v1/agent-workflows"
 CALL_TIMEOUT_S = 60.0
 UNAVAILABLE = "management_unavailable"
+ASK_ARCHITECT = "ask_architect"
+HANDOFF_TIMEOUT_S = 600  # the Architect's child run
+HANDOFF_MAX_CALLS = 3  # hand-offs of one run
+HANDOFF_EVENT_FIELD = "handoff_workflow"  # on the caller's `agent_tool_started`: the one definition the child saves
 
 _ANY_ARGS = SchemaValidator(core_schema.dict_schema(core_schema.str_schema(), core_schema.any_schema()))
 
@@ -68,6 +81,22 @@ class _None(_Args):
 
 class _Workflow(_Args):
     workflow_id: str = Field(description="the workflow's id, from list")
+
+
+class _Runs(_Workflow):
+    status: list[Literal["queued", "running", "waiting_approval", "completed", "skipped", "failed", "needs_attention"]] | None = None
+    since: str | None = Field(default=None, description="only runs created at or after this ISO 8601 time")
+    limit: int = Field(default=20, ge=1, le=50)
+
+
+class _Run(_Args):
+    run_id: str = Field(description="a workflow run's id, from runs")
+
+
+class _AskArchitect(_Workflow):
+    problem: str = Field(min_length=1, max_length=2000, description="what is wrong with the workflow, in your words")
+    run_id: str | None = Field(default=None, description="the failed run that shows it, from runs; else the latest failure")
+    confirm: bool = Field(default=False, description="true only after the person agreed to replace changes you did not make")
 
 
 class _SaveDraft(_Args):
@@ -100,6 +129,20 @@ _APPROVAL = " Waits for a person's approval when this agent's supervision settin
 _TOOLS: dict[str, tuple[type[_Args], bool, str]] = {
     "list": (_None, False, "The tenant's workflows you may see; `mine` marks the ones you created."),
     "get": (_Workflow, False, "One workflow: its draft, its published version and whether the draft has pending changes."),
+    "runs": (_Runs, False, "Recent runs of one workflow, newest first: status, times and, for a failed one, the failing "
+                          "step, its error_code, a short error and `classification` (the platform's: model_provider, "
+                          "external_service, platform, workflow_definition, approval_or_input or unknown). `summary`: "
+                          "failures in 24 h and 7 days, consecutive failures and whether they are of one class. Report "
+                          "model_provider, external_service and platform failures as they are: changing the workflow "
+                          "cannot fix them."),
+    "run_detail": (_Run, False, "One workflow run: its step timeline with each step's status, error_code, short error and "
+                                "classification (no step inputs or outputs)."),
+    "ask_architect": (_AskArchitect, True, "Hand a problem in a workflow's definition to the Architect: it saves a fixed "
+                                           "draft and publishes nothing. Use it only for a workflow_definition problem. "
+                                           "Never for model_provider, external_service or platform failures (it is "
+                                           "refused): report those to the person as they are. Returns what changed in the "
+                                           "draft and the publish_card: to publish, tell the person what changed and call "
+                                           "publish; a person decides on its approval card."),
     "save_draft": (_SaveDraft, True, "Create a workflow draft, or replace the draft of workflow_id. A draft is not live."),
     "validate": (_Workflow, False, "Check the draft as a publish would, publishing nothing: errors, warnings, and whether "
                                    "publishing would need approval and why."),
@@ -222,6 +265,8 @@ class WorkflowManagementToolset(AbstractToolset[Any]):
         action = name.removeprefix(WORKFLOW_MANAGEMENT_TOOL_PREFIX)
         tenant_id, run_id = ctx.deps.tenant_id, str(ctx.deps.run_id)
         _model, writes, _description = _TOOLS[action]
+        if action == ASK_ARCHITECT:
+            raise RuntimeError("ask_architect is run by ArchitectHandoffCapability, never by the toolset")
         if action == "save_draft":
             compiled, problem = await _compiled(tenant_id, tool_args)
             if problem is not None:
@@ -269,13 +314,108 @@ async def assess_step(tenant_id: str, run_id: str, action: str, args: dict[str, 
     return answer.get("needs_approval") is True
 
 
+# ------------------------------------------------------------------------------------------- the hand-off
+# `workflows__ask_architect` runs workflow-side, like an agent tool: the API decides and briefs (a recorded step), the
+# tenant's Architect runs as the call's child run (eap_worker.agent_tools.call_agent) with read tools and a save of that
+# one workflow, and the API says what changed (a recorded step).
+
+
+def architect_child_spec(spec_json: str) -> str:
+    """The Architect's spec for a hand-off: its read tools and `save_workflow`. Nothing that publishes, and no control
+    plane (`platform.list_capabilities` brings it). Pure."""
+    spec = json.loads(spec_json)
+    spec["tools"] = [t for t in spec.get("tools") or [] if t in ARCHITECT_FIX_TOOL_IDS]
+    for section in ("approvals", "mcp_tools", "agent_tools", "workflow_tools"):
+        spec.pop(section, None)
+    return json.dumps(spec)
+
+
+@DBOS.step(name="eap.workflow_handoff")
+async def handoff_brief_step(tenant_id: str, run_id: str, args: dict[str, Any], tool_call_id: str) -> dict[str, Any]:
+    return await call_api(tenant_id, run_id, ASK_ARCHITECT, args, tool_call_id)
+
+
+@DBOS.step(name="eap.workflow_handoff_report")
+async def handoff_report_step(
+    tenant_id: str, run_id: str, workflow_id: str, baseline: dict[str, Any], tool_call_id: str
+) -> dict[str, Any]:
+    args = {"workflow_id": workflow_id, **baseline}
+    return await call_api(tenant_id, run_id, "architect_report", args, tool_call_id)
+
+
+async def hand_to_architect(ctx: RunContext[Any], call_id: str, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """One `workflows__ask_architect` call: the refusal, or what the Architect changed."""
+    from eap_worker.agent_tools import call_agent
+
+    tenant_id, run_id = ctx.deps.tenant_id, str(ctx.deps.run_id)
+    found = await handoff_brief_step(tenant_id, run_id, args, call_id)
+    if found.get("status") != "brief":
+        return found
+    ref = AgentToolRef(
+        agent_id=found["architect"]["agent_id"], version=found["architect"]["version"],
+        timeout_seconds=HANDOFF_TIMEOUT_S, max_calls_per_run=HANDOFF_MAX_CALLS,
+    )
+    failed: str | None = None
+    answer: dict[str, Any] = {}
+    try:
+        answer = await call_agent(
+            ctx, call_id, tool_name, ref, found["brief"], child_spec=architect_child_spec,
+            started_data={HANDOFF_EVENT_FIELD: found["workflow_slug"]},
+        )
+    except ToolFailed as exc:
+        failed = str(exc.message)
+    report = await handoff_report_step(tenant_id, run_id, found["workflow_id"], found["baseline"], call_id)
+    if "error" in report:
+        return report
+    child = answer.get("run_id") or agent_tool_child_run_id(run_id, call_id)
+    if failed is not None:  # it may have saved before it failed: the report says
+        return {**report, **error("architect_failed", failed[:600]), "architect_run_id": child}
+    return {
+        **report, "status": "drafted" if report.get("changed") else "unchanged", "architect_run_id": child,
+        "architect_said": answer.get("output"),
+    }
+
+
+async def handoff_workflow_of(rt: Any, tenant_id: str, run_id: str) -> str | None:
+    """The one workflow id (slug) a hand-off's Architect run may save; None for every other run."""
+
+    def read() -> str | None:
+        run = rt.run_store.get_run(tenant_id, uuid.UUID(run_id)) or {}
+        parent, call_id = run.get("parent_run_id"), run.get("parent_step_id")
+        if parent is None or call_id is None:
+            return None
+        started = rt.event_log.get_event(tenant_id, str(parent), f"agent_tool:{call_id}:started")
+        return None if started is None else started.data.get(HANDOFF_EVENT_FIELD)
+
+    return await asyncio.to_thread(read)
+
+
+class ArchitectHandoffCapability(AbstractCapability[Any]):
+    """Runs `workflows__ask_architect` workflow-side; every other tool passes through."""
+
+    async def wrap_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, handler: Any
+    ) -> Any:
+        spec = getattr(ctx.deps, "spec", None)
+        if (tool_def.name != WORKFLOW_MANAGEMENT_TOOL_PREFIX + ASK_ARCHITECT
+                or WORKFLOW_MANAGEMENT_TOOL_ID not in getattr(spec, "tools", ())):
+            return await handler(args)
+        return await hand_to_architect(ctx, call.tool_call_id, call.tool_name, args)
+
+    @classmethod
+    def get_serialization_name(cls) -> str | None:
+        return None
+
+
 # ------------------------------------------------------------------------------------------- the tool
 
 
 async def workflows_manage(ctx: RunContext[RunDeps]) -> dict[str, Any]:
     """Describe workflow management: what a workflow may use (offer only these), the step kinds and how to write them,
     and when this agent needs a person's approval. Call it before writing a workflow. The `workflows__*` tools do the
-    work: list, get, save_draft, validate, publish, run_now and the schedule_* tools."""
+    work: list, get, runs and run_detail (why a run failed), ask_architect, save_draft, validate, publish, run_now and
+    the schedule_* tools. When a run failed, read its classification first: report model_provider, external_service and
+    platform failures plainly and change nothing; hand a workflow_definition problem to ask_architect."""
     from eap_worker.architect_tools import list_workflow_step_kinds
 
     spec = getattr(ctx.deps, "spec", None)
@@ -298,6 +438,6 @@ def register_workflow_management_tools(registry: Any) -> None:
 
 
 __all__ = [
-    "WorkflowManagementToolset", "assess_step", "call_api", "gated_action", "management_toolset_for_run",
-    "register_workflow_management_tools",
+    "ArchitectHandoffCapability", "WorkflowManagementToolset", "architect_child_spec", "assess_step", "call_api",
+    "gated_action", "handoff_workflow_of", "management_toolset_for_run", "register_workflow_management_tools",
 ]

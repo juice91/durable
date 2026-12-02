@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import count_tenant_rows
 from eap_run_store import RUN_KINDS, KnowledgeStore, RunStore
 from eap_run_store.kb_sources import (
     ConnectionInUse,
@@ -358,7 +359,7 @@ def test_deleting_the_knowledge_base_cascades_to_everything_under_its_sources(en
     with engine.connect() as conn:
         for table in ("kb_sources", "kb_source_syncs", "kb_source_records", "kb_entities", "kb_entity_identifiers",
                       "kb_entity_parameters", "kb_entity_documents"):
-            assert conn.execute(text(f"SELECT count(*) FROM {table} WHERE tenant_id = :t"), {"t": a}).scalar_one() == 0, table
+            assert count_tenant_rows(conn, a, table) == 0, table
 
 
 # ------------------------------------------------------------------------------------- run kind

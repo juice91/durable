@@ -7,7 +7,17 @@ import { Badge } from "@/components/ui/Badge";
 import { accountLinks, formatUntil, roleMeaning, signInMethod } from "@/lib/account";
 import { actorLabel, EMPTY_AUDIT_FILTERS, listAudit, type AuditRow } from "@/lib/audit";
 import { PersonalApiKeys } from "./PersonalApiKeys";
-import { displayName, providerLabel } from "@/lib/iam";
+import { displayName, providerLabel, rolesEnforced, type IamCapabilities } from "@/lib/iam";
+
+/** What the Roles block says, from the policy engine the API reports; nothing is claimed when it names none. */
+function rolesDescription(caps: IamCapabilities | null): string {
+  const enforced = rolesEnforced(caps);
+  if (enforced === null) return "Roles are recorded with your account.";
+  const engine = caps!.policy.name;
+  return enforced
+    ? `Roles are enforced (policy engine ${engine}): they decide, with any access granted on a single resource, what you may do.`
+    : `Roles are recorded with your account but not enforced: the policy engine ${engine} is transitional, so every signed-in user may do what an admin may.`;
+}
 
 function Block({ id, testId, title, description, children }: { id: string; testId: string; title: string; description?: string; children: React.ReactNode }) {
   return (
@@ -74,7 +84,7 @@ function RecentActivity() {
 
 /** Settings → Profile: who you are, your roles, this session, the account pages, your recent activity and your personal API keys. */
 export function ProfileSection() {
-  const { me, picture, expiresAt } = useAccount();
+  const { me, caps, picture, expiresAt } = useAccount();
   if (!me) return <p role="status" className="text-label text-muted-foreground">Loading your profile…</p>;
   const name = displayName(me);
   const links = accountLinks(me);
@@ -94,7 +104,7 @@ export function ProfileSection() {
           />
         </div>
       </Block>
-      <Block id="roles" testId="profile-roles" title="Roles" description="Roles are recorded with your account; they are not enforced until a policy engine replaces the transitional one.">
+      <Block id="roles" testId="profile-roles" title="Roles" description={rolesDescription(caps)}>
         {me.roles.length === 0 ? (
           <p className="text-label text-muted-foreground">No roles.</p>
         ) : (

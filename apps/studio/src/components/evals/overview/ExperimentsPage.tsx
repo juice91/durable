@@ -27,7 +27,7 @@ const columns: DataListColumn<OverviewRun>[] = [
     sortValue: (r) => r.created_at,
     cell: (r) => <span className="whitespace-nowrap">{new Date(r.created_at).toLocaleString()}</span>,
   },
-  { id: "suite", header: "Dataset", sortable: true, sortValue: (r) => r.suite_name ?? "", cell: (r) => <span className="truncate">{r.suite_name ?? "Deleted dataset"}</span> },
+  { id: "suite", header: "Test suite", sortable: true, sortValue: (r) => r.suite_name ?? "", cell: (r) => <span className="truncate">{r.suite_name ?? "Deleted test suite"}</span> },
   {
     id: "target",
     header: "Target",
@@ -63,9 +63,9 @@ export function ExperimentsPage() {
               ? routes.workflowTests(r.workflow_id ?? r.target_id, { suite: r.suite_id, run: r.run_id })
               : routes.agentTests(r.agent_id ?? "", { suite: r.suite_id, run: r.run_id })
           }
-          getRowLabel={(r) => `Eval run of ${r.suite_name ?? "a deleted dataset"} on ${new Date(r.created_at).toLocaleString()}`}
+          getRowLabel={(r) => `Eval run of ${r.suite_name ?? "a deleted test suite"} on ${new Date(r.created_at).toLocaleString()}`}
           getRowTestId={() => "experiment-row"}
-          searchPlaceholder="Search by dataset or target"
+          searchPlaceholder="Search by test suite or target"
           filterRow={(r, q) => `${r.suite_name ?? ""}\n${r.target_name ?? r.agent_name ?? ""}`.toLowerCase().includes(q.toLowerCase())}
           manualSort={false}
           loading={list.loading}

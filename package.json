@@ -8,10 +8,12 @@
     "build": "pnpm -r build",
     "test": "pnpm -r test"
   },
-  "//": "pnpm.overrides next>postcss: next 15.5.x pins postcss 8.4.31 exactly (GHSA-6g55-p6wh-862q, GHSA-r28c-9q8g-f849, GHSA-fxqj-rqcc-2cmp, GHSA-qx2v-qp2m-jg93, fixed in 8.5.23); no 15.x release has a fixed pin. Drop it once next ships postcss >= 8.5.23.",
+  "//": "pnpm.overrides next>postcss: next 15.5.x pins postcss 8.4.31 exactly (GHSA-6g55-p6wh-862q, GHSA-r28c-9q8g-f849, GHSA-fxqj-rqcc-2cmp, GHSA-qx2v-qp2m-jg93, fixed in 8.5.23); no 15.x release has a fixed pin. Drop it once next ships postcss >= 8.5.23. cross-spawn 7.0.6 (GHSA-ghv9-86vm-4v8m, fixed in 7.1.0) and ws 8.22.2 (GHSA-37g9-w4hg-h9qr, fixed in 8.23.0) are transitive; both are moved to a fixed release. Drop each once the parent package asks for it.",
   "pnpm": {
     "overrides": {
-      "next>postcss": "8.5.23"
+      "next>postcss": "8.5.23",
+      "cross-spawn": "7.1.2",
+      "ws": "8.23.1"
     }
   }
 }

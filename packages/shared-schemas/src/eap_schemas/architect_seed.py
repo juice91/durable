@@ -24,22 +24,24 @@ from eap_schemas.architect import (
     ARCHITECT_GATED_TOOL_IDS,
     ARCHITECT_PLATFORM_TOOL_IDS,
     ARCHITECT_TOOL_IDS,
+    WORKFLOW_ONLY_TOOL_IDS,
     Allowlist,
     ArchitectAgentSpec,
-    ArchitectWorkflowTool,
-    offered_workflows,
     ArchitectAgentStep,
-    ArchitectBranchStep,
+    ArchitectBranch,
     ArchitectCallStep,
     ArchitectMcpTool,
     ArchitectParallelStep,
-    ArchitectSleepStep,
+    ArchitectTodoStep,
     ArchitectToolStep,
     ArchitectWorkflowSpec,
-    WORKFLOW_ONLY_TOOL_IDS,
+    ArchitectWorkflowTool,
     is_denied_tool,
+    offered_workflows,
+    walk_architect_steps,
 )
 from eap_schemas.memory import HistoryConfig
+from eap_schemas.tools import ALWAYS_GATED_TOOL_IDS, SECRETS_REQUEST_TOOL_ID
 from eap_schemas.workflows import MAX_STEPS
 from eap_schemas.output import OutputSpec
 
@@ -61,9 +63,13 @@ workflow steps (run another published workflow as a step: list_approved_tools.wo
 schema, so reuse one instead of copying its steps; its output is the step's output, and a person who publishes needs \
 the right to run it), branch steps that go one way or another on a step's output, sleep steps that wait minutes to days (a duration, or \
 until a time with an offset; never an agent calling clock.sleep for that), and parallel steps whose agent \
-branches run together (list_workflow_step_kinds gives their limits). They run in list order unless a step names a next or a branch chooses. The format has no \
-foreach, loop, approval or code steps; if the person needs one, say it needs an engineer and offer the \
-closest definition you can write. Only when the person asks how long a run may take, set max_run_duration (list_workflow_step_kinds \
+branches run together, foreach and loop steps that repeat a body of steps, approval steps that wait for a person's yes and \
+input steps that wait for a person's data (list_workflow_step_kinds gives their fields and limits). They run in list order unless a step names a next or a branch chooses. The format has no \
+code or evaluate steps; if the person needs one, say it needs an engineer and offer the \
+closest definition you can write. A todo step marks an unfinished part of an imported workflow: keep it exactly as it is or \
+replace it with real steps, and never write a new todo step; a workflow that still holds one saves but cannot be published, \
+so tell the person what is open. Put an approval step before a step that acts on the outside world when the person asked to \
+check it first, and never set on_timeout approve unless they asked for exactly that. Only when the person asks how long a run may take, set max_run_duration (list_workflow_step_kinds \
 gives its form); nothing in a run outlives it. Call list_workflow_step_kinds before you write a workflow: it shows how step inputs refer \
 to earlier steps ($ref and $template), how a branch tests a value, how an agent answers in a structured \
 object, and how a run ends (workflow.return). To collect, shape, write and publish something, compose the \
@@ -155,7 +161,7 @@ a schema_valid scorer on the returned value (its status enum and the text length
 and field: "text" that forbid URLs (https?://), hashtags (#\\S), Simplified Chinese characters and rumour words; and \
 a max_duration scorer. Cases need inputs that fit the workflow's input_schema.
 - When the person asks for something your current tools do not do (schedules, scorers and evaluation runs \
-beyond the test-suite tools above, knowledge base sources and syncs, MCP servers, connections, and more), call \
+beyond the test-suite tools above, knowledge base sources and syncs, connections, and more), call \
 platform__list_capabilities first (it takes an optional `query` to narrow the list). It lists the platform's \
 control tools. If one covers the request, use it as control__<name with dots as underscores>, for example \
 control__kb_source_create; the tools that change something ask the person for approval, so call them and \
@@ -163,6 +169,17 @@ wait for the result instead of asking in chat. For test suites the typed archite
 first and control__eval_* (for example control__eval_suite_create) is only the fallback for what they do not cover. Only when nothing in that list covers \
 the request, say it needs an engineer and name the missing capability. Never say the platform cannot do \
 something before you have looked.
+- MCP servers: when the person needs something an MCP server provides, prefer, in this order: a server that is \
+already enabled (list_mcp_servers shows every server, its state and its tools), then a catalog entry \
+(list_mcp_catalog, then install_mcp_server with the entry's name and version), then a remote server by URL \
+(connect_mcp_server: https and remote only, never a package or command to run). Propose, never install: call \
+install_mcp_server, connect_mcp_server or set_mcp_server_state (enable, disable, start, stop, restart) only when \
+the person asked for that change; otherwise say what you would add and why, and wait. Each of the three waits for \
+the person's approval. A credential goes in only as secret:<name> (an env variable the entry marks secret, or a \
+header); when that secret does not exist yet, call secrets__request with its name and purpose first, so the person \
+types the value into a private box. After a change, list the servers again, then add only the tools the person asked \
+for to a draft agent or workflow; publishing still needs approval. You cannot delete a server, and you never give \
+yourself tools.
 - Inbound webhooks: when an outside system (GitHub, a payment provider, an in-house service) should start a \
 workflow, create a trigger with control__webhook_trigger_create: a published workflow, a version (a number or \
 "latest"), a preset (github, standard_webhooks or custom), the NAME of an existing secret as secret:<name> (the \
@@ -207,7 +224,7 @@ result; no prose.
 
 - name: a short title. id: a short lowercase id of letters, digits and dashes, or null. description: one \
 sentence. input_description: what the person gives the workflow when it starts.
-- steps: 1 to 8 steps that run in order (this drafter's own limit; the Architect's save_workflow takes up to {MAX_STEPS}). There are no loops, conditions or code steps; when the \
+- steps: 1 to 8 steps that run in order (this drafter's own limit; the Architect's save_workflow takes up to {MAX_STEPS}). There are no branch or code steps; when the \
 description needs one, write the closest sequence you can and say so in assumptions.
   - An agent step runs one of the agents you were given: {"kind": "agent", "id", "agent", "prompt"}. Use \
 only agent ids from the description's list; never invent one.
@@ -218,6 +235,17 @@ tool ids from the description's list.
   - A sleep step waits before the next step, only when the description asks to wait or to continue at a time: \
 {"kind": "sleep", "id", "duration"} (ISO 8601, for example "PT30M" or "P3D", at most "P30D") or \
 {"kind": "sleep", "id", "until"} (an ISO 8601 time with an offset). It has no agent or tool.
+  - A foreach step repeats its body once per item of a list: {"kind": "foreach", "id", "items": "{{steps.<id>}}", \
+"max_items", "body": [steps]}. A body step is an agent, tool or sleep step; it reads the item as \
+{"$ref": "loop.<foreach id>.item"} in an agent step's "input" (leave its prompt null) or in a tool step's params.
+  - A loop step repeats its body until or while a condition holds: {"kind": "loop", "id", "max_iterations", "body", and \
+exactly one of "stop_when" or "continue_while": {"op": "eq|ne|gt|lt|contains|exists", "left", "right"}}.
+  - An approval step waits for a person: {"kind": "approval", "id", "prompt", "timeout"} (ISO 8601, at most "P90D"). An \
+input step also asks for data: {"kind": "input", "id", "prompt", "timeout", "resume_schema": a JSON Schema object}. \
+Neither goes in a body or a parallel step.
+  - A parallel branch may also be a tool step: {"kind": "tool", "id", "tool", "params"}.
+  - A todo step marks an unfinished part of the current definition: only copy one that is already there, unchanged \
+({"kind": "todo", "id", "source_node_type", "reason"}), or replace it with real steps.
 - Step ids are lowercase letters, digits and underscores, unique across the workflow, branches included.
 - A prompt or a tool parameter may use {{input}} (what the person gave), {{previous}} (the output of the \
 step just before) and {{steps.<id>}} (the output of any earlier step). A tool parameter that uses a \
@@ -234,15 +262,15 @@ WORKFLOW_DRAFTER_INSTRUCTIONS = WORKFLOW_DRAFTER_INSTRUCTIONS.replace("{MAX_STEP
 
 
 def architect_agent_spec(model: str) -> AgentSpec:
-    """The Architect: every `architect.*` tool, the gated ones in `approvals.tools`, memory with the last
-    30 turns, at most 12 steps per run."""
+    """The Architect: every `architect.*` tool and `secrets.request`, the gated ones in `approvals.tools`, memory
+    with the last 30 turns, at most 12 steps per run."""
     provider, _, name = model.partition(":")
     return AgentSpec(
         name=ARCHITECT_NAME,
         instructions=ARCHITECT_INSTRUCTIONS,
         model=ModelRef(provider=provider, name=name),
-        tools=(*ARCHITECT_TOOL_IDS, *ARCHITECT_PLATFORM_TOOL_IDS),
-        approvals=ApprovalPolicy(tools=ARCHITECT_GATED_TOOL_IDS),
+        tools=(*ARCHITECT_TOOL_IDS, *ARCHITECT_PLATFORM_TOOL_IDS, SECRETS_REQUEST_TOOL_ID),
+        approvals=ApprovalPolicy(tools=(*ARCHITECT_GATED_TOOL_IDS, SECRETS_REQUEST_TOOL_ID)),
         memory=MemoryConfig(history=HistoryConfig(last_turns=30)),
         model_settings=ModelSettings(max_steps=12),
     )
@@ -273,9 +301,10 @@ def workflow_drafter_agent_spec(model: str) -> AgentSpec:
 
 
 def gated_approvals_missing(spec: dict[str, Any]) -> list[str]:
-    """The Architect tools in a stored spec (a dict) that go live but are not in its `approvals.tools`."""
+    """The always-gated tools in a stored spec (a dict: the Architect's that go live, `secrets.request`) that are
+    not in its `approvals.tools`."""
     approvals = (spec.get("approvals") or {}).get("tools") or []
-    return [t for t in spec.get("tools") or [] if t in ARCHITECT_GATED_TOOL_IDS and t not in approvals]
+    return [t for t in spec.get("tools") or [] if t in ALWAYS_GATED_TOOL_IDS and t not in approvals]
 
 
 # ------------------------------------------------------------------------------ drafter schema
@@ -329,42 +358,54 @@ def drafter_output_schema() -> dict[str, Any]:
 
 def workflow_drafter_output_schema() -> dict[str, Any]:
     """The `ArchitectWorkflowSpec` schema plus `assumptions: string[]`, inside the structured-output
-    subset. That subset has no unions, so a step is one flat object: `kind` (agent, parallel, tool or
-    sleep) with every field a kind may use (`agent`, `prompt`, `tool`, `duration`, `until` null when
-    unused; `params` and `branches` empty when unused). `normalize_workflow_draft` turns an answer back into the
-    restricted format. Deterministic."""
+    subset. That subset has no unions, so a step is one flat object: `kind` with every field a kind may use (null or
+    empty when unused). A loop's condition is `continue_while` or `stop_when` (`until` is a sleep's time), a body is a
+    list of flat steps without further bodies, and a parallel branch is an agent or tool step.
+    `normalize_workflow_draft` turns an answer back into the restricted format. Deterministic."""
     full = ArchitectWorkflowSpec.model_json_schema()
-    schema = _inline(full, full.get("$defs", {}))
     defs = full["$defs"]
+    # Everything but the steps: their definitions are written below, by hand, in the flat form.
+    full["properties"].pop("steps")
+    schema = _inline(full, defs)
     prompt = _inline(defs["ArchitectAgentStep"]["properties"]["prompt"], defs)
-    branch = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {"id": {"type": "string"}, "agent": {"type": "string"}, "prompt": prompt},
-        "required": ["id", "agent", "prompt"],
+    text = {"type": ["string", "null"]}
+    free = {"type": "object", "additionalProperties": True}
+    maybe = {"type": ["object", "null"], "additionalProperties": True}
+
+    def flat(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
+        return {"type": "object", "additionalProperties": False, "properties": properties, "required": required}
+
+    base = {
+        "kind": {"type": "string"}, "id": {"type": "string"}, "agent": text,
+        "prompt": {**prompt, "type": ["string", "null"]}, "tool": text, "params": free,
     }
-    step = {
-        "type": "object",
-        "additionalProperties": False,
-        "description": (
-            "kind agent uses agent and prompt; kind parallel uses branches (2 to 4); kind tool uses tool and params; "
-            "kind sleep uses exactly one of duration and until."
-        ),
-        "properties": {
-            "kind": {"type": "string", "enum": ["agent", "parallel", "tool", "sleep"]},
-            "id": {"type": "string"},
-            "agent": {"type": ["string", "null"]},
-            "prompt": {**prompt, "type": ["string", "null"]},
-            "tool": {"type": ["string", "null"]},
-            "params": {"type": "object", "additionalProperties": True},
+    branch = flat({**base, "kind": {"type": "string", "enum": ["agent", "tool", "todo"]},
+                   "source_node_type": text, "reason": text}, ["id", "agent", "prompt"])
+    body_step = flat({**base, "kind": {"type": "string", "enum": ["agent", "tool", "sleep", "todo"]},
+                      "input": maybe, "duration": text, "until": text, "source_node_type": text, "reason": text},
+                     ["kind", "id"])
+    step = flat(
+        {
+            **base,
+            "kind": {"type": "string", "enum": [
+                "agent", "parallel", "tool", "sleep", "foreach", "loop", "approval", "input", "todo"]},
             "branches": {"type": "array", "items": branch, "maxItems": 4},
-            "duration": {"type": ["string", "null"]},
-            "until": {"type": ["string", "null"]},
+            "duration": text, "until": text,
+            "items": text, "max_items": {"type": ["integer", "null"]}, "max_iterations": {"type": ["integer", "null"]},
+            "continue_while": maybe, "stop_when": maybe, "state": maybe, "carry": maybe,
+            "body": {"type": "array", "items": body_step, "maxItems": 4},
+            "timeout": text, "resume_schema": maybe, "source_node_type": text, "reason": text,
         },
-        "required": ["kind", "id", "agent", "prompt", "tool", "params", "branches", "duration", "until"],
-    }
-    # The page drafter writes the simple format only: up to 8 agent, parallel, tool and sleep steps, run in order, and the
-    # `{input: string}` workflow input (no input_schema, output_schema, branches or `next`).
+        ["kind", "id", "agent", "prompt", "tool", "params", "branches", "duration", "until"],
+    )
+    step["description"] = (
+        "kind agent uses agent and prompt; parallel uses branches (2 to 4); tool uses tool and params; sleep uses "
+        "exactly one of duration and until; foreach uses items, max_items and body; loop uses max_iterations, body and "
+        "exactly one of continue_while and stop_when; approval uses prompt and timeout; input uses prompt, timeout and "
+        "resume_schema; todo: only copy one from the current definition, with its source_node_type and reason."
+    )
+    # The page drafter writes the simple format only: up to 8 steps, run in order, and the `{input: string}` workflow
+    # input (no input_schema, output_schema, branch steps or `next`).
     for key in ("input_schema", "output_schema", "max_run_duration"):
         schema["properties"].pop(key, None)
     schema["properties"]["steps"] = {"type": "array", "items": step, "minItems": 1, "maxItems": 8}
@@ -374,47 +415,61 @@ def workflow_drafter_output_schema() -> dict[str, Any]:
         "maxItems": 12,
         "description": "One sentence per choice the description did not state.",
     }
-    schema["required"] = [*schema.get("required", []), "assumptions"]
+    schema["required"] = [*dict.fromkeys([*schema.get("required", []), "steps", "assumptions"])]
     return schema
+
+
+# The fields of each kind that a flat drafter step keeps; an unused one (null, "" or {}) is left out.
+_FLAT_FIELDS: dict[str, tuple[str, ...]] = {
+    "agent": ("id", "agent", "prompt", "input", "next"),
+    "tool": ("id", "tool", "params", "next", "on_error"),
+    "sleep": ("id", "duration", "until", "next"),
+    "foreach": ("id", "items", "max_items", "concurrency", "on_item_error", "next"),
+    "loop": ("id", "max_iterations", "on_max_iterations", "state", "carry", "next"),
+    "approval": ("id", "prompt", "timeout", "deadline", "on_timeout", "timeout_next", "next"),
+    "input": ("id", "prompt", "timeout", "deadline", "resume_schema", "on_timeout", "default_data", "timeout_next", "next"),
+    "todo": ("id", "source_node_type", "reason", "next"),
+}
+
+
+def _normal_step(raw: Any) -> Any:
+    if not isinstance(raw, dict):
+        return raw
+    kind = raw.get("kind", "agent")
+    if kind == "parallel":
+        branches = raw.get("branches")
+        return {
+            "kind": "parallel", "id": raw.get("id"),
+            "branches": [_normal_step(b) for b in branches] if isinstance(branches, list) else branches,
+        }
+    if kind not in _FLAT_FIELDS:
+        return raw
+    unused = (None, "") if kind in ("tool", "input") else (None, "", {})
+    step = {"kind": kind, **{k: raw[k] for k in _FLAT_FIELDS[kind] if k in raw and raw[k] not in unused}}
+    if kind in ("foreach", "loop"):
+        body = raw.get("body")
+        if isinstance(body, list):
+            body = {"steps": [_normal_step(s) for s in body]}
+        elif isinstance(body, dict):
+            body = {**body, "steps": [_normal_step(s) for s in body.get("steps") or []]}
+        if body is not None:
+            step["body"] = body
+    if kind == "loop":
+        for name, flat_name in (("while", "continue_while"), ("until", "stop_when")):
+            condition = raw.get(flat_name) or raw.get(name)
+            if isinstance(condition, dict) and condition:
+                step[name] = condition
+    return step
 
 
 def normalize_workflow_draft(parsed: dict[str, Any]) -> dict[str, Any]:
     """A drafter answer (the flat step objects of `workflow_drafter_output_schema`, or already the
     restricted format) as a restricted `ArchitectWorkflowSpec` dict: each step keeps only the fields of
     its kind. Anything that is not a step object is left for validation to refuse."""
-
-    def agent_step(raw: Any) -> Any:
-        if not isinstance(raw, dict):
-            return raw
-        return {"kind": "agent", **{k: raw[k] for k in ("id", "agent", "prompt") if raw.get(k) is not None}}
-
     steps = parsed.get("steps")
     if not isinstance(steps, list):
         return parsed
-    out: list[Any] = []
-    for raw in steps:
-        if not isinstance(raw, dict):
-            out.append(raw)
-            continue
-        kind = raw.get("kind", "agent")
-        if kind == "parallel":
-            branches = raw.get("branches")
-            out.append({
-                "kind": "parallel", "id": raw.get("id"),
-                "branches": [agent_step(b) for b in branches] if isinstance(branches, list) else branches,
-            })
-        elif kind == "tool":
-            step = {"kind": "tool", **{k: raw[k] for k in ("id", "tool") if raw.get(k) is not None}}
-            if raw.get("params") is not None:
-                step["params"] = raw["params"]
-            out.append(step)
-        elif kind == "sleep":
-            out.append({"kind": "sleep", **{k: raw[k] for k in ("id", "duration", "until") if raw.get(k) not in (None, "")}})
-        elif kind == "agent":
-            out.append(agent_step(raw))
-        else:
-            out.append(raw)
-    return {**parsed, "steps": out}
+    return {**parsed, "steps": [_normal_step(raw) for raw in steps]}
 
 
 # ------------------------------------------------------------------------------ model choice
@@ -579,52 +634,64 @@ def filter_draft(
 
 
 def filter_workflow_draft(
-    spec: ArchitectWorkflowSpec, allowlist: Allowlist
+    spec: ArchitectWorkflowSpec, allowlist: Allowlist, current: ArchitectWorkflowSpec | None = None
 ) -> tuple[ArchitectWorkflowSpec, list[dict[str, str]]]:
-    """`spec` without the steps that use an agent or a tool the allowlist did not offer, and `dropped`:
-    `[{kind, id}]` with kind `agent` or `tool` (or `id` for an id that breaks the id rule). A parallel
-    step left with one branch becomes that branch's agent step; with none it goes. The result may have
-    no steps at all (the page shows an empty form with what was dropped); it is not re-validated."""
+    """`spec` without the steps that use an agent, a tool or a workflow the allowlist did not offer, at every depth, and
+    `dropped`: `[{kind, id}]` with kind `agent`, `tool`, `workflow`, `todo` (a todo step the `current` definition does
+    not hold: the drafter keeps one, it does not write one), `step` (a loop left with an empty body) or `id` (an id that
+    breaks the id rule). A parallel step left with one branch becomes that branch's step; with none it goes. The result
+    may have no steps at all (the page shows an empty form with what was dropped); it is not re-validated."""
     agents = {a.id for a in allowlist.agents}
     tools = {t.id for t in allowlist.tools}
     workflows = {w.id for w in allowlist.workflows}
+    held = {
+        (s.id, s.source_node_type, s.reason)
+        for s in walk_architect_steps(current.steps if current is not None else ())
+        if isinstance(s, ArchitectTodoStep)
+    }
     dropped: list[dict[str, str]] = []
 
-    def agent_ok(step: ArchitectAgentStep) -> bool:
-        if step.agent in agents:
-            return True
-        dropped.append({"kind": "agent", "id": step.agent})
-        return False
+    def drop(kind: str, name: str) -> None:
+        dropped.append({"kind": kind, "id": name})
 
-    steps: list[Any] = []
-    for step in spec.steps:
-        if isinstance(step, ArchitectSleepStep):
-            steps.append(step)
+    def kept(step: Any) -> Any:
+        """The step as it may stay, or None."""
+        if isinstance(step, (ArchitectAgentStep, ArchitectBranch)):
+            if step.agent not in agents:
+                return drop("agent", step.agent)
         elif isinstance(step, ArchitectToolStep):
             if is_denied_tool(step.tool) or step.tool not in tools:
-                dropped.append({"kind": "tool", "id": step.tool})
-            else:
-                steps.append(step)
-        elif isinstance(step, ArchitectParallelStep):
-            kept = [b for b in step.branches if agent_ok(b)]
-            if len(kept) == len(step.branches):
-                steps.append(step)
-            elif len(kept) >= 2:
-                steps.append(step.model_copy(update={"branches": tuple(kept)}))
-            elif len(kept) == 1:
-                steps.append(ArchitectAgentStep(id=kept[0].id, agent=kept[0].agent, prompt=kept[0].prompt))
-        elif isinstance(step, ArchitectBranchStep):
-            steps.append(step)
+                return drop("tool", step.tool)
         elif isinstance(step, ArchitectCallStep):
-            if step.workflow in workflows:
-                steps.append(step)
-            else:
-                dropped.append({"kind": "workflow", "id": step.workflow})
-        elif agent_ok(step):
-            steps.append(step)
+            if step.workflow not in workflows:
+                return drop("workflow", step.workflow)
+        elif isinstance(step, ArchitectTodoStep):
+            if (step.id, step.source_node_type, step.reason) not in held:
+                return drop("todo", step.id)
+        elif isinstance(step, ArchitectParallelStep):
+            branches = [b for b in map(kept, step.branches) if b is not None]
+            if len(branches) == len(step.branches):
+                return step
+            if len(branches) >= 2:
+                return step.model_copy(update={"branches": tuple(branches)})
+            if not branches:
+                return None
+            only = branches[0]
+            if isinstance(only, ArchitectBranch):
+                return ArchitectAgentStep(id=only.id, agent=only.agent, prompt=only.prompt, input=only.input)
+            return only
+        elif getattr(step, "body", None) is not None:
+            body = [s for s in map(kept, step.body.steps) if s is not None]
+            if not body:
+                return drop("step", step.id)
+            start = step.body.start if step.body.start in {s.id for s in body} else None
+            return step.model_copy(update={"body": step.body.model_copy(update={"steps": tuple(body), "start": start})})
+        return step
+
+    steps = [s for s in map(kept, spec.steps) if s is not None]
     spec_id = spec.id
     if spec_id is not None and not AGENT_ID_PATTERN.fullmatch(spec_id):
-        dropped.append({"kind": "id", "id": spec_id})
+        drop("id", spec_id)
         spec_id = None
     return spec.model_copy(update={"steps": tuple(steps), "id": spec_id}), dropped
 

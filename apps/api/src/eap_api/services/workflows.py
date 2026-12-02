@@ -13,6 +13,7 @@ from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from eap_api.models import AgentModel
@@ -54,6 +55,7 @@ from eap_run_store.workflow_checks import (  # noqa: F401 - re-exported: the API
     output_schema_of,
 )
 from eap_run_store.workflow_checks import reference_problems as _reference_problems
+from eap_schemas.architect import RESERVED_AGENT_IDS, slugify
 from eap_schemas.workflows import WorkflowSpec
 
 Versioned = tuple[dict[str, Any], int]  # (the resource as a read returns it, its revision)
@@ -184,6 +186,27 @@ class WorkflowService(AccessBound):
         self._require("read", workflow_id)
         workflow = self._get(tenant_id, workflow_id)
         return workflow_json(workflow, self._latest_version(workflow)), workflow.revision
+
+    def ensure_slug(self, tenant_id: str, workflow_id: str) -> str:
+        """The workflow's slug, giving it a free one when it has none: the Architect names a definition by it."""
+        self._require("edit", workflow_id)
+        workflow = self._get(tenant_id, workflow_id)
+        if workflow.slug is not None:
+            return workflow.slug
+        base = slugify(workflow.name, "workflow")
+        for n in range(1, 100):
+            candidate = base if n == 1 else f"{base[:47 - len(str(n))].rstrip('-')}-{n}"
+            taken = self._db.query(WorkflowModel.id).filter(
+                WorkflowModel.tenant_id == tenant_id, WorkflowModel.slug == candidate).first()
+            if taken is None and candidate not in RESERVED_AGENT_IDS:
+                workflow.slug = candidate
+                try:
+                    self._db.commit()
+                except IntegrityError:
+                    self._db.rollback()
+                    break
+                return candidate
+        raise Conflict("could not give the workflow an id; try again", code="id_conflict")
 
     def replace_draft(
         self, tenant_id: str, workflow_id: str, spec: WorkflowSpec, expected_revision: int | None

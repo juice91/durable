@@ -14,14 +14,23 @@ No I/O.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 
 import hashlib
 import re
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, Literal, Union, get_args
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    Tag,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from eap_schemas import AgentSpec, ApprovalPolicy, KnowledgeBaseRef, McpToolRef, MemoryConfig, ModelRef, ModelSettings
 from eap_schemas.bot import BotSpec
@@ -35,9 +44,16 @@ from eap_schemas.workflow_tools import (
     WorkflowToolRef,
 )
 from eap_schemas.workflows import (
+    MAX_FOREACH_CONCURRENCY,
+    MAX_LOOP_ITERATIONS,
     MAX_STEPS,
+    TODO_TOOL_ID,
     AgentStep,
+    ApprovalStep,
     BranchStep,
+    ForeachStep,
+    InputStep,
+    LoopStep,
     ParallelStep,
     SleepStep,
     SubWorkflowStep,
@@ -77,6 +93,7 @@ ARCHITECT_DENIED_TOOL_PREFIXES: tuple[str, ...] = (
     "sandbox.",
     "platform.",
     "admin.",
+    "import.",  # the `todo` step's placeholder: only compile_workflow writes it, from a todo step
 )
 # Registry tools offered to created agents but always behind a person's approval, besides every tool
 # the registry marks as having a side effect and every MCP tool.
@@ -101,6 +118,8 @@ ARCHITECT_TOOL_IDS: tuple[str, ...] = (
     "architect.save_workflow",
     "architect.list_eval_suites",
     "architect.get_eval_run",
+    "architect.list_mcp_catalog",
+    "architect.list_mcp_servers",
     *ARCHITECT_GATED_TOOL_IDS,
 )
 
@@ -132,6 +151,10 @@ ARCHITECT_READ_TOOL_IDS: tuple[str, ...] = (
 # listed in the spec). The bridge belongs to the built-in Architect only.
 CONTROL_TOOL_PREFIX = "control__"
 CONTROL_LIST_TOOL_ID = "platform.list_capabilities"
+# What a run that another part of the platform starts to finish one workflow is offered (a Bot's hand-off, an import's
+# open items): the read tools without the control bridge, and the one draft save.
+ARCHITECT_FIX_TOOL_IDS: frozenset[str] = frozenset(
+    (set(ARCHITECT_READ_TOOL_IDS) - {CONTROL_LIST_TOOL_ID}) | {"architect.save_workflow"})
 
 
 def control_tool_name(control_name: str) -> str:
@@ -162,7 +185,7 @@ def slugify(name: str, kind: Literal["agent", "workflow"] = "agent") -> str:
     """A slug (`AGENT_ID_PATTERN`) from a name: lowercase words joined by dashes, at most 48 characters.
     A name with no Latin letters or digits (CJK, say) gets `<kind>-` and four hex digits of its hash, so
     the same name always maps to the same id. (No transliteration library is a dependency, so CJK is not romanised.)"""
-    fallback = f"{kind}-{hashlib.sha1(name.strip().encode()).hexdigest()[:4]}"
+    fallback = f"{kind}-{hashlib.sha1(name.strip().encode(), usedforsecurity=False).hexdigest()[:4]}"
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:48].strip("-")
     if not slug:
         return fallback
@@ -607,21 +630,84 @@ class ArchitectAgentStep(_Step):
 
 
 class ArchitectBranch(_Step):
-    """A branch of a parallel step: an agent step with a prompt (the only kind a branch may be)."""
+    """An agent step that is a branch of a parallel step: `prompt` or `input`, as in an agent step, and no `next`."""
 
     kind: Literal["agent"] = "agent"
     agent: str
-    prompt: str = Field(min_length=1, max_length=4000)
+    prompt: str | None = Field(default=None, min_length=1, max_length=4000)
+    input: dict[str, Any] | None = None
 
     @field_validator("agent")
     @classmethod
     def _agent(cls, value: str) -> str:
         return _check_slug(value, "agent")  # type: ignore[return-value]
 
+    @model_validator(mode="after")
+    def _one_prompt(self) -> "ArchitectBranch":
+        if (self.prompt is None) == (self.input is None):
+            raise ValueError("an agent step needs exactly one of prompt and input")
+        return self
 
-class ArchitectParallelStep(_Step):
-    kind: Literal["parallel"] = "parallel"
-    branches: tuple[ArchitectBranch, ...] = Field(min_length=2, max_length=MAX_BRANCHES)
+
+# Why a `todo` step is open: a fixed list, so no text of an imported file travels in it.
+TodoReason = Literal[
+    "app_event_trigger", "binary_files", "branch_value_merge", "chat_trigger", "code_node", "condition_operator",
+    "css_selector_extraction", "data_transform_missing", "error_trigger", "host_access", "http_binary_or_multipart",
+    "http_credential_type", "interactive_form", "jinja_logic", "js_expression", "mcp_tool_as_a_step",
+    "media_generation", "merge_by_key_or_position", "mutable_variables", "retrieval_as_a_step", "runtime_variable",
+    "secret_in_url_path", "service_adapter", "unmapped_node", "unreadable_reference", "vector_store_write",
+    "wait_for_callback", "webhook_response",
+]
+TODO_REASONS: tuple[str, ...] = get_args(TodoReason)
+# A node type identifier of another product ("n8n-nodes-base.code", "if-else"): no spaces, braces or colons.
+SOURCE_NODE_TYPE_PATTERN = r"^[A-Za-z0-9@._/-]+$"
+
+
+class ArchitectTodoStep(_Step):
+    """An unfinished part of a workflow: what was there (`source_node_type`) and why it is open (`reason`). The draft
+    saves; publishing is refused until the step is replaced. `next` is a step id or "end"; absent means the following
+    step. It does nothing."""
+
+    kind: Literal["todo"] = "todo"
+    source_node_type: str = Field(min_length=1, max_length=100, pattern=SOURCE_NODE_TYPE_PATTERN)
+    reason: TodoReason
+    next: str | None = None
+
+
+class _ArchitectWait(_Step):
+    """A step that waits for a person: `prompt` (what they are asked) and exactly one of `timeout` (seconds or ISO
+    8601, up to 90 days) and `deadline` (a time with an offset); either may be a whole-value `{{...}}` placeholder.
+    With `on_timeout` "continue" the run goes to `timeout_next`."""
+
+    prompt: str = Field(min_length=1, max_length=2000)
+    timeout: Any = None
+    deadline: Any = None
+    timeout_next: str | None = None
+    next: str | None = None
+
+    @model_validator(mode="after")
+    def _one_end(self) -> "_ArchitectWait":
+        if (self.timeout is None) == (self.deadline is None):
+            raise ValueError(f"step '{self.id}': a wait needs exactly one of timeout and deadline")
+        return self
+
+
+class ArchitectApprovalStep(_ArchitectWait):
+    """Wait until a person approves. `on_timeout`: "fail" (default), "continue", or "approve" / "reject", which the
+    platform then decides by itself."""
+
+    kind: Literal["approval"] = "approval"
+    on_timeout: Literal["fail", "continue", "approve", "reject"] = "fail"
+
+
+class ArchitectInputStep(_ArchitectWait):
+    """Wait until a person submits data that fits `resume_schema` (a JSON Schema object); it is the step's output under
+    `data`. `on_timeout`: "fail" (default), "continue", or "default", which submits `default_data`."""
+
+    kind: Literal["input"] = "input"
+    resume_schema: dict[str, Any]
+    on_timeout: Literal["fail", "continue", "default"] = "fail"
+    default_data: dict[str, Any] | None = None
 
 
 class ArchitectToolStep(_Step):
@@ -681,19 +767,156 @@ class ArchitectCallStep(_Step):
     timeout_next: str | None = None
 
 
-ArchitectStep = Annotated[
+def _branch_kind(value: Any) -> Any:
+    """A parallel branch without `kind` is an agent branch (the format before other kinds were allowed)."""
+    return value.get("kind", "agent") if isinstance(value, dict) else getattr(value, "kind", None)
+
+
+ArchitectParallelBranch = Annotated[
     Union[
-        ArchitectAgentStep, ArchitectParallelStep, ArchitectToolStep, ArchitectBranchStep, ArchitectSleepStep,
-        ArchitectCallStep,
+        Annotated[ArchitectBranch, Tag("agent")],
+        Annotated[ArchitectToolStep, Tag("tool")],
+        Annotated[ArchitectCallStep, Tag("workflow")],
+        Annotated[ArchitectSleepStep, Tag("sleep")],
+        Annotated[ArchitectTodoStep, Tag("todo")],
+    ],
+    Discriminator(_branch_kind),
+]
+
+
+class ArchitectParallelStep(_Step):
+    """Run 2 to 4 branches at once; the step after it starts when all have finished. A branch is one agent, tool,
+    workflow, sleep or todo step without a `next`."""
+
+    kind: Literal["parallel"] = "parallel"
+    branches: tuple[ArchitectParallelBranch, ...] = Field(min_length=2, max_length=MAX_BRANCHES)
+
+
+class ArchitectBody(BaseModel):
+    """The steps one iteration of a loop runs, in the Architect step format: they run in list order unless one names a
+    `next`; the last one (or `next` "end") ends the iteration. `start` is the first step when absent. A body takes
+    agent, tool, workflow, branch, sleep and todo steps and one level of nested loops; never approval, input or
+    parallel steps."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    start: str | None = None
+    steps: tuple["ArchitectBodyStep", ...] = Field(min_length=1)
+
+
+class ArchitectInnerBody(BaseModel):
+    """The body of a loop inside a loop body (the deepest level): no further loop."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    start: str | None = None
+    steps: tuple["ArchitectLeafStep", ...] = Field(min_length=1)
+
+
+class _ArchitectForeach(_Step):
+    """Run `body` once per element of `items` (a `{"$ref": ...}` or a whole-value `{{...}}` placeholder of a list), at
+    most `concurrency` at once. A longer list than `max_items` fails the step. A body step reads the element as
+    `{"$ref": "loop.<this id>.item"}`. Output: the body results in item order."""
+
+    kind: Literal["foreach"] = "foreach"
+    items: Any
+    max_items: int = Field(ge=1, le=MAX_LOOP_ITERATIONS)
+    concurrency: int = Field(default=1, ge=1, le=MAX_FOREACH_CONCURRENCY)
+    on_item_error: Literal["fail", "collect"] = "fail"
+    next: str | None = None
+
+
+class _ArchitectLoop(_Step):
+    """Repeat `body` while `while` holds (checked before each iteration) or until `until` holds (checked after each),
+    exactly one of them, at most `max_iterations` times. `state` is the first loop state and `carry` the next one,
+    read in the body as `{"$ref": "loop.<this id>.state.<field>"}`. Output: iterations, exited, last, state."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, serialize_by_alias=True, validate_by_alias=True)
+
+    kind: Literal["loop"] = "loop"
+    while_: dict[str, Any] | None = Field(default=None, alias="while")
+    until: dict[str, Any] | None = None
+    max_iterations: int = Field(ge=1, le=MAX_LOOP_ITERATIONS)
+    on_max_iterations: Literal["fail", "exit"] = "fail"
+    state: dict[str, Any] | None = None
+    carry: dict[str, Any] | None = None
+    next: str | None = None
+
+
+class ArchitectForeachStep(_ArchitectForeach):
+    __doc__ = _ArchitectForeach.__doc__
+    body: ArchitectBody
+
+
+class ArchitectLoopStep(_ArchitectLoop):
+    __doc__ = _ArchitectLoop.__doc__
+    body: ArchitectBody
+
+
+class ArchitectInnerForeachStep(_ArchitectForeach):
+    __doc__ = _ArchitectForeach.__doc__
+    body: ArchitectInnerBody
+
+
+class ArchitectInnerLoopStep(_ArchitectLoop):
+    __doc__ = _ArchitectLoop.__doc__
+    body: ArchitectInnerBody
+
+
+ArchitectLeafStep = Annotated[
+    Union[
+        ArchitectAgentStep, ArchitectToolStep, ArchitectBranchStep, ArchitectSleepStep, ArchitectCallStep,
+        ArchitectTodoStep,
+    ],
+    Field(discriminator="kind"),
+]
+ArchitectBodyStep = Annotated[
+    Union[
+        ArchitectAgentStep, ArchitectToolStep, ArchitectBranchStep, ArchitectSleepStep, ArchitectCallStep,
+        ArchitectTodoStep, ArchitectInnerForeachStep, ArchitectInnerLoopStep,
     ],
     Field(discriminator="kind"),
 ]
 
+ArchitectStep = Annotated[
+    Union[
+        ArchitectAgentStep, ArchitectParallelStep, ArchitectToolStep, ArchitectBranchStep, ArchitectSleepStep,
+        ArchitectCallStep, ArchitectForeachStep, ArchitectLoopStep, ArchitectApprovalStep, ArchitectInputStep,
+        ArchitectTodoStep,
+    ],
+    Field(discriminator="kind"),
+]
+
+for _model in (
+    ArchitectInnerBody, ArchitectInnerForeachStep, ArchitectInnerLoopStep, ArchitectBody, ArchitectForeachStep,
+    ArchitectLoopStep,
+):
+    _model.model_rebuild()
+
+
+def nested_steps(step: Any) -> list[Any]:
+    """The steps inside a step: a parallel step's branches or a loop's body (models or raw dicts)."""
+    read = step.get if isinstance(step, dict) else lambda name: getattr(step, name, None)
+    body = read("body")
+    if body is None:
+        inner = read("branches")
+    else:
+        inner = body.get("steps") if isinstance(body, dict) else getattr(body, "steps", None)
+    return list(inner) if isinstance(inner, (list, tuple)) else []
+
+
+def walk_architect_steps(steps: Iterable[Any]) -> Iterator[Any]:
+    """Every step at every depth (parallel branches and loop bodies), depth first in list order."""
+    for step in steps:
+        yield step
+        yield from walk_architect_steps(nested_steps(step))
+
 
 class ArchitectWorkflowSpec(BaseModel):
-    """The workflow format the Architect may write: 1 up to the platform's step cap (`workflows.MAX_STEPS`; a parallel step and each of its
-    branches count) of kind agent, tool, workflow, branch, sleep or parallel (2 to 4 agent branches). Steps run in list order unless a step names a `next` (or a branch picks one). No loops or code
-    steps. Without `input_schema` the workflow takes `{input: string}` and prompts and tool params may use
+    """The workflow format the Architect may write: 1 up to the platform's step cap (`workflows.MAX_STEPS`; parallel
+    branches and loop body steps count) of kind agent, tool, workflow, branch, sleep, parallel (2 to 4 branches),
+    foreach, loop, approval, input or todo. Steps run in list order unless a step names a `next` (or a branch picks
+    one). No code or evaluate steps. Without `input_schema` the workflow takes `{input: string}` and prompts and tool params may use
     `{{input}}`, `{{previous}}` and `{{steps.<id>}}`; with `input_schema` (an object schema) a step reads
     `input.<field>` through `$ref` / `$template`."""
 
@@ -713,12 +936,9 @@ class ArchitectWorkflowSpec(BaseModel):
     @field_validator("steps", mode="before")
     @classmethod
     def _step_count(cls, value: Any) -> Any:
-        """Same rule and message as the platform's WorkflowSpec: a parallel step and each branch count."""
+        """Same rule and message as the platform's WorkflowSpec: every step at every depth counts."""
         if isinstance(value, (list, tuple)) and value:
-            total = 0
-            for item in value:
-                branches = item.get("branches") if isinstance(item, dict) else getattr(item, "branches", None)
-                total += 1 + (len(branches) if isinstance(branches, (list, tuple)) else 0)
+            total = sum(1 for _ in walk_architect_steps(value))
             if total > MAX_STEPS:
                 raise ValueError(f"a workflow has at most {MAX_STEPS} steps, got {total}")
         return value
@@ -738,12 +958,10 @@ class ArchitectWorkflowSpec(BaseModel):
     @model_validator(mode="after")
     def _unique_ids(self) -> "ArchitectWorkflowSpec":
         seen: set[str] = set()
-        for step in self.steps:
-            ids = [b.id for b in step.branches] + [step.id] if isinstance(step, ArchitectParallelStep) else [step.id]
-            for sid in ids:
-                if sid in seen:
-                    raise ValueError(f"duplicate step id: {sid}")
-                seen.add(sid)
+        for step in walk_architect_steps(self.steps):
+            if step.id in seen:
+                raise ValueError(f"duplicate step id: {step.id}")
+            seen.add(step.id)
         return self
 
 
@@ -794,128 +1012,219 @@ def _params_input(params: dict[str, Any], previous: str | None, known: set[str])
     return out
 
 
-def compile_workflow(spec: ArchitectWorkflowSpec, allowlist: Allowlist) -> WorkflowSpec:
-    """The full `WorkflowSpec` for a restricted spec, input schema `{input: string}`. An agent step
-    must name an agent of `allowlist.agents` (with a row id), a tool step a tool of `allowlist.tools`;
-    otherwise ValueError("tool_not_allowed: <id>") or ("agent_not_allowed: <id>"). A parallel step
-    joins at the step after it, so it cannot be last. Pure: the same input gives the same spec."""
-    tools = {t.id for t in allowlist.tools}
-    agents = {a.id: a for a in allowlist.agents}
-    workflows = {w.id: w for w in allowlist.workflows}
+def added_todos(compiled: Mapping[str, Any], draft: Mapping[str, Any] | None) -> list[str]:
+    """The ids of the placeholder (`todo`) steps of a compiled workflow that the stored `draft` does not already hold
+    with the same content. A model keeps or replaces a todo; it does not write one."""
 
-    def agent_uuid(slug: str) -> UUID:
-        found = agents.get(slug)
+    def placeholders(spec: Mapping[str, Any]) -> dict[str, Any]:
+        found: dict[str, Any] = {}
+        pending = list(spec.get("steps") or ())
+        while pending:
+            step = pending.pop(0)
+            if step.get("tool_id") == TODO_TOOL_ID:
+                found[step["id"]] = step.get("input")
+            body = step.get("body")
+            if body:
+                pending[:0] = body.get("steps") or ()
+        return found
+
+    held = placeholders(draft or {})
+    return [step_id for step_id, value in placeholders(compiled).items() if held.get(step_id) != value]
+
+
+def _built(cls: type[BaseModel], **fields: Any) -> Any:
+    """A platform step (or spec), or ValueError("workflow_invalid: ...") with the platform's own message."""
+    try:
+        return cls(**fields)
+    except ValidationError as exc:
+        problems = "; ".join(e["msg"].removeprefix("Value error, ") for e in exc.errors())
+        raise ValueError(f"workflow_invalid: {problems}") from None
+
+
+class _Compiler:
+    """The state of one `compile_workflow`: what the allowlist offers and every step id of the definition."""
+
+    def __init__(self, spec: ArchitectWorkflowSpec, allowlist: Allowlist) -> None:
+        self.tools = {t.id for t in allowlist.tools}
+        self.agents = {a.id: a for a in allowlist.agents}
+        self.workflows = {w.id: w for w in allowlist.workflows}
+        self.ids = {step.id for step in walk_architect_steps(spec.steps)}
+
+    def agent_uuid(self, slug: str) -> UUID:
+        found = self.agents.get(slug)
         if found is None or found.row_id is None:
             raise ValueError(f"agent_not_allowed: {slug}")
         return UUID(found.row_id)
 
-    top = spec.steps
-    ids = {sid for st in top for sid in ([b.id for b in st.branches] + [st.id] if isinstance(st, ArchitectParallelStep) else [st.id])}
-    steps: list[Any] = []
-    known: set[str] = set()
-    previous: str | None = None  # the previous top-level step that has an output a placeholder may use
+    def named(self, value: str | None, field: str) -> str | None:
+        if value is not None and value not in self.ids:
+            raise ValueError(f"unknown_step: {field} '{value}' is not a step of this workflow")
+        return value
 
-    def target(value: str | None, following: str | None, default_end: bool = False) -> str | None:
+    def target(self, value: str | None, following: str | None, default_end: bool = False) -> str | None:
         """The compiled `next`: the step named, None for "end", else the following step."""
         if value is None:
             return None if default_end else following
-        if value == END:
-            return None
-        if value not in ids:
-            raise ValueError(f"unknown_step: next '{value}' is not a step of this workflow")
-        return value
+        return None if value == END else self.named(value, "next")
 
-    for i, step in enumerate(top):
-        following = top[i + 1].id if i + 1 < len(top) else None
-        if isinstance(step, ArchitectAgentStep):
-            steps.append(AgentStep(
-                id=step.id, agent_id=agent_uuid(step.agent), next=target(step.next, following),
+    def graph(self, items: tuple[Any, ...], previous: str | None, known: set[str]) -> tuple[list[Any], str | None]:
+        """The platform steps of one graph (the top level or a loop body), and the step `{{previous}}` names after
+        it. `known` gains the ids a later step may name in a placeholder."""
+        out: list[Any] = []
+        for i, step in enumerate(items):
+            following = items[i + 1].id if i + 1 < len(items) else None
+            if isinstance(step, ArchitectParallelStep):
+                if following is None:
+                    raise ValueError("parallel_needs_following_step: a parallel step joins at the step after it")
+                out.append(ParallelStep(id=step.id, branches=tuple(b.id for b in step.branches), join=following))
+                for branch in step.branches:
+                    if getattr(branch, "next", None) is not None:
+                        raise ValueError(
+                            f"branch_next_not_allowed: {branch.id} (a parallel branch ends at the join; leave next out)")
+                    out.append(self.step(branch, None, previous, known, branch=True))
+                known.update(b.id for b in step.branches)
+                previous = None  # the step after a parallel reads {{steps.<branch>}}, not {{previous}}
+                continue
+            out.append(self.step(step, following, previous, known))
+            if isinstance(step, ArchitectBranchStep):
+                previous = None
+                continue
+            known.add(step.id)  # a sleep's output is readable as steps.<id>.output.woke_at
+            # {{previous}} stays the answer before a wait that yields no work of its own (a sleep, an approval)
+            if not isinstance(step, (ArchitectSleepStep, ArchitectApprovalStep)):
+                previous = step.id
+        return out, previous
+
+    def step(
+        self, step: Any, following: str | None, previous: str | None, known: set[str], *, branch: bool = False
+    ) -> Any:
+        """One step that is not a parallel step. `branch`: it is a parallel branch, which has no `next`."""
+
+        def after(value: str | None, default_end: bool = False) -> str | None:
+            return None if branch else self.target(value, following, default_end)
+
+        if isinstance(step, (ArchitectAgentStep, ArchitectBranch)):
+            return AgentStep(
+                id=step.id, agent_id=self.agent_uuid(step.agent), next=after(getattr(step, "next", None)),
                 input=_prompt_input(step.prompt, previous, known) if step.prompt is not None else step.input,
-            ))
-            known.add(step.id)
-            previous = step.id
-        elif isinstance(step, ArchitectToolStep):
-            if is_denied_tool(step.tool) or step.tool not in tools:
+            )
+        if isinstance(step, ArchitectToolStep):
+            if is_denied_tool(step.tool) or step.tool not in self.tools:
                 raise ValueError(f"tool_not_allowed: {step.tool}")
-            steps.append(ToolStep(
-                id=step.id, tool_id=step.tool, next=target(step.next, following, default_end=step.tool == RETURN_TOOL_ID),
+            return ToolStep(
+                id=step.id, tool_id=step.tool, next=after(step.next, step.tool == RETURN_TOOL_ID),
                 input=_params_input(step.params, previous, known), on_error=step.on_error,
-            ))
-            known.add(step.id)
-            previous = step.id
-        elif isinstance(step, ArchitectCallStep):
-            found = workflows.get(step.workflow)
+            )
+        if isinstance(step, ArchitectCallStep):
+            found = self.workflows.get(step.workflow)
             if found is None or found.row_id is None:
                 raise ValueError(f"workflow_not_allowed: {step.workflow}")
-            if step.timeout_next is not None and step.timeout_next not in ids:
-                raise ValueError(f"unknown_step: timeout_next '{step.timeout_next}' is not a step of this workflow")
+            self.named(step.timeout_next, "timeout_next")
             wait = {k: v for k, v in (("timeout", step.timeout), ("deadline", step.deadline)) if v is not None}
-            try:
-                steps.append(SubWorkflowStep(
-                    id=step.id, workflow_id=UUID(found.row_id), version=step.version,
-                    next=target(step.next, following), input=_params_input(step.params, previous, known),
-                    on_error=step.on_error, on_timeout=step.on_timeout, timeout_next=step.timeout_next,
-                    **_params_input(wait, previous, known),
-                ))
-            except ValidationError as exc:
-                problems = "; ".join(e["msg"].removeprefix("Value error, ") for e in exc.errors())
-                raise ValueError(f"workflow_invalid: {problems}") from None
-            known.add(step.id)
-            previous = step.id
-        elif isinstance(step, ArchitectSleepStep):
+            return _built(
+                SubWorkflowStep, id=step.id, workflow_id=UUID(found.row_id), version=step.version,
+                next=after(step.next), input=_params_input(step.params, previous, known),
+                on_error=step.on_error, on_timeout=step.on_timeout, timeout_next=step.timeout_next,
+                **_params_input(wait, previous, known),
+            )
+        if isinstance(step, ArchitectSleepStep):
             kind = "duration" if step.duration is not None else "until"
             value = step.duration if step.duration is not None else step.until
-            try:
-                steps.append(SleepStep(
-                    id=step.id, next=target(step.next, following),
-                    **_params_input({kind: value}, previous, known),
-                ))
-            except ValidationError as exc:
-                problems = "; ".join(e["msg"].removeprefix("Value error, ") for e in exc.errors())
-                raise ValueError(f"workflow_invalid: {problems}") from None
-            known.add(step.id)  # readable as steps.<id>.output.woke_at; {{previous}} stays the answer before it
-        elif isinstance(step, ArchitectBranchStep):
+            return _built(SleepStep, id=step.id, next=after(step.next), **_params_input({kind: value}, previous, known))
+        if isinstance(step, ArchitectTodoStep):
+            return ToolStep(
+                id=step.id, tool_id=TODO_TOOL_ID, next=after(step.next),
+                input={"source_node_type": step.source_node_type, "reason": step.reason},
+            )
+        if isinstance(step, ArchitectBranchStep):
             cases = tuple(
-                {**c, "next": target(c.get("next"), None)} if isinstance(c, dict) and c.get("next") is not None else c
+                {**c, "next": self.target(c.get("next"), None)}
+                if isinstance(c, dict) and c.get("next") is not None else c
                 for c in step.cases
             )
-            if step.default not in ids:
-                raise ValueError(f"unknown_step: default '{step.default}' is not a step of this workflow")
-            steps.append(BranchStep(id=step.id, cases=cases, default=step.default))
-            previous = None
-        else:
-            if following is None:
-                raise ValueError("parallel_needs_following_step: a parallel step joins at the step after it")
-            steps.append(ParallelStep(id=step.id, branches=tuple(b.id for b in step.branches), join=following))
-            for branch in step.branches:
-                steps.append(AgentStep(
-                    id=branch.id, agent_id=agent_uuid(branch.agent), next=None,
-                    input=_prompt_input(branch.prompt, previous, known),
-                ))
-            known.update(b.id for b in step.branches)
-            previous = None  # the step after a parallel reads {{steps.<branch>}}, not {{previous}}
+            self.named(step.default, "default")
+            return BranchStep(id=step.id, cases=cases, default=step.default)
+        if isinstance(step, (ArchitectApprovalStep, ArchitectInputStep)):
+            self.named(step.timeout_next, "timeout_next")
+            wait = {k: v for k, v in (("timeout", step.timeout), ("deadline", step.deadline)) if v is not None}
+            extra: dict[str, Any] = {}
+            if isinstance(step, ArchitectInputStep):
+                extra["resume_schema"] = step.resume_schema
+                if step.default_data is not None:
+                    extra["default_data"] = step.default_data
+            return _built(
+                InputStep if isinstance(step, ArchitectInputStep) else ApprovalStep,
+                id=step.id, prompt=step.prompt, next=after(step.next), on_timeout=step.on_timeout,
+                timeout_next=step.timeout_next, **_params_input(wait, previous, known), **extra,
+            )
+        return self.loop(step, after(step.next), previous, known)
+
+    def loop(self, step: Any, next_id: str | None, previous: str | None, known: set[str]) -> Any:
+        """A foreach or loop step. Its body sees the steps before the loop and its own; nothing after the loop sees a
+        body step. `carry` is read after the body, so its {{previous}} is the body's."""
+        inside = set(known)
+        body_steps, last = self.graph(step.body.steps, None, inside)
+        start = self.named(step.body.start, "body start") or step.body.steps[0].id
+        body = {"start": start, "steps": tuple(body_steps)}
+        if isinstance(step, _ArchitectForeach):
+            return _built(
+                ForeachStep, id=step.id, next=next_id, items=_params_input({"items": step.items}, previous, known)["items"],
+                max_items=step.max_items, concurrency=step.concurrency, on_item_error=step.on_item_error, body=body,
+            )
+        fields = {
+            "while": step.while_,
+            "until": step.until,
+            "state": None if step.state is None else _params_input(step.state, previous, known),
+            "carry": None if step.carry is None else _params_input(step.carry, last, inside),
+        }
+        return _built(
+            LoopStep, id=step.id, next=next_id, max_iterations=step.max_iterations,
+            on_max_iterations=step.on_max_iterations, body=body,
+            **{name: value for name, value in fields.items() if value is not None},
+        )
+
+
+def compile_workflow(spec: ArchitectWorkflowSpec, allowlist: Allowlist) -> WorkflowSpec:
+    """The full `WorkflowSpec` for a restricted spec, input schema `{input: string}`. An agent step
+    must name an agent of `allowlist.agents` (with a row id), a tool step a tool of `allowlist.tools`;
+    otherwise ValueError("tool_not_allowed: <id>") or ("agent_not_allowed: <id>"). A parallel step
+    joins at the step after it, so it cannot be last. A todo step compiles to the placeholder tool step
+    `import.todo`, which saves and never publishes. Pure: the same input gives the same spec."""
+    steps, _previous = _Compiler(spec, allowlist).graph(spec.steps, None, set())
     input_schema = spec.input_schema or {
         "type": "object",
         "properties": {"input": {"type": "string", "description": spec.input_description}},
         "required": ["input"],
         "additionalProperties": False,
     }
-    try:
-        return WorkflowSpec(
-            name=spec.name,
-            description=spec.description,
-            input_schema=input_schema,
-            output_schema=spec.output_schema,
-            steps=tuple(steps),
-            start=top[0].id,
-            limits=None if spec.max_run_duration is None else {"max_run_duration": spec.max_run_duration},
-        )
-    except ValidationError as exc:
-        problems = "; ".join(e["msg"].removeprefix("Value error, ") for e in exc.errors())
-        raise ValueError(f"workflow_invalid: {problems}") from None
+    return _built(
+        WorkflowSpec,
+        name=spec.name,
+        description=spec.description,
+        input_schema=input_schema,
+        output_schema=spec.output_schema,
+        steps=tuple(steps),
+        start=spec.steps[0].id,
+        limits=None if spec.max_run_duration is None else {"max_run_duration": spec.max_run_duration},
+    )
 
 
 __all__ = [
+    "ArchitectApprovalStep",
+    "ArchitectBody",
+    "ArchitectForeachStep",
+    "ArchitectInnerBody",
+    "ArchitectInnerForeachStep",
+    "ArchitectInnerLoopStep",
+    "ArchitectInputStep",
+    "ArchitectLoopStep",
+    "ArchitectTodoStep",
+    "SOURCE_NODE_TYPE_PATTERN",
+    "TODO_REASONS",
+    "TodoReason",
+    "nested_steps",
+    "walk_architect_steps",
+    "added_todos",
     "AGENT_ID_PATTERN",
     "as_uuid",
     "ARCHITECT_DENIED_TOOL_PREFIXES",
@@ -946,6 +1255,7 @@ __all__ = [
     "ARCHITECT_GATED_TOOL_IDS",
     "ARCHITECT_STATED_SECTIONS",
     "ARCHITECT_WRITTEN_SECTIONS",
+    "ARCHITECT_FIX_TOOL_IDS",
     "ARCHITECT_READ_TOOL_IDS",
     "ARCHITECT_TOOL_IDS",
     "GATED_TOOL_IDS",

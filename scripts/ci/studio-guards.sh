@@ -27,6 +27,7 @@ files=(
   src/lib/runKinds.test.ts
   src/test/a11y.guard.test.ts
   src/test/contrast.test.ts
+  src/test/language.test.ts
   src/test/layout-guard.test.ts
   src/test/no-hardcoded-colors.test.tsx
   src/test/reactFlowAttribution.test.ts

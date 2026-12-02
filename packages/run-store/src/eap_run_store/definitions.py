@@ -35,6 +35,7 @@ from pydantic import ValidationError
 from sqlalchemy import text, update
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.sql.expression import TableClause
 
 from eap_run_store.agent_checks import (
     ToolCallingReport,
@@ -45,6 +46,7 @@ from eap_run_store.agent_checks import (
 )
 from eap_run_store.external_access import on_workflow_published
 from eap_run_store.external_access import on_workflow_published
+from eap_run_store.definition_tables import AGENTS, WORKFLOWS
 from eap_run_store.definition_errors import (
     AGENT_ARCHIVED,
     BUILTIN_AGENT,
@@ -105,12 +107,12 @@ def _dump(spec: Any) -> str:
     return json.dumps(spec if isinstance(spec, dict) else spec.model_dump(mode="json"))
 
 
-def _bump(conn: Connection, table: str, tenant_id: str, row_id: str) -> int:
+def _bump(conn: Connection, table: TableClause, tenant_id: str, row_id: str) -> int:
     """+1 on a definition row's revision (publish changes what GET shows: `latest_version`). The caller
-    holds the row lock, so there is no precondition to check; `table` is `agents` or `workflows`."""
+    holds the row lock, so there is no precondition to check."""
     return int(conn.execute(
-        text(f"UPDATE {table} SET revision = revision + 1 WHERE id = :id AND tenant_id = :t RETURNING revision"),
-        {"id": str(row_id), "t": tenant_id},
+        update(table).where(table.c.id == str(row_id), table.c.tenant_id == tenant_id)
+        .values(revision=table.c.revision + 1).returning(table.c.revision)
     ).scalar_one())
 
 
@@ -203,7 +205,7 @@ def publish_agent(
         conn, tenant_id, agent_id, (latest or 0) + 1, spec.model_dump(mode="json"), new_hash, created_by, None,
         created_via,
     )
-    return Published(version, warnings, _bump(conn, "agents", tenant_id, agent_id))
+    return Published(version, warnings, _bump(conn, AGENTS, tenant_id, agent_id))
 
 
 def restore_agent_version(
@@ -442,7 +444,7 @@ def publish_workflow(
         spec_hash, created_by, created_via,
     )
     warnings += on_workflow_published(conn, tenant_id, workflow_id, spec)
-    return Published(version, warnings, _bump(conn, "workflows", tenant_id, workflow_id))
+    return Published(version, warnings, _bump(conn, WORKFLOWS, tenant_id, workflow_id))
 
 
 def _workflow_draft_hash(draft_spec: dict | None) -> str | None:

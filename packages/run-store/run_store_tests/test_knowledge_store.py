@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from eap_db.testing import SCHEMA_ENV
+from eap_db.testing import SCHEMA_ENV, count_tenant_rows
 from eap_schemas import EmbeddingDimensionMismatch, KnowledgeBaseNotFound
 
 from eap_run_store import (
@@ -302,7 +302,7 @@ def test_document_and_knowledge_base_deletes_cascade(store, tenant, engine):
 
     def count(table):
         with engine.connect() as conn:
-            return conn.execute(text(f"SELECT count(*) FROM {table} WHERE tenant_id = :t"), {"t": tenant}).scalar()
+            return count_tenant_rows(conn, tenant, table)
 
     assert count("kb_chunks") == 3
     assert store.delete_document(tenant, kb["id"], "a") is True

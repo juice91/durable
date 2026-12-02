@@ -285,6 +285,7 @@ from eap_schemas import settings as platform_settings
 from eap_schemas.architect import RETURN_TOOL_ID
 from eap_schemas.limits import RunBudgetExceeded
 from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
+from eap_schemas.workflow_input_defaults import with_input_defaults
 from eap_schemas.workflow_scope import (
     CHILD_RUN_NAMESPACE,
     EMPTY_SCOPE,
@@ -1361,7 +1362,8 @@ class _Interpreter:
         self.spec_json = spec.model_dump(mode="json")
         self.by_id = {s.id: s for s in (spec.steps if steps is None else steps)}
         self.all_steps = {s.id: s for _, s in walk_steps(spec.steps)}  # every depth (ids are global)
-        self.input = input_value
+        # A pure function of the recorded input and spec, so a replay reads the same values.
+        self.input = with_input_defaults(spec.input_schema, input_value)
         self.outputs = dict(outputs)
         self.inherited = set(outputs)
         self.context_bytes = sum(json_size(v) for v in outputs.values())

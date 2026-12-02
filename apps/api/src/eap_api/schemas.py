@@ -640,6 +640,12 @@ class EmbeddingModelItem(BaseModel):
     wildcard: bool
 
 
+class KnowledgeUploadLimitsResponse(BaseModel):
+    text_bytes: int
+    structured_bytes: int
+    binary_bytes: int
+
+
 class EmbeddingModelListResponse(BaseModel):
     items: list[EmbeddingModelItem]
 

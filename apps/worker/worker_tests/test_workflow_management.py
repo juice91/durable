@@ -116,6 +116,19 @@ async def test_a_draft_is_compiled_saved_once_and_read_back(seam, engine_for_all
 
 
 @pytest.mark.asyncio
+async def test_failures_are_read_through_the_api_without_a_side_effect(seam, engine_for_allowlist):
+    store = InMemorySideEffectStore()
+    saved = await call(seam, "save_draft", {"spec": DRAFT}, store=store)
+    found = await call(seam, "runs", {"workflow_id": saved["id"]}, "read_1", store)
+    assert found["runs"] == [] and found["summary"]["consecutive_failures"] == 0
+    missing = await call(seam, "run_detail", {"run_id": str(uuid.uuid4())}, "read_2", store)
+    assert missing["error"]["code"] == "not_found"
+    assert seam.world.sql(
+        "SELECT count(*) FROM audit_log WHERE tenant_id = :t AND action LIKE 'agent_workflow.run%'", t=seam.tenant
+    )[0][0] == 0
+
+
+@pytest.mark.asyncio
 async def test_a_draft_the_allowlist_does_not_offer_is_refused_before_the_api(seam, engine_for_allowlist):
     bad = {"name": "x", "steps": [{"id": "a", "kind": "tool", "tool": "http.request", "params": {}}]}
     refused = await call(seam, "save_draft", {"spec": bad})

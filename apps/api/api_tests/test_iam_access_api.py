@@ -231,7 +231,8 @@ def test_explain_reports_an_unavailable_engine_instead_of_failing(world: World):
     world.use(Down())
     r = world.client.get(f"{IAM}/explain?kind=agent&id={uuid.uuid4()}&action=run", headers=world.h("ann"))
     assert r.status_code == 200 and r.json()["decisions"][0]["reason"] == "engine_unavailable"
-    assert r.json()["decisions"][0]["allowed"] is False and "500" not in r.text
+    assert r.json()["decisions"][0]["allowed"] is False
+    assert "openfga" not in r.text and "-> 500" not in r.text
 
 
 def test_a_refusal_names_the_action_and_resource_so_studio_can_explain_it(world: World):

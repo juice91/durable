@@ -30,10 +30,6 @@ function when(iso: string | null): string {
   return Number.isNaN(t) ? iso : new Date(t).toLocaleString();
 }
 
-/** The API's 401 when it does not run with EAP_AUTH_MODE=dev (management takes the dev bearer only). */
-const DEV_AUTH_DISABLED = "dev bearer authentication is not enabled";
-export const API_KEYS_DEV_ONLY_MESSAGE = "API keys can be managed only when the API runs in dev mode (EAP_AUTH_MODE=dev).";
-
 function errorText(reason: unknown, fallback: string): string {
   return reason instanceof Error && reason.message ? reason.message : fallback;
 }
@@ -110,8 +106,6 @@ export function ApiKeysSection() {
   const mayCreate = useCan("api_key", null, "create");
   const [keys, setKeys] = useState<ApiKey[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  // Management is refused in this deployment (not dev mode): retrying cannot help.
-  const [devOnly, setDevOnly] = useState(false);
   const [creating, setCreating] = useState(false);
   const [revoking, setRevoking] = useState<ApiKey | null>(null);
   const [revokeBusy, setRevokeBusy] = useState(false);
@@ -132,12 +126,9 @@ export function ApiKeysSection() {
       if (seq !== loadSeq.current) return;
       setKeys(listed);
       setLoadError(null);
-      setDevOnly(false);
     } catch (reason: unknown) {
       if (seq !== loadSeq.current) return;
-      const refused = reason instanceof ApiError && reason.status === 401 && reason.message === DEV_AUTH_DISABLED;
-      setDevOnly(refused);
-      setLoadError(refused ? API_KEYS_DEV_ONLY_MESSAGE : errorText(reason, "Could not load API keys"));
+      setLoadError(errorText(reason, "Could not load API keys"));
     }
   }, []);
 
@@ -195,7 +186,7 @@ export function ApiKeysSection() {
             Keys let third-party frontends (CopilotKit, any AG-UI client) run your published agents and workflows, and let MCP clients manage this workspace. Use them from a server, not a browser.
           </p>
         </div>
-        {devOnly || !mayCreate ? null : (
+        {!mayCreate ? null : (
           <Button variant="primary" size="sm" onClick={() => setCreating(true)} data-testid="api-key-create">
             <Plus strokeWidth={ICON_STROKE_WIDTH} aria-hidden="true" />
             Create key
@@ -207,11 +198,9 @@ export function ApiKeysSection() {
           <p role="alert" className="text-label text-destructive-text" data-testid="api-keys-error">
             {loadError}
           </p>
-          {devOnly ? null : (
-            <Button variant="secondary" size="sm" onClick={() => void load()}>
-              Retry
-            </Button>
-          )}
+          <Button variant="secondary" size="sm" onClick={() => void load()}>
+            Retry
+          </Button>
         </div>
       ) : keys === null ? (
         <p className="text-label text-muted-foreground">Loading keys…</p>
@@ -238,8 +227,8 @@ export function ApiKeysSection() {
       <p role="status" className="min-h-5 text-label text-muted-foreground" data-testid="api-keys-status">
         {status}
       </p>
-      {devOnly ? null : <McpConnectPanel />}
-      {devOnly ? null : <OtlpConnectPanel />}
+      <McpConnectPanel />
+      <OtlpConnectPanel />
       {creating ? <ApiKeyCreateDialog onCreated={onCreated} onClose={() => setCreating(false)} /> : null}
       {revoking ? (
         <ConfirmDialog

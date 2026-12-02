@@ -20,6 +20,7 @@ import jsonschema
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_kb_sources.providers.github import GithubRepositoryDocsAdapter
 from eap_kb_sources.providers.github.fixtures import TOKEN, FakeGithub, sdk_like_repo
 from eap_kb_sources.registry import register_adapter
@@ -112,8 +113,9 @@ def make_stack(api, worker, tenant, monkeypatch, caplog):  # noqa: F811
     register_adapter("repository_docs", "github", GithubRepositoryDocsAdapter)
     cleanup_knowledge(worker.engine, tenant)
     with worker.engine.begin() as conn:
-        for table in ("workflow_schedules", "settings_connections", "tenant_secrets", "workflow_versions", "workflows"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+        delete_tenant_rows(
+            conn, tenant, "workflow_schedules", "settings_connections", "tenant_secrets", "workflow_versions", "workflows",
+        )
 
 
 def repo_with_real_pdfs():

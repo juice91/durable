@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from eap_db.testing import delete_tenant_rows
 from eap_iam import GROUP_IDENTITY, GROUP_MEMBERSHIP, AuthError, Member, Principal, register_local
 from eap_iam.registry import clear_local
 from fastapi import APIRouter, Request
@@ -94,8 +95,7 @@ def pk(monkeypatch):
         yield SimpleNamespace(client=client, tenant=tenant, members=members, app=app)
     engine = app.state.database_engine
     with engine.begin() as conn:
-        for table in ("api_keys", "audit_log"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+        delete_tenant_rows(conn, tenant, "api_keys", "audit_log")
     engine.dispose()
 
 

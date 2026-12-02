@@ -90,7 +90,7 @@ export function WorkflowSchedules({ workflowId, target, spec = null, onCountChan
   const mayRunWorkflow = useCan("workflow", workflowId, "run");
   const mayCreateSchedule = useCan("schedule", null, "create");
 
-  // 412: someone else changed the schedule; 重新載入 shows their version, 覆寫 resends on top of it.
+  // 412: someone else changed the schedule; Reload shows their version, Overwrite resends on top of it.
   const conflict = useConflict<WorkflowSchedule>({ onSaved: (saved) => replaceRow(saved as WorkflowSchedule) });
   const replaceRow = (saved: WorkflowSchedule) => apply((rows ?? []).map((r) => (r.id === saved.id ? saved : r)));
 

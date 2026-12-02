@@ -3,22 +3,25 @@
 The Architect is the built-in agent that turns a plain-language request into an agent or a workflow draft, and, when
 the person approves, puts it live. This page covers what it can operate. For the tools it writes definitions with, see
 the Architect design in an internal design note.
+The two definition formats are described field by field in [The Architect formats](architect-format.md).
 
 ## What the Architect can operate
 
-The Architect has three groups of tools.
+The Architect has three groups of tools (and `secrets__request`, the masked card a person types a missing credential
+into).
 
 | Group | Tool names | Approval |
 | --- | --- | --- |
 | Definitions it writes | `architect__*` (list, save a draft, publish, restore, archive, schedule) | Publishing, restoring, archiving and schedule changes ask the person. Drafts do not. |
+| MCP servers | `architect__list_mcp_*`, `architect__install_mcp_server`, `connect_mcp_server`, `set_mcp_server_state` | Searching and listing do not. Installing, connecting and every state change [ask the person](#mcp-servers). |
 | What exists | `platform__*` (knowledge bases, sources, syncs, every workflow and agent, schedules, recent runs) | None: read-only. |
 | The platform's control plane | `platform__list_capabilities`, then `control__<name>` | Reads run at once. Anything that changes something asks the person. |
 
 ### It discovers the control plane
 
 The control plane is the same one external agents drive over MCP ([Controlling Durable through MCP](mcp-control.md)):
-test suites, cases, scorers and eval runs, schedules, knowledge base sources and syncs, MCP servers, connections and
-more. The Architect is not given a hand-picked subset. When a request is not covered by its other tools it calls
+test suites, cases, scorers and eval runs, schedules, knowledge base sources and syncs, connections and more (for
+MCP servers the Architect has [its own tools](#mcp-servers)). The Architect is not given a hand-picked subset. When a request is not covered by its other tools it calls
 `platform__list_capabilities` (optionally with a `query`, for example `eval` or `schedule`), which lists every control
 tool: its name, a one-line description, whether it is a `read` or a `manage` tool and whether a call asks for approval.
 It then calls the one that fits as `control__` plus the tool's name with dots as underscores, so `eval.suite.create` is
@@ -35,8 +38,37 @@ leads with a sentence saying what the call does (the tool's description and the 
 the arguments as a block you can copy. Nothing is sent until the person approves; a denial reaches the Architect as the
 tool result. Read tools run without a card.
 
-Two control tools are never available to the Architect, because they would let it approve its own cards or drive
-itself: `approvals.decide` and `agent.chat`.
+Three control tools are never available to the Architect, because they would let it approve its own cards or drive
+itself: `approvals.decide`, `agent.chat` and `workflow.import.resolve`.
+
+### MCP servers
+
+The Architect can add an MCP server to the tenant and switch one on or off. It is told to prefer, in this order, a server
+that is already enabled, then a catalog entry, then a remote server by URL, and to propose rather than act when the
+person has not asked for a change.
+
+| Tool | What it does | Approval |
+| --- | --- | --- |
+| `architect.list_mcp_catalog` | Search the MCP catalog: each entry's version, packages, remotes and variables (required, secret) | None |
+| `architect.list_mcp_servers` | Every server of the tenant, enabled or not, with its runtime state and the tools a live `tools/list` returns. A disabled server, or a managed one that is stopped or failed, is not contacted (the listing says why) | None |
+| `architect.install_mcp_server` | Install a catalog entry: a package becomes a managed server and starts, a remote is registered. The rules are `mcp.server.install`'s: a variable the entry marks secret takes a `secret:<name>` reference only, and no headers | Always |
+| `architect.connect_mcp_server` | Register a remote server the catalog does not list, by URL: `https` only, no user info, query or fragment, each header value `secret:<name>` (optionally after `Bearer`, `Basic`, `Token` or `ApiKey`), the outbound policy enforced. Nothing is ever run | Always |
+| `architect.set_mcp_server_state` | `enable` or `disable` a server, or `start`, `stop` or `restart` a managed one | Always |
+
+The approval card says what is installed or connected: the catalog entry and version, the package (or the remote URL),
+the environment variable or header names and every secret the call uses. It never shows a variable's or header's value.
+An install names the entry version the person saw: if the catalog moved on in between, the call is refused
+(`catalog_changed`). Disabling a managed server does not stop its pod (`stop` does).
+
+The Architect cannot delete a server, never reads or writes a secret value (a missing credential is asked for with
+`secrets.request`), reaches only the run's tenant with the rights of the person it acts for, and cannot give itself
+tools. After a server is live it may add the server's tools to a **draft** agent or workflow (each granted MCP tool asks a
+person on every call); publishing still needs approval.
+
+All five tools run in the worker and call the control plane as the Architect's run, so Studio, the REST routes, MCP
+clients and the Architect share one implementation. `mcp.server.connect` and `mcp.server.set_enabled` are control tools
+for the Architect's run alone (`architect_only` for any key), and the raw `mcp.*` control tools are not among the
+Architect's `control__*` tools.
 
 ### How it is wired (for operators)
 
@@ -61,6 +93,9 @@ format states and keeps the rest of the draft:
 | A tool the Architect may not grant, such as `workflows.manage`, that the draft already lists | Kept; the Architect can never add it |
 | `approvals` | Entries for tools that stay are kept, with the timeout; tools that always need a person are added |
 
+A workflow save is different: it replaces the whole draft with what [the workflow format](architect-format.md#the-workflow-format)
+states.
+
 When what is kept and what is written cannot stand together (the new model is also a fallback model, say), the save is
 refused with `agent_invalid` and nothing changes. An empty Bot mark (`"bot": {}`) marks the agent; removing the mark is
 done in the agent editor. The page's form has no fields for `bot`, `supervision` and the output schema: it carries what
@@ -70,7 +105,13 @@ it read. A publish publishes the whole draft, so it includes what was kept, edit
 
 The Architect's workflow authoring (its step kinds, format and allowlist) is also what any agent with the
 `workflows.manage` tool writes with; see [Supervision](agents/supervision.md). The Architect cannot grant that tool to
-an agent it creates.
+an agent it creates. Such an agent can also
+[hand a workflow's problem to the Architect](agents/supervision.md#handing-a-problem-to-the-architect): the Architect then
+runs as its child run with read tools and a save of that one workflow, and publishes nothing.
+
+A person (or a key with `manage`) can also ask it to
+[resolve an import's open items](workflows/import.md#ask-the-architect): it runs on its published version narrowed to
+that task, with read tools and a save of that one workflow.
 
 ## Viewers get read tools only
 
@@ -116,7 +157,7 @@ unchanged).
 
 - `status`: `available`, `designed_not_built` (designed, not in the code) or `disabled` (built, off now: a provider without
   credentials, a tool outside `EAP_ALLOWED_TOOLS`, a server that does not answer; `status_reason` says why).
-- `writable_by_architect: false` on an `available` entry (`step.foreach`) means the Architect's authoring format cannot
+- `writable_by_architect: false` on an `available` entry (`step.evaluate`) means the Architect's authoring format cannot
   write it: a person builds it in the editor.
 - `known_gaps` is generated from `eap_schemas/capability_gaps.py`, where the PR that ships a capability flips the
   declaration. `designed_in` is a docs path that exists on `main`, or `pr:<number>` while the design is only a pull request.

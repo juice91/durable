@@ -23,6 +23,7 @@ MANAGE_TOOLS = {
     "agent.save_draft", "agent.publish", "agent.archive", "agent.chat", "workflow.save_draft", "workflow.publish",
     "workflow.archive", "workflow.run.start", "workflow.run.cancel", "workflow.schedule.set", "kb.create", "kb.source.create",
     "kb.source.sync", "kb.update", "kb.reextract", "settings.connection.create", "mcp.server.install", "mcp.server.runtime", "approvals.decide",
+    "workflow.import",
 }
 SPEC = {"name": "Drafted", "instructions": "Help.", "model": {"provider": "test", "name": "echo"}}
 
@@ -66,6 +67,7 @@ def test_every_mutation_is_refused_without_the_manage_scope(world):
         "kb.update": {"kb_id": some, "pdf_images": "off"}, "kb.reextract": {"kb_id": some},
         "settings.connection.create": {"name": "x", "config": {"provider": "fake"}},
         "mcp.server.install": {"catalog_name": "x"}, "mcp.server.runtime": {"server_id": some, "action": "stop"},
+        "workflow.import": {"content": "{}", "attest": True},
         "approvals.decide": {"run_id": some, "kind": "tool", "key": "k", "decision": "approve"},
     }
     assert set(calls) == MANAGE_TOOLS

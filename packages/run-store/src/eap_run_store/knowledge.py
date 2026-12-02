@@ -59,17 +59,23 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    Numeric,
     SmallInteger,
     String,
     Text,
     UniqueConstraint,
     and_,
     bindparam,
+    cast,
+    column,
+    delete,
     func,
     literal,
     literal_column,
+    or_,
     select,
     text,
+    update,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID as PG_UUID, insert
 from sqlalchemy.exc import IntegrityError
@@ -298,7 +304,7 @@ class KbChunkModel(Base):
                 postgresql_ops={f"embedding_{dims}": "public.vector_cosine_ops"},
                 postgresql_using="hnsw",
                 postgresql_with={"m": HNSW_M, "ef_construction": HNSW_EF_CONSTRUCTION},
-                postgresql_where=text(f"dimensions = {dims}"),
+                postgresql_where=column("dimensions") == literal_column(str(dims)),
             )
             for dims in HNSW_DIMENSIONS
         ),
@@ -655,6 +661,22 @@ def _doc_dict(row: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _select_documents(include_content: bool) -> Any:
+    """SELECT of `_DOC_COLUMNS` (and `content` when asked for) from kb_documents."""
+    documents = KbDocumentModel.__table__
+    names = [name.strip() for name in _DOC_COLUMNS.split(",")] + (["content"] if include_content else [])
+    return select(*(documents.c[name] for name in names))
+
+
+def _kb_with_counts() -> Any:
+    """SELECT of knowledge bases, each with `document_count` and `chunk_count` (active chunks)."""
+    kbs, documents = KnowledgeBaseModel.__table__, KbDocumentModel.__table__.alias("d")
+    own = (documents.c.tenant_id == kbs.c.tenant_id, documents.c.kb_id == kbs.c.id)
+    document_count = select(func.count()).select_from(documents).where(*own).scalar_subquery()
+    chunk_count = select(func.coalesce(func.sum(documents.c.chunk_count), 0)).where(*own).scalar_subquery()
+    return select(kbs, document_count.label("document_count"), chunk_count.label("chunk_count"))
+
+
 # A document `d` whose latest version is in flight under a live run (see
 # `outdated_extraction_documents`; binds :orphan).
 _IN_FLIGHT = (
@@ -815,12 +837,6 @@ class KnowledgeStore:
                 raise
         return _kb_dict(row)
 
-    _KB_WITH_COUNTS = (
-        "SELECT kb.*, (SELECT count(*) FROM kb_documents d WHERE d.tenant_id = kb.tenant_id AND d.kb_id = kb.id)"
-        " AS document_count, (SELECT coalesce(sum(d.chunk_count), 0) FROM kb_documents d"
-        " WHERE d.tenant_id = kb.tenant_id AND d.kb_id = kb.id) AS chunk_count FROM knowledge_bases kb"
-    )
-
     def get_knowledge_base(self, tenant_id: str, kb_id: str) -> dict[str, Any] | None:
         """The knowledge base with `document_count` and `chunk_count` (active chunks), or None
         (no such id in this tenant, or not a UUID)."""
@@ -828,16 +844,18 @@ class KnowledgeStore:
         if kid is None:
             return None
         with self.engine.connect() as conn:
+            kbs = KnowledgeBaseModel.__table__
             row = conn.execute(
-                text(self._KB_WITH_COUNTS + " WHERE kb.tenant_id = :t AND kb.id = :id"), {"t": tenant_id, "id": kid}
+                _kb_with_counts().where(kbs.c.tenant_id == tenant_id, kbs.c.id == kid)
             ).mappings().first()
         return None if row is None else _kb_dict(row)
 
     def list_knowledge_bases(self, tenant_id: str) -> list[dict[str, Any]]:
         """The tenant's knowledge bases by name, with counts."""
         with self.engine.connect() as conn:
+            kbs = KnowledgeBaseModel.__table__
             rows = conn.execute(
-                text(self._KB_WITH_COUNTS + " WHERE kb.tenant_id = :t ORDER BY kb.name, kb.id"), {"t": tenant_id}
+                _kb_with_counts().where(kbs.c.tenant_id == tenant_id).order_by(kbs.c.name, kbs.c.id)
             ).mappings().all()
         return [_kb_dict(r) for r in rows]
 
@@ -867,20 +885,18 @@ class KnowledgeStore:
         kid = _canonical_uuid(kb_id)
         if kid is None:
             raise KnowledgeBaseNotFound(str(kb_id))
-        sets, params = ["updated_at = now()"], {"t": tenant_id, "id": kid}
+        changes: dict[str, Any] = {"updated_at": func.now()}
         if name is not None:
             if not name.strip():
                 raise ValueError("name is required")
-            sets.append("name = :name")
-            params["name"] = name
+            changes["name"] = name
         if description is not _UNSET:
-            sets.append("description = :description")
-            params["description"] = description
+            changes["description"] = description
+        kbs = KnowledgeBaseModel.__table__
         with self.Session() as session:
             try:
                 row = session.execute(
-                    text(f"UPDATE knowledge_bases SET {', '.join(sets)} WHERE tenant_id = :t AND id = :id RETURNING *"),
-                    params,
+                    update(kbs).where(kbs.c.tenant_id == tenant_id, kbs.c.id == kid).values(**changes).returning(kbs)
                 ).mappings().first()
                 session.commit()
             except IntegrityError as exc:
@@ -1060,11 +1076,13 @@ class KnowledgeStore:
         kid = _canonical_uuid(kb_id)
         if kid is None:
             return None
-        cols = _DOC_COLUMNS + (", content" if include_content else "")
+        documents = KbDocumentModel.__table__
         with self.engine.connect() as conn:
             row = conn.execute(
-                text(f"SELECT {cols} FROM kb_documents WHERE tenant_id = :t AND kb_id = :kb AND document_key = :key"),
-                {"t": tenant_id, "kb": kid, "key": document_key},
+                _select_documents(include_content).where(
+                    documents.c.tenant_id == tenant_id, documents.c.kb_id == kid,
+                    documents.c.document_key == document_key,
+                )
             ).mappings().first()
         return None if row is None else _doc_dict(row)
 
@@ -1074,10 +1092,10 @@ class KnowledgeStore:
         did = _canonical_uuid(document_id)
         if did is None:
             return None
-        cols = _DOC_COLUMNS + (", content" if include_content else "")
+        documents = KbDocumentModel.__table__
         with self.engine.connect() as conn:
             row = conn.execute(
-                text(f"SELECT {cols} FROM kb_documents WHERE tenant_id = :t AND id = :id"), {"t": tenant_id, "id": did}
+                _select_documents(include_content).where(documents.c.tenant_id == tenant_id, documents.c.id == did)
             ).mappings().first()
         return None if row is None else _doc_dict(row)
 
@@ -1675,25 +1693,22 @@ class KnowledgeStore:
             except Exception:
                 session.rollback()
                 raise
-            slot = {"t": tenant_id, "id": did, "v": int(doc_version), "g": int(generation)}
-            slot_sql = (
-                "DELETE FROM kb_chunks WHERE tenant_id = :t AND document_id = :id AND doc_version = :v"
-                " AND generation = :g"
+            chunk_table = KbChunkModel.__table__
+            delete_slot = delete(chunk_table).where(
+                chunk_table.c.tenant_id == tenant_id, chunk_table.c.document_id == did,
+                chunk_table.c.doc_version == int(doc_version), chunk_table.c.generation == int(generation),
             )
             stamps = {(str(r["extractor"]), int(r["extractor_version"])) for r in extract_metadata or () if r}
             if len(stamps) == 1:
                 ((extractor, version),) = stamps
-                session.execute(
-                    text(
-                        slot_sql
-                        + " AND (metadata -> 'eap' ->> 'extractor' IS DISTINCT FROM :ex"
-                        " OR jsonb_typeof(metadata -> 'eap' -> 'extractor_version') IS DISTINCT FROM 'number'"
-                        " OR (metadata -> 'eap' ->> 'extractor_version')::numeric < :ver)"
-                    ),
-                    {**slot, "ex": extractor, "ver": version},
-                )
+                platform = chunk_table.c["metadata"]["eap"]
+                session.execute(delete_slot.where(or_(
+                    platform["extractor"].astext.is_distinct_from(extractor),
+                    func.jsonb_typeof(platform["extractor_version"]).is_distinct_from("number"),
+                    cast(platform["extractor_version"].astext, Numeric) < version,
+                )))
             elif extract_metadata is None:
-                session.execute(text(slot_sql + " AND metadata ? 'eap'"), slot)
+                session.execute(delete_slot.where(chunk_table.c["metadata"].has_key("eap")))
             others = session.execute(
                 text(
                     "SELECT count(*) FROM kb_chunks WHERE tenant_id = :t AND kb_id = :kb AND generation = :g"
@@ -2030,21 +2045,24 @@ class KnowledgeStore:
         `embed_text_hash`), because the worker embeds each distinct text once and fills duplicates
         from the cache. Same rule as `estimate_reindex`, so the dry run and the worker's cap agree."""
         kid = _require_uuid(kb_id, "kb_id")
-        scope, scope_params = _scope_clause(document_id, doc_version)
-        params = {"t": tenant_id, "kb": kid, "g": int(generation), **scope_params}
-        where = f"tenant_id = :t AND kb_id = :kb AND generation = :g{scope}"
+        _, scope = _scope_clause(document_id, doc_version)
+        chunks = KbChunkModel.__table__
+        where = [
+            chunks.c.tenant_id == tenant_id, chunks.c.kb_id == kid, chunks.c.generation == int(generation),
+            *(chunks.c[name] == value for name, value in scope.items()),
+        ]
+        pending = (
+            select(func.max(chunks.c.approx_tokens).label("t"))
+            .where(*where, chunks.c.embedding.is_(None))
+            .group_by(chunks.c.embed_text_hash)
+            .subquery("h")
+        )
         with self.engine.connect() as conn:
             row = conn.execute(
-                text(f"SELECT count(*) AS total, count(embedding) AS embedded FROM kb_chunks WHERE {where}"),
-                params,
+                select(func.count().label("total"), func.count(chunks.c.embedding).label("embedded"))
+                .select_from(chunks).where(*where)
             ).mappings().one()
-            pending_tokens = conn.execute(
-                text(
-                    "SELECT coalesce(sum(t), 0) FROM (SELECT max(approx_tokens) AS t FROM kb_chunks"
-                    f" WHERE {where} AND embedding IS NULL GROUP BY embed_text_hash) h"
-                ),
-                params,
-            ).scalar_one()
+            pending_tokens = conn.execute(select(func.coalesce(func.sum(pending.c.t), 0))).scalar_one()
         return EmbeddingProgress(int(row["total"]), int(row["embedded"]), int(pending_tokens))
 
     def fill_cached_embeddings(

@@ -84,7 +84,10 @@ def test_fallback_never_reads_events_and_uses_indexes(engine, large_tenant):
 
     result, statements = _capture(engine, fallback_only)
     assert result["chat_requests"] > 0 and result["fell_back"] > 0
-    queries = [(s, p) for s, p in statements if s.lstrip().upper().startswith("SELECT")]
+    queries = [
+        (s, p) for s, p in statements
+        if s.lstrip().upper().startswith("SELECT") and "set_config" not in s  # the statement timeout
+    ]
     assert len(queries) == 2
     for statement, _params in queries:
         assert "execution_events" not in statement

@@ -10,7 +10,7 @@ failure, not a silent absence.
 
 `status` has exactly three values: `available`, `designed_not_built` (a design exists, the code does not: see
 `eap_schemas.capability_gaps`) and `disabled` (built, but off right now: a setting, a provider that is down).
-`writable_by_architect` is separate: `step.foreach` is `available` and not writable, so the Architect says "a
+`writable_by_architect` is separate: `step.evaluate` is `available` and not writable, so the Architect says "a
 person builds this in the editor", not "unsupported".
 
 Ids are `<kind prefix>.<name>`: `tool.http.request`, `step.foreach`, `trigger.schedule`, `feature.kb.retrieve`,
@@ -146,6 +146,11 @@ ARCHITECT_TOOL_DESCRIPTIONS: dict[str, str] = {
     "architect.add_eval_case": "Add a case to an eval suite (a person approves).",
     "architect.attach_scorer": "Attach a scorer to an eval suite (a person approves).",
     "architect.start_eval_run": "Run an eval suite against a published version (a person approves).",
+    "architect.list_mcp_catalog": "Search the MCP catalog: packages, remotes and the variables each needs.",
+    "architect.list_mcp_servers": "The tenant's MCP servers, enabled or not, with runtime state and live tools.",
+    "architect.install_mcp_server": "Install an MCP catalog entry as a managed or remote server (a person approves).",
+    "architect.connect_mcp_server": "Connect a remote MCP server by https URL, secrets as references (a person approves).",
+    "architect.set_mcp_server_state": "Enable, disable, start, stop or restart an MCP server (a person approves).",
     "platform.list_knowledge_bases": "The tenant's knowledge bases (read only).",
     "platform.get_knowledge_base": "One knowledge base of the tenant (read only).",
     "platform.list_source_syncs": "Recent source syncs of a knowledge base (read only).",
@@ -272,10 +277,12 @@ def platform_step_kinds() -> tuple[str, ...]:
 
 
 def architect_step_kinds() -> tuple[str, ...]:
-    """The subset the Architect's authoring format writes (its discriminator is `kind`)."""
+    """The runtime step kinds the Architect's authoring format writes (its discriminator is `kind`). `todo` is not one:
+    it marks an unfinished part and compiles to a placeholder."""
     from eap_schemas.architect import ArchitectStep
 
-    return tuple(cls.model_fields["kind"].default for cls in _union_members(ArchitectStep))
+    kinds = tuple(cls.model_fields["kind"].default for cls in _union_members(ArchitectStep))
+    return tuple(kind for kind in kinds if kind in platform_step_kinds())
 
 
 def _step_entries() -> list[CapabilityEntry]:
@@ -303,7 +310,7 @@ def _step_entries() -> list[CapabilityEntry]:
             id=f"step.{kind}", kind="step", title=f"{kind} step",
             description=_short(_first_sentence(cls.__doc__ or kind)),
             scope="workflow", limits={"max_steps": wf.MAX_STEPS, **limits.get(kind, {})},
-            writable_by_architect=kind in writable, docs_ref="docs/architect.md" if kind in writable else None,
+            writable_by_architect=kind in writable, docs_ref="docs/architect-format.md" if kind in writable else None,
         ))
     return out
 

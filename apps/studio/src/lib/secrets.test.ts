@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { deleteSecret, listSecrets, putSecret, secretRef } from "./secrets";
+import { deleteSecret, listSecrets, parseTags, putSecret, secretRef, secretsUsed, setSecretTags } from "./secrets";
 import { parseSecretRequest } from "./approvals";
 
 const fetchMock = vi.fn();
@@ -70,5 +70,34 @@ describe("parseSecretRequest", () => {
     expect(parseSecretRequest("architect__publish_agent", { name: "x" })).toBeNull();
     expect(parseSecretRequest("secrets__request", { purpose: "p" })).toBeNull();
     expect(parseSecretRequest("secrets__request", null)).toBeNull();
+  });
+});
+
+describe("secrets client: tags and uses", () => {
+  it("splits typed tags on commas and spaces", () => {
+    expect(parseTags(" env:prod, team:data  rotate,,")).toEqual(["env:prod", "team:data", "rotate"]);
+    expect(parseTags("   ")).toEqual([]);
+  });
+  it("asks for usages when told to", async () => {
+    fetchMock.mockResolvedValue(json([]));
+    await listSecrets({ usages: true });
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/api\/v1\/secrets\?usages=true$/);
+  });
+  it("sends tags with a value only when there are some", async () => {
+    fetchMock.mockResolvedValueOnce(json({ restarted: [] })).mockResolvedValueOnce(json({ restarted: [] }));
+    await putSecret("a", "fake-value-123", []);
+    await putSecret("a", "fake-value-123", ["x"]);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ value: "fake-value-123" });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ value: "fake-value-123", tags: ["x"] });
+  });
+  it("explains a refused tag", async () => {
+    fetchMock.mockResolvedValue(json({ detail: "tag 1 must be a word", code: "secret_tag_invalid" }, 422));
+    await expect(setSecretTags("a", ["Bad"])).rejects.toThrow(/key:value/);
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/api\/v1\/secrets\/a\/tags$/);
+  });
+  it("reads what an agent or a workflow uses", async () => {
+    fetchMock.mockResolvedValue(json({ secrets: [] }));
+    await secretsUsed("workflow", "w/1");
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/api\/v1\/workflows\/w%2F1\/secrets-used$/);
   });
 });

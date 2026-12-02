@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy import text
 
 import eap_run_store.evals as evals_mod
+from eap_db.testing import count_tenant_rows
 from eap_run_store import (
     CaseResultWrite,
     EvalCaseLimitExceeded,
@@ -66,7 +67,7 @@ def store(engine):
 
 def _counts(engine, tenant_id):
     with engine.connect() as conn:
-        return tuple(conn.execute(text(f"SELECT count(*) FROM {t} WHERE tenant_id = :t"), {"t": tenant_id}).scalar_one()
+        return tuple(count_tenant_rows(conn, tenant_id, t)
                      for t in ("eval_suites", "eval_cases", "eval_case_results", "execution_events", "run_model_requests"))
 
 

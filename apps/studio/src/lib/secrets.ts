@@ -10,16 +10,56 @@ export interface SecretUser {
   name: string;
 }
 
+/** A workflow reached through a sub-workflow step or a workflow tool. */
+export interface SecretVia {
+  workflow_id: string;
+  name: string;
+  version: number;
+}
+
+export type SecretUsageKind = "agent" | "workflow" | "mcp_server" | "connection" | "webhook_trigger" | "oauth_client";
+
+/** A resource that refers to a secret, as the caller may see it. */
+export interface SecretUsage {
+  kind: SecretUsageKind;
+  id: string;
+  name: string;
+  archived: boolean;
+  /** Agents and workflows only: where the reference is. */
+  draft?: boolean;
+  versions?: number[];
+  latest_version?: number | null;
+  via?: SecretVia[];
+}
+
+/** One secret an agent or workflow uses (its draft and latest published version). */
+export interface UsedSecret {
+  name: string;
+  /** Whether such a secret is stored; null when the caller may not read it. */
+  exists: boolean | null;
+  draft: boolean;
+  published: boolean;
+  latest_version: number | null;
+  via: SecretVia[];
+}
+
 export interface SecretInfo {
   name: string;
   created_at: string;
   updated_at: string;
   /** Managed servers referencing the secret (absent on older APIs: treat as none). */
   used_by?: SecretUser[];
+  /** Absent on older APIs. */
+  tags?: string[];
+  /** The three below come with `listSecrets({ usages: true })`. */
+  unused?: boolean;
+  incomplete?: boolean;
+  usages?: SecretUsage[];
 }
 
 const NAME_INVALID = "Secret names use lowercase letters, digits and dashes, starting with a letter.";
 const NOT_FOUND = "That secret no longer exists.";
+const TAG_INVALID = "Tags are a word or key:value in lowercase letters, digits, '_', '.' or '-': at most 64 characters each, 16 per secret.";
 
 async function errorFor(response: Response): Promise<ApiError> {
   let code = "";
@@ -29,7 +69,7 @@ async function errorFor(response: Response): Promise<ApiError> {
     const refused = await refusedMessage(response.status, data);
     if (refused) return new ApiError(response.status, refused);
     const detail = data?.detail ?? data;
-    code = typeof detail === "string" ? detail : String(detail?.code ?? data?.code ?? "");
+    code = typeof data?.code === "string" ? data.code : typeof detail === "string" ? detail : String(detail?.code ?? "");
     const listed = detail?.servers ?? data?.servers;
     if (Array.isArray(listed)) servers = listed.filter((item: unknown): item is SecretUser => typeof (item as SecretUser)?.name === "string");
   } catch {
@@ -39,13 +79,14 @@ async function errorFor(response: Response): Promise<ApiError> {
     const names = servers.map((server) => server.name).join(", ");
     return new ApiError(response.status, names ? `Still used by ${names}. Change those servers first.` : "Still used by an MCP server. Change those servers first.");
   }
+  if (code === "secret_tag_invalid") return new ApiError(response.status, TAG_INVALID);
   if (code === "secret_name_invalid" || (response.status === 422 && !code)) return new ApiError(response.status, NAME_INVALID);
   if (code === "secret_not_found" || response.status === 404) return new ApiError(response.status, NOT_FOUND);
   return new ApiError(response.status, `The secret could not be saved (HTTP ${response.status}); try again.`);
 }
 
-async function call(path: string, init: RequestInit = {}): Promise<Response> {
-  const response = await fetch(`${BASE_URL}/api/v1/secrets${path}`, {
+async function call(path: string, init: RequestInit = {}, root = "/secrets"): Promise<Response> {
+  const response = await fetch(`${BASE_URL}/api/v1${root}${path}`, {
     ...init,
     cache: "no-store",
     headers: { "Content-Type": "application/json", ...apiHeaders() },
@@ -54,13 +95,15 @@ async function call(path: string, init: RequestInit = {}): Promise<Response> {
   return response;
 }
 
-export async function listSecrets(): Promise<SecretInfo[]> {
-  return (await call("")).json();
+export async function listSecrets({ usages = false }: { usages?: boolean } = {}): Promise<SecretInfo[]> {
+  return (await call(usages ? "?usages=true" : "")).json();
 }
 
 /** Create or replace a secret's value. Returns the ids of managed servers restarted to pick it up. */
-export async function putSecret(name: string, value: string): Promise<{ restarted: string[] }> {
-  const response = await call(`/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify({ value }) });
+export async function putSecret(name: string, value: string, tags?: string[]): Promise<{ restarted: string[] }> {
+  // Tags left out are kept by the server.
+  const body = JSON.stringify(tags?.length ? { value, tags } : { value });
+  const response = await call(`/${encodeURIComponent(name)}`, { method: "PUT", body });
   if (response.status === 204) return { restarted: [] };
   try {
     const data = await response.json();
@@ -68,6 +111,21 @@ export async function putSecret(name: string, value: string): Promise<{ restarte
   } catch {
     return { restarted: [] };
   }
+}
+
+/** Replace a secret's tags; its value is not touched. */
+export async function setSecretTags(name: string, tags: string[]): Promise<{ name: string; tags: string[] }> {
+  return (await call(`/${encodeURIComponent(name)}/tags`, { method: "PUT", body: JSON.stringify({ tags }) })).json();
+}
+
+/** The secrets an agent's or a workflow's draft and latest version use. */
+export async function secretsUsed(kind: "agent" | "workflow", id: string, signal?: AbortSignal): Promise<{ secrets: UsedSecret[] }> {
+  return (await call(`/${encodeURIComponent(id)}/secrets-used`, { signal }, `/${kind}s`)).json();
+}
+
+/** The tags typed into a field: separated by commas or spaces (the server checks each). */
+export function parseTags(text: string): string[] {
+  return text.split(/[\s,]+/).filter(Boolean);
 }
 
 /** 204; an unknown name is 404 and one still used by a server is 409 (thrown). */

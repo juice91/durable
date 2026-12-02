@@ -1,4 +1,3 @@
-import hashlib
 
 import pytest
 
@@ -16,7 +15,7 @@ def test_datasheet_key_is_deterministic_and_has_no_url_hash():
 def test_multi_document_relationships_append_the_url_hash():
     url = "https://www.vendor.example/lit/an/slva1.pdf"
     key = document_key("src1", "product", "LM358", "application_note", url)
-    assert key == f"source:src1:product:LM358:application_note:{hashlib.sha1(url.encode()).hexdigest()[:8]}"
+    assert key == "source:src1:product:LM358:application_note:776bdfc1"
     assert key != document_key("src1", "product", "LM358", "application_note", url + "?v=2")
 
 
@@ -25,7 +24,7 @@ def test_keys_are_one_url_segment_and_bounded():
     assert "/" not in odd and " " not in odd and "\n" not in odd and odd.startswith("source:src1:product:")
     assert odd != document_key("src1", "product", "AB/C 1%0B", "datasheet")
     long = document_key("src1", "product", "X" * 500, "application_note", "https://x/y")
-    assert len(long) <= 256 and long.endswith(hashlib.sha1(b"https://x/y").hexdigest()[:8])
+    assert len(long) <= 256 and long.endswith("e9f16cef")
     assert document_key("src1", "product", "X" * 500, "datasheet") != document_key("src1", "product", "X" * 499 + "Y", "datasheet")
 
 

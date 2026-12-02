@@ -75,20 +75,15 @@ def is_text_type(media_type: str) -> bool:
 
 
 def model_accepts(provider: str, name: str, media_type: str) -> bool:
-    """The ASSUMED answer to whether a model takes this media type as binary input: the fallback for
-    a model whose capabilities discovery could not report (eap_api.model_discovery builds its
-    `assumed` capabilities from this) and for a run recorded before capabilities were decided at
-    run start. Text types are always fine (the worker inlines them). Real providers take images;
-    PDFs only where the provider reads them. Scripted `test:` models: only `echo` and `history` take binary (so a test can see the input)."""
+    """The ASSUMED answer to whether a model takes this media type as binary input: the worker's fallback for
+    a run recorded before capabilities were decided at run start (eap_api.model_discovery decides them). Text types are always fine (the worker inlines them). Real providers take images. A PDF
+    is never assumed: a model not known to read it is sent the PDF's text instead. Scripted `test:`
+    models: only `echo`, `history` and `vision` take binary, PDFs too (so a test can see the input)."""
     if is_text_type(media_type):
         return True
     if provider == "test":
         return name in ("echo", "history", "vision")
-    if media_type in IMAGE_TYPES:
-        return True
-    if media_type == PDF_TYPE:
-        return provider in ("anthropic", "openai", "google-gla", "google-vertex", "google", "litellm", "bedrock")
-    return False
+    return media_type in IMAGE_TYPES
 
 
 ATTACHMENT_CAPABILITIES_KEY = "attachment_capabilities"  # in runs.model_settings: {image, pdf, source}

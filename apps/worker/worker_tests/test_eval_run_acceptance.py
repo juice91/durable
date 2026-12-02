@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import count_tenant_rows
 from eap_run_store.evals import EvalStore
 from eap_schemas.run_queue import run_queue_target
 from eap_worker.evaluators import (
@@ -201,7 +202,7 @@ MEMORY_STEPS = {"eap.load_memory", "eap.memory_recall", "eap.memory_index", "eap
 
 def tenant_counts(engine, tenant: str) -> dict[str, int]:
     with engine.connect() as conn:
-        return {t: conn.execute(text(f"SELECT count(*) FROM {t} WHERE tenant_id = :t"), {"t": tenant}).scalar_one()
+        return {t: count_tenant_rows(conn, tenant, t)
                 for t in ("working_memories", "message_embeddings", "memory_observations")}
 
 

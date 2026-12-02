@@ -2,9 +2,10 @@
 
 import { useParams } from "next/navigation";
 import { AccessSection } from "@/components/access/AccessSection";
+import { SecretsUsed } from "@/components/access/SecretsUsed";
 import { ResourceAccessPanel } from "@/components/access/ResourceAccessPanel";
 
-/** `/agents/:id/access`: who holds which relation on the agent, and the MCP servers and secrets it may use. */
+/** `/agents/:id/access`: who holds which relation on the agent, the MCP servers and secrets it may use, and the secrets its definitions name. */
 export default function AgentAccessPage() {
   const id = String(useParams<{ id: string }>().id);
   return (
@@ -23,6 +24,7 @@ export default function AgentAccessPage() {
           </div>
         )}
       />
+      <SecretsUsed kind="agent" id={id} />
     </div>
   );
 }

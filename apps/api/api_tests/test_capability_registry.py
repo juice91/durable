@@ -101,8 +101,9 @@ def test_the_declared_entries_have_unique_ids_and_existing_docs():
 def test_the_named_entries_and_their_status():
     by_id = {e.id: e for e in collect_declared()}
     assert by_id["trigger.schedule"].status == "available"
-    foreach = by_id["step.foreach"]
-    assert foreach.status == "available" and foreach.writable_by_architect is False
+    evaluate = by_id["step.evaluate"]  # the one runtime step kind the Architect's format cannot write
+    assert evaluate.status == "available" and evaluate.writable_by_architect is False
+    assert by_id["step.foreach"].writable_by_architect is True
     assert by_id["step.branch"].writable_by_architect is True
     assert by_id["tool.workflow.history"].status == "available" and by_id["tool.workflow.history"].scope == "workflow_only"
     assert by_id["tool_option.text.check.verbatim_exempt"].status == "available"
@@ -113,7 +114,8 @@ def test_the_named_entries_and_their_status():
 
 
 def test_architect_format_matches_the_authoring_format():
-    assert set(architect_step_kinds()) == {"agent", "tool", "parallel", "branch", "sleep", "workflow"}
+    assert set(architect_step_kinds()) == {
+        "agent", "tool", "parallel", "branch", "sleep", "workflow", "foreach", "loop", "approval", "input"}
 
 
 # ----------------------------------------------------------------------------------------------- gaps
@@ -284,8 +286,8 @@ def test_get_returns_schemas_and_the_nearest_ids_for_a_typo():
     svc = service()
     got = run(svc.get(VIEWER, "tool.http.request"))
     assert "url" in got["entry"]["input_schema"]["properties"] and got["entry"]["requires_approval"] is True
-    foreach = run(svc.get(VIEWER, "step.foreach"))
-    assert foreach["gaps"][0]["id"] == "gap.architect_foreach_loop"
+    evaluate = run(svc.get(VIEWER, "step.evaluate"))
+    assert evaluate["gaps"][0]["id"] == "gap.architect_evaluate"
     with pytest.raises(NotFound) as missing:
         run(svc.get(VIEWER, "tool.http.reqest"))
     assert missing.value.code == "unknown_capability" and "tool.http.request" in missing.value.message
@@ -346,7 +348,7 @@ def test_listing_etag_and_304(client, fresh_probe_cache):
     assert client.get(BASE, headers={**h, "If-None-Match": '"stale"'}).status_code == 200
     filtered = client.get(BASE, params={"kind": "trigger", "status": "available"}, headers=h).json()
     assert {e["id"] for e in filtered["entries"]} == {"trigger.api_run", "trigger.schedule", "trigger.webhook"}
-    one = client.get(f"{BASE}/step.foreach", headers=h)
+    one = client.get(f"{BASE}/step.evaluate", headers=h)
     assert one.status_code == 200 and one.json()["entry"]["writable_by_architect"] is False
     missing = client.get(f"{BASE}/step.foreeach", headers=h)
     assert missing.status_code == 404 and missing.json()["code"] == "unknown_capability"

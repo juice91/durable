@@ -504,3 +504,38 @@ def test_get_document_shows_its_active_extraction_and_error_codes(pg, tenant_of,
     assert got["error_code"] == "extraction_failed" and got["error_reason"] == "document_encrypted"
     # The list stays lean: no extraction there.
     assert client.get(f"{API}/knowledge-bases/{kb['id']}/documents", headers=h).json()["items"][0]["extraction"] is None
+
+
+# --------------------------------------------------------------------------- the effective upload caps
+
+
+def test_upload_limits_report_the_configured_caps_and_match_what_the_upload_enforces(
+    pg, tenant_of, fake_dbos, kb_cleanup, monkeypatch
+):
+    client, _ = pg
+    _, h = tenant_of()
+    url = f"{API}/knowledge-upload-limits"
+    mib = 1024 * 1024
+    assert client.get(url, headers=h).json() == {
+        "text_bytes": 5 * mib, "structured_bytes": 2 * mib, "binary_bytes": 25 * mib,
+    }
+    monkeypatch.setenv("EAP_KB_MAX_DOCUMENT_BYTES", "4096")
+    monkeypatch.setenv("EAP_KB_MAX_STRUCTURED_BYTES", "1024")
+    monkeypatch.setenv("EAP_KB_MAX_BINARY_BYTES", "2048")
+    assert client.get(url, headers=h).json() == {"text_bytes": 4096, "structured_bytes": 1024, "binary_bytes": 2048}
+    kb = _kb(client, h)
+    over = _put(client, h, kb["id"], "a.yaml", content="a: " + "x" * 1100, mime_type="application/yaml")
+    assert over.status_code == 413 and "max 1024 bytes" in over.text
+    # YAML and JSON are bounded by the text cap too: the structured cap reported is the effective one.
+    monkeypatch.setenv("EAP_KB_MAX_STRUCTURED_BYTES", "999999")
+    assert client.get(url, headers=h).json()["structured_bytes"] == 4096
+
+
+def test_upload_limits_need_authentication_and_say_when_misconfigured(pg, tenant_of, monkeypatch):
+    client, _ = pg
+    _, h = tenant_of()
+    url = f"{API}/knowledge-upload-limits"
+    assert client.get(url).status_code == 401
+    monkeypatch.setenv("EAP_KB_MAX_BINARY_BYTES", "lots")
+    r = client.get(url, headers=h)
+    assert r.status_code == 503 and "misconfigured" in r.json()["detail"]

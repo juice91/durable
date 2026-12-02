@@ -25,6 +25,7 @@ distributions under `plugins/`.
 | `packages/connected-accounts` | `eap_connected_accounts`: provider definitions, the OAuth client and the token broker for each person's connected accounts (no persistence, web or DBOS) |
 | `plugins/iam-*` | IAM implementations: `apikey`, `cfaccess`, `devloopback`, `localadmin`, `openaccess`, `openfga`, `webhook`, `zitadel` |
 | `packages/inbound-auth` | Pure verification of inbound webhook signatures (`eap_inbound`) |
+| `packages/workflow-import` | `eap_workflow_import`: n8n and Dify files to Architect-format drafts and a report (pure: only `eap_schemas`, Pydantic and YAML) |
 | `deploy/`, `infrastructure/docker/` | Deploy manifests and scripts; dev Postgres compose file (`compose.yaml`) |
 | `scripts/` | Dev stack (`dev-*.sh`), `test.sh`, CI helpers (`ci/`), release tooling (`release/`) |
 | `tests/` | Cross-cutting tests: `deploy/` (workflow shapes, selection logic), `ci/`, `recovery/` (crash matrix), `scripts/`, `ag-ui-smoke/` |
@@ -43,7 +44,7 @@ pnpm install --frozen-lockfile         # Studio
 
 | Task | Command |
 |---|---|
-| Import contracts | `uv run lint-imports` (33 contracts, all must be kept) |
+| Import contracts | `uv run lint-imports` (34 contracts, all must be kept) |
 | Undefined names (CI gate) | `uvx pyflakes==3.2.0 apps/*/src packages/*/src plugins/*/src \| grep 'undefined name'` must print nothing (other pyflakes warnings are tolerated) |
 | Python, DB-free (what PR CI runs) | `uv run pytest -p no:eap_db -q packages/pricing` (any paths) |
 | Python, one plugin | `uv run pytest -q -p no:eap_db plugins/iam-zitadel` (tests live in `plugins/<name>/<pkg>_tests/`) |
@@ -107,7 +108,7 @@ imports `eap_worker` or `eap_runtime`; only `eap_observability` imports OpenTele
 `eap_mcp_runtime` import no platform code; the official `a2a-sdk` is test-only. Read the contract before working around it.
 
 **Migrations** live in `packages/db/src/eap_db/migrations/versions/`, named `NNNN_short_name.py` (latest is
-`0057_connected_accounts.py`; take the next number). Never edit a migration that is on `main`: add a new one.
+`0061_model_capability_probes.py`; take the next number). Never edit a migration that is on `main`: add a new one.
 Only `eap_db` creates or alters tables; no `create_all`. Plugin tables go in the plugin's own branch, never with a
 foreign key into a core table. See `packages/db/README.md`.
 

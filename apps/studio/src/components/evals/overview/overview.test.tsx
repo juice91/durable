@@ -96,16 +96,16 @@ describe("Datasets", () => {
     };
     render(<DatasetsPage />);
     await screen.findByText("Suite 1");
-    fireEvent.click(screen.getByRole("button", { name: "Load more datasets" }));
+    fireEvent.click(screen.getByRole("button", { name: "Load more test suites" }));
     await screen.findByText("Suite 2");
     expect(seen).toEqual([null, "c2"]);
-    expect(screen.queryByRole("button", { name: "Load more datasets" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Load more test suites" })).toBeNull();
   });
 
   it("has an empty state, an error state with retry, and a loading state", async () => {
     responses["/eval-suites"] = () => json({ items: [], next_cursor: null });
     const { unmount } = render(<DatasetsPage />);
-    expect(await screen.findByText("No datasets yet")).toBeInTheDocument();
+    expect(await screen.findByText("No test suites yet")).toBeInTheDocument();
     unmount();
     let fail = true;
     responses["/eval-suites"] = () => (fail ? json({ detail: "boom" }, 500) : json({ items: [suite(1)], next_cursor: null }));
@@ -170,6 +170,11 @@ describe("Scorers", () => {
     responses["/evals/scorers"] = () => json({ items: [], next_cursor: null });
     render(<ScorersPage />);
     expect(await screen.findByText("No scorers yet")).toBeInTheDocument();
+    const empty = screen.getByTestId("datalist-empty");
+    expect(empty).toHaveTextContent("the Tests tab of an agent or a workflow");
+    expect(empty).toHaveTextContent("attach a reusable scorer in an agent's Editor tab");
+    expect(screen.getByTestId("reusable-scorers")).toHaveTextContent("once you attach them in its Editor tab");
+    expect(screen.getByTestId("reusable-scorers")).not.toHaveTextContent("Config");
   });
 
   it("shows an error with retry", async () => {
@@ -190,6 +195,17 @@ describe("Scorers", () => {
 });
 
 describe("Test runs", () => {
+  it("calls a suite a test suite, never a dataset, also when it is deleted", async () => {
+    responses["/evals/runs"] = () => json({ items: [evalRun("er1", { suite_name: null })], next_cursor: null });
+    const { container } = render(<ExperimentsPage />);
+    const row = await screen.findByTestId("experiment-row");
+    expect(screen.getAllByRole("columnheader").map((h) => h.textContent)).toContain("Test suite");
+    expect(row).toHaveTextContent("Deleted test suite");
+    expect(within(row).getByRole("link")).toHaveAccessibleName(/^Eval run of a deleted test suite on /);
+    expect(screen.getByPlaceholderText("Search by test suite or target")).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/dataset/i);
+  });
+
   it("lists eval runs across agents with status and scores, linking to the run view", async () => {
     responses["/evals/runs"] = () => json({ items: [evalRun("er2", { agent_id: "a2", agent_name: "Other bot", suite_id: "s7", suite_name: "Suite 7", display_status: "running", status: "running", aggregates: { cases: 0, passed: 0, failed: 0, errors: 0, pass_rate: null, scores_avg: {}, duration_ms_p50: null, cost_usd: null } }), evalRun("er1")], next_cursor: null });
     render(<ExperimentsPage />);

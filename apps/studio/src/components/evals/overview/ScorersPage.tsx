@@ -94,7 +94,7 @@ export function ScorersPage() {
           onRetry={list.reload}
           empty={{
             title: "No scorers yet",
-            description: "Add evaluators to a test suite in an agent's Tests tab. They are listed here once a suite uses them.",
+            description: "Add evaluators to a test suite in the Tests tab of an agent or a workflow; they are listed here once a suite uses them. To score finished runs, attach a reusable scorer in an agent's Editor tab.",
           }}
         />
         <LoadMore list={list} label="scorers" />

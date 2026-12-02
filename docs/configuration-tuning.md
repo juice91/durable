@@ -48,7 +48,8 @@ This lists the settings declared in the registry. Variables the code reads that 
 
 | Variable | Read by | Default | Value | Purpose |
 | --- | --- | --- | --- | --- |
-| `EAP_MCP_IDLE_MINUTES` | worker | `30` | a whole number from 1 to 10080 | A managed server unused this long is stopped. |
+| `EAP_MCP_IDLE_MINUTES` | API, worker | `30` | a whole number from 1 to 10080 | A managed server unused this long is stopped. The API reports it to Studio, so set it for both processes. |
+| `EAP_MCP_RUNTIME_SWEEP_SCHEDULE` | API, worker | `0 * * * * *` | a string | How often idle managed servers are stopped (a cron, seconds first); `off` turns idle stop off. Set it for both processes: the API tells Studio whether idle stop is on. |
 
 ## Development and tests only
 

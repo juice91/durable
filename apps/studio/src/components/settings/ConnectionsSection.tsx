@@ -87,7 +87,7 @@ function ConnectionSheet({ editing, adapters, onClose, onSaved }: { editing: Con
   const [names, setNames] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // 412: the connection changed elsewhere; 重新載入 refills the form from their version, 覆寫 saves on top of it.
+  // 412: the connection changed elsewhere; Reload refills the form from their version, Overwrite saves on top of it.
   const conflict = useConflict<Connection>({ onSaved: () => finishSave() });
   const finishSave = () => {
     toast.success(editing ? "Connection saved" : "Connection added");
