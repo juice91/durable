@@ -40,6 +40,8 @@ from sqlalchemy.engine import Engine
 
 from eap_run_store import ExecutorStore
 
+from eap_worker.dbos_private import recover_pending_workflows
+
 log = logging.getLogger("eap_worker.executor_takeover")
 
 HEARTBEAT_ENV = "EAP_EXECUTOR_HEARTBEAT_SECONDS"
@@ -137,7 +139,7 @@ def dbos_pending(app_version: str) -> Callable[[str], int]:
 def dbos_recover(executor_id: str) -> None:
     # DBOS 3.5.0 has no public call for this (its admin server and Conductor use this one). It logs and
     # skips a workflow it cannot re-enqueue; the sweep counts what is still pending and retries.
-    DBOS._recover_pending_workflows([executor_id])
+    recover_pending_workflows([executor_id])
 
 
 class ExecutorLiveness:

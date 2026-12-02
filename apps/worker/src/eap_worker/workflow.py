@@ -1250,6 +1250,12 @@ async def finish_run_step(
     )
     if written is False:
         log.info("run %s: status %s not written: the run's end event already fixed its status", run_id, status)
+    elif status == "failed":
+        # The run store ends a failure as `needs_attention` while a side effect of the run is still reserved: tell
+        # the caller, whose result (a child run's, read by its parent) must carry the status the run really has.
+        stored = await asyncio.to_thread(rt.run_store.get_run, tenant_id, UUID(run_id))
+        if stored is not None and stored["status"] == "needs_attention":
+            return "needs_attention"
     return None
 
 
@@ -2297,7 +2303,7 @@ async def _run_body(
         if failure.reason is not None:
             failed["reason"] = failure.reason  # AC.4: e.g. output_blocked schema_invalid_after_processing
         await append_event_step(run_id, tenant_id, "end", "run_failed", failed)
-        await finish_run_step(run_id, tenant_id, status, None, failure.error)
+        status = await finish_run_step(run_id, tenant_id, status, None, failure.error) or status
         return {"status": status, "error": failure.error, "error_code": failure.code}
     finally:
         heartbeat.cancel()

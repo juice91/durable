@@ -7,6 +7,7 @@ which servers and secrets may S use (`used_by`), and stores the answer on the ru
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -21,6 +22,8 @@ USE_SUBJECT_KINDS: tuple[str, ...] = ("agent", "workflow")
 USE_RESOURCE_KINDS: tuple[str, ...] = ("mcp_server", "secret")
 ENFORCE_ENV = "EAP_AGENT_GRANTS_ENFORCE"
 _TRUE = frozenset({"1", "true", "yes", "on"})
+_FALSE = frozenset({"0", "false", "no", "off"})
+OPENACCESS_POLICY = "openaccess"
 
 
 @dataclass(frozen=True)
@@ -64,10 +67,50 @@ def supports_grants(engine: object) -> bool:
     return FEATURE_AGENT_GRANTS in getattr(engine, "features", frozenset())
 
 
+def enforcement_explicit(env: Mapping[str, str] | None = None) -> bool | None:
+    """The operator's explicit answer (`EAP_AGENT_GRANTS_ENFORCE`): True for 1/true/yes/on, False for 0/false/no/off,
+    None when unset or blank (the policy engine decides, see `enforcement_requested`)."""
+    value = (dict(os.environ if env is None else env)).get(ENFORCE_ENV, "").strip().lower()
+    if value in _TRUE:
+        return True
+    if value in _FALSE:
+        return False
+    return None
+
+
 def enforcement_requested(env: Mapping[str, str] | None = None) -> bool:
-    """The operator's switch (`EAP_AGENT_GRANTS_ENFORCE`). Off by default; the gates also need a grant-keeping engine."""
-    value = (dict(os.environ if env is None else env)).get(ENFORCE_ENV, "")
-    return value.strip().lower() in _TRUE
+    """Whether grants are to be enforced. An explicit `EAP_AGENT_GRANTS_ENFORCE` wins. Unset follows the policy engine:
+    on under every engine but `openaccess` (which keeps no grants; unset or `openaccess` is off), so a grant-keeping
+    deployment is enforced by default and needs an explicit `0` to run open. The gates also need the engine to keep
+    grants (`supports_grants`)."""
+    env = dict(os.environ if env is None else env)
+    explicit = enforcement_explicit(env)
+    if explicit is not None:
+        return explicit
+    policy = env.get("EAP_IAM_POLICY", "").strip().lower()
+    return bool(policy) and policy != OPENACCESS_POLICY
+
+
+def enforcement_warning(env: Mapping[str, str] | None = None) -> str | None:
+    """The start-up warning for the one unsafe choice: production, a grant-keeping policy and an explicit
+    `EAP_AGENT_GRANTS_ENFORCE=0`. Names the setting and the risk; None otherwise."""
+    env = dict(os.environ if env is None else env)
+    policy = env.get("EAP_IAM_POLICY", "").strip().lower()
+    if env.get("EAP_AUTH_MODE", "").strip().lower() != "production":
+        return None
+    if enforcement_explicit(env) is not False or not policy or policy == OPENACCESS_POLICY:
+        return None
+    return (
+        f"{ENFORCE_ENV}=0 turns off agent and workflow grants although the policy engine {policy!r} keeps them: "
+        "direct tool runs and runs without a grant set may use any tenant secret and send it to any host. "
+        f"Unset {ENFORCE_ENV} to enforce them."
+    )
+
+
+def log_enforcement_warning(env: Mapping[str, str] | None = None) -> None:
+    message = enforcement_warning(env)
+    if message is not None:
+        logging.getLogger(__name__).warning(message)
 
 
 def enforcement_active(engine: object, env: Mapping[str, str] | None = None) -> bool:

@@ -46,9 +46,10 @@ data:
   EAP_OPENFGA_TIMEOUT_SECONDS: "3"
   EAP_OPENFGA_LIST_LIMIT: "1000"
   EAP_OPENFGA_BATCH_SIZE: "50"
-  # Agent-bound grants (docs/iam.md, "Agent and workflow grants"): the worker's run-time gates. "1" only after the switch
-  # to `openfga` and the grants backfill.
-  EAP_AGENT_GRANTS_ENFORCE: "0"
+  # Agent-bound grants (docs/iam.md, "Agent and workflow grants"): the API's and the worker's run-time gates. Unset, they
+  # are on under a policy that keeps grants (`openfga`) and off under `openaccess`; "0" turns them off even under
+  # `openfga` (a warning at start in production), "1" forces them on. Run the grants backfill before the switch to `openfga`.
+    # Left unset: `openaccess` keeps no grants, so nothing is enforced; selecting `openfga` turns enforcement on.
   # ZITADEL: the public issuer (the exact `iss`), and the in-cluster Service the API verifies tokens and calls the
   # management API through (the Host header stays the issuer's host; the iam-egress-zitadel policy allows it).
   EAP_ZITADEL_ISSUER: https://auth.example-org.ai

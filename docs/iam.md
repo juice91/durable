@@ -640,10 +640,11 @@ Exit code 1 after `--apply` means a grant is missing: do not continue. Details: 
 
 ### 9. Enforce the grants
 
-Set `EAP_AGENT_GRANTS_ENFORCE: "1"` in `deploy/k8s/configmap.yaml` (the API and the worker both read it), merge, deploy.
+Enforcement is on by default once the policy is `openfga` (the API and the worker both read `EAP_AGENT_GRANTS_ENFORCE`;
+unset follows the policy). Keep `EAP_AGENT_GRANTS_ENFORCE: "1"` explicit in `deploy/k8s/configmap.yaml`, merge, deploy.
 Then verify the news workflows still post: look at the next scheduled run of each (start one by hand only if an extra post
 is acceptable). It must succeed with no `permission_denied` event; if one appears, grant what it names in the workflow's
-or agent's Access section, or set the switch back to `"0"` and deploy.
+or agent's Access section, or set the switch to `"0"` and deploy (a deliberate opt-out: see "Turning it on").
 
 ### Rollback
 
@@ -724,10 +725,12 @@ every MCP server with `permission_denied` (`run <id> is not authorized to use se
 - **Direct tool runs** (`POST /api/v1/tools/{tool_id}/runs`): when the input of `http.request` names secrets, the API asks
   at start which of them the caller holds `grant_use` on (admins) and stores exactly those on the run. The others are
   refused when the tool runs. A retry with the same `run_id` that would start a run holding a secret the retrying caller
-  may not grant answers 409. The API needs `EAP_AGENT_GRANTS_ENFORCE` too: without it no set is stored and the worker
-  refuses every reference.
+  may not grant answers 409. The API decides as the worker does (the same function): with enforcement off in the API no
+  set is stored and a worker that enforces refuses every reference.
 - **Switching enforcement on** while agent or workflow runs are in flight refuses their later gated calls, and a run
-  waiting for approval of such a call may fail on resume: let runs finish first (a deploy drains them).
+  waiting for approval of such a call may fail on resume: let runs finish first (a deploy drains them). Selecting `openfga`
+  with the switch unset does this implicitly. A run without a stored set is never silently let through: it gets an empty set,
+  so its gated calls fail with `permission_denied` and a `permission_denied` event, visible on the run.
 
 ### Sub-workflows
 
@@ -752,8 +755,14 @@ agent run's.
 
 ### Turning it on (operator steps)
 
-Nothing is enforced until you turn it on, and the switch is two things that must both be true: the policy engine keeps grants,
-**and** `EAP_AGENT_GRANTS_ENFORCE=1`. While `EAP_IAM_POLICY=openaccess` the grant API answers 503, publishes are
+Enforcement follows the policy engine unless you say otherwise. `EAP_AGENT_GRANTS_ENFORCE` unset means **on** under every
+policy but `openaccess` (so under `openfga`: the grants are enforced the moment the policy is selected, and a deployment that
+forgot the switch is not open to direct tool runs and runs without a grant set using any tenant secret), and **off** under
+`openaccess` (or no policy). An explicit `1` or `0` always wins. `0` under `openfga` is an opt-out: the API and the worker
+start, and in `EAP_AUTH_MODE=production` each logs a warning at start that names the setting and the risk (it is not
+refused: this repository has no acknowledgement setting for it, and the opt-out is how the backfill steps below are
+staged). The gates still need the engine to keep grants, so both must be true: the engine keeps grants **and** enforcement
+is not switched off. While `EAP_IAM_POLICY=openaccess` the grant API answers 503, publishes are
 unchanged and no run stores or checks a set; `EAP_IAM_POLICY` is not changed by any of this. The steps for a tenant (for example
 `studio`), after the switch to `openfga` ("Switching to OpenFGA" above, whose steps 8 and 9 are these in short; the
 deployment already puts the `EAP_OPENFGA_*` settings on the API **and the worker** and holds `EAP_AGENT_GRANTS_ENFORCE`
@@ -772,11 +781,13 @@ in the ConfigMap):
 3. **Apply**: `... backfill_agent_grants.py --tenant studio --apply --operator <you>` writes the grants (audit actor
    `backfill:<you>`), re-reads them and diffs (exit 1 when one is missing); running it twice writes nothing the second time. This
    needs `EAP_IAM_POLICY=openfga` for the process. Archived definitions are skipped.
-4. **Enable**: set `EAP_AGENT_GRANTS_ENFORCE=1` on the **worker** (the gates) and the **API** (Studio says the grants are
-   enforced; direct tool runs get their starter's set), with no run in flight, and restart both. Runs that start after the
+4. **Enable**: with `openfga` selected this is the default; set `EAP_AGENT_GRANTS_ENFORCE=1` to make it explicit (or leave it
+   unset) on the **worker** (the gates) and the **API** (Studio says the grants are enforced; direct tool runs get their
+   starter's set), with no run in flight, and restart both. Stage the switch to `openfga` with `EAP_AGENT_GRANTS_ENFORCE=0` until
+   the backfill is applied, then unset it. Runs that start after the
    restart use their start-time sets.
 5. **Verify**: run one news workflow; its run's `grant_set` (and a `permission_denied` event, if anything is missing) says what it
-   may use. To revert: unset `EAP_AGENT_GRANTS_ENFORCE` and restart the worker (nothing is lost; the grants stay).
+   may use. To revert: set `EAP_AGENT_GRANTS_ENFORCE=0` and restart the API and the worker (nothing is lost; the grants stay).
 
 The old `legacy_usable_by` tuples are inert after the model change; delete them with the OpenFGA CLI when convenient. Grants are
 tuples, so they live in OpenFGA's database (backed up with it).

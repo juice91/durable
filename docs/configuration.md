@@ -79,7 +79,7 @@ What an operator must or may set. Internal knobs are in [Tuning settings](config
 | `EAP_IAM_POLICY` | API, worker | unset | The one policy engine. |
 | `EAP_IAM_MEMBERSHIP` | API, worker | unset | The membership source, at most one. |
 | `EAP_IAM_ALLOW_TRANSITIONAL` | API, worker | unset | `1` accepts, in production, a policy under which every signed-in user is admin. |
-| `EAP_AGENT_GRANTS_ENFORCE` | API, worker | `off` | Enforce the [agent and workflow grants](iam.md) at run time. |
+| `EAP_AGENT_GRANTS_ENFORCE` | API, worker | on under a policy that keeps grants (`openfga`), off under `openaccess` | Enforce the [agent and workflow grants](iam.md) at run time. `0` turns it off, with a warning at start in production under a policy that keeps grants. |
 | `EAP_STUDIO_AUTH` | Studio | unset | How Studio signs people in: `local`, `zitadel` or `access` ([admin account](admin-account.md)). |
 | `EAP_REQUIRE_IF_MATCH` | API | `off` | Refuse (428) a write of a definition that does not send `If-Match`. |
 | `EAP_CORS_LOOPBACK_ORIGINS` | API | unset | Loopback origins that may call the API from a browser without credentials. |

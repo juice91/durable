@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "two steps are appended after the finish loop; a tick recorded by an earlier build replays every recorded step unchanged and runs the new ones fresh, and the added counts keys are only returned"
+}

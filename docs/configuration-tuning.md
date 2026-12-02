@@ -19,6 +19,9 @@ This lists the settings declared in the registry. Variables the code reads that 
 | `EAP_STRANDED_RUNS_GRACE_SECONDS` | worker | `300` | a whole number, 1 or more | How long a run and its ended (error, cancelled, out of recovery attempts) workflow must be quiet before the run is finished. |
 | `EAP_STRANDED_RUNS_MISSING_GRACE_SECONDS` | worker | `900` | a whole number, 1 or more | The same for a run that has no workflow at all. |
 | `EAP_STRANDED_RUNS_LIMIT` | worker | `100` | a whole number from 1 to 1000 | Most stranded runs finished per sweep. |
+| `EAP_STRANDED_RUNS_HANDOFF_GRACE_SECONDS` | worker | `60` | a whole number, 10 or more | How long a recorded run must stay `queued` with no workflow before the sweep launches it as recorded (a request that died between recording the run and handing it over). Also the pause between two launch attempts of one run. |
+| `EAP_STRANDED_RUNS_HANDOFF_ATTEMPTS` | worker | `3` | a whole number from 0 to 20 | Most launch attempts per recorded run; after them the run is closed as failed once `EAP_STRANDED_RUNS_MISSING_GRACE_SECONDS` have passed. `0` turns the launch off (such a run is closed as before). |
+| `EAP_STRANDED_RUNS_HANDOFF_LIMIT` | worker | `20` | a whole number from 1 to 1000 | Most recorded runs launched per sweep. |
 
 ### Workflow limits
 

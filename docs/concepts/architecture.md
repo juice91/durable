@@ -10,7 +10,9 @@ Durable is three processes and one database.
 | **Postgres** | Everything that must survive: definitions, runs, events, queues, workflow checkpoints and, through pgvector, embeddings. |
 
 The API and the worker never call each other. They meet in Postgres: the API writes the run and enqueues it, the worker
-picks it up and writes events, and the API streams those events to whoever asks.
+picks it up and writes events, and the API streams those events to whoever asks. A run is recorded before it is
+queued, so a crash between the two leaves it recorded; the worker's sweep then starts it as recorded
+([Durable execution](durable-execution.md#starting-a-run-recorded-first-then-handed-over)).
 
 ## Definitions are versioned
 

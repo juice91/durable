@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "eap.finish_run now also returns needs_attention when the run store settled a failed finish as needs_attention (a reserved side effect); recorded steps, their order and old recorded values (None) replay unchanged"
+}

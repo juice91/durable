@@ -1248,23 +1248,45 @@ def _finish_from_end_in_session(session, tenant_id: str, run_id: str, end: "Exec
     return expected
 
 
-def _fail_unfinished_in_session(session, tenant_id: str, run_id: str, error: str, error_code: str) -> str:
-    """End a locked, unfinished run that has no `end`: `failed`, or `needs_attention` when one of its side effects
-    (`{run_id}:...`) is still `reserved` (its outcome is unknown). Returns the status."""
-    reserved = session.execute(
+def reserved_side_effect_in_session(session, tenant_id: str, run_id: UUID | str) -> str | None:
+    """The key of one side effect of the run itself (`{run_id}:...`) that is still `reserved`, or None. A reserved row
+    means the external call may have happened and its outcome was never recorded: the run must not be repeated blindly.
+    Child runs have their own rows (`{child_id}:...`) and end `needs_attention` themselves, which the parent's step
+    reports; they are not searched here. The key names the call (run id, step or model request, call id), never its
+    arguments."""
+    return session.execute(
         select(SideEffectModel.key)
         .where(
             SideEffectModel.tenant_id == tenant_id,
             SideEffectModel.key.startswith(f"{run_id}:", autoescape=True),
             SideEffectModel.state == "reserved",
         )
+        .order_by(SideEffectModel.key)
         .limit(1)
-    ).first()
-    status = "needs_attention" if reserved is not None else "failed"
-    append_event_in_session(
-        session, tenant_id, run_id, END_EVENT_KEY, "run_failed",
-        {"status": status, "error": error, "error_code": error_code},
+    ).scalar_one_or_none()
+
+
+def settle_failed_end_in_session(session, tenant_id: str, run_id: UUID | str, data: dict[str, Any]) -> dict[str, Any]:
+    """THE rule for a run that ends in failure (every finish path and the stranded sweep use it): `run_failed` data
+    whose status is `failed` becomes `needs_attention` while one of the run's side effects is still `reserved`, with
+    `unknown_side_effect` naming its key; the error stays. Anything else is returned unchanged. The caller holds the
+    run's row lock."""
+    if status_for_end("run_failed", data) != "failed":
+        return data
+    key = reserved_side_effect_in_session(session, tenant_id, run_id)
+    if key is None:
+        return data
+    return {**data, "status": "needs_attention", "unknown_side_effect": key}
+
+
+def _fail_unfinished_in_session(session, tenant_id: str, run_id: str, error: str, error_code: str) -> str:
+    """End a locked, unfinished run that has no `end`: `failed`, or `needs_attention` when one of its side effects
+    (`{run_id}:...`) is still `reserved` (its outcome is unknown; settle_failed_end_in_session). Returns the status."""
+    data = settle_failed_end_in_session(
+        session, tenant_id, run_id, {"status": "failed", "error": error, "error_code": error_code}
     )
+    status = data["status"]
+    append_event_in_session(session, tenant_id, run_id, END_EVENT_KEY, "run_failed", data)
     session.execute(
         update(RunModel)
         .where(RunModel.id == run_id, RunModel.tenant_id == tenant_id)
@@ -1304,6 +1326,8 @@ def _write_status_in_session(
         end = _end_event(session, tenant_id, run_id)
         if end is not None:
             expected = status_for_end(end.type, end.data)
+            if status == "failed" and expected == "needs_attention" and (end.data or {}).get("unknown_side_effect"):
+                status = expected  # the end settled a failure with a reserved side effect; the finish follows it
             if status != expected:
                 refused = f"the end event fixes status {expected}"
             elif current.status in TERMINAL_RUN_STATUSES:
@@ -3225,6 +3249,9 @@ def append_event_in_session(
                 insert_usage_in_session(session, tenant_id, run_id, row)
             return AppendResult(_run_event_from_model(end), False, dropped=True)
 
+    if event_key == END_EVENT_KEY and type == "run_failed":
+        # A failed end while a side effect of the run is still reserved is `needs_attention`: whoever writes the end.
+        data = settle_failed_end_in_session(session, tenant_id, run_id, dict(data or {}))
     new_seq = session.execute(
         text("SELECT COALESCE(MAX(seq), -1) FROM execution_events WHERE run_id = :run_id"),
         {"run_id": str(run_id)},

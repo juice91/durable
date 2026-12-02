@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 MODE, LOOPBACK_BEARER = "dev", "Bearer dev:studio:operator"
 IDENTITY, MEMBERSHIP, STUDIO_AUTH = "localadmin,apikey,devloopback", "localadmin", "local"
 ISSUER = None  # the public tree's is the operator's replaced one: whatever the export wrote
-POLICY, STORE_ID, MODEL_ID, GRANTS = "openaccess", "", "", "0"
+POLICY, STORE_ID, MODEL_ID, GRANTS = "openaccess", "", "", None  # unset: follows the policy
 
 
 def _config() -> dict:
@@ -158,7 +158,7 @@ def test_openfga_settings_are_in_the_configmap():
     assert data["EAP_OPENFGA_URL"] == "http://openfga.iam.svc.cluster.local:8080"
     assert data["EAP_OPENFGA_STORE_ID"] == STORE_ID
     assert data["EAP_OPENFGA_MODEL_ID"] == MODEL_ID
-    assert data["EAP_AGENT_GRANTS_ENFORCE"] == GRANTS
+    assert data.get("EAP_AGENT_GRANTS_ENFORCE") == GRANTS
     assert "EAP_OPENFGA_PRESHARED_KEY" not in data  # a credential: Secret only
 
 

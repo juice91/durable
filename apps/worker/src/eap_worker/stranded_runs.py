@@ -1,4 +1,5 @@
-"""Stranded runs: the scheduled DBOS workflow `eap.stranded_runs` that finishes the runs whose workflow is gone.
+"""Stranded runs: the scheduled DBOS workflow `eap.stranded_runs` that launches the recorded runs whose hand-off was
+lost and finishes the runs whose workflow is gone.
 
 A run's status is written by its own workflow. When that workflow ends without writing it (a database outage that
 outlasted the step retries of eap_worker.db_retry, an error DBOS records as ERROR and never recovers, a workflow that
@@ -11,6 +12,23 @@ unfinished for ever: it blocks its conversation and a draining deploy. This swee
     eap.stranded_runs.finish     per run: ask DBOS again, close what a knowledge base ingest or source sync run left
                                  open, then RunStore.finish_stranded (guarded, audited, `needs_attention` while a side
                                  effect's outcome is unknown)
+
+Before a run counts as absent, the sweep starts it (the run row is the outbox). A run an API request recorded and then
+lost the hand-off of (the API died between the commit and the enqueue) is `queued` with no DBOS workflow. Once it has
+been quiet for EAP_STRANDED_RUNS_HANDOFF_GRACE_SECONDS, and until the missing grace closes it, the sweep launches it as
+recorded, what a client's retry with the same run id does (eap_worker.run_handoff; the workflow id is the run id, so a
+retry, a second worker or a second tick attaches to the one workflow):
+
+    eap.stranded_runs.find_unhanded   the candidates (eap_run_store.handoff_relaunch): `queued`, no parent, no schedule,
+                                      no cancel request, kind agent, workflow, tool, eval or kb_ingest, attempts left,
+                                      no DBOS workflow, and not a run another sweep starts
+    eap.stranded_runs.relaunch        per run, under the run's row lock: write the attempt's audit row
+                                      (`run.handoff_relaunch`), then enqueue
+
+At most EAP_STRANDED_RUNS_HANDOFF_LIMIT runs per tick and EAP_STRANDED_RUNS_HANDOFF_ATTEMPTS attempts per run (a failed
+enqueue waits one grace for the next). A run that is still absent after the attempts, or that is not covered (a source
+sync run, a child run, a run whose agent or workflow version is gone), is finished as before, once the missing grace
+has passed: the last resort.
 
 Never touched: a run whose workflow is PENDING, ENQUEUED, DELAYED, SUSPENDED or SUCCESS; a run that changed or sent a
 heartbeat within the grace; a cancel the cancel reconciler finishes; an absent child run while its parent is
@@ -26,6 +44,9 @@ Settings (eap_schemas.settings; read when the worker applies the schedule):
 - EAP_STRANDED_RUNS_GRACE_SECONDS (300): how long an ended workflow and its run must have been quiet.
 - EAP_STRANDED_RUNS_MISSING_GRACE_SECONDS (900): the same for a run DBOS knows nothing about.
 - EAP_STRANDED_RUNS_LIMIT (100): most runs finished per tick, oldest first.
+- EAP_STRANDED_RUNS_HANDOFF_GRACE_SECONDS (60): how long a recorded run must be quiet, and the wait between two launch
+  attempts of one run; EAP_STRANDED_RUNS_HANDOFF_ATTEMPTS (3; 0 turns the launch off);
+  EAP_STRANDED_RUNS_HANDOFF_LIMIT (20): most runs launched per tick.
 """
 
 from __future__ import annotations
@@ -40,13 +61,16 @@ from uuid import UUID
 
 from dbos import DBOS
 
+from eap_observability import log_failure
 from eap_run_store import RUN_STRANDED_CODE, TERMINAL_RUN_STATUSES, AgentMessageStore, RunSubscriptionStore
 from eap_run_store.external_access import ExternalAccessStore
+from eap_run_store.handoff_relaunch import HandoffStore
 from eap_run_store.kb_sources import SyncStore
 from eap_run_store.knowledge import KnowledgeStore
 from eap_schemas import settings as platform_settings
 from eap_worker.cancel_reconcile import valid_cron
 from eap_worker.db_retry import DB_STEP_RETRY
+from eap_worker.run_handoff import hand_off
 from eap_worker.run_subscriptions import HORIZON
 from eap_worker.runtime import get_runtime
 from eap_worker.schedule_tick import orphaned_scheduled_runs
@@ -57,15 +81,23 @@ STRANDED_WORKFLOW_NAME = "eap.stranded_runs"
 STRANDED_SCHEDULE_NAME = "eap.stranded_runs"
 FIND_STEP = "eap.stranded_runs.find"
 FINISH_STEP = "eap.stranded_runs.finish"
+FIND_UNHANDED_STEP = "eap.stranded_runs.find_unhanded"
+RELAUNCH_STEP = "eap.stranded_runs.relaunch"
 
 SCHEDULE_ENV = "EAP_STRANDED_RUNS_SCHEDULE"
 GRACE_ENV = "EAP_STRANDED_RUNS_GRACE_SECONDS"
 MISSING_GRACE_ENV = "EAP_STRANDED_RUNS_MISSING_GRACE_SECONDS"
 LIMIT_ENV = "EAP_STRANDED_RUNS_LIMIT"
+HANDOFF_GRACE_ENV = "EAP_STRANDED_RUNS_HANDOFF_GRACE_SECONDS"
+HANDOFF_ATTEMPTS_ENV = "EAP_STRANDED_RUNS_HANDOFF_ATTEMPTS"
+HANDOFF_LIMIT_ENV = "EAP_STRANDED_RUNS_HANDOFF_LIMIT"
 DEFAULT_SCHEDULE = platform_settings.default(SCHEDULE_ENV)
 DEFAULT_GRACE_SECONDS = platform_settings.default(GRACE_ENV)
 DEFAULT_MISSING_GRACE_SECONDS = platform_settings.default(MISSING_GRACE_ENV)
 DEFAULT_LIMIT = platform_settings.default(LIMIT_ENV)
+DEFAULT_HANDOFF_GRACE_SECONDS = platform_settings.default(HANDOFF_GRACE_ENV)
+DEFAULT_HANDOFF_ATTEMPTS = platform_settings.default(HANDOFF_ATTEMPTS_ENV)
+DEFAULT_HANDOFF_LIMIT = platform_settings.default(HANDOFF_LIMIT_ENV)
 OFF = "off"
 
 DEAD_STATUSES = ("ERROR", "CANCELLED", "MAX_RECOVERY_ATTEMPTS_EXCEEDED")
@@ -93,6 +125,9 @@ class StrandedRunsConfig:
     missing_grace_seconds: int = DEFAULT_MISSING_GRACE_SECONDS
     limit: int = DEFAULT_LIMIT
     off: bool = False
+    handoff_grace_seconds: int = DEFAULT_HANDOFF_GRACE_SECONDS
+    handoff_attempts: int = DEFAULT_HANDOFF_ATTEMPTS
+    handoff_limit: int = DEFAULT_HANDOFF_LIMIT
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "StrandedRunsConfig":
@@ -106,6 +141,9 @@ class StrandedRunsConfig:
             grace_seconds=platform_settings.get(GRACE_ENV, env),
             missing_grace_seconds=platform_settings.get(MISSING_GRACE_ENV, env),
             limit=platform_settings.get(LIMIT_ENV, env),
+            handoff_grace_seconds=platform_settings.get(HANDOFF_GRACE_ENV, env),
+            handoff_attempts=platform_settings.get(HANDOFF_ATTEMPTS_ENV, env),
+            handoff_limit=platform_settings.get(HANDOFF_LIMIT_ENV, env),
         )
 
     def to_context(self) -> dict[str, Any]:
@@ -113,6 +151,9 @@ class StrandedRunsConfig:
             "grace_seconds": self.grace_seconds,
             "missing_grace_seconds": self.missing_grace_seconds,
             "limit": self.limit,
+            "handoff_grace_seconds": self.handoff_grace_seconds,
+            "handoff_attempts": self.handoff_attempts,
+            "handoff_limit": self.handoff_limit,
         }
 
     @classmethod
@@ -120,8 +161,13 @@ class StrandedRunsConfig:
         """The tick's configuration from its schedule context; defaults for a malformed one."""
         given = context if isinstance(context, Mapping) else {}
         return cls(**{
-            name: value for name in ("grace_seconds", "missing_grace_seconds", "limit")
+            name: value for name in (
+                "grace_seconds", "missing_grace_seconds", "limit", "handoff_grace_seconds", "handoff_limit"
+            )
             if isinstance(value := given.get(name), int) and value >= 1
+        }, **{  # a recorded tick has none of the hand-off keys: its defaults; 0 attempts is a valid setting
+            name: value for name in ("handoff_attempts",)
+            if isinstance(value := given.get(name), int) and not isinstance(value, bool) and value >= 0
         })
 
 
@@ -187,6 +233,61 @@ def find_stranded_step(grace_seconds: int, missing_grace_seconds: int, limit: in
     return found
 
 
+@DBOS.step(name=FIND_UNHANDED_STEP, **DB_STEP_RETRY)
+def find_unhanded_step(
+    handoff_grace_seconds: int, missing_grace_seconds: int, attempts: int, limit: int
+) -> list[dict[str, str]]:
+    """The recorded runs whose hand-off was lost, oldest first: `[{tenant_id, run_id}]`. A queued run DBOS knows (a
+    queue backlog) is not one, nor is one another sweep starts."""
+    if attempts < 1 or handoff_grace_seconds >= missing_grace_seconds:
+        return []
+    store = HandoffStore(get_runtime().engine)
+    grace, until = timedelta(seconds=handoff_grace_seconds), timedelta(seconds=missing_grace_seconds)
+    found: list[dict[str, str]] = []
+    started_elsewhere: set[str] | None = None
+    after = None
+    for _ in range(MAX_PAGES):
+        page = store.find_unhanded(grace, until, attempts, PAGE, after)
+        if not page:
+            break
+        known = _workflows([run["run_id"] for run in page])
+        for run in page:
+            if run["run_id"] in known:
+                continue
+            if started_elsewhere is None:
+                started_elsewhere = _started_by_a_sweep()
+            if run["run_id"] in started_elsewhere:
+                continue
+            found.append({"tenant_id": run["tenant_id"], "run_id": run["run_id"]})
+            if len(found) >= limit:
+                return found
+        after = (page[-1]["created_at"], page[-1]["run_id"])
+    return found
+
+
+@DBOS.step(name=RELAUNCH_STEP)
+def relaunch_step(
+    tenant_id: str, run_id: str, handoff_grace_seconds: int, missing_grace_seconds: int, attempts: int
+) -> str | None:
+    """Launch one recorded run: `launched`, `failed` (DBOS refused the enqueue; the attempt is counted and the next one
+    waits a grace), or None when it is no longer a candidate (DBOS has a workflow now, it ended, was cancelled, or its
+    attempts are used). Asked again here: a client's retry may have started it since `find`."""
+    if _workflows([run_id]).get(run_id) is not None:
+        return None
+    handoff = HandoffStore(get_runtime().engine).claim_relaunch(
+        tenant_id, run_id, grace=timedelta(seconds=handoff_grace_seconds),
+        until=timedelta(seconds=missing_grace_seconds), max_attempts=attempts,
+    )
+    if handoff is None:
+        return None
+    try:
+        hand_off(handoff)
+    except Exception as exc:  # noqa: BLE001 - type and code only: the error can quote the DBOS URL or the payload
+        log_failure(log, "run hand-off relaunch failed", exc, code="handoff_relaunch", run_id=run_id, tenant_id=tenant_id)
+        return "failed"
+    return "launched"
+
+
 def _close_knowledge_work(tenant_id: str, run: dict[str, Any]) -> None:
     """What a stranded ingest or source sync run would have recorded when it failed, so the document, the reindex or
     the sync is not left in progress. Each write is guarded, so a repeat changes nothing."""
@@ -226,6 +327,35 @@ def finish_stranded_step(tenant_id: str, run_id: str, grace_seconds: int) -> str
 # --------------------------------------------------------------------------- the workflow
 
 
+def _relaunch_lost_handoffs(config: StrandedRunsConfig) -> dict[str, int]:
+    """Launch the recorded runs whose hand-off was lost (appended after the finish loop, so a tick recorded by an earlier
+    version replays unchanged). One run's failure never stops the others."""
+    counts = {"relaunched": 0, "relaunch_failed": 0}
+    try:
+        lost = find_unhanded_step(
+            config.handoff_grace_seconds, config.missing_grace_seconds, config.handoff_attempts, config.handoff_limit
+        )
+    except Exception as exc:  # noqa: BLE001 - the finish loop's work stands; the next tick looks again
+        log.warning("lost hand-offs not looked up (%s); the next tick retries", type(exc).__name__)
+        return counts
+    for item in lost:
+        try:
+            outcome = relaunch_step(
+                item["tenant_id"], item["run_id"], config.handoff_grace_seconds, config.missing_grace_seconds,
+                config.handoff_attempts,
+            )
+        except Exception as exc:  # noqa: BLE001 - the next tick retries
+            counts["relaunch_failed"] += 1
+            log.warning("run %s not relaunched (%s); the next tick retries", item["run_id"], type(exc).__name__)
+            continue
+        if outcome == "launched":
+            counts["relaunched"] += 1
+            log.warning("run %s was recorded but never handed over; launched as recorded", item["run_id"])
+        elif outcome == "failed":
+            counts["relaunch_failed"] += 1
+    return counts
+
+
 @DBOS.workflow(name=STRANDED_WORKFLOW_NAME)
 def stranded_runs(scheduled_at: datetime, context: Any) -> dict[str, int]:
     """The scheduled sweep (DBOS passes the tick time and the schedule context). Deterministic on replay: the run list
@@ -244,7 +374,8 @@ def stranded_runs(scheduled_at: datetime, context: Any) -> dict[str, int]:
         if status is not None:
             counts["finished"] += 1
             log.warning("stranded run %s (workflow %s) finished as %s", item["run_id"], item["reason"], status)
-    if found:
+    counts.update(_relaunch_lost_handoffs(config))
+    if found or counts["relaunched"] or counts["relaunch_failed"]:
         log.info("stranded runs at %s: %s", scheduled_at.isoformat(), counts)
     return counts
 
@@ -261,8 +392,9 @@ def apply_stranded_runs_schedule(config: StrandedRunsConfig | None = None) -> st
         "schedule": config.schedule, "context": config.to_context(),
     }])
     log.info(
-        "stranded runs scheduled: schedule=%s grace=%ds missing_grace=%ds limit=%d",
+        "stranded runs scheduled: schedule=%s grace=%ds missing_grace=%ds limit=%d handoff_grace=%ds attempts=%d",
         config.schedule, config.grace_seconds, config.missing_grace_seconds, config.limit,
+        config.handoff_grace_seconds, config.handoff_attempts,
     )
     return "applied"
 
@@ -276,6 +408,8 @@ __all__ = [
     "StrandedRunsConfigError",
     "apply_stranded_runs_schedule",
     "find_stranded_step",
+    "find_unhanded_step",
     "finish_stranded_step",
+    "relaunch_step",
     "stranded_runs",
 ]

@@ -261,3 +261,39 @@ def test_4_api_crash_after_insert_before_enqueue_then_client_retries(
         f"4 api insert->enqueue: tickets={facts['tickets']} calls={facts['calls']} events=0..{facts['events'] - 1}; "
         f"orphan row stayed queued with no workflow until the retry (200), extra retry was a no-op"
     )
+
+
+# --------------------------------------------------------------------------- scenario 4b
+
+
+def test_4b_api_crash_after_insert_before_enqueue_and_no_retry_the_sweep_launches_it(
+    harness: Harness, report: Callable[[str], None]
+) -> None:
+    """The same crash, and the client never retries: the stranded-runs sweep launches the recorded run as recorded
+    after the hand-off grace (the run row is the outbox), instead of closing it as failed."""
+    h = harness
+    worker = h.start_worker("worker", extra_env={
+        "EAP_STRANDED_RUNS_SCHEDULE": "*/2 * * * * *", "EAP_STRANDED_RUNS_HANDOFF_GRACE_SECONDS": "10",
+    })
+    agent_id, run_id = _new_run(h)
+    h.run_ids.append(run_id)
+
+    crashed_api = subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("crashing_api.py")), agent_id, run_id, INPUT, h.tenant],
+        cwd=REPO_ROOT, env=dict(os.environ), capture_output=True, text=True, timeout=60,
+    )
+    assert crashed_api.returncode == 137, crashed_api.stdout + crashed_api.stderr
+    assert h.run_row(run_id)["status"] == "queued" and h.workflows(run_id) == []
+
+    facts = assert_invariants(h, run_id, reconnect_from=-1)  # no POST: the sweep alone starts it, once
+    assert facts["calls"] == 1
+    assert len(h.workflows(run_id)) == 1 and h.workflows(run_id)[0][0] == "SUCCESS"
+    audits = h.sql(
+        "SELECT count(*) FROM audit_log WHERE run_id = :r AND action = 'run.handoff_relaunch'", r=run_id
+    )[0][0]
+    assert audits == 1
+    assert worker.proc.poll() is None
+    report(
+        f"4b api insert->enqueue, no retry: tickets={facts['tickets']} calls={facts['calls']} "
+        f"events=0..{facts['events'] - 1}; the sweep launched the orphan row once ({audits} audited attempt)"
+    )
