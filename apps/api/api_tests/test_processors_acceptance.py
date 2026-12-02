@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import count_tenant_rows
 from eap_processors.engine import MAX_REDACTED_MATCHES, RegexBlocklist
 from eap_run_store import RunStore
 
@@ -131,7 +132,7 @@ def test_console_stores_nothing(client, tenant, user):
 
     def counts():
         with engine.connect() as conn:
-            return [conn.execute(text(f"SELECT count(*) FROM {t} WHERE tenant_id = :t"), {"t": tenant}).scalar_one()
+            return [count_tenant_rows(conn, tenant, t)
                     for t in ("runs", "execution_events")]
 
     before = counts()

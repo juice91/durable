@@ -26,6 +26,7 @@ from typing import Any
 import anyio
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.schema import DropSchema
 
 from eap_api.routes.mcp_servers import MAX_HEADER_VALUE, get_outbound_policy
 from eap_run_store import ENQUEUE_FAILED_ERROR, TERMINAL_RUN_STATUSES
@@ -654,7 +655,7 @@ def _drop_dbos_schema(schema: str) -> None:
     engine = create_engine(_DBOS_URL.replace("postgresql://", "postgresql+psycopg://", 1))
     try:
         with engine.begin() as conn:
-            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            conn.execute(DropSchema(schema, cascade=True, if_exists=True))
     finally:
         engine.dispose()
 

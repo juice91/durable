@@ -34,7 +34,20 @@ export function isRunKind(value: unknown): value is RunKind {
   return (RUN_KINDS as readonly unknown[]).includes(value);
 }
 
+/** Whose problem a failed run is, as the platform computed it (docs/agents/supervision.md, "Why a run failed"). */
+export interface RunFailure {
+  step_id: string | null;
+  step_type: string | null;
+  tool_id: string | null;
+  error_code: string | null;
+  classification:
+    | "model_provider" | "external_service" | "platform" | "workflow_definition" | "approval_or_input" | "unknown";
+  error: string | null;
+}
+
 export interface Run {
+  /** A failed run read by itself (GET /runs/{id}) only; absent for every other run. */
+  failure?: RunFailure;
   run_id: string;
   /** "tool" for a tool test run (POST /tools/{id}/runs): agent_id and version are null, tool_id is set. */
   kind?: RunKind;
@@ -124,6 +137,8 @@ export interface RunEvent {
     | "permission_denied"
     // Run subscriptions: after `end`, what a subscription did about this run ({state, turn_run_id, reason}).
     | "subscription_delivery"
+    // A PDF attachment sent as extracted text to a model without PDF input: status, reason and counts only.
+    | "attachment_text"
     // Messages between a supervising run and its background children: {message_id, kind, direction, peer_run_id, body}.
     | "agent_message_sent" | "agent_message_received" | "agent_message_undelivered" | "agent_question_escalated"
     // Agent capabilities (AC.4, AC.6): a rejected structured-output candidate, and tool approvals.

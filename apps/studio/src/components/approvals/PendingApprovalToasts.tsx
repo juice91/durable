@@ -15,7 +15,7 @@ export function newCardText(approval: Approval): string {
 }
 
 /**
- * Announces each new pending approval card once, on any Studio page: a toast with 「查看」 that opens
+ * Announces each new pending approval card once, on any Studio page: a toast with "View" that opens
  * the card in the inbox, and the same words in a polite live region for screen readers. Reads the
  * shared pending poll (the sidebar badge's), so it adds no request of its own.
  */
@@ -27,10 +27,10 @@ export function PendingApprovalToasts() {
     () =>
       onPendingChange(({ added }) => {
         for (const approval of added) {
-          const message = `新的審核卡：${newCardText(approval)}`;
+          const message = `New approval: ${newCardText(approval)}`;
           setAnnouncement(message);
           toast(message, {
-            action: { label: "查看", onClick: () => router.push(routes.approval(approval.run_id, approval.approval_key)) },
+            action: { label: "View", onClick: () => router.push(routes.approval(approval.run_id, approval.approval_key)) },
           });
         }
       }),

@@ -20,7 +20,8 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine
+from sqlalchemy.schema import DropSchema
 
 from eap_api.app import create_app
 
@@ -37,7 +38,7 @@ def _drop_schema(schema: str) -> None:
     eng = create_engine(DBOS_URL.replace("postgresql://", "postgresql+psycopg://", 1))
     try:
         with eng.begin() as conn:
-            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            conn.execute(DropSchema(schema, cascade=True, if_exists=True))
     finally:
         eng.dispose()
 

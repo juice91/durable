@@ -80,6 +80,8 @@ CALLERS: dict[tuple[str, str], Check | None] = {
     ("follow_up_turn_run_id", f"{STORE}/agent_messages.py::AgentMessageStore.wake_parent"): (
         f"{STORE}/agent_messages.py::AgentMessageStore.wake_parent", "session.get(RunModel, turn_id) is not None"),
     ("agent_tool_child_run_id", f"{WORKER}/agent_tools.py::child_run_id"): None,  # a wrapper, itself a producer
+    # Names the child of a failed hand-off in the tool result; `call_agent` created (and checked) it.
+    ("agent_tool_child_run_id", f"{WORKER}/workflow_management.py::hand_to_architect"): None,
     ("child_run_id", f"{WORKER}/agent_tools.py::agent_tool_resolve_step"): (
         f"{WORKER}/agent_tools.py::agent_tool_resolve_step.work", "require_derived_run("),
     ("child_run_id", f"{WORKER}/workflow_run.py::resolve_agent_step"): (

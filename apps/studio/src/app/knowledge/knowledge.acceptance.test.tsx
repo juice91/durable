@@ -36,6 +36,7 @@ import { allNavItems } from "@/lib/nav";
 import { checkUploadFile, DEFAULT_MAX_DOCUMENT_BYTES, documentPutBytes, documentPutProblem, KnowledgeBaseInUseError, deleteKnowledgeBase } from "@/lib/knowledge";
 import { resetPaletteCache } from "@/components/palette/paletteData";
 import KnowledgePage from "./page";
+import { DEFAULT_UPLOAD_LIMITS, uploadCapsRead } from "@/test/uploadLimits";
 import KnowledgeBasePage from "./[id]/page";
 import { optionsOf } from "@/test/select";
 
@@ -108,6 +109,7 @@ beforeEach(() => {
   on("GET", /^\/knowledge-bases\/kb1\/documents$/, () => json(200, { items: [doc("install.md"), doc("billing.md")], next_after: null }));
   on("GET", /^\/embedding-models$/, () => json(200, MODELS));
   on("GET", /^\/agents$/, () => json(200, []));
+  on("GET", /^\/knowledge-upload-limits$/, () => json(200, DEFAULT_UPLOAD_LIMITS));
   vi.stubEnv("NEXT_PUBLIC_EAP_DEV_TOKEN", "Bearer test");
   vi.stubGlobal(
     "fetch",
@@ -315,6 +317,7 @@ describe("upload: size and type refusals follow the API's caps", () => {
 
   it("an oversized file and an empty file are refused with the reason, before any request", async () => {
     const sheet = await openUpload();
+    await uploadCapsRead(sheet);
     drop(sheet, [fileOf("huge.md", "x", DEFAULT_MAX_DOCUMENT_BYTES + 1), fileOf("empty.txt", "")]);
     const refused = within(sheet).getAllByTestId("knowledge-upload-refused").map((el) => el.textContent);
     expect(refused).toEqual(["The file is larger than 5 MiB.", "The file is empty."]);

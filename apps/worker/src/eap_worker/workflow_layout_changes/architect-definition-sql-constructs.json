@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "The Architect's definition statements are built from SQLAlchemy constructs instead of formatted SQL; the same rows are read and written and no step or recorded value changes"
+}

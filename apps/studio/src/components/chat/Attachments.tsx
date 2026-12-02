@@ -72,8 +72,8 @@ export function ComposerAttachmentList() {
 
 /**
  * The paperclip: opens the file picker, which offers what the selected model takes (`capabilities`;
- * all when unknown). A refused file's reason shows under the composer (role=alert). The soft note
- * for a file the model is only assumed not to take (role=status) comes from the attachment adapter,
+ * all when unknown). A refused file's reason shows under the composer (role=alert). The note for a
+ * file sent another way (a PDF as its text; role=status) comes from the attachment adapter,
  * which sees every way of adding a file, and arrives as `notice`.
  */
 export function AttachButton({ disabled = false, capabilities = null, notice = null }: { disabled?: boolean; capabilities?: ModelCapabilities | null; notice?: string | null }) {

@@ -8,7 +8,7 @@ import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { ApiError } from "@/lib/api";
 import { announceToolDecided, decideToolApproval, MAX_TOOL_APPROVAL_COMMENT, parseAgentQuestion, parseSecretRequest, noteApprovalDecided, refreshPendingApprovals, type AskedBy } from "@/lib/approvals";
 import { TraceLink } from "@/components/traces/TraceLink";
-import { putSecret } from "@/lib/secrets";
+import { parseTags, putSecret } from "@/lib/secrets";
 import { decideApproval, MAX_APPROVAL_COMMENT, resumeStep } from "@/lib/workflows";
 import { JsonSchemaForm } from "@/components/tools/JsonSchemaForm";
 import { ProvenanceFooter } from "@/components/architect/ProvenanceFooter";
@@ -161,6 +161,7 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
   // A secrets__request call: the typed value goes to PUT /secrets/{name} only, never to the decision.
   const secretRequest = approval.kind === "tool" ? parseSecretRequest(approval.toolName, approval.args) : null;
   const [secretValue, setSecretValue] = useState("");
+  const [secretTags, setSecretTags] = useState("");
   // A child run's question: the person's comment is the answer the run reads.
   const question = approval.kind === "tool" ? parseAgentQuestion(approval.toolName, approval.args) : null;
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -193,7 +194,8 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
     try {
       if (decision === "approve" && secretRequest) {
         try {
-          await putSecret(secretRequest.name, secretValue);
+          const tags = parseTags(secretTags);
+          await (tags.length > 0 ? putSecret(secretRequest.name, secretValue, tags) : putSecret(secretRequest.name, secretValue));
         } catch (reason: unknown) {
           // Not approved: the agent keeps waiting. The message comes from the response, never the value.
           setError(reason instanceof Error && reason.message ? reason.message : "The secret could not be saved; try again.");
@@ -310,6 +312,22 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
           />
           <p id={`approval-secret-note-${key}`} className="text-xs text-muted-foreground">
             Stored encrypted and never shown again. The agent receives only a reference to it, not the value.
+          </p>
+          <label htmlFor={`approval-secret-tags-${key}`} className="block text-sm font-medium text-foreground">
+            Tags (optional)
+          </label>
+          <input
+            id={`approval-secret-tags-${key}`}
+            autoComplete="off"
+            spellCheck={false}
+            value={secretTags}
+            onChange={(event) => setSecretTags(event.target.value)}
+            placeholder="env:prod, team:data"
+            aria-describedby={`approval-secret-tags-note-${key}`}
+            className="w-full rounded-md border border-input bg-background p-2 font-mono text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          />
+          <p id={`approval-secret-tags-note-${key}`} className="text-xs text-muted-foreground">
+            Words or key:value, separated by commas. Left empty, an existing secret keeps its tags.
           </p>
         </div>
       ) : question !== null ? (

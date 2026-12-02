@@ -17,6 +17,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC
 from typing import Any
 
 from sqlalchemy import func, select, text
@@ -29,6 +30,7 @@ from eap_api.services.access import Access
 from eap_api.services.converse import require_own_conversation
 from eap_api.services.conversations import ConversationService
 from eap_api.services.errors import Conflict, InvalidInput, NotFound, ServiceError
+from eap_api.services.model_probes import IMAGE
 from eap_api.services.run_filters import plain_refusals
 from eap_api.services.request_context import RequestContextService
 from eap_api.services.run_options import RunOptions, client_context_max_bytes
@@ -45,12 +47,14 @@ from eap_run_store import (
     ConversationIdConflict,
     ConversationResourceConflict,
     EventLog,
+    ModelProbeStore,
     RunNotFound,
     RunStore,
     TurnInProgress,
 )
 from eap_run_store.chat_attachments import (
     ATTACHMENT_CAPABILITIES_KEY,
+    PDF_TYPE,
     ChatAttachmentStore,
     MessageFeedbackStore,
     accepts_by_capabilities,
@@ -64,6 +68,7 @@ AGENT_NOT_FOUND = "Agent not found"
 UNKNOWN_RUN_DETAIL = "Unknown runId"
 FINGERPRINT_CONFLICT_DETAIL = "runId was already used with a different input"
 MAX_MSG_CHARS = 200  # the cap of the compact detail the AG-UI input errors use (eap_api.ag_ui.input)
+MAX_REMEDY_CHARS = 600  # the unsupported-image refusal says how to enable the model, which takes more
 
 __all__ = [
     "AGENT_NOT_FOUND",
@@ -80,9 +85,11 @@ __all__ = [
 ]
 
 
-def compact_error(code: str, loc: Sequence[str | int], msg: str, **extra: Any) -> list[dict[str, Any]]:
+def compact_error(
+    code: str, loc: Sequence[str | int], msg: str, max_chars: int = MAX_MSG_CHARS, **extra: Any
+) -> list[dict[str, Any]]:
     """The one-item `detail` list of an AG-UI input error: `{loc: ["body", ...], msg, type}`."""
-    return [{"loc": ["body", *loc], "msg": msg[:MAX_MSG_CHARS], "type": code, **extra}]
+    return [{"loc": ["body", *loc], "msg": msg[:max_chars], "type": code, **extra}]
 
 
 class TurnBusy(Exception):
@@ -131,13 +138,22 @@ class ThreadData:
     records: dict[str, TurnRun]
 
 
-def _unsupported_message(model_id: str, media_type: str, source: str) -> str:
-    if source == "assumed":
-        return (
-            f"model {model_id} is assumed not to accept {media_type} (its provider did not report file "
-            "support, so this is a guess from the provider); text files are always accepted"
-        )
-    return f"model {model_id} does not accept {media_type} ({source} capabilities); text files are always accepted"
+def _unsupported_message(model_id: str, media_type: str, capabilities: model_discovery.Capabilities) -> str:
+    """Why an image cannot be sent to the model, and how an operator enables it."""
+    provider = model_id.partition(":")[0]
+    if capabilities.source == "gateway":
+        return (f"model {model_id} does not accept {media_type} (an embedding model); choose a chat model; "
+                "text files are always accepted")
+    if capabilities.probed_at is not None:
+        why = (f"the capability probe of {capabilities.probed_at.astimezone(UTC).date().isoformat()} found that it "
+               "does not take images")
+    else:
+        why = "its image input is not known"
+    ways = f"declare it in {model_discovery.IMAGE_INPUT_MODELS_SETTING}"
+    if provider in model_discovery.PROBEABLE_PROVIDERS:
+        ways += f" or probe it (python -m eap_api.probe_models --model {model_id})"
+    return (f"model {model_id} cannot be sent {media_type}: {why}. To enable it, {ways}, or choose another model; "
+            "text files are always accepted")
 
 
 @plain_refusals
@@ -155,7 +171,9 @@ class AgUiService:
         attachments: ChatAttachmentStore,
         feedback: MessageFeedbackStore,
         launcher: RunLauncher,
+        model_probes: ModelProbeStore,
     ) -> None:
+        self.model_probes = model_probes
         self.engine = engine
         self.run_store = run_store
         self.event_log = event_log
@@ -421,17 +439,19 @@ class AgUiService:
         self, tenant_id: str, created_by: str, attachments: Sequence[tuple[str, Sequence[str]]], model_id: str
     ) -> dict[str, Any] | None:
         """422 before anything is written: every referenced attachment exists in this tenant, is not
-        already sent in another message, and the run's model takes its media type (W2.4).
+        already sent in another message, and the run's model takes its media type (W2.4). A PDF is
+        accepted for every model: one that takes no PDF input is sent its text by the worker.
 
         Returns the run's attachment capabilities `{image, pdf, source}`, decided here once from
-        discovery (eap_api.model_discovery.capabilities_for); the run records them on
-        `runs.model_settings.attachment_capabilities` and the worker reads them back. None when the
-        request sends no file. A model whose capabilities are only `assumed` is refused with words that
-        say so, not as a fact about the model."""
+        discovery and the model's recorded probe (eap_api.model_discovery.capabilities_for); the run records
+        them on `runs.model_settings.attachment_capabilities` and the worker reads them back. None when the
+        request sends no file. An image for a model without known image input is refused, naming the model and
+        how to enable it; no probe runs here."""
         if not attachments:
             return None
         provider, _, name = model_id.partition(":")
-        capabilities = model_discovery.capabilities_for(provider, name).public()
+        known = model_discovery.capabilities_for(provider, name, self.model_probes.verdict(model_id, IMAGE))
+        capabilities = known.recorded()
         metas = self.attachments.metas(tenant_id, [i for _, ids in attachments for i in ids])
         # created_by: another principal's unsent upload is "not found"
         for message_id, ids in attachments:
@@ -442,13 +462,13 @@ class AgUiService:
                 if meta.message_id is not None and meta.message_id != message_id:
                     msg = f"attachment {attachment_id} was already sent in another message"
                     raise InvalidInput(msg, detail_object=compact_error("attachment_in_use", ["messages"], msg))
-                if not accepts_by_capabilities(capabilities, meta.media_type):
-                    msg = _unsupported_message(model_id, meta.media_type, capabilities["source"])
+                if meta.media_type != PDF_TYPE and not accepts_by_capabilities(capabilities, meta.media_type):
+                    msg = _unsupported_message(model_id, meta.media_type, known)
                     raise InvalidInput(
                         msg,
                         detail_object=compact_error(
                             "attachment_unsupported_by_model", ["messages"], msg,
-                            media_type=meta.media_type, source=capabilities["source"],
+                            max_chars=MAX_REMEDY_CHARS, media_type=meta.media_type, source=known.source,
                         ),
                     )
         return capabilities

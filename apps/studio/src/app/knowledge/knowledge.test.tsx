@@ -17,6 +17,7 @@ vi.mock("next/navigation", async () => {
 import { nextRouter } from "@/test/nextRouterMock";
 import { KeyboardHarness, pressKey } from "@/components/shortcuts/shortcutsTesting";
 import KnowledgePage from "./page";
+import { DEFAULT_UPLOAD_LIMITS, uploadCapsRead } from "@/test/uploadLimits";
 import KnowledgeBasePage from "./[id]/page";
 
 const T0 = "2026-11-14T10:00:00Z";
@@ -61,6 +62,7 @@ beforeEach(() => {
   on("GET", /^\/knowledge-bases\/kb1\/documents$/, () => ({ body: { items: [doc("install.md"), doc("billing.md", { status: "failed", error: "embedding_failed: provider down", chunk_count: 0 })], next_after: null } }));
   on("GET", /^\/embedding-models$/, () => ({ body: MODELS }));
   on("GET", /^\/agents$/, () => ({ body: [] }));
+  on("GET", /^\/knowledge-upload-limits$/, () => ({ body: DEFAULT_UPLOAD_LIMITS }));
   vi.stubEnv("NEXT_PUBLIC_EAP_DEV_TOKEN", "Bearer test");
   vi.stubGlobal(
     "fetch",
@@ -423,6 +425,7 @@ describe("/knowledge/:id", () => {
     await renderDetail();
     fireEvent.click(screen.getByTestId("knowledge-upload"));
     const sheet = await screen.findByTestId("knowledge-upload-sheet");
+    await uploadCapsRead(sheet);
     const big = new File(["x"], "big.yaml");
     Object.defineProperty(big, "size", { value: 3 * 1024 * 1024 });
     fireEvent.drop(within(sheet).getByTestId("knowledge-upload-dropzone"), {
@@ -439,6 +442,7 @@ describe("/knowledge/:id", () => {
     await renderDetail();
     fireEvent.click(screen.getByTestId("knowledge-upload"));
     const sheet = await screen.findByTestId("knowledge-upload-sheet");
+    await uploadCapsRead(sheet);
     fireEvent.mouseDown(within(sheet).getByTestId("knowledge-upload-tab-paste"));
     fireEvent.click(within(sheet).getByTestId("knowledge-upload-tab-paste"));
     const paste = await within(sheet).findByTestId("knowledge-upload-paste");

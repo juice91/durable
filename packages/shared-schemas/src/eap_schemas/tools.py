@@ -877,7 +877,9 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         description=(
             "Workflow management for an agent: this tool describes what a workflow may use and the agent's approval "
             "policy, and brings the workflows__* tools to draft, validate, publish and run workflows and to manage "
-            "their schedules, as the person the run acts for. Publishing and activating wait for a person"
+            "their schedules, as the person the run acts for. Publishing and activating wait for a person. A failed run "
+            "says whose problem it is: report model, external service and platform failures; hand workflow definition "
+            "problems to the Architect"
         ),
         side_effect=False,
         external_idempotent=False,
@@ -979,6 +981,10 @@ ARCHITECT_GATED_TOOL_IDS: tuple[str, ...] = (
     "architect.add_eval_case",
     "architect.attach_scorer",
     "architect.start_eval_run",
+    # The tenant's MCP servers: install a catalog entry, connect a remote by URL, enable, disable, start or stop one.
+    "architect.install_mcp_server",
+    "architect.connect_mcp_server",
+    "architect.set_mcp_server_state",
 )
 
 # Tools that never run without a person's recorded approval: the API refuses a spec that lists one

@@ -18,12 +18,15 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import Boolean, Text, bindparam, cast, not_, or_, select, text
+from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.engine import Engine
+from sqlalchemy.sql.expression import Select
 
 from eap_schemas import RUN_KINDS, STEP_EVENT_STATUS
 from eap_secrets.redaction import mask_stored_value
 from eap_secrets.sensitive import is_sensitive_key
+from eap_run_store.definition_tables import BY_KIND, WORKFLOWS
 from eap_run_store.kb_source_launch import source_view
 from eap_run_store.kb_sources import SourceStore, Sync, SyncStore
 from eap_run_store.knowledge import KnowledgeStore
@@ -205,23 +208,42 @@ def _uuid(value: Any) -> Any:
         return None
 
 
-_LATEST = (
-    "SELECT DISTINCT ON ({fk}) {fk} AS d, version, spec, created_via FROM {versions} WHERE tenant_id = :t ORDER BY {fk}, version DESC"
-)
-_WORKFLOWS = text(
-    "SELECT w.id, w.slug, w.name, w.archived, w.draft_spec, v.version AS published_version, v.spec AS published_spec, "
-    "v.created_via FROM workflows w LEFT JOIN (" + _LATEST.format(fk="workflow_id", versions="workflow_versions")
-    + ") v ON v.d = w.id WHERE w.tenant_id = :t AND (:all OR NOT w.archived) ORDER BY w.archived, w.name, w.id"
-)
-_AGENTS = text(
-    "SELECT a.id, a.slug, a.name, a.archived, a.builtin, a.draft_spec, v.version AS published_version, "
-    "v.spec AS published_spec FROM agents a LEFT JOIN (" + _LATEST.format(fk="agent_id", versions="agent_versions")
-    + ") v ON v.d = a.id WHERE a.tenant_id = :t AND (:all OR NOT a.archived) ORDER BY a.archived, a.name, a.id"
-)
-_WORKFLOW_ONE = text(
-    "SELECT w.id, w.slug, w.name, w.archived, w.draft_spec, v.version AS published_version, v.spec AS published_spec, "
-    "v.created_via FROM workflows w LEFT JOIN (" + _LATEST.format(fk="workflow_id", versions="workflow_versions")
-    + ") v ON v.d = w.id WHERE w.tenant_id = :t AND (CAST(w.id AS text) = :ref OR w.slug = :ref)"
+def _with_published(kind: str, *columns: str, published: tuple[str, ...] = ()) -> Select:
+    """The tenant's definitions of `kind` (bound as `t`), each with its latest published version beside it:
+    `published_version`, `published_spec` and the columns of the version named in `published`."""
+    tables = BY_KIND[kind]
+    definition, versions = tables.definitions, tables.versions
+    owner = versions.c[tables.owner]
+    latest = (
+        select(owner.label("d"), versions.c.version, versions.c.spec, versions.c.created_via)
+        .where(versions.c.tenant_id == bindparam("t"))
+        .ext(distinct_on(owner)).order_by(owner, versions.c.version.desc())
+        .subquery("v")
+    )
+    return (
+        select(
+            *(definition.c[name] for name in columns),
+            latest.c.version.label("published_version"), latest.c.spec.label("published_spec"),
+            *(latest.c[name] for name in published),
+        )
+        .select_from(definition.outerjoin(latest, latest.c.d == definition.c.id))
+        .where(definition.c.tenant_id == bindparam("t"))
+    )
+
+
+def _listed(kind: str, query: Select) -> Select:
+    """`query` without archived definitions unless `all`, live ones first, then by name."""
+    definition = BY_KIND[kind].definitions
+    return query.where(or_(bindparam("all", type_=Boolean), not_(definition.c.archived))).order_by(
+        definition.c.archived, definition.c.name, definition.c.id
+    )
+
+
+_COLUMNS = ("id", "slug", "name", "archived", "draft_spec")
+_WORKFLOWS = _listed("workflow", _with_published("workflow", *_COLUMNS, published=("created_via",)))
+_AGENTS = _listed("agent", _with_published("agent", *_COLUMNS, "builtin"))
+_WORKFLOW_ONE = _with_published("workflow", *_COLUMNS, published=("created_via",)).where(
+    or_(cast(WORKFLOWS.c.id, Text) == bindparam("ref"), WORKFLOWS.c.slug == bindparam("ref"))
 )
 
 

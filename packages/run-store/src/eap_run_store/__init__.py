@@ -16,7 +16,7 @@ from eap_run_store.secrets import SecretStore
 from eap_run_store.webhooks import TriggerNameConflict, WebhookStore  # noqa: F401  0037: registers the webhook tables
 from eap_run_store.external_access import ExternalAccessStore  # noqa: F401  0043: registers the external access tables
 from eap_run_store.member_removals import MemberAdminRemovals  # noqa: F401  0044: registers the table
-from eap_run_store.audit import AuditEntry, AuditLogModel, AuditStore  # noqa: F401  0036: registers audit_log
+from eap_run_store.audit import AuditEntry, AuditLogModel, AuditStore, add_audit  # noqa: F401  0036: registers audit_log
 from eap_run_store.provenance import CapabilitySnapshotModel, DefinitionProvenanceModel, ProvenanceStore  # noqa: F401  0037, 0038: registers the tables
 from eap_run_store.executors import ExecutorClaim, ExecutorStore, WorkerExecutorModel  # noqa: F401  0045
 from eap_run_store.limits import (  # noqa: F401  0046: registers the shared limit tables
@@ -87,6 +87,23 @@ from eap_run_store.agent_messages import (  # 0052: registers the agent link and
 )
 from eap_run_store.restore_quiesce import RestoreQuiesceStore  # 0056
 from eap_run_store.connected_accounts import ConnectedAccountStore  # 0057: registers the connected accounts tables
+from eap_run_store.model_probes import ModelProbeStore, ProbeVerdict  # 0061
+from eap_run_store.workflow_imports import (  # noqa: F401  0058: registers workflow_imports
+    NewWorkflowImport,
+    WorkflowImportStore,
+    add_import,
+    add_import_draft,
+)
+from eap_run_store.workflow_import_sessions import (  # noqa: F401  0060: registers workflow_import_sessions
+    WorkflowImportSessionModel,
+    WorkflowImportSessionStore,
+    consume_import_session,
+)
+from eap_run_store.import_resolutions import (  # noqa: F401  0062: registers workflow_import_resolutions
+    ImportResolutionStore,
+    NewImportResolution,
+    ResolutionRunning,
+)
 from eap_run_store.run_subscriptions import (  # 0049: registers the run subscription tables
     RunSubscriptionDeliveryModel,
     RunSubscriptionModel,
@@ -228,6 +245,17 @@ from eap_run_store.store import (
 )
 
 __all__ = [
+    "NewWorkflowImport",
+    "WorkflowImportStore",
+    "WorkflowImportSessionModel",
+    "WorkflowImportSessionStore",
+    "consume_import_session",
+    "ImportResolutionStore",
+    "NewImportResolution",
+    "ResolutionRunning",
+    "add_audit",
+    "add_import_draft",
+    "add_import",
     "RUN_STRANDED_CODE",
     "RUN_STRANDED_ERROR",
     "STRANDED_ACTOR",
@@ -235,6 +263,8 @@ __all__ = [
     "is_transient",
     "RestoreQuiesceStore",
     "ConnectedAccountStore",
+    "ModelProbeStore",
+    "ProbeVerdict",
     "starting_key",
     "AgentLinkModel",
     "AgentMessageModel",

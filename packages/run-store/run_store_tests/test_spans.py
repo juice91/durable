@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store.spans import InvalidSpanCursor, SpanCursor, SpanStore
 from eap_run_store.trace import TraceReader, flat_spans
 from run_store_tests.test_trace import AGENT_EVENTS, T0, _finish, _seed, _usage
@@ -18,8 +19,7 @@ def tenant(engine):
     tenant_id = f"test_tenant_{uuid4().hex[:8]}"
     yield tenant_id
     with engine.begin() as conn:
-        for table in ("spans", "run_model_requests", "execution_events"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant_id})
+        delete_tenant_rows(conn, tenant_id, "spans", "run_model_requests", "execution_events")
         conn.execute(text("DELETE FROM runs WHERE tenant_id = :t"), {"t": tenant_id})
 
 

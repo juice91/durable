@@ -82,16 +82,16 @@ describe("AgentDetailPage concurrency", () => {
     return await screen.findByTestId("conflict-notice");
   }
 
-  it("a 412 shows the notice with 重新載入 and 覆寫, not an error", async () => {
+  it("a 412 shows the notice with Reload and Overwrite, not an error", async () => {
     (api.agents.update as any).mockRejectedValueOnce(new FakeConflict(2, agentWith("Theirs", 2)));
     const notice = await editAndSave();
-    expect(notice).toHaveTextContent("這份內容已被他人修改");
-    expect(screen.getByTestId("conflict-reload")).toHaveTextContent("重新載入");
-    expect(screen.getByTestId("conflict-overwrite")).toHaveTextContent("覆寫");
+    expect(notice).toHaveTextContent("Someone else changed this");
+    expect(screen.getByTestId("conflict-reload")).toHaveTextContent("Reload");
+    expect(screen.getByTestId("conflict-overwrite")).toHaveTextContent("Overwrite");
     expect(screen.queryByTestId("agent-save-error")).not.toBeInTheDocument();
   });
 
-  it("重新載入 puts their version in the editor and discards the local edit", async () => {
+  it("Reload puts their version in the editor and discards the local edit", async () => {
     (api.agents.update as any).mockRejectedValueOnce(new FakeConflict(2, agentWith("Theirs", 2)));
     await editAndSave();
     fireEvent.click(screen.getByTestId("conflict-reload"));
@@ -101,7 +101,7 @@ describe("AgentDetailPage concurrency", () => {
     expect(api.agents.update).toHaveBeenCalledTimes(1);
   });
 
-  it("覆寫 resends the same save and shows the saved result", async () => {
+  it("Overwrite resends the same save and shows the saved result", async () => {
     (api.agents.update as any)
       .mockRejectedValueOnce(new FakeConflict(2, agentWith("Theirs", 2)))
       .mockResolvedValueOnce(agentWith("My edit", 3));

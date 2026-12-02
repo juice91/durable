@@ -18,6 +18,7 @@ from eap_api.deps import (
 )
 from eap_api.services.ag_ui import AgUiService
 from eap_api.services.ag_ui_workflows import AgUiWorkflowService
+from eap_run_store import ModelProbeStore
 
 
 def get_agui_service(
@@ -31,7 +32,10 @@ def get_agui_service(
     launcher: RunLauncherDep,
 ) -> AgUiService:
     run_store, event_log = stores
-    return AgUiService(engine, run_store, event_log, ag_ui, approvals, api_keys, attachments, feedback, launcher)
+    return AgUiService(
+        engine, run_store, event_log, ag_ui, approvals, api_keys, attachments, feedback, launcher,
+        ModelProbeStore(engine),
+    )
 
 
 AgUiServiceDep = Annotated[AgUiService, Depends(get_agui_service)]
@@ -49,7 +53,8 @@ def get_agui_workflow_service(
 ) -> AgUiWorkflowService:
     run_store, event_log = stores
     return AgUiWorkflowService(
-        engine, run_store, event_log, ag_ui, approvals, api_keys, attachments, feedback, launcher
+        engine, run_store, event_log, ag_ui, approvals, api_keys, attachments, feedback, launcher,
+        ModelProbeStore(engine),
     )
 
 

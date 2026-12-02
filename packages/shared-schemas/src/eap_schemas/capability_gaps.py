@@ -6,7 +6,7 @@ A gap is one of three things:
   (`entry_id`), created here with status `designed_not_built`, so the Architect finds "inbound webhooks" in the
   registry and can refuse against it. The PR that ships the capability flips the declaration (the status to
   `available`, the entry then comes from the real declaration module) and removes the gap.
-- `architect_format`: the runtime has it, the Architect's authoring format cannot express it (`step.foreach`).
+- `architect_format`: the runtime has it, the Architect's authoring format cannot express it (`step.evaluate`).
   The entries are the existing `available` ones; they carry `writable_by_architect: false`.
 - `not_planned`: absent and not designed. No registry entry (there is nothing to point at).
 
@@ -82,8 +82,8 @@ GAPS: tuple[GapDecl, ...] = (
         designed_in="docs/iam.md",
     ),
     GapDecl(
-        id="gap.architect_foreach_loop", status="architect_format",
-        title="The runtime has these step kinds, the Architect's format cannot write them: a person builds them in the editor",
+        id="gap.architect_evaluate", status="architect_format",
+        title="The runtime has an evaluate step, the Architect's format cannot write it: a person builds it in the editor",
     ),
     GapDecl(id="gap.run_code", status="not_planned", title="No code-execution step: a workflow cannot run code"),
     GapDecl(

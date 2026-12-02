@@ -29,7 +29,8 @@ _spec.loader.exec_module(kb_import)
 
 ApiResponse = kb_import.ApiResponse
 KB = "kb-1"
-TOKEN = "dev:acme:secret-user-7f3a"
+# The parts the leak tests look for hold non-hex letters: the output also carries random uuids.
+TOKEN = "dev:acme:secret-user-7q3z"
 
 
 class FakeApi:

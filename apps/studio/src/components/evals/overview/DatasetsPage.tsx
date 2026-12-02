@@ -80,11 +80,11 @@ export function DatasetsPage() {
           error={list.error}
           onRetry={list.reload}
           empty={{
-            title: "No datasets yet",
+            title: "No test suites yet",
             description: "Create a test suite in an agent's or a workflow's Tests tab. It appears here with its last result.",
           }}
         />
-        <LoadMore list={list} label="datasets" />
+        <LoadMore list={list} label="test suites" />
       </div>
     </>
   );

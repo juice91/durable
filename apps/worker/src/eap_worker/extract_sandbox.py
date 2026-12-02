@@ -469,10 +469,12 @@ async def extract_in_sandbox(
     max_tokens: int = 512,
     overlap_tokens: int = 0,
     code: Mapping[str, Any] | None = None,
+    first_pages: int | None = None,
     limits: ExtractLimits | None = None,
 ) -> SandboxResult:
     """Extract one document in the sandbox. ``content`` is the stored text (base64 for a PDF);
-    ``options`` the knowledge base's ``chunking.extract`` as JSON. Raises ExtractionFailed."""
+    ``options`` the knowledge base's ``chunking.extract`` as JSON; ``first_pages`` (pdf) reads only the
+    first pages. Raises ExtractionFailed."""
     limits = limits or extract_limits()
     payload = {
         "extractor": extractor,
@@ -484,6 +486,9 @@ async def extract_in_sandbox(
         "overlap_tokens": int(overlap_tokens),
         "code": dict(code) if code is not None else None,
         # The child reads no environment: the limits it applies itself come in the payload.
-        "limits": {"max_pdf_pages": limits.max_pdf_pages, "max_structured_bytes": limits.max_structured_bytes},
+        "limits": {
+            "max_pdf_pages": limits.max_pdf_pages, "max_structured_bytes": limits.max_structured_bytes,
+            **({"first_pages": int(first_pages)} if first_pages is not None else {}),
+        },
     }
     return parse_result(await run_sandbox(payload, limits))

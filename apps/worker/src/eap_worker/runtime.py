@@ -25,6 +25,7 @@ from eap_runtime import RequestContext, RunDeps, ToolRegistry, default_registry
 from eap_schemas import AgentSpec
 from eap_schemas.architect import BUILTIN_ONLY_TOOL_PREFIXES
 from eap_schemas.request_context import RESERVED_CONTEXT_NAMES
+from eap_schemas.tools import SECRETS_REQUEST_TOOL_ID
 from eap_worker.config import APP_DB_POOL_PREFIX, DEFAULT_APP_DB_POOL, DELTA_CHANNEL, WorkerSettings
 from eap_worker.crash import crash_point
 from eap_worker.tickets import FakeExternalTicketService, TenantTicketService
@@ -131,11 +132,14 @@ class WorkerRuntime:
         """The tools one run may use. The Architect's `architect.*` tools belong to built-in agent
         rows only: for any other agent they are removed here, so a spec that lists one fails the
         run's tool check (ToolNotAllowedError) before the model is called. For a built-in agent they
-        are always allowed: they are platform management tools the seed grants, not tenant-chosen
-        tools, so the deployment's EAP_ALLOWED_TOOLS allowlist (which names tenant-grantable tools)
-        does not have to list them."""
+        are always allowed, and so is `secrets.request` (always behind a person's approval): they are
+        platform management tools the seed grants, not tenant-chosen tools, so the deployment's
+        EAP_ALLOWED_TOOLS allowlist (which names tenant-grantable tools) does not have to list them."""
         if builtin:
-            architect = frozenset(t for t in self.registry.tool_ids() if t.startswith(ARCHITECT_TOOL_PREFIX))
+            architect = frozenset(
+                t for t in self.registry.tool_ids()
+                if t.startswith(ARCHITECT_TOOL_PREFIX) or t == SECRETS_REQUEST_TOOL_ID
+            )
             return self.allowed_tools | architect
         return frozenset(t for t in self.allowed_tools if not t.startswith(ARCHITECT_TOOL_PREFIX))
 

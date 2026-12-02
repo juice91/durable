@@ -46,7 +46,7 @@ class FakeRuntime:
         from eap_mcp_runtime import handle_for
 
         if self.fail_start:
-            raise RuntimeError("boom with token=abc123")
+            raise RuntimeError("boom with token=zq-start-token")
         h = handle_for(spec.tenant_id, spec.server_id)
         self.specs.append(spec)
         self.calls.append(("start", h.cr_name))

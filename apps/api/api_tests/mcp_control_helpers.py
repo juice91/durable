@@ -22,6 +22,7 @@ from eap_api.launcher import DBOSRunLauncher, LauncherSettings, get_run_launcher
 from .conftest import get_auth_header
 from .run_helpers import PG_URL, cleanup_tenant, hard_timeout, requires_pg
 from .test_workflow_runs_api import FakeClient
+from eap_db.testing import delete_tenant_rows
 
 AGENT_SPEC = {"name": "Helper", "instructions": "Help.", "model": {"provider": "test", "name": "echo"}}
 
@@ -185,8 +186,9 @@ def _serve(real_launcher: bool = False):
             conn.execute(text("DELETE FROM workflows WHERE tenant_id = :t"), {"t": t})
             conn.execute(text("DELETE FROM api_keys WHERE tenant_id = :t"), {"t": t})
             conn.execute(text("DELETE FROM pending_approvals WHERE tenant_id = :t"), {"t": t})
-            for table in ("kb_source_syncs", "kb_sources", "settings_connections", "knowledge_bases", "mcp_servers"):
-                conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": t})
+            delete_tenant_rows(
+                conn, t, "kb_source_syncs", "kb_sources", "settings_connections", "knowledge_bases", "mcp_servers",
+            )
         cleanup_tenant(engine, t)
     engine.dispose()
 

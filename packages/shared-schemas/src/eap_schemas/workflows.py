@@ -103,6 +103,7 @@ __all__ = (
     "MAX_WORKFLOW_INPUT_BYTES",
     "PAUSE_STEP_SUFFIX",
     "TEMPLATE_KEY",
+    "TODO_TOOL_ID",
     "AgentStep",
     "AllCondition",
     "AnyCondition",
@@ -146,6 +147,9 @@ MAX_SPEC_DEPTH = 64  # nesting levels of the whole spec document
 STEP_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 PAUSE_STEP_SUFFIX = "_pause"  # reserved: a step-by-step run waits under `{step_id}_pause`
 TOOL_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+# The placeholder for an unfinished part of a workflow (the Architect format's `todo` step). No registry declares it, so
+# a draft that holds one saves and never publishes (eap_run_store.workflow_checks names the open item).
+TODO_TOOL_ID = "import.todo"
 _SEGMENT = r"[A-Za-z0-9_-]{1,64}"
 REF_PATTERN = re.compile(
     r"^(?:input"

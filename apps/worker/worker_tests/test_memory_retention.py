@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import count_tenant_rows
 from eap_run_store import MemoryStore, RunStore, TurnText
 from eap_schemas.memory import MemoryConfig
 from eap_worker.observational import memory_observe_step
@@ -241,7 +242,7 @@ def _plant(engine, tenant: str) -> str:
 
 def _count(engine, table: str, tenant: str) -> int:
     with engine.connect() as conn:
-        return conn.execute(text(f"SELECT count(*) FROM {table} WHERE tenant_id = :t"), {"t": tenant}).scalar_one()
+        return count_tenant_rows(conn, tenant, table)
 
 
 def _obs_text(engine, tenant: str) -> int:

@@ -1,4 +1,4 @@
-// Knowledge base client (/api/v1/knowledge-bases, /api/v1/embedding-models, and the knowledge base's
+// Knowledge base client (/api/v1/knowledge-bases, /api/v1/embedding-models, /api/v1/knowledge-upload-limits, and the knowledge base's
 // runs on /api/v1/runs) and the pure helpers the Knowledge pages use (RM.16).
 //
 // Uploads are JSON: Studio maps each file's extension to its MIME type through UPLOAD_FORMATS (the
@@ -441,15 +441,15 @@ export function documentPutProblem(key: string, body: DocumentPut, maxBytes: num
   const format = uploadFormatForMime(body.mime_type);
   if (body.content_base64 !== undefined) {
     const guard = uploadGuardBytes(limits);
-    if (documentPutBase64Bytes(key, body) > guard) return `The upload is larger than ${mibLabel(guard)} MiB once encoded (JSON).`;
+    if (documentPutBase64Bytes(key, body) > guard) return `The upload is larger than ${sizeLabel(guard)} once encoded (JSON).`;
     const cap = format ? capFor(format, limits) : limits.binary;
     const decoded = base64DecodedLength(body.content_base64);
-    return decoded > cap ? `The file is larger than ${mibLabel(cap)} MiB.` : null;
+    return decoded > cap ? `The file is larger than ${sizeLabel(cap)}.` : null;
   }
-  if (documentPutBytes(key, body) > limits.text) return `The upload is larger than ${mibLabel(limits.text)} MiB once encoded (JSON).`;
+  if (documentPutBytes(key, body) > limits.text) return `The upload is larger than ${sizeLabel(limits.text)} once encoded (JSON).`;
   if (format && format.capClass !== "text") {
     const cap = capFor(format, limits);
-    if (new TextEncoder().encode(body.content ?? "").length > cap) return `The file is larger than ${mibLabel(cap)} MiB.`;
+    if (new TextEncoder().encode(body.content ?? "").length > cap) return `The file is larger than ${sizeLabel(cap)}.`;
   }
   return null;
 }
@@ -646,7 +646,7 @@ export const UPLOAD_EXTENSIONS_TEXT = (() => {
   return `${shown.slice(0, -1).join(", ")} or ${shown[shown.length - 1]}`;
 })();
 
-/** The upload cap's default (EAP_KB_MAX_DOCUMENT_BYTES, 5 MiB); the API is the authority. */
+/** The upload cap's default (EAP_KB_MAX_DOCUMENT_BYTES, 5 MiB). The caps in force come from `getUploadCaps`. */
 export const DEFAULT_MAX_DOCUMENT_BYTES = 5 * 1024 * 1024;
 /** EAP_KB_MAX_STRUCTURED_BYTES' default: YAML and JSON (2 MiB). */
 export const DEFAULT_MAX_STRUCTURED_BYTES = 2 * 1024 * 1024;
@@ -672,6 +672,17 @@ export const DEFAULT_UPLOAD_CAPS: Readonly<UploadCaps> = {
 export function capFor(format: Pick<UploadFormat, "capClass">, caps: UploadCaps = DEFAULT_UPLOAD_CAPS): number {
   if (format.capClass === "structured") return Math.min(caps.text, caps.structured);
   return format.capClass === "binary" ? caps.binary : caps.text;
+}
+
+/** No cap known: nothing is refused before sending, and the API checks. */
+export const UNKNOWN_UPLOAD_CAPS: Readonly<UploadCaps> = { text: Infinity, structured: Infinity, binary: Infinity };
+
+/** The caps this deployment enforces (GET /knowledge-upload-limits). */
+export async function getUploadCaps(init: { signal?: AbortSignal } = {}): Promise<UploadCaps> {
+  const body = await request<{ text_bytes?: number; structured_bytes?: number; binary_bytes?: number }>("/knowledge-upload-limits", init);
+  const { text_bytes: text, structured_bytes: structured, binary_bytes: binary } = body;
+  if (![text, structured, binary].every((n) => typeof n === "number" && n > 0)) throw new Error("Unexpected upload limits answer");
+  return { text: text!, structured: structured!, binary: binary! };
 }
 
 /** The upload route's request-body guard: `max(text cap, ceil(binary cap × 4/3) + 64 KiB)`. */
@@ -902,7 +913,7 @@ export async function readUploadContent(
 /** "Text up to 5 MiB, YAML and JSON up to 2 MiB, PDF up to 25 MiB." (the upload Sheet's hint). */
 export function uploadCapsText(caps: UploadCaps = DEFAULT_UPLOAD_CAPS): string {
   const structured = capFor({ capClass: "structured" }, caps);
-  return `Text up to ${mibLabel(caps.text)} MiB, YAML and JSON up to ${mibLabel(structured)} MiB, PDF up to ${mibLabel(caps.binary)} MiB.`;
+  return `Text up to ${sizeLabel(caps.text)}, YAML and JSON up to ${sizeLabel(structured)}, PDF up to ${sizeLabel(caps.binary)}.`;
 }
 
 /** Why a file is refused before it is read: its chip in the upload list says which. */
@@ -912,14 +923,11 @@ export type UploadCheck =
   | { ok: true; mimeType: string; key: string; title: string; binary: boolean; maxBytes: number }
   | { ok: false; reason: string; code: UploadRefusal };
 
-function mib(bytes: number): number {
-  return Math.round(bytes / (1024 * 1024));
-}
-
-/** "5", "2", "25", or "0.5" below 1 MiB. */
-function mibLabel(bytes: number): string {
-  const value = bytes / (1024 * 1024);
-  return value >= 1 ? String(mib(bytes)) : String(Math.round(value * 10) / 10);
+/** "5 MiB", "7.5 MiB", "0.5 MiB" or, under a tenth of a MiB, "4 KiB": rounded down, so a cap is never overstated. */
+function sizeLabel(bytes: number): string {
+  const mib = bytes / (1024 * 1024);
+  if (mib >= 0.1) return `${Math.floor(mib * 10) / 10} MiB`;
+  return `${Math.floor((bytes / 1024) * 10) / 10} KiB`;
 }
 
 /**
@@ -933,7 +941,7 @@ export function checkUploadFile(file: { name: string; size: number }, maxBytes: 
   if (!format) return { ok: false, code: "unsupported_type", reason: `Unsupported file type: upload ${UPLOAD_EXTENSIONS_TEXT} files.` };
   if (file.size === 0) return { ok: false, code: "empty", reason: "The file is empty." };
   const cap = capFor(format, { ...caps, text: maxBytes });
-  if (file.size > cap) return { ok: false, code: "too_large", reason: `The file is larger than ${mibLabel(cap)} MiB.` };
+  if (file.size > cap) return { ok: false, code: "too_large", reason: `The file is larger than ${sizeLabel(cap)}.` };
   const key = documentKeyFrom(file.name);
   if (!key) return { ok: false, code: "bad_key", reason: "The file name cannot be used as a document key." };
   return { ok: true, mimeType: format.mimeType, key, title: titleFromFileName(file.name), binary: format.binary, maxBytes: cap };

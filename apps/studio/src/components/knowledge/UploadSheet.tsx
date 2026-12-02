@@ -13,15 +13,18 @@ import {
   documentKeyFrom,
   documentKeyProblem,
   documentPutProblem,
+  getUploadCaps,
   isUnreadableFileError,
   parseMetadata,
   putDocument,
   readUploadContent,
   UPLOAD_ACCEPT,
+  UNKNOWN_UPLOAD_CAPS,
   UPLOAD_EXTENSIONS_TEXT,
   uploadCapsText,
   type DocumentPutResult,
   type MetadataValue,
+  type UploadCaps,
   type UploadRefusal,
 } from "@/lib/knowledge";
 import { alertClass, fieldClass, hintClass, labelClass } from "./knowledgeUi";
@@ -99,7 +102,7 @@ export interface UploadSheetProps {
  * Upload documents: a drop zone (and file picker) for several files at once (Markdown, text, HTML,
  * reStructuredText, PDF, YAML, JSON), or pasted text. Text files are read as UTF-8 and PDFs as
  * base64 in the browser, and sent one by one (PUT …/documents/{key}); the document key is the file
- * name. Unsupported or oversized files (per-type caps) are refused here with the reason; the API's
+ * name. Unsupported or oversized files (the API's per-type caps) are refused here with the reason; the API's
  * own refusal (413, 415 "unsupported_content", 422) is shown on the file's row.
  */
 export function UploadSheet({ open, onOpenChange, kbId, kbName, onUploaded }: UploadSheetProps) {
@@ -118,6 +121,18 @@ export function UploadSheet({ open, onOpenChange, kbId, kbName, onUploaded }: Up
   const [pasteContent, setPasteContent] = useState("");
   const [pasteMetadata, setPasteMetadata] = useState("");
   const [pasteResult, setPasteResult] = useState<{ ok: boolean; message: string } | null>(null);
+  // The caps this deployment enforces, read each time the Sheet opens. Null until read (or when the read fails): then no
+  // number is stated and nothing is refused for its size here; the API checks.
+  const [caps, setCaps] = useState<UploadCaps | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    getUploadCaps({ signal: controller.signal })
+      .then((answer) => { if (!controller.signal.aborted) setCaps(answer); })
+      .catch(() => { if (!controller.signal.aborted) setCaps(null); });
+    return () => controller.abort();
+  }, [open]);
+  const enforced = caps ?? UNKNOWN_UPLOAD_CAPS;
   // Closing the Sheet clears it (the file list with its statuses, the metadata, the paste form), so
   // reopening it in the same visit starts empty. Adjusted during render on the `open` change (no
   // effect: the reopened Sheet never shows a frame of the old state).
@@ -152,7 +167,7 @@ export function UploadSheet({ open, onOpenChange, kbId, kbName, onUploaded }: Up
   const addFiles = (files: FileList | File[] | null) => {
     if (!files) return;
     const added: UploadItem[] = Array.from(files).map((file) => {
-      const check = checkUploadFile(file);
+      const check = checkUploadFile(file, enforced.text, enforced);
       itemCounter += 1;
       return check.ok
         ? { id: itemCounter, name: file.name, file, key: check.key, title: check.title, mimeType: check.mimeType, binary: check.binary, status: "ready", message: null, refusal: null }
@@ -166,7 +181,7 @@ export function UploadSheet({ open, onOpenChange, kbId, kbName, onUploaded }: Up
 
   /** Refuses a body over the cap before sending (the API would answer 413). */
   const send = async (key: string, body: Parameters<typeof putDocument>[2], signal: AbortSignal): Promise<DocumentPutResult> => {
-    const tooBig = documentPutProblem(key, body);
+    const tooBig = documentPutProblem(key, body, enforced.text, enforced);
     if (tooBig) throw new Error(tooBig);
     const result = await putDocument(kbId, key, body, { signal });
     if (!signal.aborted) onUploaded(result);
@@ -288,7 +303,7 @@ export function UploadSheet({ open, onOpenChange, kbId, kbName, onUploaded }: Up
                 >
                   <Upload className="size-6 text-muted-foreground" strokeWidth={ICON_STROKE_WIDTH} aria-hidden="true" />
                   <p className="text-body text-foreground">Drop files here</p>
-                  <p className={hintClass} data-testid="knowledge-upload-formats">{UPLOAD_EXTENSIONS_TEXT}. {uploadCapsText()}</p>
+                  <p className={hintClass} data-testid="knowledge-upload-formats">{UPLOAD_EXTENSIONS_TEXT}. {caps ? uploadCapsText(caps) : "The server checks each file's size."}</p>
                   <input
                     ref={inputRef}
                     id={`${id}-files`}

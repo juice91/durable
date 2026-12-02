@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.schema import DropSchema
 
 from eap_schemas.run_queue import run_queue_target
 
@@ -59,7 +60,7 @@ def drop_schema(schema: str) -> None:
     eng = create_engine(DBOS_DB_URL.replace("postgresql://", "postgresql+psycopg://", 1))
     try:
         with eng.begin() as conn:
-            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            conn.execute(DropSchema(schema, cascade=True, if_exists=True))
     finally:
         eng.dispose()
 

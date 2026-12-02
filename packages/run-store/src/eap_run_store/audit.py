@@ -15,8 +15,8 @@ from uuid import uuid4
 
 from sqlalchemy import CheckConstraint, DateTime, Index, PrimaryKeyConstraint, String, and_, delete, or_, select, text
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Mapped, mapped_column, sessionmaker
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 
 from eap_run_store.cursor import RunCursor
 from eap_run_store.store import Base
@@ -28,8 +28,11 @@ MAX_LIMIT = 200
 DETAIL_FIELDS = frozenset({
     "method", "route", "status", "name", "from", "to", "version", "decision", "scope", "role", "step_id", "tool", "count", "actor_email", "via_api_key", "reason",
     "client", "protocol", "export", "agent", "app", "provider", "capabilities",
+    "format", "sha256", "workflows", "agents", "added", "removed",
 })
 MAX_DETAIL_VALUE = 200
+# Fields that hold a list of names: a secret's full set of tags (16 of 64 characters) fits.
+LONG_DETAIL_VALUES = {"added": 1100, "removed": 1100}
 _CREDENTIAL = re.compile(r"(pos_[A-Za-z0-9_-]{8,}|Bearer\s+\S+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]{16,})")
 
 
@@ -85,7 +88,7 @@ def clean_detail(detail: dict[str, Any] | None) -> dict[str, Any] | None:
         if isinstance(value, bool) or isinstance(value, (int, float)) or value is None:
             cleaned[key] = value
         elif isinstance(value, str) and not _CREDENTIAL.search(value):
-            cleaned[key] = value[:MAX_DETAIL_VALUE]
+            cleaned[key] = value[:LONG_DETAIL_VALUES.get(key, MAX_DETAIL_VALUE)]
     return cleaned or None
 
 
@@ -103,6 +106,13 @@ def add_in_session(session, entry: AuditEntry) -> str:
         )
     )
     return row_id
+
+
+def add_audit(conn: Connection, entry: AuditEntry) -> None:
+    """`add_in_session` for a caller that holds a connection: the row joins its transaction."""
+    with Session(bind=conn, join_transaction_mode="create_savepoint") as session:
+        add_in_session(session, entry)
+        session.commit()
 
 
 def _row(model: AuditLogModel) -> dict[str, Any]:

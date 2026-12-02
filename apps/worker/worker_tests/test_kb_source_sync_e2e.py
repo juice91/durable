@@ -22,6 +22,7 @@ from sqlalchemy import text
 
 pytest.importorskip("eap_kb_sources_acme")  # the Acme plug-in is optional: this runs the real worker against it
 
+from eap_db.testing import delete_tenant_rows
 from eap_kb_sources_acme import PROVIDER as ACME_PROVIDER, TiProductCatalogAdapter, TokenCache
 from eap_kb_sources_acme.adapter import DEFAULT_ALLOWED_HOSTS
 from eap_kb_sources_acme.fixtures import FakeTiServer, Part, TOKEN_PREFIX, template_part
@@ -252,8 +253,9 @@ def make_stack(api, worker, tenant, monkeypatch, caplog):
     register_adapter("product_catalog", ACME_PROVIDER, TiProductCatalogAdapter)
     cleanup_knowledge(worker.engine, tenant)
     with worker.engine.begin() as conn:
-        for table in ("workflow_schedules", "settings_connections", "tenant_secrets", "workflow_versions", "workflows"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+        delete_tenant_rows(
+            conn, tenant, "workflow_schedules", "settings_connections", "tenant_secrets", "workflow_versions", "workflows",
+        )
 
 
 # ======================================================================================== the tests

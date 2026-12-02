@@ -15,8 +15,8 @@ Three entry points cover every store style:
 
 - `bump_revision(conn, table, ...)`: Core UPDATE of the revision alone, for a row another statement
   edits in the same transaction (the ORM stores, definitions.py);
-- `guard_sql(expected)` and `REVISION_SET`: fragments the raw-SQL stores splice into their own UPDATE,
-  then `explain_empty_update` when that UPDATE returned no row;
+- `explain_empty_update`: for a store that writes its other columns in the same guarded UPDATE, when
+  that UPDATE returned no row;
 - `check_expected(current, expected)`: the in-transaction comparison for code that already holds the
   row lock (the guard that fails fast before any validation work is repeated).
 
@@ -29,11 +29,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import Table, and_, select, text, update
+from sqlalchemy import Table, and_, select, update
 from sqlalchemy.engine import Connection
-
-REVISION_SET = "revision = revision + 1"
-
 
 class RevisionMismatch(Exception):
     """The row's revision is not the one the writer read; nothing was written."""
@@ -44,26 +41,18 @@ class RevisionMismatch(Exception):
         self.expected = expected
 
 
-def guard_sql(expected: int | None, params: dict[str, Any], column: str = "revision") -> str:
-    """The WHERE fragment of a raw UPDATE (` AND (CAST(:expected AS integer) IS NULL OR revision = :expected)`);
-    sets `expected` in `params`."""
-    params["expected"] = expected
-    return f" AND (CAST(:expected AS integer) IS NULL OR {column} = :expected)"
-
-
 def check_expected(current: int, expected: int | None) -> None:
     """RevisionMismatch unless there is no expectation or it equals `current`."""
     if expected is not None and current != expected:
         raise RevisionMismatch(current, expected)
 
 
-def explain_empty_update(conn: Connection, table: str, tenant_id: str, row_id: str, expected: int | None,
+def explain_empty_update(conn: Connection, table: Table, tenant_id: str, row_id: str, expected: int | None,
                          id_column: str = "id") -> None:
     """Call when a guarded UPDATE matched no row: raises RevisionMismatch when the row exists (the guard
     refused), returns when it does not (the caller reports not-found)."""
     current = conn.execute(
-        text(f"SELECT revision FROM {table} WHERE tenant_id = :t AND {id_column} = :id"),  # table is a literal of ours
-        {"t": tenant_id, "id": row_id},
+        select(table.c.revision).where(table.c.tenant_id == tenant_id, table.c[id_column] == row_id)
     ).scalar_one_or_none()
     if current is not None and expected is not None:
         raise RevisionMismatch(int(current), expected)
@@ -92,7 +81,7 @@ def bump_revision(
 
 
 __all__ = [
-    "REVISION_SET", "RevisionMismatch", "bump_revision", "check_expected", "explain_empty_update", "guard_sql",
+    "RevisionMismatch", "bump_revision", "check_expected", "explain_empty_update",
 ]
 
 

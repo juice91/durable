@@ -10,27 +10,47 @@ Object ids: agents, workflows, knowledge bases, schedules, MCP servers and API k
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import Text, cast, column, null, select, table
 from sqlalchemy.engine import Engine
+from sqlalchemy.sql.expression import Select, TableClause
 
-# `{w}` is the tenant filter (` WHERE <alias>.tenant_id = :t`) or nothing.
-_QUERIES: tuple[tuple[str, str], ...] = (
-    (
-        "agent",
-        "SELECT a.tenant_id, a.id::text AS id, (SELECT v.created_by FROM agent_versions v WHERE v.tenant_id = a.tenant_id"
-        " AND v.agent_id = a.id ORDER BY v.version ASC LIMIT 1) AS creator FROM agents a{w}",
-    ),
-    (
-        "workflow",
-        "SELECT a.tenant_id, a.id::text AS id, (SELECT v.created_by FROM workflow_versions v WHERE v.tenant_id = a.tenant_id"
-        " AND v.workflow_id = a.id ORDER BY v.version ASC LIMIT 1) AS creator FROM workflows a{w}",
-    ),
-    ("knowledge_base", "SELECT a.tenant_id, a.id::text AS id, NULL AS creator FROM knowledge_bases a{w}"),
-    ("secret", "SELECT a.tenant_id, a.name AS id, a.created_by AS creator FROM tenant_secrets a{w}"),
-    ("schedule", "SELECT a.tenant_id, a.id::text AS id, NULL AS creator FROM workflow_schedules a{w}"),
-    ("mcp_server", "SELECT a.tenant_id, a.id::text AS id, NULL AS creator FROM mcp_servers a{w}"),
-    ("api_key", "SELECT a.tenant_id, a.id::text AS id, a.created_by AS creator FROM api_keys a{w}"),
+
+
+def _first_version_creator(owner: Any, versions: TableClause, key: str) -> Any:
+    return (
+        select(versions.c.created_by)
+        .where(versions.c.tenant_id == owner.c.tenant_id, versions.c[key] == owner.c.id)
+        .order_by(versions.c.version.asc()).limit(1).scalar_subquery()
+    )
+
+
+def _resource(
+    name: str, *, id_column: str = "id", creator_column: str | None = None,
+    versions: tuple[str, str] | None = None,
+) -> Select:
+    """`tenant_id, id, creator` of every row of one resource table."""
+    names = {"tenant_id", "id", id_column, *([creator_column] if creator_column else [])}
+    owner = table(name, *(column(n) for n in sorted(names)))
+    if versions is not None:
+        version_table = table(versions[0], *(column(n) for n in ("tenant_id", "version", "created_by", versions[1])))
+        creator = _first_version_creator(owner, version_table, versions[1])
+    else:
+        creator = owner.c[creator_column] if creator_column else null()
+    key = owner.c[id_column]
+    identifier = key if id_column == "name" else cast(key, Text)
+    return select(owner.c.tenant_id, identifier.label("id"), creator.label("creator"))
+
+
+_QUERIES: tuple[tuple[str, Select], ...] = (
+    ("agent", _resource("agents", versions=("agent_versions", "agent_id"))),
+    ("workflow", _resource("workflows", versions=("workflow_versions", "workflow_id"))),
+    ("knowledge_base", _resource("knowledge_bases")),
+    ("secret", _resource("tenant_secrets", id_column="name", creator_column="created_by")),
+    ("schedule", _resource("workflow_schedules")),
+    ("mcp_server", _resource("mcp_servers")),
+    ("api_key", _resource("api_keys", creator_column="created_by")),
 )
 
 
@@ -50,20 +70,20 @@ class RunStoreCatalog:
 
     def exists(self, tenant_id: str, kind: str, resource_id: str) -> bool:
         """Whether the tenant has a resource of `kind` with that id (a secret: that name). An unknown kind has none."""
-        sql = dict(_QUERIES).get(kind)
-        if sql is None:
+        query = dict(_QUERIES).get(kind)
+        if query is None:
             return False
-        column = "a.name" if kind == "secret" else "a.id::text"
-        query = sql.format(w=f" WHERE a.tenant_id = :t AND {column} = :id") + " LIMIT 1"
+        tenant, identifier = query.selected_columns.tenant_id, query.selected_columns.id
         with self._engine.connect() as conn:
-            return conn.execute(text(query), {"t": tenant_id, "id": resource_id}).first() is not None
+            found = conn.execute(query.where(tenant == tenant_id, identifier == resource_id).limit(1)).first()
+        return found is not None
 
     def entries(self, tenant_id: str | None = None) -> list[CatalogRow]:
         rows: list[CatalogRow] = []
         with self._engine.connect() as conn:
-            for kind, sql in _QUERIES:
-                where = " WHERE a.tenant_id = :t" if tenant_id is not None else ""
-                params = {"t": tenant_id} if tenant_id is not None else {}
-                result = conn.execute(text(sql.format(w=where) + " ORDER BY 1, 2"), params)
+            for kind, query in _QUERIES:
+                if tenant_id is not None:
+                    query = query.where(query.selected_columns.tenant_id == tenant_id)
+                result = conn.execute(query.order_by(query.selected_columns.tenant_id, query.selected_columns.id))
                 rows += [CatalogRow(kind, r.id, r.tenant_id, r.creator) for r in result]
         return rows

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "eap-workflow-import"
+version = "0.6.0"
+description = "Converts n8n and Dify workflow files into Architect-format drafts and a report. Pure: no I/O."
+readme = "README.md"
+requires-python = ">=3.13"
+license = "Apache-2.0"
+dependencies = [
+    "eap-schemas",
+    "pydantic>=2",
+    "pyyaml>=6",
+]
+
+[tool.uv.sources]
+eap-schemas = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/eap_workflow_import"]

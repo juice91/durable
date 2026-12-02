@@ -11,9 +11,10 @@ C="eap_pgv_upg_${TAG}"; V="${PROJ}_postgres_data"
 CL="eap_pgv_lbl_${TAG}"; VL="eaptestlbl${TAG}_postgres_data"
 CF="eap_pgv_fresh_${TAG}"; VF="eaptestfresh${TAG}_postgres_data"
 GUARD_DIR=""
-mkdir -p "${SOURCE_ROOT}/.dev"  # inside the repo (gitignored): Docker shares it, not always $TMPDIR
-INIT_DIR="$(mktemp -d "${SOURCE_ROOT}/.dev/pgv-init.XXXXXX")"
-NEW_INIT="${SOURCE_ROOT}/infrastructure/docker/init-scripts"
+mkdir -p "${SOURCE_ROOT}/.dev"  # gitignored
+# Init scripts are copied into each container, never bind-mounted: a Docker VM need not share this checkout.
+INIT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pgv-init.XXXXXX")"
+NEW_INIT="$(mktemp -d "${TMPDIR:-/tmp}/pgv-new-init.XXXXXX")"
 NEW_IMAGE=$(sed -n 's/^ *image: \(pgvector\/pgvector:[^ ]*\)$/\1/p' "${SOURCE_ROOT}/infrastructure/docker/compose.yaml")
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 WF="wf_pgv_${TAG}"
@@ -21,7 +22,7 @@ WF="wf_pgv_${TAG}"
 cleanup() {
     docker rm -f "$C" "$CL" "$CF" >/dev/null 2>&1 || true
     docker volume rm -f "$V" "$VL" "$VF" >/dev/null 2>&1 || true
-    rm -rf "$INIT_DIR"
+    rm -rf "$INIT_DIR" "$NEW_INIT"
     [[ -n "$GUARD_DIR" ]] && rm -rf "$GUARD_DIR"
     return 0
 }
@@ -30,8 +31,9 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 [[ -n "$NEW_IMAGE" ]] || fail "no pgvector image pinned in compose.yaml"
 
 # The init script without its pgvector step (postgres:17 has no extension to create).
+cp "${SOURCE_ROOT}/infrastructure/docker/init-scripts/"* "$NEW_INIT"/
 grep -vi vector "${NEW_INIT}/01-setup-databases.sh" > "${INIT_DIR}/01-setup-databases.sh"
-chmod 755 "$INIT_DIR" "${INIT_DIR}/01-setup-databases.sh"
+chmod 755 "$INIT_DIR" "$NEW_INIT" "$INIT_DIR"/* "$NEW_INIT"/*
 
 run_pg() { # container image volume initdir [port] [extra docker args...]
     local name="$1" image="$2" vol="$3" init="$4" port="${5:-}"
@@ -39,16 +41,26 @@ run_pg() { # container image volume initdir [port] [extra docker args...]
     local pub=()
     [[ -n "$port" ]] && pub=(-p "127.0.0.1:${port}:5432")
     # ${pub[@]+...}: an empty array under set -u is an error in bash 3.2 (macOS).
-    docker run -d --name "$name" "$@" ${pub[@]+"${pub[@]}"} \
+    docker create --name "$name" "$@" ${pub[@]+"${pub[@]}"} \
         -e POSTGRES_USER=eap_admin -e POSTGRES_PASSWORD=eap_admin_password -e POSTGRES_DB=postgres \
-        -v "${vol}:/var/lib/postgresql/data" -v "${init}:/docker-entrypoint-initdb.d:ro" "$image" >/dev/null
+        -v "${vol}:/var/lib/postgresql/data" "$image" >/dev/null
+    docker cp "${init}/." "${name}:/docker-entrypoint-initdb.d"
+    docker start "$name" >/dev/null
 }
 wait_pg() {
     for _ in $(seq 1 90); do
         docker exec "$1" psql -h 127.0.0.1 -U eap_admin -d eap_app -tAc 'select 1' >/dev/null 2>&1 && return 0
         sleep 1
     done
+    docker logs --tail 40 "$1" >&2 || true
     fail "postgres in $1 did not come up"
+}
+wait_port() { # a Docker VM forwards a published port to the host after the container is up
+    for _ in $(seq 1 30); do
+        (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+        sleep 1
+    done
+    fail "port $1 is not reachable on the host"
 }
 psql_in() { local c="$1" u="$2" d="$3"; shift 3; docker exec "$c" psql -X -q -h 127.0.0.1 -U "$u" -d "$d" -v ON_ERROR_STOP=1 -tA "$@"; }
 counts() { # every base table of both databases: db.schema.table=count
@@ -66,7 +78,7 @@ dbos_tables() { psql_in "$1" eap_admin eap_dbos -c "SELECT table_name FROM infor
 ensure() { (cd "$SOURCE_ROOT" && bash -c 'source scripts/dev-lib.sh; ensure_vector_extension "$1"' _ "$1"); }
 
 echo "1. postgres:17 with data in eap_app and eap_dbos"
-run_pg "$C" postgres:17 "$V" "$INIT_DIR" "$PORT"; wait_pg "$C"
+run_pg "$C" postgres:17 "$V" "$INIT_DIR" "$PORT"; wait_pg "$C"; wait_port "$PORT"
 psql_in "$C" eap_app eap_app -c "CREATE TABLE proof_rows (id int PRIMARY KEY, payload text);
     INSERT INTO proof_rows SELECT g, md5(g::text) FROM generate_series(1, 1000) g"
 psql_in "$C" eap_dbos eap_dbos -c "CREATE TABLE proof_checkpoints (id text PRIMARY KEY, status text);
@@ -102,7 +114,7 @@ docker rm -f "$CL" >/dev/null; docker volume rm -f "$VL" >/dev/null
 
 echo "3. swap to ${NEW_IMAGE} on the same volume"
 docker stop "$C" >/dev/null; docker rm "$C" >/dev/null
-run_pg "$C" "$NEW_IMAGE" "$V" "$NEW_INIT" "$PORT"; wait_pg "$C"
+run_pg "$C" "$NEW_IMAGE" "$V" "$NEW_INIT" "$PORT"; wait_pg "$C"; wait_port "$PORT"
 [[ -z "$(psql_in "$C" eap_admin eap_app -c "select 1 from pg_extension where extname='vector'")" ]] \
     || fail "init script re-ran on an existing volume"
 set +e; OUT1=$(ensure "$C" 2>&1); RC=$?; set -e
@@ -128,8 +140,8 @@ AFTER=$(counts "$C")
 [[ "$(psql_in "$C" eap_app eap_app -c "SELECT '[1,0]'::vector <=> '[0,1]'::vector")" == 1 ]] || fail "app role cannot use vector"
 
 echo "5. the pending DBOS workflow recovers on the new image (real DBOS recovery)"
-# The probe polls with its own 45 s deadline; timeout 60 is the backstop for a hang in DBOS itself.
-RECOVER=$(cd "$SOURCE_ROOT" && timeout 60 uv run python tests/scripts/pgvector_dbos_probe.py recover "$DBOS_URL" "$WF" 2>&1 | tail -3)
+# The probe polls with its own 45 s deadline and ends itself after 60 s should DBOS hang (macOS has no `timeout`).
+RECOVER=$(cd "$SOURCE_ROOT" && uv run python tests/scripts/pgvector_dbos_probe.py recover "$DBOS_URL" "$WF" 2>&1 | tail -3)
 grep -qx 'result=recovered' <<<"$RECOVER" || fail "workflow did not recover: $RECOVER"
 grep -qx 'status=SUCCESS' <<<"$RECOVER" || fail "workflow status not SUCCESS: $RECOVER"
 

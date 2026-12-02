@@ -2,7 +2,8 @@
 
 /**
  * The Architect page's workflow form: describe a workflow and let the drafter fill it in, or build it as
- * rows (agent, parallel, tool, workflow and sleep steps, run in order), see the graph it compiles to, save a draft or save
+ * rows (agent, parallel, tool, workflow, sleep, foreach, loop, approval and input steps, run in order; an open todo item
+ * from an import is shown, never added), see the graph it compiles to, save a draft or save
  * and go live, and once it is live put it on a schedule. Everything is the restricted format of
  * `lib/architect-workflow.ts`; the API validates and compiles the real workflow. Tokens only.
  */
@@ -35,6 +36,7 @@ import {
   stepsFromRows,
   type StepProblems,
   type WfAgentListItem,
+  type WfBranchRow,
   type WfOptions,
   type WfRow,
   type WfSaved,
@@ -58,7 +60,12 @@ const labelClass = "text-label font-medium text-foreground";
 const alertClass = "rounded-md border border-destructive/30 bg-destructive/10 p-2 text-label text-destructive-text";
 const NO_PROBLEMS: StepProblems = { byStep: {}, general: [] };
 
-const KIND_LABELS = { agent: "Agent", parallel: "Parallel", tool: "Tool", workflow: "Workflow", sleep: "Sleep" } as const;
+const KIND_LABELS = {
+  agent: "Agent", parallel: "Parallel", tool: "Tool", workflow: "Workflow", sleep: "Sleep", foreach: "For each", loop: "Loop",
+  approval: "Approval", input: "Input", todo: "Open item", branch: "Branch",
+} as const;
+/** The kinds a person may add (a todo only comes from an import; a branch only from a draft). */
+const ADDABLE = ["agent", "parallel", "tool", "workflow", "sleep", "foreach", "loop", "approval", "input"] as const;
 
 function browserTimezone(): string {
   try {
@@ -120,6 +127,29 @@ function PromptField({ id, value, onChange, placeholders }: {
   );
 }
 
+/** A text or JSON field of a step row. */
+function TextField({ id, label, value, onChange, rows = 1, help }: {
+  id: string;
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  rows?: number;
+  help?: string;
+}) {
+  const shared = { id, value, spellCheck: false, "aria-describedby": help ? `${id}-help` : undefined, className: `${field} font-mono` };
+  return (
+    <div className="space-y-1">
+      <label htmlFor={id} className={labelClass}>{label}</label>
+      {rows > 1
+        ? <textarea {...shared} rows={rows} onChange={(e) => onChange(e.target.value)} />
+        : <input {...shared} onChange={(e) => onChange(e.target.value)} />}
+      {help ? <p id={`${id}-help`} className="text-caption text-muted-foreground">{help}</p> : null}
+    </div>
+  );
+}
+
+const BODY_HELP = 'A JSON object {"steps": [...]} in the same step format. A body step reads the loop as {"$ref": "loop.<this step id>.item"} (or .state, .index).';
+
 function Problems({ messages }: { messages: readonly string[] | undefined }) {
   if (!messages || messages.length === 0) return null;
   return (
@@ -165,8 +195,8 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
   const patchRow = useCallback((key: string, patch: Partial<WfRow>) => {
     setRows((all) => all.map((row) => (row.key === key ? ({ ...row, ...patch } as WfRow) : row)));
   }, []);
-  const patchBranch = (key: string, branchKey: string, patch: Partial<{ id: string; agent: string; prompt: string }>) => {
-    setRows((all) => all.map((row) => (row.key === key && row.kind === "parallel" ? { ...row, branches: row.branches.map((b) => (b.key === branchKey ? { ...b, ...patch } : b)) } : row)));
+  const patchBranch = (key: string, branchKey: string, patch: Partial<{ id: string; agent: string; prompt: string; text: string }>) => {
+    setRows((all) => all.map((row) => (row.key === key && row.kind === "parallel" ? { ...row, branches: row.branches.map((b) => (b.key === branchKey ? ({ ...b, ...patch } as WfBranchRow) : b)) } : row)));
   };
   const move = (index: number, by: -1 | 1) => {
     setRows((all) => {
@@ -177,7 +207,7 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
       return next;
     });
   };
-  const addRow = (kind: WfRow["kind"]) => {
+  const addRow = (kind: (typeof ADDABLE)[number]) => {
     setRows((all) => {
       const [row] = rowsFromSteps([newStep(kind, stepsFromRows(all).steps, defaultAgent)]);
       return [...all, row];
@@ -307,14 +337,14 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
 
       <section aria-labelledby="wf-steps-title" className="space-y-3">
         <h2 id="wf-steps-title" className="text-title font-medium text-foreground">Steps</h2>
-        <p className="text-caption text-muted-foreground">Steps run in order. A parallel step runs its agents together and the next step joins them; a sleep step waits.</p>
+        <p className="text-caption text-muted-foreground">Steps run in order. A parallel step runs its branches together and the next step joins them; a loop repeats its body; approval and input steps wait for a person.</p>
         {rows.length === 0 ? <p className="rounded-md border border-dashed border-border p-3 text-label text-muted-foreground">No steps yet. Add one below, or describe the workflow above.</p> : null}
         {rows.map((row, index) => {
           const own = problems.byStep[row.id];
           const rowSteps = steps;
           return (
             <fieldset key={row.key} aria-invalid={own ? true : undefined} className={`space-y-3 rounded-md border bg-card p-3 ${own ? "border-destructive/60" : "border-border"}`}>
-              <legend className="px-1 text-label font-medium text-foreground">{`Step ${stepNumber(index)} · ${KIND_LABELS[row.kind]}`}</legend>
+              <legend className="px-1 text-label font-medium text-foreground">{`Step ${stepNumber(index)} · ${KIND_LABELS[row.kind === "json" ? row.stepKind : row.kind]}`}</legend>
               <div className="flex items-end gap-2">
                 <div className="min-w-0 flex-1 space-y-1">
                   <label htmlFor={`${row.key}-id`} className={labelClass}>Step id</label>
@@ -392,6 +422,55 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
                 </div>
               ) : null}
 
+              {row.kind === "foreach" ? (
+                <>
+                  <TextField id={`${row.key}-items`} label="Items" value={row.items} onChange={(items) => patchRow(row.key, { items } as Partial<WfRow>)} help={'The list: one placeholder such as {{previous}}, or {"$ref": "input.items"}.'} />
+                  <TextField id={`${row.key}-max`} label="Most items" value={row.maxItems} onChange={(maxItems) => patchRow(row.key, { maxItems } as Partial<WfRow>)} help="A longer list fails the step (1 to 1000)." />
+                  <TextField id={`${row.key}-body`} label="Body" rows={6} value={row.bodyText} onChange={(bodyText) => patchRow(row.key, { bodyText } as Partial<WfRow>)} help={BODY_HELP} />
+                  <Problems messages={paramErrors[row.key] ? [paramErrors[row.key]] : undefined} />
+                </>
+              ) : null}
+
+              {row.kind === "loop" ? (
+                <>
+                  <div className="space-y-1">
+                    <label htmlFor={`${row.key}-mode`} className={labelClass}>Repeat</label>
+                    <Select id={`${row.key}-mode`} value={row.mode} onValueChange={(v) => patchRow(row.key, { mode: v === "while" ? "while" : "until" } as Partial<WfRow>)} className={field}>
+                      <option value="until">Until the condition holds</option>
+                      <option value="while">While the condition holds</option>
+                    </Select>
+                  </div>
+                  <TextField id={`${row.key}-condition`} label="Condition" rows={4} value={row.conditionText} onChange={(conditionText) => patchRow(row.key, { conditionText } as Partial<WfRow>)} help={'{"op": "eq|ne|gt|lt|contains|exists", "left": ..., "right": ...}'} />
+                  <TextField id={`${row.key}-max`} label="Most rounds" value={row.maxIterations} onChange={(maxIterations) => patchRow(row.key, { maxIterations } as Partial<WfRow>)} help="1 to 1000." />
+                  <TextField id={`${row.key}-body`} label="Body" rows={6} value={row.bodyText} onChange={(bodyText) => patchRow(row.key, { bodyText } as Partial<WfRow>)} help={BODY_HELP} />
+                  <Problems messages={paramErrors[row.key] ? [paramErrors[row.key]] : undefined} />
+                </>
+              ) : null}
+
+              {row.kind === "approval" || row.kind === "input" ? (
+                <>
+                  <TextField id={`${row.key}-prompt`} label="Question" rows={2} value={row.prompt} onChange={(prompt) => patchRow(row.key, { prompt } as Partial<WfRow>)} help={row.kind === "approval" ? "What the person is asked to approve." : "What the person is asked for."} />
+                  <TextField id={`${row.key}-timeout`} label="Time to answer" value={row.timeout} onChange={(timeout) => patchRow(row.key, { timeout } as Partial<WfRow>)} help="ISO 8601 such as P1D, or seconds (at most 90 days)." />
+                  {row.kind === "input" ? (
+                    <TextField id={`${row.key}-schema`} label="Answer schema" rows={5} value={row.schemaText} onChange={(schemaText) => patchRow(row.key, { schemaText } as Partial<WfRow>)} help="A JSON Schema object the answer must fit." />
+                  ) : null}
+                  <Problems messages={paramErrors[row.key] ? [paramErrors[row.key]] : undefined} />
+                </>
+              ) : null}
+
+              {row.kind === "todo" ? (
+                <p className="rounded-md border border-warning/40 bg-warning/10 p-2 text-label text-warning-text">
+                  Not converted: <code>{row.step.source_node_type}</code> (<code>{row.step.reason}</code>). The workflow can be saved but cannot be published while this item is open. Remove this step and add the steps that replace it.
+                </p>
+              ) : null}
+
+              {row.kind === "json" ? (
+                <>
+                  <TextField id={`${row.key}-json`} label="Step (JSON)" rows={6} value={row.text} onChange={(text) => patchRow(row.key, { text } as Partial<WfRow>)} help="This step has no form fields; edit it as JSON." />
+                  <Problems messages={paramErrors[row.key] ? [paramErrors[row.key]] : undefined} />
+                </>
+              ) : null}
+
               {row.kind === "parallel" ? (
                 <div className="space-y-3">
                   {row.branches.map((branch, b) => (
@@ -403,8 +482,17 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
                         </div>
                         <IconButton label={`Remove branch ${b + 1} of step ${stepNumber(index)}`} disabled={row.branches.length <= MIN_BRANCHES} onClick={() => patchRow(row.key, { branches: row.branches.filter((x) => x.key !== branch.key) } as Partial<WfRow>)} icon={<Trash2 strokeWidth={ICON_STROKE_WIDTH} />} />
                       </div>
-                      <AgentSelect id={`${branch.key}-agent`} value={branch.agent} onChange={(agent) => patchBranch(row.key, branch.key, { agent })} options={options.agents} agents={agents} label={`Branch ${b + 1} agent`} />
-                      <PromptField id={`${branch.key}-prompt`} value={branch.prompt} onChange={(prompt) => patchBranch(row.key, branch.key, { prompt })} placeholders={placeholdersFor(rowSteps, index)} />
+                      {branch.text === undefined ? (
+                        <>
+                          <AgentSelect id={`${branch.key}-agent`} value={branch.agent} onChange={(agent) => patchBranch(row.key, branch.key, { agent })} options={options.agents} agents={agents} label={`Branch ${b + 1} agent`} />
+                          <PromptField id={`${branch.key}-prompt`} value={branch.prompt} onChange={(prompt) => patchBranch(row.key, branch.key, { prompt })} placeholders={placeholdersFor(rowSteps, index)} />
+                        </>
+                      ) : (
+                        <>
+                          <TextField id={`${branch.key}-json`} label={`Branch ${b + 1} (JSON)`} rows={4} value={branch.text} onChange={(text) => patchBranch(row.key, branch.key, { text })} />
+                          <Problems messages={paramErrors[branch.key] ? [paramErrors[branch.key]] : undefined} />
+                        </>
+                      )}
                       <Problems messages={problems.byStep[branch.id]} />
                     </div>
                   ))}
@@ -426,7 +514,7 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
           );
         })}
         <div className="flex flex-wrap gap-2">
-          {(["agent", "parallel", "tool", "workflow", "sleep"] as const).map((kind) => (
+          {ADDABLE.map((kind) => (
             <Button key={kind} variant="secondary" size="sm" disabled={rows.length >= MAX_WORKFLOW_STEPS} onClick={() => addRow(kind)}>
               <Plus strokeWidth={ICON_STROKE_WIDTH} aria-hidden="true" />{`Add ${kind} step`}
             </Button>

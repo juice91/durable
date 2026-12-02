@@ -34,15 +34,15 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 describe("StepExplanation", () => {
-  it("shows the cached note under 說明 without generating", async () => {
+  it("shows the cached note under Explanation without generating", async () => {
     getReply = () => json(EXPLANATION);
     render(<Harness />);
     expect(await screen.findByTestId("step-explanation-note")).toHaveTextContent("檢查這個時段是否已經有貼文。");
-    expect(screen.getByTestId("step-explanation")).toHaveTextContent("說明");
+    expect(screen.getByTestId("step-explanation")).toHaveTextContent("Explanation");
     expect(calls).toEqual(["GET"]);
   });
 
-  it("offers 產生說明 when missing, never auto-generates, then shows the note", async () => {
+  it("offers Generate explanation when missing, never auto-generates, then shows the note", async () => {
     render(<Harness />);
     const button = await screen.findByTestId("step-explanation-generate");
     expect(calls).toEqual(["GET"]);
@@ -69,7 +69,7 @@ describe("StepExplanation", () => {
 
   it("a draft has no explanation", async () => {
     render(<Harness version={null} />);
-    await waitFor(() => expect(screen.getByTestId("step-explanation-draft")).toHaveTextContent("發佈後可產生說明"));
+    await waitFor(() => expect(screen.getByTestId("step-explanation-draft")).toHaveTextContent("Publish the workflow to generate an explanation."));
     expect(calls).toEqual([]);
   });
 });

@@ -191,6 +191,17 @@ class AgentSupervisionStore:
                 {"v": version, "t": tenant_id, "a": str(agent_id), "w": str(workflow_id)},
             )
 
+    def require_new_approval(self, tenant_id: str, agent_id: str, workflow_id: str) -> None:
+        """Forget that a person approved the agent's publish of the workflow: its next publish asks again."""
+        with self.Session() as session, session.begin():
+            session.execute(
+                text(
+                    "UPDATE agent_workflows SET approved_version = NULL, updated_at = now() WHERE tenant_id = :t"
+                    " AND agent_id = :a AND workflow_id = :w"
+                ),
+                {"t": tenant_id, "a": str(agent_id), "w": str(workflow_id)},
+            )
+
     # -- assessments ----------------------------------------------------------------------------------------------
 
     def record_assessment(self, tenant_id: str, run_id: str, tool_call_id: str, assessment: Assessment) -> Assessment:

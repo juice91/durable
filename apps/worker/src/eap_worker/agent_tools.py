@@ -44,6 +44,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
@@ -419,15 +420,20 @@ async def run_agent_tool(
     ctx: RunContext[Any], call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
 ) -> Any:
     """One agent-tool call (see the module docstring). Raises ToolFailed for every outcome that is not an answer."""
+    ref = ctx.deps.spec.agent_tools[int((tool_def.metadata or {})[METADATA_KEY])]
+    return await call_agent(ctx, call.tool_call_id, call.tool_name, ref, str(args.get("input", "")))
+
+
+async def call_agent(
+    ctx: RunContext[Any], call_id: str, name: str, ref: AgentToolRef, input_text: str,
+    *, child_spec: Callable[[str], str] | None = None, started_data: dict[str, Any] | None = None,
+) -> Any:
+    """Run `ref`'s agent as the child run of tool call `call_id` and return its answer. `child_spec` rewrites the spec
+    the child runs with (pure: it runs workflow-side); `started_data` is added to `agent_tool_started`."""
     from eap_worker.workflow import agent_run, append_event_step
 
-    spec = ctx.deps.spec
-    index = int((tool_def.metadata or {})[METADATA_KEY])
-    ref = spec.agent_tools[index]
     run_id, tenant_id = str(ctx.deps.run_id), ctx.deps.tenant_id
-    call_id, name = call.tool_call_id, call.tool_name
     key = f"agent_tool:{call_id}"
-    input_text = str(args.get("input", ""))
 
     background = ref.mode == BACKGROUND
     found = await agent_tool_resolve_step(
@@ -441,16 +447,17 @@ async def run_agent_tool(
         )
         raise _failed(found["code"], found["message"])
     child = found["child_run_id"]
+    spec_json = found["spec_json"] if child_spec is None else child_spec(found["spec_json"])
     await append_event_step(
         run_id, tenant_id, f"{key}:started", "agent_tool_started",
         {"tool_call_id": call_id, "tool_name": name, "agent_id": ref.agent_id, "version": found["version"],
          "child_run_id": child, "depth": found["depth"], "timeout_seconds": ref.timeout_seconds,
-         **({"mode": BACKGROUND} if background else {})},
+         **({"mode": BACKGROUND} if background else {}), **(started_data or {})},
     )
     if background:
         # Queued like any run (its own slot in the tenant's partition): the caller neither waits for it nor lends it one.
         await run_queue.start_run(
-            agent_run, child, tenant_id, child, tenant_id, ref.agent_id, found["version"], found["spec_json"],
+            agent_run, child, tenant_id, child, tenant_id, ref.agent_id, found["version"], spec_json,
             input_text,
         )
         crash_point("after_agent_tool_start", event_key=f"{key}:started")
@@ -465,7 +472,7 @@ async def run_agent_tool(
     run_queue.link_child(child, run_id)
     with SetWorkflowID(child), SetWorkflowTimeout(ref.timeout_seconds):
         handle = await DBOS.start_workflow_async(
-            agent_run, child, tenant_id, ref.agent_id, found["version"], found["spec_json"], input_text
+            agent_run, child, tenant_id, ref.agent_id, found["version"], spec_json, input_text
         )
     crash_point("after_agent_tool_start", event_key=f"{key}:started")
     result: dict[str, Any] | None = None
@@ -540,6 +547,7 @@ __all__ = [
     "MAX_OUTPUT_BYTES",
     "agent_toolset_for_run",
     "bounded_output",
+    "call_agent",
     "child_run_id",
     "max_depth",
     "run_agent_tool",

@@ -2,7 +2,7 @@
 sources bound to a knowledge base, sync history, raw records, the structured entity store and the
 entity document ledger between discovery and `eap.kb_ingest`.
 
-Plain, tenant-scoped SQL: every method takes `tenant_id` first and never reads or writes another
+Tenant-scoped: every method takes `tenant_id` first and never reads or writes another
 tenant's row. `Connection.credential_refs` holds `secret:<name>` reference strings, never values.
 Payloads are provider JSON; nothing here logs or formats one."""
 
@@ -28,9 +28,15 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    and_,
+    func,
+    insert,
+    select,
     text,
+    update,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
@@ -38,7 +44,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from eap_schemas.secrets import is_secret_ref
 
-from eap_run_store.revisions import REVISION_SET, explain_empty_update, guard_sql
+from eap_run_store.revisions import explain_empty_update
 from eap_run_store.store import Base
 
 CONNECTION_KINDS = ("oauth2_client_credentials", "api_token")
@@ -467,8 +473,23 @@ def _build(cls: type, row: Any):
     return cls(**out)
 
 
-def _cols(cls: type, prefix: str = "") -> str:
-    return ", ".join(f"{prefix}{f.name}" for f in fields(cls))
+def _cols(model: type, cls: type) -> list[Any]:
+    """The model's columns named by the fields of `cls`, in that order (the shape `_build` reads)."""
+    return [model.__table__.c[f.name] for f in fields(cls)]
+
+
+def _guarded_update(
+    table: Any, tenant_id: str, row_id: str, changes: dict[str, Any], expected_revision: int | None
+) -> Any:
+    """The UPDATE of one editable row: `changes`, `updated_at`, the revision (+1) and, when the caller expects
+    one, the revision as a precondition."""
+    conditions = [table.c.tenant_id == tenant_id, table.c.id == row_id]
+    if expected_revision is not None:
+        conditions.append(table.c.revision == expected_revision)
+    return (
+        update(table).where(*conditions)
+        .values(**changes, updated_at=func.now(), revision=table.c.revision + 1)
+    )
 
 
 API_TOKEN_REF_KEYS = frozenset({"token"})
@@ -514,15 +535,12 @@ class ConnectionStore:
         try:
             with self._engine.begin() as conn:
                 row = conn.execute(
-                    text(
-                        "INSERT INTO settings_connections (tenant_id, id, name, kind, base_url, config,"
-                        " credential_refs, enabled) VALUES (:t, :id, :name, :kind, :url, CAST(:config AS jsonb),"
-                        " CAST(:refs AS jsonb), :enabled) RETURNING " + _cols(Connection)
-                    ),
-                    {
-                        "t": tenant_id, "id": str(uuid.uuid4()), "name": name, "kind": kind, "url": base_url,
-                        "config": json.dumps(config), "refs": json.dumps(credential_refs), "enabled": enabled,
-                    },
+                    insert(SettingsConnectionModel.__table__)
+                    .values(
+                        tenant_id=tenant_id, id=str(uuid.uuid4()), name=name, kind=kind, base_url=base_url,
+                        config=config, credential_refs=credential_refs, enabled=enabled,
+                    )
+                    .returning(*_cols(SettingsConnectionModel, Connection))
                 ).one()
         except IntegrityError as exc:
             if _constraint(exc) == "uq_settings_connections_tenant_name":
@@ -531,18 +549,20 @@ class ConnectionStore:
         return _build(Connection, row)
 
     def get(self, tenant_id: str, connection_id: str) -> Connection | None:
+        table = SettingsConnectionModel.__table__
         with self._engine.connect() as conn:
             row = conn.execute(
-                text(f"SELECT {_cols(Connection)} FROM settings_connections WHERE tenant_id = :t AND id = :id"),
-                {"t": tenant_id, "id": connection_id},
+                select(*_cols(SettingsConnectionModel, Connection))
+                .where(table.c.tenant_id == tenant_id, table.c.id == connection_id)
             ).first()
         return _build(Connection, row) if row else None
 
     def list(self, tenant_id: str) -> list[Connection]:
+        table = SettingsConnectionModel.__table__
         with self._engine.connect() as conn:
             rows = conn.execute(
-                text(f"SELECT {_cols(Connection)} FROM settings_connections WHERE tenant_id = :t ORDER BY name, id"),
-                {"t": tenant_id},
+                select(*_cols(SettingsConnectionModel, Connection))
+                .where(table.c.tenant_id == tenant_id).order_by(table.c.name, table.c.id)
             ).all()
         return [_build(Connection, r) for r in rows]
 
@@ -562,28 +582,23 @@ class ConnectionStore:
         RevisionMismatch when `expected_revision` is given and the row has moved on."""
         if credential_refs is not None:
             _check_refs(credential_refs)
-        sets, params = ["updated_at = now()", REVISION_SET], {"t": tenant_id, "id": connection_id}
-        for column, value in (("name", name), ("base_url", base_url), ("enabled", enabled)):
-            if value is not None:
-                sets.append(f"{column} = :{column}")
-                params[column] = value
-        if config is not None:
-            sets.append("config = CAST(:config AS jsonb)")
-            params["config"] = json.dumps(config)
-        if credential_refs is not None:
-            sets.append("credential_refs = CAST(:refs AS jsonb)")
-            params["refs"] = json.dumps(credential_refs)
+        table = SettingsConnectionModel.__table__
+        changes = {
+            column: value
+            for column, value in (
+                ("name", name), ("base_url", base_url), ("enabled", enabled), ("config", config),
+                ("credential_refs", credential_refs),
+            )
+            if value is not None
+        }
         try:
             with self._engine.begin() as conn:
                 row = conn.execute(
-                    text(
-                        f"UPDATE settings_connections SET {', '.join(sets)} WHERE tenant_id = :t AND id = :id"
-                        f"{guard_sql(expected_revision, params)} RETURNING {_cols(Connection)}"
-                    ),
-                    params,
+                    _guarded_update(table, tenant_id, connection_id, changes, expected_revision)
+                    .returning(*_cols(SettingsConnectionModel, Connection))
                 ).first()
                 if row is None:
-                    explain_empty_update(conn, "settings_connections", tenant_id, connection_id, expected_revision)
+                    explain_empty_update(conn, table, tenant_id, connection_id, expected_revision)
         except IntegrityError as exc:
             if _constraint(exc) == "uq_settings_connections_tenant_name":
                 raise ConnectionNameConflict(name) from exc
@@ -645,16 +660,13 @@ class SourceStore:
         try:
             with self._engine.begin() as conn:
                 row = conn.execute(
-                    text(
-                        "INSERT INTO kb_sources (tenant_id, id, knowledge_base_id, connection_id, name, kind,"
-                        " provider, config, enabled) VALUES (:t, :id, CAST(:kb AS uuid), :c, :name, :kind,"
-                        " :provider, CAST(:config AS jsonb), :enabled) RETURNING " + _cols(Source)
-                    ),
-                    {
-                        "t": tenant_id, "id": str(uuid.uuid4()), "kb": str(knowledge_base_id), "c": connection_id,
-                        "name": name, "kind": kind, "provider": provider, "config": json.dumps(config or {}),
-                        "enabled": enabled,
-                    },
+                    insert(KbSourceModel.__table__)
+                    .values(
+                        tenant_id=tenant_id, id=str(uuid.uuid4()), knowledge_base_id=str(knowledge_base_id),
+                        connection_id=connection_id, name=name, kind=kind, provider=provider, config=config or {},
+                        enabled=enabled,
+                    )
+                    .returning(*_cols(KbSourceModel, Source))
                 ).one()
         except IntegrityError as exc:
             constraint = _constraint(exc)
@@ -666,21 +678,21 @@ class SourceStore:
         return _build(Source, row)
 
     def get(self, tenant_id: str, source_id: str) -> Source | None:
+        table = KbSourceModel.__table__
         with self._engine.connect() as conn:
             row = conn.execute(
-                text(f"SELECT {_cols(Source)} FROM kb_sources WHERE tenant_id = :t AND id = :id"),
-                {"t": tenant_id, "id": source_id},
+                select(*_cols(KbSourceModel, Source))
+                .where(table.c.tenant_id == tenant_id, table.c.id == source_id)
             ).first()
         return _build(Source, row) if row else None
 
     def list_for_kb(self, tenant_id: str, knowledge_base_id: str) -> list[Source]:
+        table = KbSourceModel.__table__
         with self._engine.connect() as conn:
             rows = conn.execute(
-                text(
-                    f"SELECT {_cols(Source)} FROM kb_sources WHERE tenant_id = :t"
-                    " AND knowledge_base_id = CAST(:kb AS uuid) ORDER BY name, id"
-                ),
-                {"t": tenant_id, "kb": str(knowledge_base_id)},
+                select(*_cols(KbSourceModel, Source))
+                .where(table.c.tenant_id == tenant_id, table.c.knowledge_base_id == str(knowledge_base_id))
+                .order_by(table.c.name, table.c.id)
             ).all()
         return [_build(Source, r) for r in rows]
 
@@ -695,27 +707,20 @@ class SourceStore:
         expected_revision: int | None = None,
     ) -> Source | None:
         """RevisionMismatch when `expected_revision` is given and the source has moved on."""
-        sets, params = ["updated_at = now()", REVISION_SET], {"t": tenant_id, "id": source_id}
-        if name is not None:
-            sets.append("name = :name")
-            params["name"] = name
-        if config is not None:
-            sets.append("config = CAST(:config AS jsonb)")
-            params["config"] = json.dumps(config)
-        if enabled is not None:
-            sets.append("enabled = :enabled")
-            params["enabled"] = enabled
+        table = KbSourceModel.__table__
+        changes = {
+            column: value
+            for column, value in (("name", name), ("config", config), ("enabled", enabled))
+            if value is not None
+        }
         try:
             with self._engine.begin() as conn:
                 row = conn.execute(
-                    text(
-                        f"UPDATE kb_sources SET {', '.join(sets)} WHERE tenant_id = :t AND id = :id"
-                        f"{guard_sql(expected_revision, params)} RETURNING {_cols(Source)}"
-                    ),
-                    params,
+                    _guarded_update(table, tenant_id, source_id, changes, expected_revision)
+                    .returning(*_cols(KbSourceModel, Source))
                 ).first()
                 if row is None:
-                    explain_empty_update(conn, "kb_sources", tenant_id, source_id, expected_revision)
+                    explain_empty_update(conn, table, tenant_id, source_id, expected_revision)
         except IntegrityError as exc:
             if _constraint(exc) == "uq_kb_sources_tenant_kb_name":
                 raise SourceNameConflict(name) from exc
@@ -798,22 +803,22 @@ class SyncStore:
         return got
 
     def get_by_run(self, tenant_id: str, run_id: str) -> Sync | None:
+        table = KbSourceSyncModel.__table__
         with self._engine.connect() as conn:
             row = conn.execute(
-                text(f"SELECT {_cols(Sync)} FROM kb_source_syncs WHERE tenant_id = :t AND run_id = :run"),
-                {"t": tenant_id, "run": str(run_id)},
+                select(*_cols(KbSourceSyncModel, Sync))
+                .where(table.c.tenant_id == tenant_id, table.c.run_id == str(run_id))
             ).first()
         return _build(Sync, row) if row else None
 
     def list_for_source(self, tenant_id: str, source_id: str, limit: int) -> list[Sync]:
         """Newest first."""
+        table = KbSourceSyncModel.__table__
         with self._engine.connect() as conn:
             rows = conn.execute(
-                text(
-                    f"SELECT {_cols(Sync)} FROM kb_source_syncs WHERE tenant_id = :t AND source_id = :s"
-                    " ORDER BY started_at DESC, id DESC LIMIT :n"
-                ),
-                {"t": tenant_id, "s": source_id, "n": max(0, int(limit))},
+                select(*_cols(KbSourceSyncModel, Sync))
+                .where(table.c.tenant_id == tenant_id, table.c.source_id == source_id)
+                .order_by(table.c.started_at.desc(), table.c.id.desc()).limit(max(0, int(limit)))
             ).all()
         return [_build(Sync, r) for r in rows]
 
@@ -901,7 +906,6 @@ class RecordStore:
             "src_at": source_updated_at, "hash": hashlib.sha256(body.encode("utf-8")).hexdigest(), "payload": body,
             "at": observed_at,
         }
-        key = "tenant_id = :t AND source_id = :s AND external_id = :ext AND record_type = :type"
         try:
             with self._engine.begin() as conn:
                 inserted = conn.execute(
@@ -918,14 +922,19 @@ class RecordStore:
                     text(
                         "UPDATE kb_source_records SET raw_payload = CAST(:payload AS jsonb), content_hash = :hash,"
                         " source_updated_at = :src_at, observed_at = :at, status = 'active'"
-                        f" WHERE {key} AND (content_hash <> :hash OR status <> 'active') RETURNING 1"
+                        " WHERE tenant_id = :t AND source_id = :s AND external_id = :ext AND record_type = :type"
+                        " AND (content_hash <> :hash OR status <> 'active') RETURNING 1"
                     ),
                     params,
                 ).first()
                 if changed is not None:
                     return "updated"
                 conn.execute(
-                    text(f"UPDATE kb_source_records SET observed_at = :at WHERE {key} AND observed_at < :at"), params
+                    text(
+                        "UPDATE kb_source_records SET observed_at = :at WHERE tenant_id = :t AND source_id = :s"
+                        " AND external_id = :ext AND record_type = :type AND observed_at < :at"
+                    ),
+                    params,
                 )
                 return "unchanged"
         except IntegrityError as exc:
@@ -952,13 +961,13 @@ class RecordStore:
             ).first() is not None
 
     def get(self, tenant_id: str, source_id: str, external_id: str, record_type: str) -> SourceRecord | None:
+        table = KbSourceRecordModel.__table__
         with self._engine.connect() as conn:
             row = conn.execute(
-                text(
-                    f"SELECT {_cols(SourceRecord)} FROM kb_source_records WHERE tenant_id = :t AND source_id = :s"
-                    " AND external_id = :ext AND record_type = :type"
-                ),
-                {"t": tenant_id, "s": source_id, "ext": external_id, "type": record_type},
+                select(*_cols(KbSourceRecordModel, SourceRecord)).where(
+                    table.c.tenant_id == tenant_id, table.c.source_id == source_id,
+                    table.c.external_id == external_id, table.c.record_type == record_type,
+                )
             ).first()
         return _build(SourceRecord, row) if row else None
 
@@ -1032,40 +1041,49 @@ class EntityStore:
     ) -> Entity:
         """By `(source, entity_type, canonical_name)`; lifecycle and attributes are overwritten. ValueError for a
         source that is not this tenant's."""
+        table = KbEntityModel.__table__
+        statement = pg_insert(table).values(
+            tenant_id=tenant_id, id=str(uuid.uuid4()), source_id=source_id, entity_type=entity_type,
+            canonical_name=canonical_name, lifecycle_status=lifecycle_status, attributes=attributes or {},
+        )
+        statement = statement.on_conflict_do_update(
+            index_elements=[table.c.tenant_id, table.c.source_id, table.c.entity_type, table.c.canonical_name],
+            set_={
+                "lifecycle_status": statement.excluded.lifecycle_status,
+                "attributes": statement.excluded.attributes,
+                "updated_at": func.now(),
+            },
+        ).returning(*_cols(KbEntityModel, Entity))
         try:
             with self._engine.begin() as conn:
-                row = conn.execute(
-                    text(
-                        "INSERT INTO kb_entities (tenant_id, id, source_id, entity_type, canonical_name,"
-                        " lifecycle_status, attributes) VALUES (:t, :id, :s, :type, :name, :life,"
-                        " CAST(:attrs AS jsonb)) ON CONFLICT (tenant_id, source_id, entity_type, canonical_name)"
-                        " DO UPDATE SET lifecycle_status = EXCLUDED.lifecycle_status, attributes = EXCLUDED.attributes,"
-                        " updated_at = now() RETURNING " + _cols(Entity)
-                    ),
-                    {"t": tenant_id, "id": str(uuid.uuid4()), "s": source_id, "type": entity_type,
-                     "name": canonical_name, "life": lifecycle_status, "attrs": canonical_json(attributes or {})},
-                ).one()
+                row = conn.execute(statement).one()
         except IntegrityError as exc:
             raise ValueError("source not found") from exc
         return _build(Entity, row)
 
     def get_entity(self, tenant_id: str, entity_id: str) -> Entity | None:
+        table = KbEntityModel.__table__
         with self._engine.connect() as conn:
             row = conn.execute(
-                text(f"SELECT {_cols(Entity)} FROM kb_entities WHERE tenant_id = :t AND id = :id"),
-                {"t": tenant_id, "id": entity_id},
+                select(*_cols(KbEntityModel, Entity))
+                .where(table.c.tenant_id == tenant_id, table.c.id == entity_id)
             ).first()
         return _build(Entity, row) if row else None
 
     def find_by_identifier(self, tenant_id: str, source_id: str, scheme: str, value: str) -> Entity | None:
+        entities, identifiers = KbEntityModel.__table__, KbEntityIdentifierModel.__table__
         with self._engine.connect() as conn:
             row = conn.execute(
-                text(
-                    f"SELECT {_cols(Entity, 'e.')} FROM kb_entities e JOIN kb_entity_identifiers i"
-                    " ON i.tenant_id = e.tenant_id AND i.entity_id = e.id"
-                    " WHERE e.tenant_id = :t AND e.source_id = :s AND i.scheme = :scheme AND i.value = :v LIMIT 1"
-                ),
-                {"t": tenant_id, "s": source_id, "scheme": scheme, "v": value},
+                select(*_cols(KbEntityModel, Entity))
+                .join_from(
+                    KbEntityModel.__table__, identifiers,
+                    and_(identifiers.c.tenant_id == entities.c.tenant_id, identifiers.c.entity_id == entities.c.id),
+                )
+                .where(
+                    entities.c.tenant_id == tenant_id, entities.c.source_id == source_id,
+                    identifiers.c.scheme == scheme, identifiers.c.value == value,
+                )
+                .limit(1)
             ).first()
         return _build(Entity, row) if row else None
 
@@ -1110,7 +1128,7 @@ class EntityStore:
             unknown = set(row) - set(_PARAM_FIELDS)
             if unknown or not all(k in row for k in ("canonical_name", "source_name", "value_type")):
                 raise ValueError("invalid parameter row")
-            params.append({"t": tenant_id, "e": entity_id, "id": str(uuid.uuid4()),
+            params.append({"tenant_id": tenant_id, "entity_id": entity_id, "id": str(uuid.uuid4()),
                            **{k: row.get(k) for k in _PARAM_FIELDS}})
         try:
             with self._engine.begin() as conn:
@@ -1119,27 +1137,17 @@ class EntityStore:
                     {"t": tenant_id, "e": entity_id},
                 )
                 if params:
-                    conn.execute(
-                        text(
-                            "INSERT INTO kb_entity_parameters (tenant_id, id, entity_id, "
-                            + ", ".join(_PARAM_FIELDS)
-                            + ") VALUES (:t, :id, :e, "
-                            + ", ".join(f":{f}" for f in _PARAM_FIELDS)
-                            + ")"
-                        ),
-                        params,
-                    )
+                    conn.execute(insert(KbEntityParameterModel.__table__), params)
         except IntegrityError as exc:
             raise ValueError("invalid parameters or entity not found") from exc
 
     def list_parameters(self, tenant_id: str, entity_id: str) -> list[dict[str, Any]]:
+        table = KbEntityParameterModel.__table__
         with self._engine.connect() as conn:
             rows = conn.execute(
-                text(
-                    f"SELECT {', '.join(_PARAM_FIELDS)} FROM kb_entity_parameters"
-                    " WHERE tenant_id = :t AND entity_id = :e ORDER BY canonical_name, source_name"
-                ),
-                {"t": tenant_id, "e": entity_id},
+                select(*(table.c[f] for f in _PARAM_FIELDS))
+                .where(table.c.tenant_id == tenant_id, table.c.entity_id == entity_id)
+                .order_by(table.c.canonical_name, table.c.source_name)
             ).all()
         return [dict(r._mapping) for r in rows]
 
@@ -1174,13 +1182,13 @@ class EntityStore:
         return row is not None
 
     def get_document(self, tenant_id: str, entity_id: str, document_key: str) -> EntityDocument | None:
+        table = KbEntityDocumentModel.__table__
         with self._engine.connect() as conn:
             row = conn.execute(
-                text(
-                    f"SELECT {_cols(EntityDocument)} FROM kb_entity_documents"
-                    " WHERE tenant_id = :t AND entity_id = :e AND document_key = :k"
-                ),
-                {"t": tenant_id, "e": entity_id, "k": document_key},
+                select(*_cols(KbEntityDocumentModel, EntityDocument)).where(
+                    table.c.tenant_id == tenant_id, table.c.entity_id == entity_id,
+                    table.c.document_key == document_key,
+                )
             ).first()
         return _build(EntityDocument, row) if row else None
 
@@ -1214,13 +1222,15 @@ class EntityStore:
 
     def list_documents(self, tenant_id: str, entity_id: str, relationship: str) -> list[EntityDocument]:
         """Every ledger row of the entity with this relationship, by key."""
+        table = KbEntityDocumentModel.__table__
         with self._engine.connect() as conn:
             rows = conn.execute(
-                text(
-                    f"SELECT {_cols(EntityDocument)} FROM kb_entity_documents"
-                    " WHERE tenant_id = :t AND entity_id = :e AND relationship = :rel ORDER BY document_key"
-                ),
-                {"t": tenant_id, "e": entity_id, "rel": relationship},
+                select(*_cols(KbEntityDocumentModel, EntityDocument))
+                .where(
+                    table.c.tenant_id == tenant_id, table.c.entity_id == entity_id,
+                    table.c.relationship == relationship,
+                )
+                .order_by(table.c.document_key)
             ).all()
         return [_build(EntityDocument, r) for r in rows]
 
@@ -1249,14 +1259,19 @@ class EntityStore:
 
     def pending_documents(self, tenant_id: str, source_id: str, limit: int) -> list[EntityDocument]:
         """Documents of the source's entities still `discovered` (not queued, not failed), oldest first."""
+        documents, entities = KbEntityDocumentModel.__table__, KbEntityModel.__table__
         with self._engine.connect() as conn:
             rows = conn.execute(
-                text(
-                    f"SELECT {_cols(EntityDocument, 'd.')} FROM kb_entity_documents d JOIN kb_entities e"
-                    " ON e.tenant_id = d.tenant_id AND e.id = d.entity_id"
-                    " WHERE d.tenant_id = :t AND e.source_id = :s AND d.status = 'discovered'"
-                    " ORDER BY d.discovered_at, d.document_key LIMIT :n"
-                ),
-                {"t": tenant_id, "s": source_id, "n": max(0, int(limit))},
+                select(*_cols(KbEntityDocumentModel, EntityDocument))
+                .join_from(
+                    documents, entities,
+                    and_(entities.c.tenant_id == documents.c.tenant_id, entities.c.id == documents.c.entity_id),
+                )
+                .where(
+                    documents.c.tenant_id == tenant_id, entities.c.source_id == source_id,
+                    documents.c.status == "discovered",
+                )
+                .order_by(documents.c.discovered_at, documents.c.document_key)
+                .limit(max(0, int(limit)))
             ).all()
         return [_build(EntityDocument, r) for r in rows]

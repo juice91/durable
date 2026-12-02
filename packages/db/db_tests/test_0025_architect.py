@@ -29,7 +29,7 @@ def _columns(conn, table: str) -> set[str]:
 
 
 def test_head_is_the_kb_sources_revision_after_0025():
-    assert head_revisions() == {"0057_connected_accounts"}
+    assert head_revisions() == {"0062_import_resolutions"}
 
 
 def test_upgrade_adds_the_columns_and_downgrade_removes_them():

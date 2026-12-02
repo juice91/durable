@@ -38,6 +38,8 @@ workflow may use and brings these tools:
 | Tool | What it does | Can ask a person |
 | --- | --- | --- |
 | `workflows__list`, `workflows__get` | The workflows the run may read; `mine` marks the ones the agent created | no |
+| `workflows__runs`, `workflows__run_detail` | [Why runs failed](#why-a-run-failed): recent runs, the failing step, its error code and class | no |
+| `workflows__ask_architect` | [Hand a problem in a workflow's definition to the Architect](#handing-a-problem-to-the-architect), which saves a fixed draft | no |
 | `workflows__save_draft` | Create a draft, or replace one | no |
 | `workflows__validate` | The checks and warnings of a publish, publishing nothing, and whether it would ask | no |
 | `workflows__publish` | Publish the draft | yes |
@@ -74,6 +76,74 @@ So a routine that runs on a schedule can look at results, and changes happen in 
 audit row, `agent_workflow.<action>`, naming the run (and the key). Newly used MCP servers and secrets still need
 [agent-bound grants](../iam.md#agent-and-workflow-grants): the approval card of a publish lists them and an admin's
 approval grants them. A `secret:<name>` in a draft stays a reference; these tools never read a value.
+
+## Why a run failed
+
+| Tool | Answers |
+| --- | --- |
+| `workflows__runs` | The newest runs of one workflow (`limit` 1 to 50, default 20; filters `status` and `since`): status, times and, for a failed run, its `failure`. `more` says older ones were left out. `summary` is below |
+| `workflows__run_detail` | One run: its `failure`, the step timeline (the last 100 step executions; `truncated` says earlier ones were left out) with each step's status, times and, for a failed one, `error_code`, `error` and `classification`, and the workflow's `summary` |
+
+A `failure` is `step_id`, `step_type`, `tool_id`, `error_code`, `classification` and `error`. A failed loop names the
+body step that failed. `error` is the platform's own short message, with credential-shaped text redacted: a tool's own
+words, a child run's message and a refused call's detail are left out. Neither tool returns step inputs or outputs. Both
+read what the run acts for may [read](#who-the-tools-act-as): a run of a workflow it may not read, and an agent run, are
+`Run not found`. They never ask a person and change nothing.
+
+`summary` counts the workflow's failed runs in the last 24 hours and 7 days (`failures_24h`, `failures_7d`), the
+`consecutive_failures` since its last success (at most 50 are read), whether those failures share one class
+(`latest_failures_share_classification`) and the newest one's class (`latest_classification`). A cancelled run is neither
+a failure nor a success, and an evaluation's case runs are not counted.
+
+The **platform** computes the class from the stored error code and error text, never a model:
+
+| Class | Means | Examples |
+| --- | --- | --- |
+| `model_provider` | A model or embedding service is down, silent, refusing the credential or rate limiting | model HTTP 5xx, 401, 403, 404, 429, a timeout, every fallback failed |
+| `external_service` | The target of an `http.request` or MCP call answered with an error or could not be reached | `http_timeout`, `http_connect_failed`, an unavailable MCP server, a step reading the output of a request that was answered 4xx or 5xx |
+| `platform` | The worker, the database or the deployment | `run_stranded`, `internal_error`, `run_not_started`, an MCP server the platform cannot run |
+| `workflow_definition` | The workflow itself | validation, a `$ref` that does not resolve, a schema mismatch, tool arguments, a step or loop limit, an unknown tool or agent |
+| `approval_or_input` | A person or the run's input stopped it | an approval denied or timed out, invalid input, a blocked input |
+| `unknown` | The record does not say | any other code; a model refusing a request as invalid (HTTP 400, 413, 422) |
+
+Changing a workflow cannot fix a `model_provider`, `external_service` or `platform` failure: a Bot reports it.
+`GET /api/v1/runs/{run_id}` carries the same `failure` on a failed run, and Studio's run view names its class.
+
+## Handing a problem to the Architect
+
+A Bot follows the class:
+
+- `model_provider`, `external_service`, `platform`: **report it** plainly (which workflow, which step, the error code,
+  how many recent failures) and change nothing. A model server that does not answer is "the model provider is down", not
+  a reason to redesign the workflow.
+- `workflow_definition`: hand it to the [Architect](../architect.md), or fix it with `workflows__save_draft`.
+
+`workflows__ask_architect(workflow_id, problem, run_id?, confirm?)` is a change: the run must act for a person or an API
+key with `manage`, who may `edit` the workflow and `run` the Architect. The platform decides before any model runs:
+
+| Refused with | When |
+| --- | --- |
+| `infrastructure_failure` | The failure is `model_provider`, `external_service` or `platform`: the failure of `run_id`, or, without one (or when that run did not fail), the failure of the workflow's newest ended run. No Architect run is started |
+| `architect_unavailable` | The tenant's built-in Architect is not set up (a person opens the Architect page once) or is archived |
+| `archived`, `no_draft`, `not_found`, `forbidden` | As for `workflows__save_draft` |
+
+A draft with unpublished changes the Bot did not make answers `needs_confirmation` until it is called with
+`confirm: true`, as `workflows__save_draft` does.
+
+Otherwise the Architect's latest version runs as a **child run** of the call, the way an
+[agent as a tool](agent-tools.md) does (at most 10 minutes, at most 3 hand-offs per run), so it acts for the same person
+or key. The platform writes its task: the workflow's draft, the failing run's class, step and error, the recent failure
+counts and the Bot's `problem`, marked as data. In this run the Architect has its read tools and
+`architect__save_workflow` for **that workflow only** (`handoff_scope` for any other id); it has no tool that publishes,
+schedules, restores or archives, and no [control plane](../architect.md#what-the-architect-can-operate). A workflow that
+has no Architect id gets one, so the Architect's tools can name it. The Architect writes the whole draft in its
+[workflow format](../architect-format.md), so review the changed steps before publishing.
+
+The result is `status` (`drafted` or `unchanged`), `architect_run_id`, `architect_said`, `changed`, and for a change
+`draft` (the revision and the step ids added, removed and changed against the published version) and `publish_card`: the
+`workflows__publish` call that opens the ordinary [approval card](#when-a-person-is-asked), with its reasons. The next
+publish after a hand-off **always asks a person**, under `first_publish` too. A child that failed answers
+`architect_failed` with what the draft is now.
 
 ## When a person is asked
 

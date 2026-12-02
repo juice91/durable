@@ -11,7 +11,9 @@ from kustomize_util import kustomize_docs
 
 ROOT = Path(__file__).resolve().parents[2]
 # The policy engine, the OpenFGA ids and the grant enforcement the shipped ConfigMap selects.
-# How the shipped ConfigMap signs people in: identity chain, membership source, Studio mode.
+# The authentication mode, and how the shipped ConfigMap signs people in: identity chain, membership source, Studio mode.
+# `LOOPBACK_BEARER`: what Studio gives its loopback page (None: nothing; people sign in there too).
+MODE, LOOPBACK_BEARER = "dev", "Bearer dev:studio:operator"
 IDENTITY, MEMBERSHIP, STUDIO_AUTH = "localadmin,apikey,devloopback", "localadmin", "local"
 ISSUER = None  # the public tree's is the operator's replaced one: whatever the export wrote
 POLICY, STORE_ID, MODEL_ID, GRANTS = "openaccess", "", "", "0"
@@ -24,10 +26,10 @@ def _config() -> dict:
     raise AssertionError("no application ConfigMap with EAP_AUTH_MODE")
 
 
-def test_configmap_selects_the_transition_plugins():
+def test_configmap_selects_the_auth_mode_and_the_plugins():
     data = _config()
-    assert data["EAP_AUTH_MODE"] == "dev"
-    # F1: `cfaccess` is gone (every Access person became a `studio` user); the SSH tunnel's dev bearer stays.
+    assert data["EAP_AUTH_MODE"] == MODE
+    # F1: `cfaccess` is gone (every Access person became a `studio` user).
     assert data["EAP_IAM_IDENTITY"] == IDENTITY
     assert data["EAP_IAM_POLICY"] == POLICY
 
@@ -72,15 +74,16 @@ def test_cfaccess_is_not_deployed_and_the_temporary_trust_path_is_gone():
     assert data["EAP_AUDIT_RETENTION_DAYS"] == "400"
 
 
-def test_the_deployed_chain_starts_and_answers_401_to_an_access_jwt_alone_while_the_dev_bearer_works(monkeypatch):
-    """F1 against the plug-ins the ConfigMap selects: an Access JWT identifies nobody, the tunnel's bearer still does."""
+def test_the_deployed_chain_answers_401_to_an_access_jwt_alone_and_to_the_dev_bearer_in_production(monkeypatch):
+    """Against the plug-ins the ConfigMap selects: an Access JWT identifies nobody, and the dev bearer identifies
+    somebody only in a dev-mode deployment, even from a loopback peer."""
     import asyncio
 
     from eap_iam import AuthError, IdentityChain, PluginContext, RequestView
     from eap_iam.registry import installed
 
     data = _config()
-    monkeypatch.setenv("EAP_AUTH_MODE", "dev")
+    monkeypatch.setenv("EAP_AUTH_MODE", data["EAP_AUTH_MODE"])
     factories = installed("eap.iam.identity", {})
     names = data["EAP_IAM_IDENTITY"].split(",")
     chain = IdentityChain([factories[name](PluginContext(engine=None, env=dict(data))) for name in names if name not in ("apikey", "localadmin")])  # those need a database
@@ -91,8 +94,25 @@ def test_the_deployed_chain_starts_and_answers_401_to_an_access_jwt_alone_while_
     with pytest.raises(AuthError) as refused:
         ask({"cf-access-jwt-assertion": "a.b.c"}, "10.42.0.9")
     assert refused.value.status == 401
-    principal = ask({"authorization": "Bearer dev:studio:operator"}, "127.0.0.1")
-    assert (principal.tenant_id, principal.subject, principal.provider) == ("studio", "operator", "loopback-dev")
+    if MODE == "production":
+        with pytest.raises(AuthError) as dev:
+            ask({"authorization": "Bearer dev:studio:operator"}, "127.0.0.1")
+        assert dev.value.status == 401
+    else:
+        principal = ask({"authorization": "Bearer dev:studio:operator"}, "127.0.0.1")
+        assert (principal.tenant_id, principal.subject, principal.provider) == ("studio", "operator", "loopback-dev")
+
+
+def test_the_configmap_passes_the_start_up_checks_of_an_internet_facing_api():
+    from eap_api.external_settings import check_external_startup
+    from eap_api.inbound_guard import check_webhook_startup
+    from eap_iam import check_iam
+
+    data = _config()
+    settings = check_iam({**data, "EAP_IAM_IGNORE_PLUGINS": ""})
+    assert settings.mode == MODE and ",".join(n for n in settings.identity if n != "webhook") == IDENTITY
+    check_webhook_startup(data, auth_mode=settings.mode)
+    check_external_startup(data, auth_mode=settings.mode)
 
 
 def test_the_api_runs_without_proxy_headers_and_migrate_runs_the_plugin_branches():
@@ -115,12 +135,12 @@ def test_studio_gets_the_tunnel_api_url_at_runtime_not_at_build():
     assert "EAP_STUDIO_LOOPBACK_API_URL" not in (ROOT / "deploy" / "docker" / "studio.Dockerfile").read_text()
 
 
-def test_studio_serves_the_dev_bearer_at_runtime_to_loopback_only_never_at_build():
+def test_the_dev_bearer_is_never_built_in_and_studio_gets_one_only_in_a_dev_mode_deployment():
     dockerfile = (ROOT / "deploy" / "docker" / "studio.Dockerfile").read_text()
     assert "NEXT_PUBLIC_EAP_DEV_TOKEN" not in dockerfile and "Bearer dev:" not in dockerfile
     studio = next(d for d in kustomize_docs() if d.get("kind") == "Deployment" and d["metadata"]["name"] == "studio")
     env = {e["name"]: e.get("value") for e in studio["spec"]["template"]["spec"]["containers"][0]["env"]}
-    assert env["EAP_STUDIO_LOOPBACK_DEV_BEARER"] == "Bearer dev:studio:operator"
+    assert env.get("EAP_STUDIO_LOOPBACK_DEV_BEARER") == LOOPBACK_BEARER
 
 
 # ---- OpenFGA wiring for the API and the worker (IAM P2c): present and active since the switch to openfga ----

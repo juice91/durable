@@ -397,7 +397,7 @@ export function SourcesTab({ kbId, kbName }: { kbId: string; kbName: string }) {
     }
   };
 
-  // 412: the source changed elsewhere; 重新載入 shows their version, 覆寫 resends the toggle on top of it.
+  // 412: the source changed elsewhere; Reload shows their version, Overwrite resends the toggle on top of it.
   const conflict = useConflict<Source>({ onSaved: () => void load() });
   const toggle = async (source: Source) => {
     try {

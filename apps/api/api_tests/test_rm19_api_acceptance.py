@@ -23,6 +23,7 @@ from .test_runs import (  # noqa: F401 - fixtures
     stream_settings,
     tenant_of,
 )
+from eap_db.testing import delete_tenant_rows
 
 pytestmark = requires_pg
 
@@ -309,7 +310,6 @@ def test_kb_ingest_trace_over_http(pg, tenant_of):
         assert client.get(f"{API}/runs/{run_id}/trace", headers=h_other).status_code == 404
     finally:
         with app.state.database_engine.begin() as conn:
-            for table in ("execution_events", "run_model_requests"):
-                conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+            delete_tenant_rows(conn, tenant, "execution_events", "run_model_requests")
             conn.execute(text("DELETE FROM runs WHERE tenant_id = :t AND kind = 'kb_ingest'"), {"t": tenant})
             conn.execute(text("DELETE FROM knowledge_bases WHERE tenant_id = :t"), {"t": tenant})

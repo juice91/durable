@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, get_args
 
-from sqlalchemy import and_, or_, select, text
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -33,6 +33,7 @@ from eap_processors import (
     compile_processors,
     new_budget,
 )
+from eap_run_store.statement_timeout import set_local_statement_timeout
 from eap_run_store.store import ExecutionEventModel, RunModel, visible_runs_condition
 from eap_schemas.processors import (
     MAX_PROCESSORS_PER_PHASE,
@@ -278,7 +279,7 @@ class ProcessorService(AccessBound):
         ).limit(limit)
 
         try:
-            db.execute(text(f"SET LOCAL statement_timeout = {RESULTS_STATEMENT_TIMEOUT_MS}"))
+            set_local_statement_timeout(db, RESULTS_STATEMENT_TIMEOUT_MS)
             rows = db.execute(query).all()
         except OperationalError as exc:
             # Nothing was written. Postgres cancels the statement at the timeout with SQLSTATE 57014

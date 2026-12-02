@@ -5,10 +5,19 @@ resources the worker's runtime sweep (every minute) stops a managed server that 
 `EAP_MCP_IDLE_MINUTES` minutes (default 30, 1 to 10080). Its objects stay; only the pod is scaled down. The server
 list shows the state as a pill: **Running**, **Stopped (idle)**, **Starting** or **Failed**.
 
+`EAP_MCP_RUNTIME_SWEEP_SCHEDULE=off` turns idle stop off. Set both variables for the API as well as the worker: a
+managed server's `idle_stop_minutes` in the API (`null` with idle stop off) is what Studio's server form states.
+
 ## Secrets in headers
 
 A header value may be `secret:<name>` or contain one (`Bearer secret:<name>`); the connection test, a direct tool run
 and agent runs open it the same way. See [How a tool call is guarded](tools/guarded-tool-calls.md#mcp-server-headers).
+
+## The Architect can add servers
+
+The built-in Architect installs catalog entries, connects remote servers by `https` URL and enables, disables, starts,
+stops or restarts servers, each only after a person approves the card. Headers and secret variables are
+`secret:<name>` references. See [The Architect](architect.md#mcp-servers).
 
 ## Test starts a stopped server
 

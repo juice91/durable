@@ -1,0 +1,275 @@
+{
+  "id": "api-health-check",
+  "wave": 1,
+  "title": "API health check with one alert",
+  "summary": "Checks an address on a schedule and alerts once when it stops answering, not on every run while it is down.",
+  "shows": [
+    "schedule",
+    "on_error continue",
+    "branch",
+    "workflow.history"
+  ],
+  "licence": "Written by the Durable authors. Licensed under the Apache License 2.0, as the rest of this repository.",
+  "needs": {
+    "secrets": [
+      {
+        "name": "alert-webhook-token",
+        "purpose": "The token of the place alerts are sent to"
+      }
+    ]
+  },
+  "setup": [
+    "Replace https://hooks.example.com/alerts with your alert address.",
+    "Schedule it: an outage longer than a day alerts again once a day has passed without a run."
+  ],
+  "triggers": [
+    {
+      "kind": "schedule",
+      "cron": "*/5 * * * *",
+      "timezone": "UTC",
+      "input": {
+        "health_url": "https://api.example.com/health",
+        "dry": false
+      }
+    }
+  ],
+  "sample_input": {
+    "health_url": "https://api.example.com/health",
+    "dry": true
+  },
+  "agents": [],
+  "workflow": {
+    "name": "API health check with one alert",
+    "id": "api-health-check",
+    "description": "Checks an address on a schedule and alerts once when it stops answering, not on every run while it is down.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "health_url": {
+          "type": "string",
+          "description": "The https address that answers 2xx while the service is healthy"
+        },
+        "dry": {
+          "type": "boolean",
+          "description": "true: do everything except the step that sends or changes something outside"
+        }
+      },
+      "required": [
+        "health_url",
+        "dry"
+      ],
+      "additionalProperties": false
+    },
+    "steps": [
+      {
+        "kind": "tool",
+        "id": "check",
+        "tool": "http.request",
+        "params": {
+          "method": "GET",
+          "url": {
+            "$ref": "input.health_url"
+          },
+          "timeout_s": 10,
+          "max_response_bytes": 4096
+        },
+        "on_error": "continue"
+      },
+      {
+        "kind": "branch",
+        "id": "down_gate",
+        "cases": [
+          {
+            "when": {
+              "any": [
+                {
+                  "op": "exists",
+                  "left": {
+                    "$ref": "steps.check.output.error"
+                  }
+                },
+                {
+                  "op": "ne",
+                  "left": {
+                    "$ref": "steps.check.output.ok"
+                  },
+                  "right": true
+                }
+              ]
+            },
+            "next": "last_state"
+          }
+        ],
+        "default": "ret_healthy"
+      },
+      {
+        "kind": "tool",
+        "id": "last_state",
+        "tool": "workflow.history",
+        "params": {
+          "since_hours": 24,
+          "select": "status",
+          "statuses": [
+            "completed",
+            "skipped"
+          ],
+          "limit": 1,
+          "distinct": false
+        }
+      },
+      {
+        "kind": "branch",
+        "id": "known_gate",
+        "cases": [
+          {
+            "when": {
+              "any": [
+                {
+                  "op": "eq",
+                  "left": {
+                    "$ref": "steps.last_state.output.items.0"
+                  },
+                  "right": "alerted"
+                },
+                {
+                  "op": "eq",
+                  "left": {
+                    "$ref": "steps.last_state.output.items.0"
+                  },
+                  "right": "still_down"
+                }
+              ]
+            },
+            "next": "ret_still_down"
+          }
+        ],
+        "default": "dry_gate"
+      },
+      {
+        "kind": "branch",
+        "id": "dry_gate",
+        "cases": [
+          {
+            "when": {
+              "op": "eq",
+              "left": {
+                "$ref": "input.dry"
+              },
+              "right": true
+            },
+            "next": "ret_dry_run"
+          }
+        ],
+        "default": "alert"
+      },
+      {
+        "kind": "tool",
+        "id": "alert",
+        "tool": "http.request",
+        "params": {
+          "method": "POST",
+          "url": "https://hooks.example.com/alerts",
+          "headers": {
+            "Authorization": "Bearer secret:alert-webhook-token"
+          },
+          "json": {
+            "$template": {
+              "text": "Not healthy: {{ input.health_url }}"
+            }
+          }
+        }
+      },
+      {
+        "kind": "branch",
+        "id": "alert_gate",
+        "cases": [
+          {
+            "when": {
+              "op": "eq",
+              "left": {
+                "$ref": "steps.alert.output.ok"
+              },
+              "right": true
+            },
+            "next": "ret_alerted"
+          }
+        ],
+        "default": "ret_alert_failed"
+      },
+      {
+        "kind": "tool",
+        "id": "ret_alerted",
+        "tool": "workflow.return",
+        "params": {
+          "value": {
+            "status": "alerted"
+          }
+        }
+      },
+      {
+        "kind": "tool",
+        "id": "ret_still_down",
+        "tool": "workflow.return",
+        "params": {
+          "value": {
+            "status": "still_down"
+          },
+          "outcome": "skipped"
+        }
+      },
+      {
+        "kind": "tool",
+        "id": "ret_dry_run",
+        "tool": "workflow.return",
+        "params": {
+          "value": {
+            "status": "dry_run"
+          }
+        }
+      },
+      {
+        "kind": "tool",
+        "id": "ret_healthy",
+        "tool": "workflow.return",
+        "params": {
+          "value": {
+            "status": "healthy"
+          }
+        }
+      },
+      {
+        "kind": "tool",
+        "id": "ret_alert_failed",
+        "tool": "workflow.return",
+        "params": {
+          "value": {
+            "error": {
+              "code": "alert_failed",
+              "message": "the destination refused the alert"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "eval": {
+    "evaluators": [],
+    "cases": [
+      {
+        "name": "dry run checks the address",
+        "input": {
+          "health_url": "https://api.example.com/health",
+          "dry": true
+        },
+        "evaluators": [
+          {
+            "kind": "regex",
+            "field": "status",
+            "pattern": "^(healthy|dry_run|still_down)$",
+            "name": "status"
+          }
+        ]
+      }
+    ]
+  }
+}

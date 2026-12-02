@@ -318,6 +318,7 @@ from contextlib import asynccontextmanager
 import json
 import logging
 from decimal import Decimal
+from functools import partial
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -440,7 +441,7 @@ from eap_worker.agent_messages import AgentQuestionsCapability, deliver_inbox
 from eap_worker.agent_tools import AgentToolsCapability, agent_toolset_for_run
 from eap_worker.workflow_tools import WorkflowToolsCapability, workflow_toolset_for_run
 from eap_worker.control_bridge import control_toolset_for_run
-from eap_worker.workflow_management import management_toolset_for_run
+from eap_worker.workflow_management import ArchitectHandoffCapability, management_toolset_for_run
 from eap_worker.platform_tools import (
     RetrieveNumbering,
     check_no_hidden_tools,
@@ -847,6 +848,7 @@ agent: Agent[WorkerDeps, str] = Agent(
         # Agents as tools: an agent-tool call is a child agent run started and awaited workflow-side
         # (a pass-through for every other tool; steps only for a spec with `agent_tools`).
         AgentToolsCapability(),
+        ArchitectHandoffCapability(),
         # Workflows as tools: a workflow-tool call is a child workflow run started and awaited workflow-side
         # (a pass-through for every other tool; steps only for a spec with `workflow_tools`).
         WorkflowToolsCapability(),
@@ -1778,6 +1780,7 @@ async def _final_structured_output(run_id: str, tenant_id: str, spec: AgentSpec,
 
 from eap_run_store.chat_attachments import ATTACHMENT_CAPABILITIES_KEY  # noqa: E402 (W2.4)
 from eap_worker.attachments import resolve_prompt  # noqa: E402 (W2.4)
+from eap_worker.pdf_text import pdf_as_text  # noqa: E402
 
 
 async def _drive_agent(
@@ -2262,8 +2265,12 @@ async def _run_body(
         if resume is not None:
             for data in resume.events:  # before the first model request (D10)
                 await append_event_step(run_id, tenant_id, f"tool:{data['tool_call_id']}:result", "tool_result", data)
-        # W2.4: the turn's attached files as prompt parts (text files inlined; images and PDFs binary).
-        prompt = await resolve_prompt(rt.run_store.engine, tenant_id, run_id, input_text, model_id, link.get("model_settings")) if input_text else None
+        # W2.4: the turn's attached files as prompt parts (text files inlined; images and PDFs binary,
+        # a PDF as its extracted text for a model without PDF input).
+        prompt = await resolve_prompt(
+            rt.run_store.engine, tenant_id, run_id, input_text, model_id, link.get("model_settings"),
+            partial(pdf_as_text, run_id, tenant_id),
+        ) if input_text else None
         # The processed page context, as user-level reference data of this turn only.
         context_block = render_client_context(context_text)
         if context_block:

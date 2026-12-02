@@ -83,7 +83,7 @@ function JudgeFields({ rubric, onRubric, judge, onChange }: { rubric: string; on
 
 /**
  * Reusable scorers: named checks the worker applies to the finished runs of the agents they are
- * attached to (attach them in an agent's Config panel). Scores appear in the trace's Scores tab.
+ * attached to (attach them in an agent's Editor tab). Scores appear in the trace's Scores tab.
  */
 export function ReusableScorers() {
   // The library belongs to the tenant: creating and deleting a scorer is a tenant `write`.
@@ -156,7 +156,7 @@ export function ReusableScorers() {
       <div>
         <h2 id="reusable-scorers-title" className="text-label font-semibold text-foreground">Reusable scorers</h2>
         <p className="text-caption text-muted-foreground">
-          Checks applied to an agent&apos;s finished runs once you attach them in its Config panel. Each result is recorded on the run and shown in its trace&apos;s Scores tab.
+          Checks applied to an agent&apos;s finished runs once you attach them in its Editor tab. Each result is recorded on the run and shown in its trace&apos;s Scores tab.
         </p>
       </div>
 

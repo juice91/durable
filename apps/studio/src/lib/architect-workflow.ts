@@ -23,13 +23,16 @@ export interface WfAgentStep {
   id: string;
   /** An Architect-made agent's id (slug). */
   agent: string;
-  prompt: string;
+  /** Exactly one of `prompt` and `input`; the form edits a prompt, an `input` object as JSON. */
+  prompt?: string | null;
+  input?: Record<string, unknown> | null;
+  next?: string | null;
 }
 
 export interface WfParallelStep {
   kind: "parallel";
   id: string;
-  branches: WfAgentStep[];
+  branches: WfBranch[];
 }
 
 export interface WfToolStep {
@@ -37,6 +40,8 @@ export interface WfToolStep {
   id: string;
   tool: string;
   params: Record<string, unknown>;
+  next?: string | null;
+  on_error?: "fail" | "continue";
 }
 
 /** Exactly one of `duration` (seconds or ISO 8601) and `until` (a time with an offset). */
@@ -64,7 +69,94 @@ export interface WfCallStep {
   timeout_next?: string;
 }
 
-export type WfStep = WfAgentStep | WfParallelStep | WfToolStep | WfSleepStep | WfCallStep;
+export interface WfBranchStep {
+  kind: "branch";
+  id: string;
+  cases: { when: unknown; next: string }[];
+  default: string;
+}
+
+/** The steps of one iteration, in the same format; `start` is the first step when absent. */
+export interface WfBody {
+  start?: string | null;
+  steps: WfStep[];
+}
+
+interface WfLoopFields {
+  id: string;
+  body: WfBody;
+  next?: string | null;
+}
+
+export interface WfForeachStep extends WfLoopFields {
+  kind: "foreach";
+  /** A list: a whole-value placeholder or `{"$ref": ...}`. */
+  items: string | Record<string, unknown>;
+  max_items: number;
+  concurrency?: number;
+  on_item_error?: "fail" | "collect";
+}
+
+/** Exactly one of `while` and `until`. */
+export interface WfWhileStep extends WfLoopFields {
+  kind: "loop";
+  while?: Record<string, unknown> | null;
+  until?: Record<string, unknown> | null;
+  max_iterations: number;
+  on_max_iterations?: "fail" | "exit";
+  state?: Record<string, unknown> | null;
+  carry?: Record<string, unknown> | null;
+}
+
+/** A wait for a person: exactly one of `timeout` and `deadline`. */
+interface WfWaitFields {
+  id: string;
+  prompt: string;
+  timeout?: number | string | Record<string, unknown> | null;
+  deadline?: string | Record<string, unknown> | null;
+  timeout_next?: string | null;
+  next?: string | null;
+}
+
+export interface WfApprovalStep extends WfWaitFields {
+  kind: "approval";
+  on_timeout?: "fail" | "continue" | "approve" | "reject";
+}
+
+export interface WfInputStep extends WfWaitFields {
+  kind: "input";
+  resume_schema: Record<string, unknown>;
+  on_timeout?: "fail" | "continue" | "default";
+  default_data?: Record<string, unknown> | null;
+}
+
+/** An unfinished part of an imported workflow: it saves, and the workflow cannot be published while it remains. */
+export interface WfTodoStep {
+  kind: "todo";
+  id: string;
+  source_node_type: string;
+  reason: string;
+  next?: string | null;
+}
+
+/** One step a parallel step runs. */
+export type WfBranch = WfAgentStep | WfToolStep | WfSleepStep | WfCallStep | WfTodoStep;
+
+export type WfStep =
+  | WfAgentStep
+  | WfParallelStep
+  | WfToolStep
+  | WfSleepStep
+  | WfCallStep
+  | WfBranchStep
+  | WfForeachStep
+  | WfWhileStep
+  | WfApprovalStep
+  | WfInputStep
+  | WfTodoStep;
+
+/** The placeholder tool a todo step compiles to. */
+export const TODO_TOOL_ID = "import.todo";
 
 export interface WfSpec {
   name: string;
@@ -123,14 +215,33 @@ export function nextStepId(steps: readonly WfStep[], base = "step"): string {
   }
 }
 
+/** The steps inside a step: a parallel step's branches or a loop's body. */
+function nestedSteps(step: WfStep): readonly WfStep[] {
+  if (step.kind === "parallel") return step.branches;
+  if (step.kind === "foreach" || step.kind === "loop") return step.body?.steps ?? [];
+  return [];
+}
+
 export function allStepIds(steps: readonly WfStep[]): string[] {
-  return steps.flatMap((step) => (step.kind === "parallel" ? [step.id, ...step.branches.map((b) => b.id)] : [step.id]));
+  return steps.flatMap((step) => [step.id, ...allStepIds(nestedSteps(step))]);
 }
 
 export function newStep(kind: WfStep["kind"], steps: readonly WfStep[], defaultAgent = ""): WfStep {
   if (kind === "tool") return { kind, id: nextStepId(steps, "tool"), tool: "", params: {} };
   if (kind === "workflow") return { kind, id: nextStepId(steps, "call"), workflow: "", params: {} };
   if (kind === "sleep") return { kind, id: nextStepId(steps, "wait"), duration: "PT1H" };
+  if (kind === "approval") return { kind, id: nextStepId(steps, "approve"), prompt: "", timeout: "P1D" };
+  if (kind === "input") {
+    return { kind, id: nextStepId(steps, "ask"), prompt: "", timeout: "P1D", resume_schema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] } };
+  }
+  if (kind === "foreach" || kind === "loop") {
+    const id = nextStepId(steps, kind === "foreach" ? "each" : "repeat");
+    const inner = nextStepId(steps, "body");
+    if (kind === "foreach") {
+      return { kind, id, items: PLACEHOLDER_PREVIOUS, max_items: 10, body: { steps: [{ kind: "agent", id: inner, agent: defaultAgent, input: { item: { $ref: `loop.${id}.item` } } }] } };
+    }
+    return { kind, id, until: { op: "exists", left: { $ref: `steps.${inner}.output` } }, max_iterations: 3, body: { steps: [{ kind: "agent", id: inner, agent: defaultAgent, prompt: PLACEHOLDER_INPUT }] } };
+  }
   if (kind === "parallel") {
     const first = nextStepId(steps, "branch");
     const second = nextStepId([...steps, { kind: "agent", id: first, agent: "", prompt: "" }], "branch");
@@ -148,103 +259,182 @@ export function newStep(kind: WfStep["kind"], steps: readonly WfStep[], defaultA
 
 // ------------------------------------------------------------------------------ editable rows
 
-/** A step as the form edits it: tool params are JSON text until saved. */
+/** A parallel branch as the form edits it: an agent with a prompt field by field, any other step as JSON. */
+export type WfBranchRow =
+  | { key: string; id: string; agent: string; prompt: string; text?: undefined }
+  | { key: string; id: string; text: string; agent?: undefined; prompt?: undefined };
+
+type WaitRest = Pick<WfInputStep, "deadline" | "timeout_next" | "next" | "default_data"> & { on_timeout?: string };
+
+/** A step as the form edits it: nested values are JSON text until saved. `rest` holds the fields the form does not
+ *  edit, kept for the save. */
 export type WfRow =
-  | { key: string; kind: "agent"; id: string; agent: string; prompt: string }
-  | { key: string; kind: "parallel"; id: string; branches: { key: string; id: string; agent: string; prompt: string }[] }
-  | { key: string; kind: "tool"; id: string; tool: string; paramsText: string }
-  /** `rest`: the fields the form does not edit (version, on_error, next, the deadline's), kept for the save. */
+  | { key: string; kind: "agent"; id: string; agent: string; prompt: string; next?: string | null }
+  | { key: string; kind: "parallel"; id: string; branches: WfBranchRow[] }
+  | { key: string; kind: "tool"; id: string; tool: string; paramsText: string; rest?: Pick<WfToolStep, "next" | "on_error"> }
   | { key: string; kind: "workflow"; id: string; workflow: string; paramsText: string; rest: Pick<WfCallStep, "version" | "on_error" | "next" | "timeout" | "deadline" | "on_timeout" | "timeout_next"> }
   /** `value` is the duration or the time as typed; a $ref or $template stays JSON text. */
-  | { key: string; kind: "sleep"; id: string; mode: "duration" | "until"; value: string; next?: string | null };
+  | { key: string; kind: "sleep"; id: string; mode: "duration" | "until"; value: string; next?: string | null }
+  | { key: string; kind: "foreach"; id: string; items: string; maxItems: string; bodyText: string; rest: Pick<WfForeachStep, "concurrency" | "on_item_error" | "next"> }
+  | { key: string; kind: "loop"; id: string; mode: "while" | "until"; conditionText: string; maxIterations: string; bodyText: string; rest: Pick<WfWhileStep, "on_max_iterations" | "state" | "carry" | "next"> }
+  | { key: string; kind: "approval"; id: string; prompt: string; timeout: string; rest: WaitRest }
+  | { key: string; kind: "input"; id: string; prompt: string; timeout: string; schemaText: string; rest: WaitRest }
+  | { key: string; kind: "todo"; id: string; step: WfTodoStep }
+  /** A step the form has no fields for (a branch step, an agent step with an input object), edited as JSON. */
+  | { key: string; kind: "json"; id: string; stepKind: WfStep["kind"]; text: string };
 
 let rowSeq = 0;
 const rowKey = () => `row-${(rowSeq += 1)}`;
 
+const pretty = (value: unknown) => JSON.stringify(value, null, 2);
+
 function paramsText(params: Record<string, unknown> | undefined): string {
-  return Object.keys(params ?? {}).length === 0 ? "" : JSON.stringify(params, null, 2);
+  return Object.keys(params ?? {}).length === 0 ? "" : pretty(params);
+}
+
+/** A value as the form shows it: text as it is, anything else as JSON. */
+function valueText(value: unknown): string {
+  return typeof value === "string" ? value : value === undefined || value === null ? "" : JSON.stringify(value);
+}
+
+function branchRow(step: WfBranch): WfBranchRow {
+  if ((step.kind ?? "agent") === "agent" && "agent" in step && typeof step.prompt === "string") {
+    return { key: rowKey(), id: step.id, agent: step.agent, prompt: step.prompt };
+  }
+  return { key: rowKey(), id: step.id, text: pretty(step) };
 }
 
 export function rowsFromSteps(steps: readonly WfStep[]): WfRow[] {
   return steps.map((step): WfRow => {
-    if (step.kind === "agent") return { key: rowKey(), kind: "agent", id: step.id, agent: step.agent, prompt: step.prompt };
-    if (step.kind === "sleep") {
-      const mode = step.until !== undefined && step.until !== null ? "until" : "duration";
-      const raw = step[mode];
-      const value = typeof raw === "string" ? raw : raw === undefined || raw === null ? "" : JSON.stringify(raw);
-      return { key: rowKey(), kind: "sleep", id: step.id, mode, value, ...(step.next != null ? { next: step.next } : {}) };
+    const key = rowKey();
+    switch (step.kind) {
+      case "agent":
+        if (typeof step.prompt !== "string") return { key, kind: "json", id: step.id, stepKind: step.kind, text: pretty(step) };
+        return { key, kind: "agent", id: step.id, agent: step.agent, prompt: step.prompt, ...(step.next != null ? { next: step.next } : {}) };
+      case "sleep": {
+        const mode = step.until !== undefined && step.until !== null ? "until" : "duration";
+        return { key, kind: "sleep", id: step.id, mode, value: valueText(step[mode]), ...(step.next != null ? { next: step.next } : {}) };
+      }
+      case "tool": {
+        const { kind, id, tool, params, ...rest } = step;
+        return { key, kind, id, tool, paramsText: paramsText(params), rest };
+      }
+      case "workflow": {
+        const { kind, id, workflow, params, ...rest } = step;
+        return { key, kind, id, workflow, paramsText: paramsText(params), rest };
+      }
+      case "foreach": {
+        const { kind, id, items, max_items, body, ...rest } = step;
+        return { key, kind, id, items: valueText(items), maxItems: String(max_items), bodyText: pretty(body), rest };
+      }
+      case "loop": {
+        const { kind, id, while: whileCondition, until, max_iterations, body, ...rest } = step;
+        const mode = whileCondition ? "while" : "until";
+        return { key, kind, id, mode, conditionText: pretty(whileCondition ?? until ?? {}), maxIterations: String(max_iterations), bodyText: pretty(body), rest };
+      }
+      case "approval": {
+        const { kind, id, prompt, timeout, ...rest } = step;
+        return { key, kind, id, prompt, timeout: valueText(timeout), rest };
+      }
+      case "input": {
+        const { kind, id, prompt, timeout, resume_schema, ...rest } = step;
+        return { key, kind, id, prompt, timeout: valueText(timeout), schemaText: pretty(resume_schema), rest };
+      }
+      case "todo":
+        return { key, kind: "todo", id: step.id, step };
+      case "parallel":
+        return { key, kind: "parallel", id: step.id, branches: step.branches.map(branchRow) };
+      default:
+        return { key, kind: "json", id: step.id, stepKind: step.kind, text: pretty(step) };
     }
-    if (step.kind === "tool") {
-      return { key: rowKey(), kind: "tool", id: step.id, tool: step.tool, paramsText: paramsText(step.params) };
-    }
-    if (step.kind === "workflow") {
-      const { kind, id, workflow, params, ...rest } = step;
-      return { key: rowKey(), kind, id, workflow, paramsText: paramsText(params), rest };
-    }
-    return {
-      key: rowKey(),
-      kind: "parallel",
-      id: step.id,
-      branches: step.branches.map((b) => ({ key: rowKey(), id: b.id, agent: b.agent, prompt: b.prompt })),
-    };
   });
 }
 
 export interface RowsResult {
   steps: WfStep[];
-  /** Row key -> message, for params that are not a JSON object. */
+  /** Row (or branch) key -> message, for text that is not the JSON its field takes. */
   errors: Record<string, string>;
 }
 
-/** The restricted steps of the rows. A tool row whose params are not a JSON object keeps `{}` and reports an error. */
+/** The restricted steps of the rows. Text that is not what its field takes becomes an empty value and an error. */
 export function stepsFromRows(rows: readonly WfRow[]): RowsResult {
   const errors: Record<string, string> = {};
+  const object = (text: string, key: string, what: string): Record<string, unknown> => {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+      errors[key] = `${what} must be a JSON object.`;
+    } catch {
+      errors[key] = `${what}: this is not valid JSON.`;
+    }
+    return {};
+  };
+  /** A duration or a list as typed: a number of seconds, a JSON object ($ref, $template), or the text itself. */
+  const value = (text: string, key: string, numbers: boolean): unknown => {
+    const trimmed = text.trim();
+    if (numbers && /^\d+$/.test(trimmed)) return Number(trimmed);
+    if (trimmed.startsWith("{") && !trimmed.startsWith("{{")) return object(trimmed, key, "The value");
+    return trimmed;
+  };
+  const params = (text: string, key: string) => (text.trim() ? object(text, key, "Parameters") : {});
   const steps = rows.map((row): WfStep => {
-    if (row.kind === "agent") return { kind: "agent", id: row.id, agent: row.agent, prompt: row.prompt };
-    if (row.kind === "sleep") {
-      const text = row.value.trim();
-      let value: unknown = text;
-      if (row.mode === "duration" && /^\d+$/.test(text)) value = Number(text);
-      else if (text.startsWith("{") && !text.startsWith("{{")) {
-        try {
-          value = JSON.parse(text);
-        } catch {
-          errors[row.key] = "The value is not valid JSON.";
-        }
+    switch (row.kind) {
+      case "agent":
+        return { kind: "agent", id: row.id, agent: row.agent, prompt: row.prompt, ...(row.next != null ? { next: row.next } : {}) };
+      case "sleep":
+        return { kind: "sleep", id: row.id, [row.mode]: value(row.value, row.key, row.mode === "duration"), ...(row.next != null ? { next: row.next } : {}) };
+      case "parallel":
+        return {
+          kind: "parallel",
+          id: row.id,
+          branches: row.branches.map((b): WfBranch =>
+            b.text === undefined
+              ? { kind: "agent", id: b.id, agent: b.agent, prompt: b.prompt }
+              : ({ ...object(b.text, b.key, "The branch"), id: b.id } as unknown as WfBranch),
+          ),
+        };
+      case "tool":
+        return { kind: "tool", id: row.id, tool: row.tool, params: params(row.paramsText, row.key), ...row.rest };
+      case "workflow":
+        return { kind: "workflow", id: row.id, workflow: row.workflow, params: params(row.paramsText, row.key), ...row.rest };
+      case "foreach":
+        return {
+          kind: "foreach", id: row.id, items: value(row.items, row.key, false) as string, max_items: Number(row.maxItems),
+          body: object(row.bodyText, row.key, "The body") as unknown as WfBody, ...row.rest,
+        };
+      case "loop":
+        return {
+          kind: "loop", id: row.id, [row.mode]: object(row.conditionText, row.key, "The condition"), max_iterations: Number(row.maxIterations),
+          body: object(row.bodyText, row.key, "The body") as unknown as WfBody, ...row.rest,
+        };
+      case "approval":
+      case "input": {
+        const wait = row.timeout.trim() ? { timeout: value(row.timeout, row.key, true) as string } : {};
+        if (row.kind === "approval") return { kind: "approval", id: row.id, prompt: row.prompt, ...wait, ...row.rest } as WfApprovalStep;
+        return { kind: "input", id: row.id, prompt: row.prompt, ...wait, resume_schema: object(row.schemaText, row.key, "The schema"), ...row.rest } as WfInputStep;
       }
-      return { kind: "sleep", id: row.id, [row.mode]: value, ...(row.next != null ? { next: row.next } : {}) };
+      case "todo":
+        return { ...row.step, id: row.id };
+      default:
+        return { ...object(row.text, row.key, "The step"), id: row.id } as unknown as WfStep;
     }
-    if (row.kind === "parallel") {
-      return { kind: "parallel", id: row.id, branches: row.branches.map((b) => ({ kind: "agent", id: b.id, agent: b.agent, prompt: b.prompt })) };
-    }
-    let params: Record<string, unknown> = {};
-    if (row.paramsText.trim()) {
-      try {
-        const parsed: unknown = JSON.parse(row.paramsText);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) params = parsed as Record<string, unknown>;
-        else errors[row.key] = "Parameters must be a JSON object.";
-      } catch {
-        errors[row.key] = "Parameters are not valid JSON.";
-      }
-    }
-    if (row.kind === "workflow") return { kind: "workflow", id: row.id, workflow: row.workflow, params, ...row.rest };
-    return { kind: "tool", id: row.id, tool: row.tool, params };
   });
   return { steps, errors };
 }
 
 // ------------------------------------------------------------------------------ placeholders
 
-/** The placeholders a step may use: {{input}}, {{previous}} when the step before it has an output, and
- *  {{steps.<id>}} for every earlier step (a parallel step's branches count, the parallel step itself does not). */
+/** The placeholders a step may use: {{input}}, {{previous}} when a step before it left one, and {{steps.<id>}} for
+ *  every earlier step (a parallel step's branches count; the parallel step itself and body steps do not). */
 export function placeholdersFor(steps: readonly WfStep[], index: number): string[] {
   const out = [PLACEHOLDER_INPUT];
   const before = steps.slice(0, index);
-  const last = before.filter((step) => step.kind !== "sleep").pop(); // a sleep step is never {{previous}}
-  if (last && last.kind !== "parallel") out.push(PLACEHOLDER_PREVIOUS);
+  // A sleep step and an approval step are never {{previous}}.
+  const last = before.filter((step) => step.kind !== "sleep" && step.kind !== "approval").pop();
+  if (last && last.kind !== "parallel" && last.kind !== "branch") out.push(PLACEHOLDER_PREVIOUS);
   for (const step of before) {
     if (step.kind === "parallel") out.push(...step.branches.map((b) => `{{steps.${b.id}}}`));
-    else out.push(`{{steps.${step.id}}}`);
+    else if (step.kind !== "branch") out.push(`{{steps.${step.id}}}`);
   }
   return out;
 }
@@ -258,37 +448,68 @@ export interface Preview {
 }
 
 /** The workflow the restricted format compiles to, for the graph preview only (the API compiles the saved
- *  one): top-level steps run in order, a parallel step forks its branches and joins at the next step, so it
- *  cannot be last. Agent ids show the agent's slug. Pure. */
+ *  one): steps run in order unless one names a next, a parallel step forks its branches and joins at the next
+ *  step (so it cannot be last), and a loop holds its body. Agent ids show the agent's slug. Pure. */
 export function compilePreview(spec: Pick<WfSpec, "name" | "description" | "steps">): Preview {
   const problems: Preview["problems"] = [];
-  const steps: WorkflowStep[] = [];
-  const top = spec.steps;
-  top.forEach((step, i) => {
-    const following = i + 1 < top.length ? top[i + 1].id : null;
-    if (step.kind === "agent") {
-      steps.push({ id: step.id, type: "agent", agent_id: step.agent || "(choose an agent)", input: {}, next: following });
-    } else if (step.kind === "tool") {
-      steps.push({ id: step.id, type: "tool", tool_id: step.tool || "(choose a tool)", input: {}, next: following });
-    } else if (step.kind === "workflow") {
-      steps.push({ id: step.id, type: "workflow", workflow_id: step.workflow || "(choose a workflow)", version: step.version ?? null, input: {}, next: step.next === "end" ? null : (step.next ?? following), ...(step.timeout_next ? { on_timeout: "continue" as const, timeout_next: step.timeout_next } : {}) });
-    } else if (step.kind === "sleep") {
-      const when = step.until !== undefined ? { until: step.until as string } : { duration: step.duration as string };
-      steps.push({ id: step.id, type: "sleep", ...when, next: step.next === "end" ? null : (step.next ?? following) });
-    } else {
-      if (following === null) problems.push({ stepId: step.id, message: "A parallel step joins at the step after it, so it cannot be the last step." });
-      steps.push({ id: step.id, type: "parallel", branches: step.branches.map((b) => b.id), join: following ?? "" });
-      for (const b of step.branches) steps.push({ id: b.id, type: "agent", agent_id: b.agent || "(choose an agent)", input: {}, next: null });
+  const graph = (list: readonly WfStep[]): WorkflowStep[] => {
+    const out: WorkflowStep[] = [];
+    list.forEach((step, i) => {
+      const following = i + 1 < list.length ? list[i + 1].id : null;
+      if (step.kind === "parallel") {
+        if (following === null) problems.push({ stepId: step.id, message: "A parallel step joins at the step after it, so it cannot be the last step." });
+        out.push({ id: step.id, type: "parallel", branches: step.branches.map((b) => b.id), join: following ?? "" });
+        for (const branch of step.branches) out.push(one(branch, null));
+      } else {
+        out.push(one(step, following));
+      }
+    });
+    return out;
+  };
+  const one = (step: WfStep, following: string | null): WorkflowStep => {
+    const named = "next" in step ? step.next : undefined;
+    const next = named === "end" ? null : (named ?? following);
+    const branchNext = following === null && named === undefined ? null : next;
+    const timed = "timeout_next" in step && step.timeout_next ? { on_timeout: "continue" as const, timeout_next: step.timeout_next } : {};
+    const body = (loop: WfForeachStep | WfWhileStep) => {
+      const steps = loop.body?.steps ?? [];
+      return { start: loop.body?.start ?? steps[0]?.id ?? "", steps: graph(steps) };
+    };
+    switch (step.kind) {
+      case "tool":
+        return { id: step.id, type: "tool", tool_id: step.tool || "(choose a tool)", input: {}, next: branchNext };
+      case "workflow":
+        return { id: step.id, type: "workflow", workflow_id: step.workflow || "(choose a workflow)", version: step.version ?? null, input: {}, next: branchNext, ...timed };
+      case "sleep": {
+        const when = step.until !== undefined ? { until: step.until as string } : { duration: step.duration as string };
+        return { id: step.id, type: "sleep", ...when, next: branchNext };
+      }
+      case "todo":
+        return { id: step.id, type: "tool", tool_id: TODO_TOOL_ID, input: {}, next: branchNext };
+      case "branch":
+        return { id: step.id, type: "branch", cases: (step.cases ?? []).map((c) => ({ ...c, next: c.next })), default: step.default } as WorkflowStep;
+      case "foreach":
+        return { id: step.id, type: "foreach", items: (typeof step.items === "string" ? { $ref: "input" } : step.items), max_items: step.max_items, body: body(step), next } as unknown as WorkflowStep;
+      case "loop":
+        return { id: step.id, type: "loop", ...(step.while ? { while: step.while } : { until: step.until }), max_iterations: step.max_iterations, body: body(step), next } as unknown as WorkflowStep;
+      case "approval":
+      case "input":
+        return {
+          id: step.id, type: step.kind, prompt: step.prompt, ...(step.timeout != null ? { timeout: step.timeout } : { deadline: step.deadline }),
+          ...(step.kind === "input" ? { resume_schema: step.resume_schema } : {}), next, ...timed,
+        } as unknown as WorkflowStep;
+      default:
+        return { id: step.id, type: "agent", agent_id: ("agent" in step && step.agent) || "(choose an agent)", input: {}, next: branchNext };
     }
-  });
+  };
   return {
     spec: {
       spec_version: 1,
       name: spec.name || "Workflow",
       description: spec.description,
       input_schema: { type: "object", properties: { input: { type: "string" } }, required: ["input"] },
-      steps,
-      start: top[0]?.id ?? "",
+      steps: graph(spec.steps),
+      start: spec.steps[0]?.id ?? "",
     },
     problems,
   };
@@ -395,11 +616,15 @@ export interface StepProblems {
   general: string[];
 }
 
-function findStepIds(steps: readonly WfStep[], match: (s: WfAgentStep | WfToolStep | WfSleepStep | WfCallStep) => boolean): string[] {
+type WfLeaf = WfAgentStep | WfToolStep | WfSleepStep | WfCallStep;
+
+/** The rows that own a matching step: the step itself, a parallel branch, or the loop whose body holds it. */
+function findStepIds(steps: readonly WfStep[], match: (s: WfLeaf) => boolean): string[] {
+  const holds = (step: WfStep): boolean => (nestedSteps(step).length > 0 ? nestedSteps(step).some(holds) : match(step as WfLeaf));
   const ids: string[] = [];
   for (const step of steps) {
-    if (step.kind === "parallel") ids.push(...step.branches.filter(match).map((b) => b.id));
-    else if (match(step)) ids.push(step.id);
+    if (step.kind === "parallel") ids.push(...step.branches.filter(holds).map((b) => b.id));
+    else if (holds(step)) ids.push(step.id);
   }
   return ids;
 }
@@ -463,7 +688,7 @@ export function problemsFor(error: ArchitectApiError, spec: WfSpec): StepProblem
     case "unknown_placeholder": {
       const token = /\{\{[^{}]*\}\}/.exec(detail)?.[0];
       add(
-        token ? findStepIds(steps, (s) => (s.kind === "agent" ? s.prompt.includes(token) : JSON.stringify(s.kind === "tool" || s.kind === "workflow" ? s.params : s).includes(token))) : [],
+        token ? findStepIds(steps, (s) => JSON.stringify(s).includes(token)) : [],
         message.replace(/^unknown_placeholder: /, "Unknown placeholder: "),
       );
       break;

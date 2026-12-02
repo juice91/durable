@@ -6,8 +6,9 @@ import dataclasses
 import uuid
 
 import pytest
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import make_url
+from sqlalchemy.schema import DropSchema
 
 from eap_db import SchemaNotAtHead
 from eap_worker.config import WorkerSettings
@@ -39,5 +40,5 @@ def test_unmigrated_database_fails_fast_and_is_left_untouched():
         assert inspect(admin).get_table_names(schema=schema) == []
     finally:
         with admin.begin() as conn:
-            conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+            conn.execute(DropSchema(schema, cascade=True))
         admin.dispose()

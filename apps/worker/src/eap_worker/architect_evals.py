@@ -24,11 +24,12 @@ import uuid
 from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 
 from eap_processors import Re2PatternError, compile_re2
 from eap_run_store import RunStore
+from eap_run_store.definition_tables import BY_KIND
 from eap_run_store.evals import (
     EvalCaseLimitExceeded,
     EvalCaseNameConflict,
@@ -63,12 +64,12 @@ def _error(code: str, message: str, **extra: Any) -> dict[str, Any]:
 def _target_row(conn: Any, tenant_id: str, target: str, ref: str) -> Any:
     """The tenant's agent or workflow named by slug or uuid (any definition of the tenant, not only the
     Architect's: a test suite changes nothing live), or None."""
-    table = "agents" if target == "agent" else "workflows"
+    table = BY_KIND[target].definitions
     as_id = as_uuid(ref)
-    column, key = ("id", as_id) if as_id is not None else ("slug", ref)
+    column, key = (table.c.id, as_id) if as_id is not None else (table.c.slug, ref)
     return conn.execute(
-        text(f"SELECT id, slug, name, archived FROM {table} WHERE tenant_id = :t AND {column} = :k"),
-        {"t": tenant_id, "k": key},
+        select(table.c.id, table.c.slug, table.c.name, table.c.archived)
+        .where(table.c.tenant_id == tenant_id, column == key)
     ).mappings().first()
 
 
@@ -113,10 +114,10 @@ def _suite_json(suite: Any, target_name: str | None = None) -> dict[str, Any]:
 
 
 def _target_name(engine: Engine, tenant_id: str, kind: str, target_id: str) -> str | None:
-    table = "agents" if kind == "agent" else "workflows"
+    table = BY_KIND["agent" if kind == "agent" else "workflow"].definitions
     with engine.connect() as conn:
         return conn.execute(
-            text(f"SELECT name FROM {table} WHERE tenant_id = :t AND id = :i"), {"t": tenant_id, "i": target_id}
+            select(table.c.name).where(table.c.tenant_id == tenant_id, table.c.id == target_id)
         ).scalar()
 
 

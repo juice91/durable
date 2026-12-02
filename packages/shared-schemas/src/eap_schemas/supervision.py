@@ -32,7 +32,7 @@ from eap_schemas.secrets import is_secret_ref
 # `eap_worker.workflow_management`), authorised by the API as the principal of the run.
 WORKFLOW_MANAGEMENT_TOOL_ID = "workflows.manage"
 WORKFLOW_MANAGEMENT_ACTIONS: tuple[str, ...] = (
-    "list", "get", "save_draft", "validate", "publish", "run_now",
+    "list", "get", "runs", "run_detail", "ask_architect", "save_draft", "validate", "publish", "run_now",
     "schedule_list", "schedule_create", "schedule_pause", "schedule_resume", "schedule_delete",
 )
 # The actions that may need a person's approval first (publishing, activating, and running with a secret reference).
@@ -187,6 +187,17 @@ def _http_footprint(args: Any, path: str, found: dict[str, set[str]]) -> None:
     found["sends"].update(f"{secret}\x00{target}" for secret in secrets for target in targets)
 
 
+def secret_sends(spec: dict[str, Any]) -> set[tuple[str, str]]:
+    """The `(secret name, destination)` pairs of a workflow spec's `http.request` steps; a URL computed at run time is a
+    destination of its own."""
+    return {tuple(pair.split("\x00", 1)) for pair in _footprint([spec])["sends"]}  # type: ignore[misc]
+
+
+def computed_secret_names(spec: dict[str, Any]) -> set[str]:
+    """The templates of a workflow spec that build a secret's name at run time."""
+    return {n for n in _footprint([spec])["computes a new value at run time"] if n.startswith("secret name ")}
+
+
 def _waits_for_a_person(specs: list[dict[str, Any]]) -> bool:
     return any(
         node.get("type") in PERSON_STEP_TYPES and "id" in node
@@ -216,5 +227,5 @@ __all__ = [
     "ChangeApproval", "DigestSpec", "MAX_PAUSE_AFTER", "NOTIFY_EVENTS", "NotifyEvent", "OnFailureSpec",
     "SupervisionSpec", "WORKFLOW_MANAGEMENT_ACTIONS", "WORKFLOW_MANAGEMENT_GATED_ACTIONS",
     "WORKFLOW_MANAGEMENT_TOOL_ID", "WORKFLOW_MANAGEMENT_TOOL_NAMES", "WORKFLOW_MANAGEMENT_TOOL_PREFIX",
-    "effective_supervision", "widening_reasons",
+    "effective_supervision", "computed_secret_names", "secret_sends", "widening_reasons",
 ]

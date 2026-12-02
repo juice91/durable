@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import (
     RUN_CANCELLED_ERROR,
     ApprovalStore,
@@ -34,8 +35,9 @@ def tenant(engine):
     tenant_id = f"test_tenant_{uuid4().hex[:8]}"
     yield tenant_id
     with engine.begin() as conn:
-        for table in ("pending_approvals", "run_model_requests", "execution_events", "side_effects"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant_id})
+        delete_tenant_rows(
+            conn, tenant_id, "pending_approvals", "run_model_requests", "execution_events", "side_effects",
+        )
         conn.execute(text("DELETE FROM runs WHERE tenant_id = :t AND parent_run_id IS NOT NULL"), {"t": tenant_id})
         conn.execute(text("DELETE FROM runs WHERE tenant_id = :t"), {"t": tenant_id})
 
@@ -484,8 +486,9 @@ def test_tenant_b_cannot_touch_tenant_as_tree_with_the_new_methods(run_store, ev
         assert run_store.get_run(intruder, mine)["status"] == "running"
     finally:
         with engine.begin() as conn:
-            for table in ("pending_approvals", "run_model_requests", "execution_events", "side_effects", "runs"):
-                conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": intruder})
+            delete_tenant_rows(
+                conn, intruder, "pending_approvals", "run_model_requests", "execution_events", "side_effects", "runs",
+            )
 
 
 def test_find_unfinished_cancels_reports_the_owning_tenant(run_store, event_log, tenant, engine):

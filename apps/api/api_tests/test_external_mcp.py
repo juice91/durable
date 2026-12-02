@@ -567,15 +567,15 @@ def test_an_unexpected_error_never_leaks(served: Served, monkeypatch):
     live = served.live()
 
     def boom(*args, **kwargs):
-        raise RuntimeError("host db-1.internal refused")
+        raise RuntimeError("host pg-host.internal refused")
 
     monkeypatch.setattr(ExternalRunService, "list", boom)
     reply = served.tool(live.key, "runs.list")
-    assert reply.error["code"] == "internal" and "db-1" not in json.dumps(reply.data)
+    assert reply.error["code"] == "internal" and "pg-host" not in json.dumps(reply.data)
     monkeypatch.setattr(ExternalRunService, "exports", boom)
     with pytest.raises(Exception) as caught:
         served.tools(live.key)
-    assert "db-1" not in str(caught.value)
+    assert "pg-host" not in str(caught.value)
 
 
 def test_a_refused_client_cannot_fill_the_audit_log_past_its_rate(served: Served, external_env):

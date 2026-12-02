@@ -175,7 +175,7 @@ describe("AgentsListUI published summary", () => {
     expect(within(row).getByText("litellm:gemma4-mlx-bf16")).toBeInTheDocument();
     expect(within(row).queryByText("anthropic:claude-sonnet-5-5")).toBeNull();
     expect(within(row).getByText("v2")).toBeInTheDocument();
-    expect(within(row).getByText("草稿未發佈")).toBeInTheDocument();
+    expect(within(row).getByText("Unpublished draft")).toBeInTheDocument();
     expect(within(row).getByText("1")).toBeInTheDocument();
   });
 
@@ -184,7 +184,7 @@ describe("AgentsListUI published summary", () => {
     const row = screen.getByTestId("agent-row");
     expect(within(row).getByText("anthropic:claude-sonnet-5-5")).toBeInTheDocument();
     expect(within(row).getByText("draft")).toBeInTheDocument();
-    expect(within(row).queryByText("草稿未發佈")).toBeNull();
+    expect(within(row).queryByText("Unpublished draft")).toBeNull();
   });
 });
 

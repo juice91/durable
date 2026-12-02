@@ -33,7 +33,7 @@ router = APIRouter(tags=["models"])
 
 @router.get("/models")
 def list_models(principal: Annotated[Principal, Depends(current_principal)], service: ModelServiceDep) -> JSONResponse:
-    """{"items": [{"id", "provider", "name", "wildcard", "source" ('allowlist' | 'scripted' | 'discovered'), "description", "capabilities" {"image", "pdf", "source" ('gateway' | 'static' | 'assumed')} (absent on a wildcard), "function_calling" (true | false | null, unknown; eap_schemas.tool_calling), "discovery_error"?}]}."""
+    """{"items": [{"id", "provider", "name", "wildcard", "source" ('allowlist' | 'scripted' | 'discovered'), "description", "capabilities" {"image", "pdf", "source" ('declared' | 'static' | 'probe' | 'gateway', an embedding model | 'unknown'), "probed_at" (a probe's)} (absent on a wildcard), "function_calling" (true | false | null, unknown; eap_schemas.tool_calling), "discovery_error"?}]}."""
     return JSONResponse(content=service.models())
 
 

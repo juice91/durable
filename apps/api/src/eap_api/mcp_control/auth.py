@@ -1,8 +1,8 @@
 """Who calls the MCP control endpoint, per request.
 
 `Authorization: Bearer pos_<id>_<secret>` is a tenant API key with the `mcp` scope (read tools) or `manage`
-(which implies it; mutation tools). A key with neither, such as an AG-UI frontend key, is refused with 403 (checked per call in `eap_api.mcp_control.server`). The dev
-bearer works in EAP_AUTH_MODE=dev only, from a loopback peer. A key keeps its `agent_ids` / `workflow_ids` allowlists and its
+(which implies it; mutation tools). A key with neither, such as an AG-UI frontend key, is refused with 403 (checked per call in `eap_api.mcp_control.server`). A
+signed-in person's token works too, within their rights; the dev bearer works in EAP_AUTH_MODE=dev only, from a loopback peer. A key keeps its `agent_ids` / `workflow_ids` allowlists and its
 `allowed_origins`; every request re-reads the key, so a revoked key stops at once. Nothing here logs a key.
 """
 
@@ -37,10 +37,11 @@ def has_manage(principal: AgUiPrincipal) -> bool:
 
 
 def actor_id(principal: AgUiPrincipal) -> str:
-    """Who the audit record names: the key id, `architect-run:<run id>` or `dev:<user>`."""
+    """Who the audit record names: the key id, `architect-run:<run id>`, `user:<id>` for a signed-in person or
+    `dev:<user>` for the dev bearer."""
     if principal.kind == "architect_run":
         return str(principal.user_id)
-    return principal.key_id or f"dev:{principal.user_id}"
+    return principal.key_id or f"{principal.kind}:{principal.user_id}"
 
 
 async def authenticate(

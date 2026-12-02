@@ -56,8 +56,10 @@ TERMINAL = {"completed", "failed", "needs_attention"}
 # that port fails in getaddrinfo with "[Errno 8] nodename nor servname provided". This tree's
 # launcher writes the line and its newline in one call.
 # Steps this build's workflows record that the previous build's did not: `eap.record_spans` materialises
-# the trace spans when a run finishes (056dca3, after the previous build).
-ADDED_SINCE_PREVIOUS_BUILD = frozenset({"eap.record_spans"})
+# the trace spans when a run finishes (056dca3, after the previous build). `DBOS.patch-guarded-tool-calls` is the
+# marker a run with tools records when it takes the guarded-call rule (eap_worker.workflow; it is no operation, and a
+# run of the previous build recovers without it). Named one by one: a new patch marker fails here until it is listed.
+ADDED_SINCE_PREVIOUS_BUILD = frozenset({"eap.record_spans", "DBOS.patch-guarded-tool-calls"})
 API_LAUNCHER = REPO_ROOT / "tests" / "recovery" / "api_server.py"
 
 

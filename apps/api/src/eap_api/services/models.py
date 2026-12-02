@@ -13,14 +13,20 @@ from typing import Any
 from eap_api import model_discovery
 from eap_api.services.errors import NotFound
 from eap_api.services.model_catalog import SCRIPTED_TEST_MODELS, model_items  # noqa: F401 - re-exported
+from eap_api.services.model_probes import IMAGE
 from eap_api.services.run_filters import plain_refusals
+from eap_run_store import ModelProbeStore
 from eap_schemas.models_policy import ModelPolicy
 
 
 @plain_refusals
 class ModelService:
+    def __init__(self, probes: ModelProbeStore | None = None) -> None:
+        self.probes = probes
+
     def models(self) -> dict[str, Any]:
-        return {"items": model_items(ModelPolicy.from_env())}
+        verdicts = {} if self.probes is None else self.probes.verdicts(IMAGE)
+        return {"items": model_items(ModelPolicy.from_env(), verdicts)}
 
     def providers(self) -> dict[str, Any]:
         return {"items": [s.public() for s in model_discovery.all_provider_statuses()]}

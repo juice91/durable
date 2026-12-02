@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from worker_tests.conftest import APP_VERSION, wait_terminal
 from worker_tests.test_tool_approval import wait_waiting
 from worker_tests.test_workflow_run_acceptance import auth_header, workflow_api
@@ -149,8 +150,9 @@ def world_for(worker, client, tenant: str, schema: str):
             yield w
         finally:
             with worker.engine.begin() as conn:
-                for table in ("workflow_schedules", "agent_versions", "agents", "workflow_versions", "workflows"):
-                    conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+                delete_tenant_rows(
+                    conn, tenant, "workflow_schedules", "agent_versions", "agents", "workflow_versions", "workflows",
+                )
 
 
 @pytest.fixture

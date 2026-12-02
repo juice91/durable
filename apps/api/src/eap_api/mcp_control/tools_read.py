@@ -14,7 +14,7 @@ from eap_api.mcp_control.helpers import (
     DEFAULT_PAGE, MAX_REPORT_BYTES, MAX_WAIT_SECONDS, clip, not_found, page, require_agent, require_workflow,
     run_message_service, run_service, schedules, approvals, tenant_run, uid, wait_for_run,
 )
-from eap_api.mcp_control.routing import call_service, call_service_async
+from eap_api.mcp_control.routing import call_service, call_service_async, translate
 from eap_api.mcp_control.server import current_ctx
 
 # Fields of a run kept in a bounded report (never the request context or model settings).
@@ -41,6 +41,36 @@ async def run_report(run_id: str, *, kind: str | None = None) -> dict[str, Any]:
 
 
 def register_tools(tool: Any) -> None:
+    @tool("workflow.import.preview")
+    async def workflow_import_preview(
+        content: str, format: Literal["n8n", "dify"] | None = None, file_name: str | None = None
+    ) -> dict[str, Any]:
+        """Convert an n8n workflow or Dify app file (`content`, its text) into draft definitions and a conversion
+        report without creating anything: what workflow.import would make, what is left open and what setup it needs."""
+        from eap_api.service_deps.workflow_imports import build_workflow_import_service
+        from eap_api.workflows.import_schemas import PreviewImportRequest
+
+        ctx = current_ctx()
+        try:
+            body = PreviewImportRequest(content=content, format=format, file_name=file_name)
+        except ValueError as exc:
+            raise translate(exc) from None
+        return await call_service(
+            ctx, lambda db: build_workflow_import_service(ctx.engine, run_service(ctx)(db)),
+            lambda s: s.preview(ctx.tenant_id, body.content, body.format, body.file_name))
+
+    @tool("workflow.import.resolution")
+    async def workflow_import_resolution(workflow_id: str) -> dict[str, Any]:
+        """What is open in an imported workflow, and the Architect's latest answer per item (resolved, needs_person or
+        not_possible, with any tool proposal), with the original and the current draft."""
+        from eap_api.service_deps.import_resolution import build_import_resolution_service
+
+        ctx = current_ctx()
+        require_workflow(ctx, workflow_id)
+        return await call_service(
+            ctx, lambda db: build_import_resolution_service(db, ctx.engine, run_service(ctx)(db)),
+            lambda s: s.get(ctx.tenant_id, workflow_id))
+
     @tool("agent.list")
     async def agent_list(
         archived: bool = False, include_system: bool = False, limit: int = DEFAULT_PAGE, offset: int = 0,

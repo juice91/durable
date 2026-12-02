@@ -29,7 +29,7 @@ calls. Choose `CHAOS_PART_NUMBERS` accordingly.
 
 ```sh
 export EAP_API=http://localhost:18000      # a port forward to the API
-export EAP_TOKEN=dev:studio:operator       # example for a dev stack
+export EAP_TOKEN=dev:studio:operator       # a dev-mode stack; in production mode, a signed-in admin's access token
 scripts/chaos_demo.sh --dry-run            # prints the plan and the commands, executes nothing
 scripts/chaos_demo.sh
 ```

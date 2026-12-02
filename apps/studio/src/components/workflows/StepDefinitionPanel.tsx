@@ -26,7 +26,7 @@ export interface StepDefinitionPanelProps {
   agent?: StepAgentInfo | null;
   /** Where the step goes next (a branch lists its cases instead). */
   next?: string[];
-  /** The 「說明」 section (a `StepExplanation`), shown near the top; omit for none. */
+  /** The "Explanation" section (a `StepExplanation`), shown near the top; omit for none. */
   explanation?: React.ReactNode;
   onClose: () => void;
   className?: string;
@@ -39,7 +39,7 @@ export function stepJson(step: WorkflowStep): string {
 
 /**
  * The definition view's step card: what the selected step is (its JSON, the tool declaration or the
- * agent, where it goes next, the AI 註解). The run view's `StepIoPanel` shows the same step's run-time
+ * agent, where it goes next, the AI note). The run view's `StepIoPanel` shows the same step's run-time
  * input and output; this one shows the definition. Escape closes it.
  */
 export function StepDefinitionPanel({ step, tool, agent, next = [], explanation, onClose, className }: StepDefinitionPanelProps) {

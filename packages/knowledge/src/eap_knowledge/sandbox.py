@@ -34,7 +34,7 @@ Payload::
      "options": {<chunking.extract>} | null,
      "max_tokens": 512, "overlap_tokens": 64,
      "code": {"language": "python", "path": "pkg/mod.py", "kind": "code"},   (extractor "code" only)
-     "limits": {"max_pdf_pages": 2000, "max_structured_bytes": 2097152}}
+     "limits": {"max_pdf_pages": 2000, "max_structured_bytes": 2097152, "first_pages"?: N (pdf: read only these)}}
 
 Result: ``{"ok": true, "document": {...}, "pages"?: N, "image_only_pages"?: [n, ...]}`` or
 ``{"ok": false, "code": "<extraction error code>", "detail": "<for logs; never document text>"}``.
@@ -319,6 +319,7 @@ def extract_payload(payload: dict[str, Any]) -> dict[str, Any]:
         pdf = extract_pdf(
             data, options, title=title, source_url=source_url,
             max_pages=int(limits.get("max_pdf_pages") or DEFAULT_MAX_PAGES),
+            first_pages=int(limits["first_pages"]) if limits.get("first_pages") else None,
         )
         result.update(document=_document_json(pdf.document), pages=pdf.pages, image_only_pages=list(pdf.image_only_pages))
     elif extractor == "rst":

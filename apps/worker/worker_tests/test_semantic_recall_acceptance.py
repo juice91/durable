@@ -19,6 +19,7 @@ import pytest
 from pydantic_ai.exceptions import ModelHTTPError
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import MemoryStore, TurnText
 from eap_worker.memory import RECALL_BLOCK_END, RECALL_BLOCK_HEADING, RECALL_BLOCK_MAX_BYTES, RECALL_DATA_GUARD
 from eap_worker.models import hash_embedding
@@ -47,8 +48,7 @@ def rt(tenant, worker) -> Iterator[str]:
     yield tenant
     cleanup_tenant(worker.engine, tenant)
     with worker.engine.begin() as conn:
-        for table in ("message_embeddings", "memory_forget_watermarks", "memory_observations"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+        delete_tenant_rows(conn, tenant, "message_embeddings", "memory_forget_watermarks", "memory_observations")
         conn.execute(text("DELETE FROM agent_versions WHERE tenant_id = :t"), {"t": tenant})
         conn.execute(text("DELETE FROM agents WHERE tenant_id = :t"), {"t": tenant})
 

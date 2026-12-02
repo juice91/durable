@@ -28,6 +28,7 @@ from eap_api.services.access import Access, AccessBound
 from eap_api.mcp_servers.models import McpRuntimeModel, McpServerModel, McpServerSecretModel
 from eap_mcp_runtime import McpRuntime, RuntimeHandle
 from eap_run_store.definition_errors import DefinitionConflict, DefinitionError, DefinitionNotFound
+from eap_schemas import settings as platform_settings
 from eap_secrets import SecretsError, load_keyring
 from eap_secrets.outbound import OutboundBlocked, OutboundPolicy
 
@@ -56,6 +57,14 @@ def start_timeout_s() -> float:
     except ValueError:
         value = DEFAULT_START_TIMEOUT_S
     return min(max(value, 0.0), MAX_START_TIMEOUT_S)
+
+
+def idle_stop_minutes() -> int | None:
+    """After how many unused minutes the worker's sweep stops a managed server (EAP_MCP_IDLE_MINUTES); None when the
+    sweep is off (EAP_MCP_RUNTIME_SWEEP_SCHEDULE=off)."""
+    if str(platform_settings.get("EAP_MCP_RUNTIME_SWEEP_SCHEDULE")).lower() == "off":
+        return None
+    return int(platform_settings.get("EAP_MCP_IDLE_MINUTES"))
 
 
 def get_server_or_404(db: Session, tenant_id: str, server_id: uuid.UUID | str) -> McpServerModel:

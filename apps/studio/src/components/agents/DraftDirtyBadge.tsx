@@ -4,10 +4,10 @@ import React from "react";
 import { Badge } from "@/components/ui/Badge";
 import { Tooltip } from "@/components/ui/Tooltip";
 
-export const DRAFT_DIRTY_LABEL = "草稿未發佈";
+export const DRAFT_DIRTY_LABEL = "Unpublished draft";
 
 /**
- * 「草稿未發佈」: the draft differs from the latest published version (the API's `draft_dirty`).
+ * "Unpublished draft": the draft differs from the latest published version (the API's `draft_dirty`).
  * Shared by the agents list and the agent page header. Renders nothing unless `dirty`.
  */
 export function DraftDirtyBadge({ dirty, version }: { dirty?: boolean; version: number | null | undefined }) {
