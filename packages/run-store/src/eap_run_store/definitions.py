@@ -17,7 +17,8 @@ Contract of every function:
 - Another tenant's row reads exactly like a missing one (`DefinitionNotFound`).
 - A refusal is a typed `DefinitionError` (eap_run_store.definition_errors) carrying the status and
   body the API has always answered with.
-- `created_via` (`architect:<run_id>` or `architect-page`, else None) is stored on the new version.
+- `created_via` (`architect:<run_id>` or `architect-page`, else None) is stored on the new version. An agent
+  published together with a workflow carries `workflow:<workflow_id>`, after the publisher's marker if any.
 - `after_lock`, when given, runs once the row lock is held and the archived check passed; the API's
   race tests use it to pause a request inside the lock.
 """
@@ -53,19 +54,24 @@ from eap_run_store.definition_errors import (
     RUNS_ACTIVE,
     DefinitionBadRequest,
     DefinitionConflict,
+    DefinitionError,
     DefinitionInvalid,
     DefinitionNotFound,
 )
 from eap_run_store.schedules import WorkflowScheduleModel
 from eap_run_store.workflow_checks import (
     agent_step_cost_cap_warnings,
+    agent_step_ids,
+    agents_to_publish,
     judge_cost_cap_warnings,
     loop_agent_approval_warnings,
     optional_input_ref_warnings,
     output_ref_checks,
     reference_problems,
     step_id_convention_warnings,
+    unpublished_agent_drafts,
     unpublished_agents,
+    unsafe_tool_warnings,
 )
 from eap_schemas import AgentSpec, canonical_spec_hash
 from eap_schemas.workflows import WorkflowSpec, canonical_workflow_hash
@@ -83,6 +89,22 @@ class Published:
     version: dict[str, Any]
     warnings: list[dict[str, str]]
     revision: int = 0  # the definition row's revision after the write (the ETag the API answers with)
+    # A workflow publish that also publishes agents (`publish_agent`): the agents it published
+    # `[{agent_id, slug, name, version, warnings}]`, and the published agents whose newer draft it left alone
+    # `[{agent_id, slug, name, published_version}]`.
+    published_agents: tuple[dict[str, Any], ...] = ()
+    agent_drafts: tuple[dict[str, Any], ...] = ()
+
+
+# Publishes one agent in the transaction of the workflow publish that asked for it: `(conn, agent_id, created_via)`.
+# The caller's own agent publish (its authorisation and checks around `publish_agent`).
+AgentPublisher = Callable[[Connection, str, str], "Published"]
+
+
+def with_workflow_marker(created_via: str | None, workflow_id: str) -> str:
+    """`created_via` of an agent version published together with a workflow."""
+    marker = f"workflow:{workflow_id}"
+    return marker if created_via is None else f"{created_via}:{marker}"
 
 
 @dataclass(frozen=True)
@@ -402,6 +424,7 @@ def _workflow_problems_and_warnings(
     warnings += judge_cost_cap_warnings(spec)
     warnings += agent_step_cost_cap_warnings(conn, spec, tenant_id)
     warnings += optional_input_ref_warnings(spec)
+    warnings += unsafe_tool_warnings(spec)
     warnings += step_id_convention_warnings(spec)
     if problems:
         unpublished = unpublished_agents(conn, spec, tenant_id)
@@ -413,13 +436,40 @@ def _workflow_problems_and_warnings(
     return warnings
 
 
+def _publish_step_agents(
+    conn: Connection, tenant_id: str, workflow_id: str, spec: WorkflowSpec, publisher: AgentPublisher,
+    created_via: str | None,
+) -> list[dict[str, Any]]:
+    """Publish the draft of every agent a step runs that has no published version; a published agent is never
+    touched. A refused agent publish is raised naming the agent (`agent`), so nothing of this publish stays."""
+    # Every step agent, in id order, FOR NO KEY UPDATE (it covers the FOR SHARE the checks take): an agent publish
+    # or archive of one of them then runs before this publish or after it, and "unpublished" is judged once.
+    ids = agent_step_ids(spec)
+    if ids:
+        conn.execute(
+            text("SELECT id FROM agents WHERE id = ANY(:ids) AND tenant_id = :t ORDER BY id FOR NO KEY UPDATE"),
+            {"ids": ids, "t": tenant_id},
+        ).all()
+    done: list[dict[str, Any]] = []
+    for agent in agents_to_publish(conn, spec, tenant_id):
+        try:
+            result = publisher(conn, agent["agent_id"], with_workflow_marker(created_via, str(workflow_id)))
+        except DefinitionError as exc:
+            raise type(exc)(f"agent '{agent['name']}': {exc.detail}", code=exc.code, **{**exc.extra, "agent": agent}) from None
+        done.append({**agent, "version": result.version["version"], "warnings": result.warnings})
+    return done
+
+
 def publish_workflow(
     conn: Connection, tenant_id: str, workflow_id: str, *, created_by: str, created_via: str | None = None,
-    after_lock: Callable[[], None] | None = None,
+    after_lock: Callable[[], None] | None = None, publish_agent: AgentPublisher | None = None,
 ) -> Published:
     """Publish the draft as the next immutable version (409 when it equals the latest one; 409 for an
     archived workflow). The warnings are AC.9 (refs into unpinned or text agents' output), LP.5
-    (pinned loop body agents with an approval policy) and LP.16 (`cost_cap_unpriced_model`)."""
+    (pinned loop body agents with an approval policy) and LP.16 (`cost_cap_unpriced_model`).
+
+    `publish_agent` (opt-in): first publish, through it and in this transaction, every agent a step runs
+    that has no published version; the caller's rollback takes them all back when anything is refused."""
     workflow = lock_workflow(conn, tenant_id, workflow_id)
     if workflow.archived:
         raise DefinitionConflict(WORKFLOW_ARCHIVED)
@@ -432,6 +482,16 @@ def publish_workflow(
     except ValidationError as exc:
         messages = "; ".join(err["msg"].removeprefix("Value error, ") for err in exc.errors())
         raise DefinitionInvalid(f"draft spec is invalid: {messages}") from None
+    published_agents: list[dict[str, Any]] = []
+    agent_drafts: list[dict[str, Any]] = []
+    try:
+        if publish_agent is not None:
+            agent_drafts = unpublished_agent_drafts(conn, spec, tenant_id)
+            published_agents = _publish_step_agents(conn, tenant_id, workflow_id, spec, publish_agent, created_via)
+    except OperationalError as exc:
+        if getattr(exc.orig, "sqlstate", None) != _DEADLOCK:
+            raise
+        raise DefinitionConflict("concurrent publish, retry") from None
     warnings = _workflow_problems_and_warnings(conn, tenant_id, workflow_id, spec)
 
     spec_hash = canonical_workflow_hash(spec)
@@ -444,7 +504,10 @@ def publish_workflow(
         spec_hash, created_by, created_via,
     )
     warnings += on_workflow_published(conn, tenant_id, workflow_id, spec)
-    return Published(version, warnings, _bump(conn, WORKFLOWS, tenant_id, workflow_id))
+    return Published(
+        version, warnings, _bump(conn, WORKFLOWS, tenant_id, workflow_id),
+        published_agents=tuple(published_agents), agent_drafts=tuple(agent_drafts),
+    )
 
 
 def _workflow_draft_hash(draft_spec: dict | None) -> str | None:
@@ -570,6 +633,7 @@ def set_workflow_archived(
 
 
 __all__ = [
+    "AgentPublisher",
     "ArchiveResult",
     "Published",
     "WORKFLOW_ARCHIVED",
@@ -585,4 +649,5 @@ __all__ = [
     "restore_workflow_version",
     "set_agent_archived",
     "set_workflow_archived",
+    "with_workflow_marker",
 ]

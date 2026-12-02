@@ -65,6 +65,13 @@ describe("draft comparison", () => {
   });
 });
 
+/** Confirm the open dialog, once it has read the agents the draft runs. */
+async function confirmPublish() {
+  const button = within(await screen.findByRole("dialog")).getByRole("button", { name: "Publish v4" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+}
+
 describe("WorkflowDraftBar", () => {
   it("shows no notice when the draft equals the live spec in another key order", () => {
     const live = spec();
@@ -102,11 +109,12 @@ describe("WorkflowDraftBar", () => {
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveTextContent("Publish v4");
     expect(dialog).toHaveTextContent("Added steps: cap_history_24h");
-    expect(fetchMock).not.toHaveBeenCalled();
+    const posted = () => fetchMock.mock.calls.some(([, i]) => i?.method === "POST");
+    expect(posted()).toBe(false);
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(posted()).toBe(false);
     fireEvent.click(screen.getByTestId("workflow-publish"));
-    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Publish v4" }));
+    await confirmPublish();
     await waitFor(() => expect(onChanged).toHaveBeenCalled());
     expect(fetchMock.mock.calls.some(([u, i]) => String(u).endsWith("/versions") && i?.method === "POST")).toBe(true);
     expect(screen.getByTestId("workflow-published-notice")).toHaveTextContent("Published v4");
@@ -119,7 +127,7 @@ describe("WorkflowDraftBar", () => {
       init?.method === "POST" ? json(409, { detail: "draft equals latest" }) : json(200, wf(changedDraft())));
     render(<WorkflowDraftBar workflow={wf(changedDraft())} live={version(spec())} onChanged={onChanged} />);
     fireEvent.click(screen.getByTestId("workflow-publish"));
-    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Publish v4" }));
+    await confirmPublish();
     expect(await screen.findByTestId("workflow-publish-notice")).toHaveTextContent("Nothing to publish: the draft is the same as v3.");
     expect(onChanged).toHaveBeenCalled();
   });
@@ -132,7 +140,7 @@ describe("WorkflowDraftBar", () => {
         : json(200, wf(changedDraft())));
     render(<WorkflowDraftBar workflow={wf(changedDraft())} live={version(spec())} onChanged={onChanged} />);
     fireEvent.click(screen.getByTestId("workflow-publish"));
-    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Publish v4" }));
+    await confirmPublish();
     expect(await screen.findByTestId("workflow-publish-notice")).toHaveTextContent("Someone else changed this workflow");
     expect(onChanged).toHaveBeenCalled();
   });
@@ -142,7 +150,7 @@ describe("WorkflowDraftBar", () => {
     fetchMock.mockImplementation(() => json(200, wf(changedDraft(), { revision: 6 })));
     render(<WorkflowDraftBar workflow={wf(changedDraft())} live={version(spec())} onChanged={onChanged} />);
     fireEvent.click(screen.getByTestId("workflow-publish"));
-    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Publish v4" }));
+    await confirmPublish();
     expect(await screen.findByTestId("workflow-publish-notice")).toHaveTextContent("Someone else changed this workflow");
     expect(fetchMock.mock.calls.some(([, i]) => i?.method === "POST")).toBe(false);
   });

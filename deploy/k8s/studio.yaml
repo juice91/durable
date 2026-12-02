@@ -45,13 +45,16 @@ spec:
           env:
             # Read by the Studio server at request time (an inline runtime-config script), not baked into the build: when the
             # browser is on a loopback origin (a port-forward, the SSH tunnel) it calls this API forward directly. See
-            # apps/studio/src/lib/base-url.ts.
+            # apps/studio/src/lib/base-url.ts. Studio uses it only with no sign-in mode or with `zitadel`; with `local` or
+            # `access` the page calls the API through its own /api rewrite.
             - {name: EAP_STUDIO_LOOPBACK_API_URL, value: "http://127.0.0.1:18000"}
-            # The dev bearer for that same loopback page, also a runtime value: the Studio server includes it in the page
-            # only for a request whose Host is a loopback name, and the API accepts it only in dev mode and only from a
-            # loopback TCP peer. It is not in the built bundle (a CI check greps for it). Remove it when you switch
-            # EAP_AUTH_MODE to `production`: the loopback page then signs people in like the public one.
-            - {name: EAP_STUDIO_LOOPBACK_DEV_BEARER, value: "Bearer dev:studio:operator"}
+            # The dev bearer for that same loopback page, also a runtime value, set only for a dev-mode deployment that has
+            # no Studio sign-in mode: it comes from the ConfigMap key EAP_STUDIO_LOOPBACK_DEV_BEARER, which no shipped
+            # ConfigMap sets (configmap.yaml explains when to). The Studio server publishes it only to a loopback Host and
+            # never when EAP_STUDIO_AUTH is set; the API accepts it only in dev mode and from a loopback TCP peer.
+            - name: EAP_STUDIO_LOOPBACK_DEV_BEARER
+              valueFrom:
+                configMapKeyRef: {name: pydanticos-config, key: EAP_STUDIO_LOOPBACK_DEV_BEARER, optional: true}
             # Sign-in mode and the OIDC settings of Studio's public client (read at request time, never baked in). The
             # switch and the issuer come from the ConfigMap; the client id and the project id are not secret but live
             # with the other ZITADEL values in the deploy secrets and are optional: with either missing `zitadel` mode stays off.

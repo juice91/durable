@@ -28,8 +28,23 @@ export interface ArchitectState {
   workflows: CreatedItem[];
 }
 
+export type ArchitectToolCategory = "general" | "content" | "knowledge" | "integrations" | "people" | "workflow" | "unsafe";
+
+export interface ArchitectToolOption {
+  id: string;
+  title: string;
+  /** What the model reads: long. */
+  description: string;
+  requires_approval: boolean;
+  /** One line for pickers. */
+  summary?: string;
+  category?: ArchitectToolCategory;
+  /** A `workflow` tool only works as a workflow tool step: no agent is offered it. */
+  usable_in?: "agent" | "workflow" | "both";
+}
+
 export interface ArchitectOptions {
-  tools: { id: string; title: string; description: string; requires_approval: boolean }[];
+  tools: ArchitectToolOption[];
   mcp_servers: { id: string; name: string; tools: string[] }[];
   knowledge_bases: { id: string; name: string }[];
   models: { id: string; provider: string; capabilities: { image: boolean; pdf: boolean; source: string } }[];

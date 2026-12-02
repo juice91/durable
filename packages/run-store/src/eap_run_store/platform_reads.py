@@ -328,7 +328,7 @@ def _step_does(step: dict[str, Any]) -> dict[str, Any] | None:
         if not isinstance(params, dict):
             return ""
         # http.request: method + url + reducer name (and details)
-        if tool == "http.request":
+        if tool in ("http.request", "http.request_unsafe"):
             method = params.get("method", "GET")
             url = params.get("url", "")
             summary = f"{method} {url}"

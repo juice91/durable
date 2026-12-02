@@ -624,7 +624,8 @@ describe("the Editor tab saves and the layout reloads", () => {
     openPage("a1", "editor");
     fireEvent.click(await screen.findByTestId("agent-config-toggle")); // Config is closed by default off the Chat tab
     await waitFor(() => expect(screen.getByTestId("config-version")).toHaveTextContent("v2 (latest)"));
-    fireEvent.click(await screen.findByRole("button", { name: "Publish" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Publish v3" }));
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Publish v3 of Support bot?" })).getByRole("button", { name: "Publish v3" }));
     expect(await screen.findByText("Version 3 published")).toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("config-version")).toHaveTextContent("v3 (latest)"));
   });

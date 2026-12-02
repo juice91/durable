@@ -26,7 +26,9 @@ while (($#)); do
     --status) MODE=status; shift ;;
     --rollback) MODE=rollback; shift ;;
     --yes) ASSUME_YES=1; shift ;;
-    *) printf 'Usage: %s [--status | --rollback] [--yes]\n' "$0" >&2; exit 64 ;;
+    --namespace) shift 2 ;; # read by lib.sh; the encryption is the cluster's, the namespace only picks what is checked
+    --namespace=*) shift ;;
+    *) printf 'Usage: %s [--status | --rollback] [--yes] [--namespace NAME]\n' "$0" >&2; exit 64 ;;
   esac
 done
 

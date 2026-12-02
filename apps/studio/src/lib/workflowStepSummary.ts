@@ -88,6 +88,7 @@ function returnDetail(input: Record<string, unknown>): string {
 function toolDetail(toolId: string, input: Record<string, unknown>): string {
   switch (toolId) {
     case "http.request":
+    case "http.request_unsafe":
       return httpDetail(input);
     case "json.query":
       return input.expression === undefined ? "" : cut(inputValueText(input.expression), MAX_EXPRESSION);

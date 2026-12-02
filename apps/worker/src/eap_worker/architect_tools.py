@@ -60,7 +60,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql.expression import Insert, Select, Update
 
 from eap_run_store import RevisionMismatch, ScheduleNameConflict, ScheduleStore, definitions
-from eap_run_store.definition_errors import DefinitionError
+from eap_run_store.definition_errors import DefinitionConflict, DefinitionError
 from eap_run_store.definition_tables import BY_KIND
 from eap_runtime import RunDeps, ToolRegistry, run_side_effect
 from eap_schemas.secrets import SecretArguments
@@ -141,8 +141,8 @@ STEP_KINDS: list[dict[str, Any]] = [
         "fields": {
             "id": "step id",
             "agent": "id of an agent from list_approved_tools.agents (it may still be a draft: the workflow saves, but "
-            "publish_workflow needs a published version of every agent it names, error agent_not_published; publish the "
-            "agent first)",
+            "publish_workflow needs a published version of every agent it names, error agent_not_published; call it with "
+            "publish_agents true to publish the draft ones with it)",
             "prompt": "text with {{input}} / {{previous}} / {{steps.<id>}} placeholders (simple workflows), or",
             "input": "an object of values (see input_values); one string value becomes the agent's whole prompt",
             "next": "optional: a step id, or \"end\"; absent means the following step",
@@ -837,14 +837,53 @@ def archive_agent_sync(engine: Engine, tenant_id: str, id: str, run_id: str | No
     return _apply(engine, AGENTS, tenant_id, id, op)
 
 
-def publish_workflow_sync(engine: Engine, tenant_id: str, id: str, run_id: str | None = None) -> dict[str, Any]:
+def _agent_publisher(
+    tenant_id: str, tool_calling: Any, slugs: dict[str, str]
+) -> definitions.AgentPublisher:
+    """The agent publish of `publish_workflow(publish_agents=True)`: `publish_agent`'s, for the Architect's own
+    agents only. Records each published agent's slug in `slugs`."""
+
+    def publish(conn: Connection, agent_id: str, created_via: str) -> definitions.Published:
+        row = conn.execute(AGENTS.by_id(tenant_id, agent_id)).mappings().first()
+        if row is None or row["builtin"]:
+            raise DefinitionConflict(
+                "the Architect did not make it, so it does not publish it; publish it from its page in Studio",
+                code="not_the_architects",
+            )
+        slugs[agent_id] = row["slug"]
+        return definitions.publish_agent(
+            conn, tenant_id, agent_id, created_by=ARCHITECT_ACTOR, created_via=created_via, tool_calling=tool_calling,
+        )
+
+    return publish
+
+
+def publish_workflow_sync(
+    engine: Engine, tenant_id: str, id: str, run_id: str | None = None, publish_agents: bool = False
+) -> dict[str, Any]:
+    tool_calling = tool_calling_reports() if publish_agents else None  # before the transaction
+    slugs: dict[str, str] = {}
+
     def op(conn: Connection, row: Any) -> dict[str, Any]:
         result = definitions.publish_workflow(
-            conn, tenant_id, str(row["id"]), created_by=ARCHITECT_ACTOR, created_via=_via(run_id)
+            conn, tenant_id, str(row["id"]), created_by=ARCHITECT_ACTOR, created_via=_via(run_id),
+            publish_agent=_agent_publisher(tenant_id, tool_calling, slugs) if publish_agents else None,
         )
-        return _published(id, result)
+        published = _published(id, result)
+        if publish_agents:
+            published["published_agents"] = [
+                {"id": slugs[a["agent_id"]], "name": a["name"], "version": a["version"]} for a in result.published_agents
+            ]
+            published["unpublished_agent_drafts"] = [
+                {"id": a["slug"], "name": a["name"], "published_version": a["published_version"]}
+                for a in result.agent_drafts
+            ]
+        return published
 
-    return _apply(engine, WORKFLOWS, tenant_id, id, op)
+    answer = _apply(engine, WORKFLOWS, tenant_id, id, op)
+    if not publish_agents and answer.get("error", {}).get("code") == "agent_not_published":
+        answer["error"]["message"] += " (call publish_workflow with publish_agents true to publish them with it)"
+    return answer
 
 
 def restore_workflow_version_sync(
@@ -1051,8 +1090,10 @@ async def archive_agent(engine: Engine, tenant_id: str, id: str, *, run_id: str 
     return await asyncio.to_thread(archive_agent_sync, engine, tenant_id, id, run_id)
 
 
-async def publish_workflow(engine: Engine, tenant_id: str, id: str, *, run_id: str | None = None) -> dict[str, Any]:
-    return await asyncio.to_thread(publish_workflow_sync, engine, tenant_id, id, run_id)
+async def publish_workflow(
+    engine: Engine, tenant_id: str, id: str, *, publish_agents: bool = False, run_id: str | None = None
+) -> dict[str, Any]:
+    return await asyncio.to_thread(publish_workflow_sync, engine, tenant_id, id, run_id, publish_agents)
 
 
 async def restore_workflow_version(
@@ -1084,7 +1125,8 @@ def _pure_summary(tool_id: str, args: dict[str, Any]) -> str:
     if tool_id == "architect.archive_agent":
         return f"Archive agent {ident!r}: new runs, conversations and publishes are refused."
     if tool_id == "architect.publish_workflow":
-        return f"Publish the draft of workflow {ident!r} as its next version, live for every run."
+        also = " and of the draft agents it runs" if args.get("publish_agents") else ""
+        return f"Publish the draft of workflow {ident!r}{also} as its next version, live for every run."
     if tool_id == "architect.restore_workflow_version":
         return f"Restore workflow {ident!r} to version {version}: published again as a new version."
     if tool_id == "architect.archive_workflow":
@@ -1147,6 +1189,8 @@ def approval_summary_text(engine: Engine, tenant_id: str, tool_id: str, args: di
     facts: list[str] = []
     agent_publish = kind is AGENTS and ("publish" in tool_id or "restore" in tool_id)
     tool_calling = {"tool_calling": tool_calling_reports()} if agent_publish else {}  # not under the dry run's lock
+    with_agents = tool_id == "architect.publish_workflow" and bool(args.get("publish_agents"))
+    agent_reports = tool_calling_reports() if with_agents else None
 
     def dry(conn: Connection) -> None:
         row, err = _resolve(conn, kind, tenant_id, slug)
@@ -1158,11 +1202,19 @@ def approval_summary_text(engine: Engine, tenant_id: str, tool_id: str, args: di
         try:
             if tool_id.endswith("publish_agent") or tool_id.endswith("publish_workflow"):
                 fn = definitions.publish_agent if kind is AGENTS else definitions.publish_workflow
+                extra = dict(tool_calling)
+                if with_agents:
+                    extra["publish_agent"] = _agent_publisher(tenant_id, agent_reports, {})
                 result = fn(
                     conn, tenant_id, row_id, created_by=ARCHITECT_ACTOR, created_via=ARCHITECT_MARKER_PREFIX,
-                    **tool_calling,
+                    **extra,
                 )
                 new = result.version["version"]
+                facts.extend(
+                    f"Also publishes the draft agent {a['name']!r} as version {a['version']}."
+                    + (f" {_warnings_text(a['warnings'])}" if a["warnings"] else "")
+                    for a in result.published_agents
+                )
                 facts.append(f"Publishes {label} {name!r} as version {new}.")
                 facts.append(_warnings_text(result.warnings))
             elif "restore" in tool_id:
@@ -1217,7 +1269,8 @@ def _engine() -> Engine:
 
 async def _list_approved_tools(ctx: RunContext[RunDeps]) -> dict[str, Any]:
     """What a created agent or workflow may use: tools (with requires_approval), MCP servers and their
-    tools, knowledge bases, models, and the agents and published workflows a workflow step may run. Offer only these."""
+    tools, knowledge bases, models, and the agents and published workflows a workflow step may run. Offer only these.
+    A tool whose usable_in is `workflow` is for a workflow tool step only: never grant it to an agent."""
     return await list_approved_tools(_engine(), ctx.deps.tenant_id)
 
 
@@ -1410,6 +1463,8 @@ async def _gated(
     result, performed = await asyncio.to_thread(run_side_effect, ctx.deps.side_effects, key, call)
     if performed and publish_card and result.get("status") == "published":
         # The publish card's provenance row (a replayed, already recorded call writes none).
+        for agent in result.get("published_agents") or ():
+            await record_provenance(tenant_id, run_id, "agent", str(agent["id"]), "publish", agent["version"])
         await record_provenance(tenant_id, run_id, publish_card, str(result["id"]), "publish", result.get("version"))
     return result
 
@@ -1432,9 +1487,11 @@ async def _archive_agent(ctx: RunContext[RunDeps], id: str) -> dict[str, Any]:
     return await _gated(ctx, archive_agent_sync, id)
 
 
-async def _publish_workflow(ctx: RunContext[RunDeps], id: str) -> dict[str, Any]:
-    """Publish the draft of a workflow you made as its next version (live). A person approves each call."""
-    return await _gated(ctx, publish_workflow_sync, id, publish_card="workflow")
+async def _publish_workflow(ctx: RunContext[RunDeps], id: str, publish_agents: bool = False) -> dict[str, Any]:
+    """Publish the draft of a workflow you made as its next version (live). Set publish_agents when it runs agents you
+    made that are still drafts: their drafts are published with it, all or nothing, and the person's approval card
+    lists them. A person approves each call."""
+    return await _gated(ctx, publish_workflow_sync, id, publish_card="workflow", publish_agents=publish_agents)
 
 
 async def _restore_workflow_version(

@@ -51,11 +51,20 @@ The platform's general HTTP tool: a workflow can call a JSON API with a credenti
 - Architect notes: article pages often answer 301 to a canonical URL (trailing slash, www); set `max_redirects: 3`
   on page fetches to follow these redirects safely, with each hop checked like a new request and constrained to
   the same host or hosts listed in `redirect_allowed_hosts`.
+
+`http.request_unsafe` is the same tool with another reach, for internal services an operator listed in
+EAP_HTTP_UNSAFE_ALLOW_HOSTS (`OutboundPolicy.for_listed_hosts`): http or https, private addresses included, and nothing
+else. Its URL, the `body_from_url` URL and every redirect hop must be on the list, else `host_not_allowed`; a redirect
+still needs the call's `redirect_allowed_hosts` to change host, and a hop from https down to http counts as one. Over
+http a secret the call names travels in plaintext: that is what the operator's list accepts. It does not read
+EAP_MCP_DEV_ALLOW_HOSTS, and with an empty list it reaches nothing (and is offered nowhere). An agent's call of it
+always waits for a person (eap_worker.capabilities); a workflow step using it is warned about at publish.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json as jsonlib
 import logging
 import time
@@ -71,10 +80,12 @@ from pydantic_core import to_jsonable_python
 
 from eap_runtime import RunDeps, ToolRegistry
 from eap_schemas.http_request import http_request_summary
+from eap_schemas.tools import unsafe_http_hosts
 from eap_schemas.tools import (
     HTTP_MAX_REDUCED_RESPONSE_BYTES_CAP,
     HTTP_MAX_RESPONSE_BYTES_CAP,
     TOOL_DECLARATIONS,
+    UNSAFE_HTTP_HOSTS_ENV,
     FeedInput,
     HttpBodySource,
     HttpExtractHtml,
@@ -94,6 +105,7 @@ from eap_worker.guarded_call import secret_values
 log = logging.getLogger("eap_worker.http_tool")
 
 TOOL_ID = "http.request"
+UNSAFE_TOOL_ID = "http.request_unsafe"
 RESPONSE_HEADERS = ("content-type", "content-length", "location", "retry-after", "x-request-id")
 RESPONSE_HEADER_PREFIXES = ("ratelimit-",)
 MAX_HEADER_VALUE_CHARS = 512
@@ -112,12 +124,65 @@ def outbound_policy() -> OutboundPolicy:
     return OutboundPolicy.from_env()
 
 
+def unsafe_outbound_policy() -> OutboundPolicy:
+    """The reach of `http.request_unsafe`: the operator's listed hosts and nothing else. A seam for tests."""
+    return OutboundPolicy.for_listed_hosts(unsafe_http_hosts())
+
+
 def new_client(policy: OutboundPolicy, timeout_s: float) -> httpx2.AsyncClient:
     """The guarded client: redirects are not followed, the proxy environment is ignored. A seam for tests
     (a mock transport)."""
     client = policy.http_client(timeout=httpx2.Timeout(timeout_s))
     client.headers["Accept-Encoding"] = "identity"  # raw bytes are the decoded bytes: the cap is exact
     return client
+
+
+# ------------------------------------------------------------------------------------- reach
+
+_NOT_LISTED = f"the url's host is not listed in {UNSAFE_HTTP_HOSTS_ENV}"
+
+
+@dataclass(frozen=True)
+class _Reach:
+    """What differs between the two tools: the outbound policy, and which URLs each refuses before sending. Each
+    check answers None, or the (code, message) of the refusal."""
+
+    policy: Callable[[], OutboundPolicy]
+    url: Callable[[str], tuple[str, str] | None]
+    source: Callable[[str], tuple[str, str] | None]  # `body_from_url.url`
+    hop: Callable[[str, OutboundPolicy], tuple[str, str] | None]  # a redirect target
+
+
+def _strict_url(url: str) -> tuple[str, str] | None:
+    return None if url.lower().startswith("https://") else ("url_not_https", "the url must start with https://")
+
+
+def _strict_source(url: str) -> tuple[str, str] | None:
+    return None if urlsplit(url).scheme == "https" else (
+        "body_source_rejected", "the body source url must start with https://")
+
+
+def _strict_hop(url: str, policy: OutboundPolicy) -> tuple[str, str] | None:
+    return None if urlsplit(url).scheme == "https" else ("redirect_refused", "redirects must be to https only")
+
+
+def _listed(url: str, policy: OutboundPolicy) -> tuple[str, str] | None:
+    try:
+        policy.check_url(url)
+    except OutboundBlocked as exc:
+        if exc.code == "url_host_not_allowed":
+            return "host_not_allowed", _NOT_LISTED
+        return "outbound_blocked", "the request was refused by the outbound policy"
+    return None
+
+
+_STRICT = _Reach(policy=lambda: outbound_policy(), url=_strict_url, source=_strict_source, hop=_strict_hop)
+_UNSAFE = _Reach(
+    policy=lambda: unsafe_outbound_policy(),
+    url=lambda url: _listed(url, unsafe_outbound_policy()),
+    source=lambda url: _listed(url, unsafe_outbound_policy()),
+    hop=_listed,
+)
 
 
 # ------------------------------------------------------------------------------------- response
@@ -312,19 +377,22 @@ def _rejected(detail: str) -> dict[str, Any]:
     return {"error": {"code": "body_source_rejected", "detail": detail}}
 
 
-async def _fetch_source(source: HttpBodySource, timeout_s: int) -> tuple[bytes, str] | dict[str, Any]:
+async def _fetch_source(reach: _Reach, source: HttpBodySource, timeout_s: int) -> tuple[bytes, str] | dict[str, Any]:
     """The bytes and content type of `source.url`, or a `body_source_rejected` result."""
     try:
         parts = urlsplit(source.url)
         host = (parts.hostname or "").lower()
     except ValueError:
         return _rejected("the body source url is not valid")
-    if parts.scheme != "https" or not host:
+    if not host:
         return _rejected("the body source url must start with https://")
+    if refusal := reach.source(source.url):
+        code, message = refusal
+        return _rejected(message) if code == "body_source_rejected" else _error(code, message)
     if host not in {h.strip().lower() for h in source.allowed_hosts}:
         return _rejected("the body source host is not in allowed_hosts")
     try:
-        async with new_client(outbound_policy(), float(timeout_s)) as client:
+        async with new_client(reach.policy(), float(timeout_s)) as client:
             async with asyncio.timeout(timeout_s):
                 async with client.stream("GET", source.url) as response:
                     if not 200 <= response.status_code < 300:
@@ -384,9 +452,10 @@ CREDENTIAL_HEADERS = ("authorization", "cookie")
 
 
 def _origin(url: str) -> tuple[str, int]:
-    """The host and port of an https URL: what "the same host" compares."""
+    """The host and port of an http(s) URL: what "the same host" compares."""
     parts = urlsplit(url)
-    return (parts.hostname or "").lower(), 443 if parts.port is None else parts.port
+    default = 80 if parts.scheme == "http" else 443
+    return (parts.hostname or "").lower(), default if parts.port is None else parts.port
 
 
 @dataclass
@@ -424,17 +493,20 @@ class _Outgoing:
             self.content = None
 
 
-def _refused(response: httpx2.Response, location: str, variants: list[str], message: str) -> dict[str, Any]:
+def _refused(
+    response: httpx2.Response, location: str, variants: list[str], message: str, code: str = "redirect_refused"
+) -> dict[str, Any]:
     return {
         "status": response.status_code,
         "ok": False,
         "headers": {"location": _header_value("location", location, variants)},
-        "error": {"code": "redirect_refused", "message": message},
+        "error": {"code": code, "message": message},
     }
 
 
 async def _send(
     client: httpx2.AsyncClient,
+    reach: _Reach,
     policy: OutboundPolicy,
     outgoing: _Outgoing,
     chain: list[str],
@@ -460,10 +532,12 @@ async def _send(
                 target_host, target_port = _origin(target_url)
             except ValueError:
                 return _error("redirect_refused", "the redirect location is not a valid URL")
-            if target.scheme != "https":
-                return _error("redirect_refused", "redirects must be to https only")
+            if (refusal := reach.hop(target_url, policy)) and refusal[0] != "host_not_allowed":
+                return _error("redirect_refused", refusal[1])
             if not target_host:
                 return _error("redirect_refused", "the redirect location has no valid host")
+            if refusal:
+                return _refused(response, location, variants, refusal[1], code=refusal[0])
             if hop >= max_redirects:
                 return _refused(response, location, variants, "maximum redirects exceeded")
             # Resolve and check addresses at connect time for every hop
@@ -471,9 +545,11 @@ async def _send(
                 await policy.resolve_checked(target_host, target_port)
             except OutboundBlocked as exc:
                 return _refused(response, location, variants, f"{exc.code}: {exc}")
-            if (target_host, target_port) != _origin(current_url):
+            # https down to http leaves the host too: what was meant for TLS is not repeated in the clear
+            downgrade = target.scheme == "http" and urlsplit(current_url).scheme.lower() == "https"
+            if downgrade or (target_host, target_port) != _origin(current_url):
                 listed = {h.strip().lower() for h in allowed_hosts or []}
-                if (target_host, target_port) != _origin(chain[0]) and target_host not in listed:
+                if (downgrade or (target_host, target_port) != _origin(chain[0])) and target_host not in listed:
                     return _refused(response, location, variants, "redirect host not allowed")
                 if _redact_url(target_url, variants) != target_url:
                     return _refused(response, location, variants, "the redirect location holds a secret value")
@@ -510,8 +586,34 @@ async def http_request(
     ] = None,
 ) -> dict[str, Any]:
     """Send one HTTPS request (see the module docstring)."""
-    if not url.lower().startswith("https://"):
-        return _error("url_not_https", "the url must start with https://")
+    return await _perform(
+        _STRICT, ctx, method, url, headers, query, json, body, timeout_s, max_response_bytes, drop_response_paths,
+        body_from_url, response_query, extract_html, parse_feed, max_redirects, redirect_allowed_hosts,
+    )
+
+
+async def _perform(
+    reach: _Reach,
+    ctx: RunContext[RunDeps],
+    method: str,
+    url: str,
+    headers: dict[str, str] | None = None,
+    query: dict[str, str] | None = None,
+    json: Any = None,
+    body: str | None = None,
+    timeout_s: int = 20,
+    max_response_bytes: int = 65536,
+    drop_response_paths: list[str] | None = None,
+    body_from_url: HttpBodySource | None = None,
+    response_query: HttpResponseQuery | None = None,
+    extract_html: HttpExtractHtml | None = None,
+    parse_feed: HttpParseFeed | None = None,
+    max_redirects: int = 0,
+    redirect_allowed_hosts: list[str] | None = None,
+) -> dict[str, Any]:
+    """The one implementation of both tools; `reach` says where it may send."""
+    if refusal := reach.url(url):
+        return _error(*refusal)
     if (json is not None and body is not None) or (body_from_url is not None and (json is not None or body is not None)):
         return _error("body_conflict", "send json, body or body_from_url, only one")
     if sum(r is not None for r in (response_query, extract_html, parse_feed)) > 1:
@@ -525,7 +627,7 @@ async def http_request(
     content: bytes | None = request["body"].encode("utf-8") if request["body"] is not None else None
     if body_from_url is not None:
         source = body_from_url if isinstance(body_from_url, HttpBodySource) else HttpBodySource.model_validate(body_from_url)
-        fetched = await _fetch_source(source, timeout_s)
+        fetched = await _fetch_source(reach, source, timeout_s)
         if isinstance(fetched, dict):
             return fetched
         content, media = fetched
@@ -540,10 +642,11 @@ async def http_request(
         return to_jsonable_python(result)
 
     try:
-        policy = outbound_policy()
+        policy = reach.policy()
         async with new_client(policy, float(timeout_s)) as client:
             async with asyncio.timeout(timeout_s):
-                result = await _send(client, policy, outgoing, chain, max_redirects, redirect_allowed_hosts, answer, variants)
+                result = await _send(
+                    client, reach, policy, outgoing, chain, max_redirects, redirect_allowed_hosts, answer, variants)
     except Exception as exc:  # noqa: BLE001 - classified; the exception text is never returned
         code = _failure_code(exc)
         log.warning("http.request failed code=%s error_type=%s", code, type(exc).__name__)
@@ -553,8 +656,19 @@ async def http_request(
     return result
 
 
+async def http_request_unsafe(ctx: RunContext[RunDeps], **arguments: Any) -> dict[str, Any]:
+    """Send one request to an operator-listed internal host (see the module docstring)."""
+    return await _perform(_UNSAFE, ctx, **arguments)
+
+
+# The arguments are http.request's own, taken from it so the two cannot differ.
+http_request_unsafe.__signature__ = inspect.signature(http_request)  # type: ignore[attr-defined]
+http_request_unsafe.__annotations__ = dict(http_request.__annotations__)
+
+
 def register_http_tool(registry: ToolRegistry) -> None:
     registry.register(TOOL_DECLARATIONS[TOOL_ID], http_request, approval_summary=http_request_summary)
+    registry.register(TOOL_DECLARATIONS[UNSAFE_TOOL_ID], http_request_unsafe, approval_summary=http_request_summary)
 
 
-__all__ = ["http_request", "register_http_tool"]
+__all__ = ["http_request", "http_request_unsafe", "register_http_tool"]

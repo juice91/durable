@@ -89,6 +89,7 @@ export const NAV = [
           page("tools/index.md", "reference/tools", "All tools"),
           page("tools/guarded-tool-calls.md", "reference/tools/guarded-tool-calls", "How a tool call is guarded"),
           page("tools/http-request.md", "reference/tools/http-request", "http.request"),
+          page("tools/http-request-unsafe.md", "reference/tools/http-request-unsafe", "http.request_unsafe"),
           page("tools/feed-parse.md", "reference/tools/feed-parse", "feed.parse"),
           page("tools/html-extract.md", "reference/tools/html-extract", "html.extract"),
           page("tools/json-query.md", "reference/tools/json-query", "json.query"),

@@ -1,6 +1,6 @@
 """Authenticated tool catalog API tests."""
 
-from eap_schemas.tools import TOOL_DECLARATIONS
+from eap_schemas.tools import TOOL_DECLARATIONS, UNSAFE_TOOL_IDS
 
 
 def test_tool_catalog_requires_authentication(client) -> None:
@@ -29,7 +29,10 @@ def test_tool_catalog_defaults_to_all_tools_allowed(client, auth_header, monkeyp
     assert (sleep["side_effect"], sleep["input_schema"]["properties"]) == (
         False, {"seconds": {"maximum": 120, "minimum": 1, "type": "integer"}})
     assert all(t["allowed"] for t in body[3:])
-    assert {t["id"]: t["summary"] for t in body} == {i: d.summary for i, d in TOOL_DECLARATIONS.items()}
+    # http.request_unsafe exists only while hosts are listed for it (test_http_unsafe_tool_api.py)
+    monkeypatch.delenv("EAP_HTTP_UNSAFE_ALLOW_HOSTS", raising=False)
+    assert {t["id"]: t["summary"] for t in body} == {
+        i: d.summary for i, d in TOOL_DECLARATIONS.items() if i not in UNSAFE_TOOL_IDS}
     assert all(t["summary"] for t in body)
     assert {t["id"]: t["side_effect"] for t in body[3:]}["kb.source.sync"] is True
     assert body[:3] == [

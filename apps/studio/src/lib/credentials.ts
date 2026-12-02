@@ -5,12 +5,13 @@
  *   the request carries the Cloudflare Access cookie (same origin) and cloudflared adds the signed Access JWT, which
  *   only a single-tenant API that lists the `eap-iam-cfaccess` provider identifies.
  * - With `EAP_STUDIO_AUTH=local` the built-in admin signs in (lib/auth/local.ts) and the page sends its bearer.
- * - On a loopback page (a port-forward at `http://127.0.0.1:13000`) of a dev-mode deployment the Studio server publishes a dev bearer as a
+ * - On a loopback page (a port-forward at `http://127.0.0.1:13000`) of a dev-mode deployment with NO sign-in mode
+ *   (EAP_STUDIO_AUTH unset) the Studio server publishes a dev bearer as a
  *   RUNTIME value (`window.__EAP_RUNTIME_CONFIG__.devBearer`, from EAP_STUDIO_LOOPBACK_DEV_BEARER, only for a request
  *   whose Host is a loopback name) and the API accepts it only from a loopback TCP peer. It is honoured here only
- *   on a loopback page, whatever the config says.
- * - With `EAP_STUDIO_AUTH=zitadel` the page signs in through ZITADEL (lib/auth) and sends `Bearer <access token>`; the
- *   loopback page above uses the dev bearer instead only when one is published to it.
+ *   on a loopback page, and never when a sign-in mode is configured (then none is published).
+ * - With `EAP_STUDIO_AUTH=zitadel` the page signs in through ZITADEL (lib/auth) and sends `Bearer <access token>`, on a
+ *   loopback page too.
  * - Development and tests (`NODE_ENV !== "production"`) may still set `NEXT_PUBLIC_EAP_DEV_TOKEN`; that branch is
  *   removed from a production build, so the variable can never reach the bundle.
  */
@@ -23,6 +24,8 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
 /** The runtime dev bearer when the page really is on a loopback origin, else undefined. */
 export function runtimeDevBearer(hostname: string | undefined, runtime: RuntimeConfig | undefined): string | undefined {
   const value = runtime?.devBearer;
+  // A page with a sign-in configured never uses the dev bearer, whatever else was published to it.
+  if (runtime?.auth || runtime?.localSetup) return undefined;
   if (!value || hostname === undefined || !LOOPBACK_HOSTS.has(hostname)) return undefined;
   return value.startsWith("Bearer ") ? value : undefined;
 }

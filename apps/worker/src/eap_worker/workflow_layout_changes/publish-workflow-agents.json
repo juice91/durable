@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "architect.publish_workflow takes an optional publish_agents (default false); without it the tool records the same operations and values, and no earlier run passed it"
+}

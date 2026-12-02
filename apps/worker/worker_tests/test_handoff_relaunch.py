@@ -16,10 +16,12 @@ from sqlalchemy import text
 
 from eap_run_store import CANCEL_EVENT_KEY, RUN_STRANDED_ERROR
 from eap_run_store.handoff_relaunch import RELAUNCH_AUDIT_ACTION, HandoffStore
+from eap_schemas.run_queue import RUN_QUEUE_NAME
 
 # Imported at collection, so the workflow is registered before the session worker launches DBOS.
 from eap_worker import stranded_runs as sweeper
-from eap_worker.run_handoff import hand_off
+from eap_worker.config import KB_INGEST_QUEUE_NAME
+from eap_worker.run_handoff import enqueue_request, hand_off
 from eap_worker.stranded_runs import stranded_runs
 from worker_tests.conftest import APP_VERSION, enqueue_run, event_rows, wait_for, wait_terminal
 from worker_tests.workflow_run_helpers import agent_spec, cleanup_definitions, publish_agent, publish_workflow
@@ -79,6 +81,26 @@ def record_agent_run(worker, tenant, agent_id) -> uuid.UUID:
     run_id = uuid.uuid4()
     worker.run_store.create_run(tenant, uuid.UUID(agent_id), 1, "hi", run_id)
     return run_id
+
+
+# --------------------------------------------------------------------------- where it is enqueued
+
+
+@pytest.mark.parametrize(
+    ("kind", "fields", "queue", "partition"),
+    [
+        ("agent", {"agent_id": "a", "version": 1, "spec_json": "{}"}, RUN_QUEUE_NAME, "t_acme"),
+        ("workflow", {"workflow_version_id": "v"}, RUN_QUEUE_NAME, "t_acme"),
+        ("tool", {"tool_id": "clock.now"}, RUN_QUEUE_NAME, "t_acme"),
+        ("eval", {}, RUN_QUEUE_NAME, "t_acme"),
+        ("kb_ingest", {"knowledge_base_id": "kb"}, KB_INGEST_QUEUE_NAME, "t_acme:kb"),
+    ],
+)
+def test_every_hand_off_names_the_partition_key_of_its_queue(kind, fields, queue, partition):
+    """DBOS never dequeues an enqueue on a partitioned queue that has no partition key."""
+    handoff = {"kind": kind, "run_id": str(uuid.uuid4()), "tenant_id": "t_acme", "input": "{}", **fields}
+    options, _ = enqueue_request(handoff, APP_VERSION)
+    assert (options["queue_name"], options["queue_partition_key"]) == (queue, partition)
 
 
 # --------------------------------------------------------------------------- launched once, and completes

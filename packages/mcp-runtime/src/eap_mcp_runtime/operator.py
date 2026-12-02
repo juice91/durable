@@ -34,8 +34,10 @@ API_SERVER_PORTS_ENV = "EAP_MCP_API_SERVER_PORTS"
 DEFAULT_API_SERVER_PORTS = (443, 6443)
 WORKER_SA_ENV = "EAP_MCP_WORKER_SERVICE_ACCOUNT"
 API_SA_ENV = "EAP_MCP_API_SERVICE_ACCOUNT"
-TENANT_ROLE = "pydanticos-mcp-tenant"  # ClusterRoles in deploy/k8s/rbac-mcp.yaml
-TENANT_READ_ROLE = "pydanticos-mcp-tenant-read"
+# ClusterRoles in deploy/k8s/rbac-mcp.yaml, as the default instance names them; another platform namespace has its own
+# (m.tenant_role_name).
+TENANT_ROLE = m.tenant_role_name(m.DEFAULT_PLATFORM_NAMESPACE)
+TENANT_READ_ROLE = m.tenant_role_name(m.DEFAULT_PLATFORM_NAMESPACE, read=True)
 DEFAULT_CALLER_LABELS = ({"app.kubernetes.io/name": "worker"}, {"app.kubernetes.io/name": "api"})
 POD_TMP_ENV = "EAP_MCP_POD_TMP_SIZE"
 DEFAULT_POD_TMP = "512Mi"
@@ -138,8 +140,9 @@ def cidrs_from_env(value: str) -> tuple[str, ...]:
     return tuple(out)
 
 
-def handle_for(tenant_id: str, server_id: str) -> RuntimeHandle:
-    return RuntimeHandle(m.namespace_name(tenant_id), m.cr_name(server_id))
+def handle_for(tenant_id: str, server_id: str, platform_namespace: str | None = None) -> RuntimeHandle:
+    """The runtime's address; the tenant namespace follows EAP_MCP_PLATFORM_NAMESPACE unless one is given."""
+    return RuntimeHandle(m.namespace_name(tenant_id, platform_namespace), m.cr_name(server_id))
 
 
 # --- documents (pure; unit tested) -----------------------------------------------------------
@@ -583,7 +586,7 @@ class OperatorRuntime:
         self,
         api: KubeApi | None = None,
         *,
-        platform_namespace: str = "pydanticos",
+        platform_namespace: str | None = None,
         ingress_labels: Sequence[dict[str, str]] | None = None,
         worker_service_account: str | None = None,
         api_service_account: str | None = None,
@@ -596,7 +599,10 @@ class OperatorRuntime:
     ) -> None:
         self._api = api or LightkubeApi()
         self._resolve_host = resolve_host or resolve_host_ips  # injectable for tests
-        self._platform_namespace = platform_namespace
+        # The platform namespace names this instance: it selects the callers' namespace, the cluster roles and the tenant
+        # namespaces (m.platform_namespace; default `pydanticos`, EAP_MCP_PLATFORM_NAMESPACE).
+        self._platform_namespace = m.platform_namespace(platform_namespace)
+        self._tenant_role = m.tenant_role_name(self._platform_namespace)
         # Platform pods that may call the proxy port: the worker and the API, by label.
         self._ingress_labels = tuple(ingress_labels) if ingress_labels else DEFAULT_CALLER_LABELS
         self._worker_sa = worker_service_account or os.environ.get(WORKER_SA_ENV) or "pydanticos-mcp-worker"
@@ -623,17 +629,19 @@ class OperatorRuntime:
         self._tmp = resolve_tmp_size(pod_tmp_size or os.environ.get(POD_TMP_ENV) or None, self._memory)
 
     async def start(self, spec: RuntimeSpec) -> RuntimeHandle:
-        h = RuntimeHandle(m.namespace_name(spec.tenant_id), m.cr_name(spec.server_id))
+        h = RuntimeHandle(m.namespace_name(spec.tenant_id, self._platform_namespace), m.cr_name(spec.server_id))
         await self._api.apply(namespace_doc(h.namespace, spec.tenant_id))
         # The per-tenant grants first: the platform accounts' cluster-wide role cannot touch anything inside the
         # namespace, these bindings are what let them work in this one.
         await self._api.apply(
-            role_binding_doc(h.namespace, f"{TENANT_ROLE}-worker", TENANT_ROLE, self._worker_sa, self._platform_namespace)
+            role_binding_doc(h.namespace, f"{TENANT_ROLE}-worker", self._tenant_role, self._worker_sa, self._platform_namespace)
         )
         # The API drives start/stop/restart/delete itself, so it gets the same write role. A new binding
         # name: a RoleBinding's roleRef is immutable, so the earlier read-only `-api` one cannot be edited.
         await self._api.apply(
-            role_binding_doc(h.namespace, f"{TENANT_ROLE}-api-write", TENANT_ROLE, self._api_sa, self._platform_namespace)
+            role_binding_doc(
+                h.namespace, f"{TENANT_ROLE}-api-write", self._tenant_role, self._api_sa, self._platform_namespace
+            )
         )
         await self._api.apply(default_deny_doc(h.namespace))
         await self._api.apply(limit_range_doc(h.namespace))

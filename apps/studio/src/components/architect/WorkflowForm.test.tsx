@@ -289,3 +289,58 @@ describe("WorkflowForm", () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+describe("publishing the draft agents with the workflow", () => {
+  const drafted = [
+    { id: "writer", agent_id: "u-writer", name: "Writer", versions: 1, archived: false },
+    { id: "reviewer", agent_id: "u-reviewer", name: "Reviewer", versions: 0, archived: false },
+  ];
+  const goLive = () => fireEvent.click(screen.getByRole("button", { name: "Save and go live" }));
+  const saves = () => calls.filter((c) => c.url.endsWith("/api/v1/architect/workflows"));
+
+  it("lists the agents with no published version (here only in parallel branches) and publishes them by default", async () => {
+    responder = () =>
+      json(200, {
+        id: "weekly-report", workflow_id: "wf-1", version: 1, published: true, warnings: [],
+        published_agents: [{ agent_id: "u-reviewer", slug: "reviewer", name: "Reviewer", version: 1 }],
+      });
+    form({ agents: drafted, initial: { spec, version: null } });
+    const choice = screen.getByRole("checkbox", { name: "Publish these agents too" });
+    expect(choice).toBeChecked();
+    expect(screen.getByRole("link", { name: "Reviewer" })).toHaveAttribute("href", "/agents/u-reviewer/editor");
+    expect(screen.queryByRole("link", { name: "Writer" })).toBeNull();
+    goLive();
+    await screen.findByText("Live as version 1.");
+    expect(saves()[0].body).toMatchObject({ publish: true, publish_agents: true });
+    expect(screen.getByRole("link", { name: "Reviewer v1" })).toHaveAttribute("href", "/agents/u-reviewer/editor");
+  });
+
+  it("does not ask for the agents when the person unticks the choice, and never on a draft save", async () => {
+    responder = () => json(200, { id: "weekly-report", workflow_id: "wf-1", version: null, published: false, warnings: [] });
+    form({ agents: drafted, initial: { spec, version: null } });
+    fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+    await screen.findByText(/Saved as a draft/);
+    expect(saves()[0].body).not.toHaveProperty("publish_agents");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Publish these agents too" }));
+    goLive();
+    await waitFor(() => expect(saves()).toHaveLength(2));
+    expect(saves()[1].body).not.toHaveProperty("publish_agents");
+  });
+
+  it("offers nothing when every agent is published", async () => {
+    form({ initial: { spec, version: 1 } });
+    expect(screen.queryByRole("checkbox", { name: "Publish these agents too" })).toBeNull();
+  });
+
+  it("offers the agents a refusal names when the page did not know they are drafts, then publishes with them", async () => {
+    responder = () => json(422, { detail: "step 'facts': agent 'x' has no published version", code: "agent_not_published", agents: [{ step: "facts", id: "reviewer", slug: "reviewer", agent_id: "u-reviewer", name: "Reviewer" }] });
+    form({ initial: { spec, version: 1 } });
+    goLive();
+    await screen.findByRole("checkbox", { name: "Publish these agents too" });
+    responder = () => json(200, { id: "weekly-report", workflow_id: "wf-1", version: 2, published: true, warnings: [] });
+    goLive();
+    await screen.findByText("Live as version 2.");
+    expect(saves()[1].body).toMatchObject({ publish_agents: true });
+    expect(screen.queryByRole("checkbox", { name: "Publish these agents too" })).toBeNull();
+  });
+});

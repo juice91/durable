@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from eap_observability.redaction import redact
 from eap_run_store import ENQUEUE_FAILED_ERROR, run_failures
 from eap_schemas.failures import classify_failure, short_error
+from eap_schemas.http_request import HTTP_TOOL_IDS
 
 MAX_TIMELINE_STEPS = 100
 # The streak of consecutive failures is read from at most this many runs.
@@ -72,7 +73,7 @@ class _Run:
             return False
         asked = {
             ref for ref in set(_STEP_REF.findall(json.dumps(step))) - {step_id}
-            if self.steps.get(ref, {}).get("tool_id") == "http.request"
+            if self.steps.get(ref, {}).get("tool_id") in HTTP_TOOL_IDS
         }
         if not asked:
             return False

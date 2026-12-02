@@ -52,7 +52,7 @@ it out. Then:
   signature. A script that needs a people route sends a signed-in person's access token.
 - **The schema and docs pages** (`/openapi.json`, `/docs`, `/redoc`) are served in dev mode only.
 - A port-forward to the API is no exception: the loopback page signs in like any other once
-  `EAP_STUDIO_LOOPBACK_DEV_BEARER` is removed from the studio Deployment.
+  `EAP_STUDIO_LOOPBACK_DEV_BEARER` is removed from the `pydanticos-config` ConfigMap (the shipped ConfigMaps do not set it).
 - `EAP_WEBHOOK_PUBLIC=true` and `EAP_EXTERNAL_ACCESS_ENABLED=true` are accepted; both refuse dev mode.
 - A `transitional` policy engine (`openaccess`) is refused unless `EAP_IAM_ALLOW_TRANSITIONAL=1`.
 
@@ -65,6 +65,9 @@ added as an extra layer; the machine paths in [Expose Studio and the API](expose
 peer is `127.0.0.1` or `::1` and the request
 carries no `Cf-Access-Jwt-Assertion`, `X-Forwarded-For`, `CF-Connecting-IP`, `Forwarded` or `X-Real-IP` header. Run the
 API with `--no-proxy-headers` (the image does); the API refuses to start with `FORWARDED_ALLOW_IPS=*`.
+
+Studio gives its loopback page the dev bearer (`EAP_STUDIO_LOOPBACK_DEV_BEARER`) only in dev mode and only when no sign-in
+mode is configured: with `EAP_STUDIO_AUTH` set (`local`, `zitadel` or `access`) Studio never publishes it, on any host.
 
 In development, `scripts/dev-up.sh` gives Studio `Bearer dev:acme:alice` for its loopback page
 (`EAP_STUDIO_LOOPBACK_DEV_BEARER`) when `EAP_AUTH_MODE` is `dev`, `EAP_STUDIO_AUTH` is not set and `EAP_IAM_IDENTITY`
@@ -255,7 +258,8 @@ Architect's drafter runs); the HTTP, MCP and AG-UI entry points always pass one.
 | `GET /agents`, `/workflows` | `read` list filter |
 | `GET` an agent / workflow, its versions, compare | `read` |
 | `PATCH` an agent / workflow draft | `edit` |
-| publish a version, restore a version | `publish` |
+| publish a version, restore a version | `publish`; a workflow publish with [`publish_agents`](workflows/authoring.md#publishing-with-draft-agents) (also on the Architect's page and its publish card) needs `publish` on each agent it publishes too |
+| `GET /workflows/{id}/publish-check` | `publish` |
 | archive, unarchive | `archive` |
 | `POST /agents/{id}/runs`, conversations and turns, AG-UI run | `run` on the agent |
 | `POST /workflows/{id}/runs` (also rerun), AG-UI run | `run` on the workflow |

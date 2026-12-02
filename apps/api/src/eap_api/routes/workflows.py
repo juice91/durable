@@ -170,19 +170,51 @@ def patch_workflow(
     return pre.respond(body, revision)
 
 
+class WorkflowVersionPublish(BaseModel):
+    """Body of POST /workflows/{id}/versions (optional)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    publish_agents: bool = False
+
+
+@router.get(
+    "/{workflow_id}/publish-check", response_class=JSONResponse, responses={404: {"model": ErrorDetail}}
+)
+def workflow_publish_check(workflow_id: uuid.UUID, principal: PrincipalDep, service: WorkflowServiceDep) -> JSONResponse:
+    """What publishing the draft would meet among its agent steps (needs `publish` on the workflow):
+    `unpublished_agents` `[{agent_id, slug, name}]` (what `publish_agents: true` publishes) and
+    `unpublished_agent_drafts` `[{agent_id, slug, name, published_version}]` (stay drafts)."""
+    return JSONResponse(content=service.publish_check(principal.tenant_id, str(workflow_id)))
+
+
 @router.post(
     "/{workflow_id}/versions",
     status_code=status.HTTP_201_CREATED,
     response_class=JSONResponse,
     responses={404: {"model": ErrorDetail}, 409: {"model": ErrorDetail}, 422: {"model": ErrorDetail}},
 )
-def publish_workflow_version(workflow_id: uuid.UUID, principal: PrincipalDep, service: WorkflowServiceDep) -> JSONResponse:
+def publish_workflow_version(
+    workflow_id: uuid.UUID,
+    principal: PrincipalDep,
+    service: WorkflowServiceDep,
+    request: Annotated[WorkflowVersionPublish | None, Body()] = None,
+) -> JSONResponse:
     """Publish the draft as the next immutable version (409 when it equals the latest one): 201 with
     the version and `warnings` (AC.9: refs into unpinned or text agents' output; LP.5: pinned loop
     body agents with an approval policy; LP.16: `cost_cap_unpriced_model` for an llm_judge model,
     or an agent step's agent model, that counts as $0 toward `limits.max_cost_usd`). The work is
-    publish_workflow (run store definitions), shared with the Architect's publish tool."""
-    body, revision = service.publish(principal.tenant_id, principal.user_id, str(workflow_id))
+    publish_workflow (run store definitions), shared with the Architect's publish tool.
+
+    A step whose agent has no published version refuses the publish: 422 `agent_not_published` with `agents`
+    `[{step, agent_id, id, slug, name}]`. With `publish_agents: true` the drafts of those agents are published
+    first, in the same transaction and each as an agent publish of the caller (its right, checks and audit);
+    a refusal (named in `agent`) publishes nothing. The 201 then also lists `published_agents` and
+    `unpublished_agent_drafts` (published agents whose newer draft stays a draft)."""
+    body, revision = service.publish(
+        principal.tenant_id, principal.user_id, str(workflow_id),
+        publish_agents=request is not None and request.publish_agents,
+    )
     return stamp(JSONResponse(content=body, status_code=201), revision)
 
 

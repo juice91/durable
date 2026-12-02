@@ -387,7 +387,7 @@ def test_studio_reaches_only_the_api_and_the_api_admits_studio_and_the_worker():
 def test_studio_image_builds_same_origin_with_the_in_cluster_api_rewrite_target():
     dockerfile = (K8S_DIR.parents[1] / "deploy/docker/studio.Dockerfile").read_text()
     assert "ARG NEXT_PUBLIC_EAP_API_URL=\n" in dockerfile  # empty: same-origin
-    assert "ARG EAP_API_INTERNAL_URL=http://api.pydanticos.svc.cluster.local:8000" in dockerfile
+    assert "ARG EAP_API_INTERNAL_URL=http://api:8000" in dockerfile
     assert "ENV EAP_API_INTERNAL_URL=$EAP_API_INTERNAL_URL" in dockerfile
     assert "18000" not in dockerfile
     config = (K8S_DIR.parents[1] / "apps/studio/next.config.ts").read_text()

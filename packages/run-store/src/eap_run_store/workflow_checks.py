@@ -20,12 +20,12 @@ from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
-from eap_run_store.agent_checks import WARNING_COST_CAP_UNPRICED, cost_cap_zero_reason
+from eap_run_store.agent_checks import WARNING_COST_CAP_UNPRICED, cost_cap_zero_reason, draft_hash
 from eap_run_store.sub_workflows import max_depth, sub_workflow_problems
 from eap_schemas import AgentSpec
 from eap_schemas import settings as platform_settings
 from eap_schemas.models_policy import ModelPolicy
-from eap_schemas.tools import TOOL_DECLARATIONS
+from eap_schemas.tools import TOOL_DECLARATIONS, UNSAFE_TOOL_IDS, unavailable_tool_ids, unavailable_tool_message
 from eap_schemas.workflow_scope import LOOP_ERROR_MESSAGES
 from eap_schemas.workflows import (
     LOOP_STEP_TYPES,
@@ -146,8 +146,9 @@ def _agent_label(conn: Connection, agent_id: str, tenant_id: str) -> str:
 
 def unpublished_agents(conn: Connection, spec: WorkflowSpec, tenant_id: str) -> list[dict[str, Any]]:
     """The agents of the spec's unpinned agent steps (at every depth) that exist, are not archived and have no
-    published version: `[{step, agent_id, id (slug or None), name}]`, in step order. A workflow DRAFT may name
-    them; publishing may not (`agent_not_published`)."""
+    published version: `[{step, agent_id, id (slug or None), slug, name}]`, in step order. A workflow DRAFT may name
+    them; publishing may not (`agent_not_published`) unless it publishes them too. `id` and `slug` are the same value
+    (`id` is what the Architect's format calls an agent)."""
     found: list[dict[str, Any]] = []
     for _, step in walk_steps(spec.steps):
         if not isinstance(step, AgentStep) or step.version is not None:
@@ -161,8 +162,67 @@ def unpublished_agents(conn: Connection, spec: WorkflowSpec, tenant_id: str) -> 
             {"id": agent_id, "t": tenant_id},
         ).first()
         if row is not None:
-            found.append({"step": step.id, "agent_id": agent_id, "id": row.slug, "name": row.name})
+            found.append({"step": step.id, "agent_id": agent_id, "id": row.slug, "slug": row.slug, "name": row.name})
     return found
+
+
+def agent_step_ids(spec: WorkflowSpec) -> list[str]:
+    """The ids of the agents the spec's agent steps run (at every depth), sorted."""
+    return sorted({str(step.agent_id) for _, step in walk_steps(spec.steps) if isinstance(step, AgentStep)})
+
+
+def agents_to_publish(conn: Connection, spec: WorkflowSpec, tenant_id: str) -> list[dict[str, Any]]:
+    """`unpublished_agents` once per agent, `[{agent_id, slug, name}]`, in the order a publish of all of them needs:
+    an agent that another one of them runs as a tool comes first, else step order."""
+    found = {a["agent_id"]: {"agent_id": a["agent_id"], "slug": a["slug"], "name": a["name"]}
+             for a in unpublished_agents(conn, spec, tenant_id)}
+    if len(found) < 2:
+        return list(found.values())
+    uses: dict[str, list[str]] = {}
+    for agent_id in found:
+        draft = conn.execute(
+            text("SELECT draft_spec FROM agents WHERE id = :id AND tenant_id = :t"), {"id": agent_id, "t": tenant_id}
+        ).scalar()
+        refs = (draft or {}).get("agent_tools") or []
+        uses[agent_id] = [str(r.get("agent_id")) for r in refs if isinstance(r, dict)]
+    ordered: dict[str, dict[str, Any]] = {}
+    visiting: set[str] = set()
+
+    def add(agent_id: str) -> None:
+        if agent_id in ordered or agent_id in visiting:  # a cycle: its publish is refused with the cycle
+            return
+        visiting.add(agent_id)
+        for child in uses[agent_id]:
+            if child in found:
+                add(child)
+        ordered[agent_id] = found[agent_id]
+
+    for agent_id in found:
+        add(agent_id)
+    return list(ordered.values())
+
+
+def unpublished_agent_drafts(conn: Connection, spec: WorkflowSpec, tenant_id: str) -> list[dict[str, Any]]:
+    """The agents of the spec's unpinned agent steps that are published but whose draft differs from the latest
+    version, `[{agent_id, slug, name, published_version}]`: publishing the workflow leaves that draft alone, so
+    its runs use `published_version`."""
+    found: dict[str, dict[str, Any]] = {}
+    for _, step in walk_steps(spec.steps):
+        if not isinstance(step, AgentStep) or step.version is not None or str(step.agent_id) in found:
+            continue
+        agent_id = str(step.agent_id)
+        row = conn.execute(
+            text(
+                "SELECT a.slug, a.name, a.draft_spec, v.version, v.spec_hash FROM agents a JOIN LATERAL ("
+                " SELECT version, spec_hash FROM agent_versions WHERE agent_id = a.id AND tenant_id = :t"
+                " ORDER BY version DESC LIMIT 1) v ON true"
+                " WHERE a.id = :id AND a.tenant_id = :t AND NOT a.archived AND a.draft_spec IS NOT NULL"
+            ),
+            {"id": agent_id, "t": tenant_id},
+        ).first()
+        if row is not None and draft_hash(row.draft_spec) != row.spec_hash:
+            found[agent_id] = {"agent_id": agent_id, "slug": row.slug, "name": row.name, "published_version": row.version}
+    return list(found.values())
 
 
 _MODEL_LEVEL_ERRORS = frozenset({"value_error", "assertion_error"})
@@ -231,6 +291,7 @@ def reference_problems(
     problems: list[str] = loop_limit_problems(spec)
     problems += sub_workflow_problems(conn, spec, tenant_id, workflow_id=workflow_id, lock=lock)
     allowed_tools = allowed_tool_ids()
+    missing_tools = unavailable_tool_ids()
     for _, step in walk_steps(spec.steps):
         if isinstance(step, AgentStep):
             agent_id = str(step.agent_id)
@@ -257,6 +318,8 @@ def reference_problems(
                 problems.append(_open_item(step))
             elif step.tool_id not in TOOL_DECLARATIONS:
                 problems.append(f"step '{step.id}': tool '{step.tool_id}' does not exist")
+            elif step.tool_id in missing_tools:
+                problems.append(f"step '{step.id}': {unavailable_tool_message(step.tool_id)}")
             elif allowed_tools is not None and step.tool_id not in allowed_tools:
                 problems.append(
                     f"step '{step.id}': tool '{step.tool_id}' is not allowed on this platform "
@@ -673,6 +736,25 @@ def agent_step_cost_cap_warnings(conn: Connection, spec: WorkflowSpec, tenant_id
             })
     return warnings
 
+
+
+WARNING_UNSAFE_TOOL = "unsafe_tool"
+
+
+def unsafe_tool_warnings(spec: WorkflowSpec) -> list[dict[str, str]]:
+    """One `unsafe_tool` warning per tool step (at every depth) that uses an unsafe tool: no one approves it at run
+    time, so the person publishing is told."""
+    return [
+        {
+            "code": WARNING_UNSAFE_TOOL, "path": where,
+            "message": (
+                f"step '{step.id}': tool '{step.tool_id}' reaches operator-listed internal hosts, over http in "
+                "plaintext (credentials included), and runs without approval; review the URL and the secrets"
+            ),
+        }
+        for where, _, step in _walk_with_paths(spec.steps)
+        if isinstance(step, ToolStep) and step.tool_id in UNSAFE_TOOL_IDS
+    ]
 
 
 WARNING_STEP_ID_CONVENTION = "step_id_convention"

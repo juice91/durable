@@ -47,7 +47,8 @@ _CODES: dict[FailureClass, tuple[str, ...]] = {
         "loop_ref_not_on_every_path", "workflow_too_many_executions", "workflow_concurrency_exceeded",
         "tool_call_repeated", "client_tool_args_invalid", "usage_limit_exceeded", "run_budget_exceeded",
         # a built-in tool refused the arguments the step gave it
-        "url_not_https", "body_conflict", "reducer_conflict", "max_response_bytes_too_large", "response_too_large",
+        "url_not_https", "host_not_allowed", "body_conflict", "reducer_conflict", "max_response_bytes_too_large",
+        "response_too_large",
         "redirect_refused", "outbound_blocked", "body_source_rejected", "expression_invalid", "selector_invalid",
         "invalid_pattern", "invalid_tag", "no_patterns", "now_invalid", "base_url_invalid", "feed_args_invalid",
         "html_too_large", "html_too_complex", "result_too_large",
@@ -77,7 +78,8 @@ _MCP_CODE = re.compile(r"is unavailable \(([a-z0-9_]{1,64})\)")
 _CHILD_CODE = re.compile(r"\bfailed: ([a-z][a-z0-9_]{0,63})")
 _MAX_SHORT = 300
 # A tool step's `{error}` answer carries the tool's own words; only these tools' messages are fixed text.
-_FIXED_TOOL_MESSAGES = frozenset({"http_timeout", "http_connect_failed", "url_not_https", "body_conflict",
+_FIXED_TOOL_MESSAGES = frozenset({"http_timeout", "http_connect_failed", "url_not_https", "host_not_allowed",
+                                  "body_conflict",
                                   "reducer_conflict", "max_response_bytes_too_large"})
 _SUB_WORKFLOW = re.compile(r"^(SubWorkflowError: sub-workflow run \S+ (?:failed|was cancelled): [a-z][a-z0-9_]{0,63})")
 _REFUSED_CALL = re.compile(r"^(ToolCallRepeated: .*? after it was refused)")

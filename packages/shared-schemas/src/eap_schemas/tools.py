@@ -6,17 +6,24 @@ import json
 import re
 import warnings
 from collections.abc import Iterable
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from eap_schemas.http_request import HTTP_REQUEST_SECRET_ARGS
+from eap_schemas import settings as platform_settings
+from eap_schemas.http_request import HTTP_REQUEST_SECRET_ARGS, HTTP_REQUEST_TOOL_ID, HTTP_REQUEST_UNSAFE_TOOL_ID
 from eap_schemas.secrets import SecretArguments
 
 _TOOL_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 
 
 MAX_TOOL_SUMMARY_CHARS = 120
+# How Studio's tool pickers group the tools, and the order it shows them in.
+# `unsafe` is for tools that reach past a platform safeguard: always last, and marked in pickers.
+ToolCategory = Literal["general", "content", "knowledge", "integrations", "people", "workflow", "unsafe"]
+TOOL_CATEGORIES: tuple[str, ...] = get_args(ToolCategory)
+# Where a tool makes sense: an agent's tool list, a workflow tool step, or either.
+ToolUsableIn = Literal["agent", "workflow", "both"]
 # The end of a first sentence: `.!?` before a space (not after "e.g." or "i.e."), or a full-width one.
 _SENTENCE_END = re.compile(r"(?<![ei]\.[ge]\.)(?<=[.!?])\s|(?<=[。！？])")
 
@@ -61,6 +68,9 @@ class ToolDeclaration(BaseModel):
     # One line for people (Studio's tool lists). Never part of the prompt or of a spec: `description` is what the
     # model reads.
     summary: str | None = Field(default=None, max_length=MAX_TOOL_SUMMARY_CHARS)
+    # Also for people only. Every declaration of this module states both (test_tool_metadata).
+    category: ToolCategory | None = None
+    usable_in: ToolUsableIn | None = None
     side_effect: bool
     external_idempotent: bool
     input_model: type[BaseModel]
@@ -156,7 +166,6 @@ class SecretsRequestInput(BaseModel):
     purpose: str
 
 
-HTTP_REQUEST_TOOL_ID = "http.request"
 HTTP_MAX_RESPONSE_BYTES_CAP = 262144
 HTTP_MAX_REDUCED_RESPONSE_BYTES_CAP = 1_048_576
 HTTP_BODY_SOURCE_DEFAULT_BYTES = 1_000_000
@@ -479,11 +488,47 @@ class WorkflowHistoryInput(BaseModel):
     distinct: bool | None = None
 
 
+# What the two HTTP tools say alike: the result, and redirects, the body source and the reducers.
+_HTTP_RESULT_TEXT = (
+    'A non-2xx status is a result, not an error. Put a credential as secret:<name>; it is replaced at send time '
+    'and never shown. A JSON answer is returned as json, anything else (RSS, HTML) as text. A transport failure '
+    'is {error: {code}} (http_timeout, http_connect_failed, outbound_blocked, secret_not_found). '
+    'drop_response_paths removes JSON pointers from the answer before it is recorded. query is an object of '
+    'strings. '
+)
+_HTTP_OPTIONS_TEXT = (
+    'REDIRECTS: redirects are not followed unless `max_redirects` is set; when > 0, each hop '
+    '(301/302/303/307/308) is checked like a new request and must stay on the same host and port as the original '
+    'URL or go to a host in `redirect_allowed_hosts` (host names, at most 20; another port counts as another '
+    'host). Cross-host hops drop `Authorization` and `Cookie` headers and every header, query parameter and body '
+    'that holds a secret; 303 and 301/302 on POST switch to GET without a body; 307/308 otherwise keep the '
+    'method and body. The result gains `redirected_from` (the chain of URLs) only when at least one hop was '
+    'followed. body_from_url {url, max_bytes (default 1000000, at most 5000000), allowed_hosts} sends bytes '
+    'fetched from another https URL as the body (for a link-card thumbnail: the og_image of html.extract to '
+    "com.atproto.repo.uploadBlob): that URL's host must be in allowed_hosts, it must answer an image/* type "
+    'within max_bytes, else {error: {code: body_source_rejected, detail}}; Content-Type is the fetched one '
+    "unless you set it; do not combine with json or body. REDUCERS: a workflow step's output is capped at 32 "
+    'KiB, and a Bluesky feed or a web page is larger, so give at most one reducer and only its result is '
+    'recorded (the raw body never is; max_response_bytes may then go up to 1048576, else 262144): response_query '
+    '{expression} runs a JMESPath expression (as json.query) over the JSON body and returns it as json, e.g. a '
+    'getAuthorFeed without reposts: {expression: "feed[?!reason].post.{uri: uri, text: record.text}"}; '
+    'extract_html {mode article|links, base_url (default the request url), max_graphemes, root_selector, '
+    'include_patterns, exclude_patterns, allowed_hosts, limit, exclude_urls, exclude_terms} runs html.extract '
+    'over the text and returns it as text, e.g. {mode: "article", max_graphemes: 3000}; parse_feed {max_items, '
+    'max_age_hours, include_terms, exclude_terms, exclude_urls, label} runs feed.parse over the text, e.g. '
+    '{max_items: 10, exclude_urls: ["https://example.com/already-posted"]}. The result keeps status, ok, headers '
+    "and elapsed_ms and adds reduced {kind, input_bytes}. A failed reduction is that tool's own {error: {code}} "
+    'with request {status} alongside; two reducers are {error: {code: reducer_conflict}}'
+)
+
+
 TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     "clock.now": ToolDeclaration(
         id="clock.now",
         title="Current time",
         summary="Reads the current UTC time, optionally shifted or split into date and hour parts.",
+        category="general",
+        usable_in="both",
         description=(
             "Returns the current UTC time as an ISO string. offset_minutes (-10080..10080) shifts it; parts: true "
             "returns {iso, date, hour, minute, hour_prefix, weekday, epoch_s} instead, e.g. hour_prefix "
@@ -505,6 +550,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="tickets.create",
         title="Create ticket",
         summary="Creates a new ticket with a title and a body.",
+        category="integrations",
+        usable_in="both",
         description="Create a new ticket",
         side_effect=True,
         external_idempotent=True,
@@ -517,6 +564,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="secrets.request",
         title="Request a secret",
         summary="Asks a person to type a credential into a masked card; the agent only gets a reference.",
+        category="people",
+        usable_in="both",
         description=(
             "Ask the person for a credential. They type it into a masked card; you receive only a "
             "reference (secret:<name>) to pass as an argument, never the value"
@@ -532,6 +581,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="kb.source.get",
         title="Get a knowledge-base source",
         summary="Reads one knowledge-base source: its settings, last sync and progress.",
+        category="knowledge",
+        usable_in="both",
         description=(
             "Read one knowledge-base source of the tenant: its knowledge base, connection, kind, provider, "
             "name, enabled flag, non-secret config, last successful sync and a summary of its checkpoint"
@@ -545,6 +596,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="settings.connection.check",
         title="Check a connection",
         summary="Checks that a stored connection's credentials are accepted by the provider.",
+        category="knowledge",
+        usable_in="both",
         description=(
             "Check that a tenant connection works (its stored credentials are accepted by the provider). "
             "Returns ok, the time of the check and a stable error code; never a credential"
@@ -559,6 +612,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="kb.source.sync",
         title="Start a knowledge-base source sync",
         summary="Starts a targeted, incremental or full sync of a knowledge-base source.",
+        category="knowledge",
+        usable_in="both",
         description=(
             "Start a targeted (with part_numbers), incremental or full synchronisation of a knowledge-base "
             "source. Returns the run id of the sync; use workflow.run.wait and workflow.run.result to follow it"
@@ -574,6 +629,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="workflow.run.wait",
         title="Wait for a run",
         summary="Waits up to five minutes for a run to end and reports its status.",
+        category="workflow",
+        usable_in="both",
         description=(
             "Wait up to wait_seconds (1 to 300) for a run of the tenant to end. Returns its status, when it "
             "last changed and whether it has ended"
@@ -588,6 +645,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="workflow.run.result",
         title="Get a sync run's report",
         summary="Reads the report of a source sync run: counts, progress and errors.",
+        category="workflow",
+        usable_in="both",
         description=(
             "The bounded report of a knowledge-base source sync run: counts, checkpoint and up to 50 errors. "
             "With require_success a failed, cancelled or attention-needing run is returned as an error"
@@ -601,40 +660,14 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="http.request",
         title="HTTP request",
         summary="Sends one HTTPS request to an outside service and returns its answer.",
+        category="general",
+        usable_in="both",
         description=(
-            "Send one HTTPS request (GET, POST, PUT, PATCH or DELETE) with optional headers, query and a JSON or "
-            "text body, and return {status, ok, headers, json or text, elapsed_ms}. A non-2xx status is a result, "
-            "not an error. Put a credential as secret:<name>; it is replaced at send time and never shown. "
-            "A JSON answer is returned as json, anything else (RSS, HTML) as text. A transport failure is {error: {code}} "
-            "(http_timeout, http_connect_failed, outbound_blocked, secret_not_found). drop_response_paths removes "
-            "JSON pointers from the answer before it is recorded. query is an object of strings. "
-            "Private and metadata addresses are refused. "
-            "REDIRECTS: redirects are not followed unless `max_redirects` is set; when > 0, each hop (301/302/303/307/308) "
-            "is checked like a new request and must stay on the same host and port as the original URL "
-            "or go to a host in `redirect_allowed_hosts` (host names, at most 20; another port counts as another "
-            "host). Cross-host hops drop `Authorization` and `Cookie` headers and every header, query "
-            "parameter and body that holds a secret; 303 and 301/302 on POST switch "
-            "to GET without a body; 307/308 otherwise keep the method and body. The result gains `redirected_from` (the chain "
-            "of URLs) only when at least one hop was followed. "
-            "body_from_url "
-            "{url, max_bytes (default 1000000, at most 5000000), allowed_hosts} sends bytes fetched from another "
-            "https URL as the body (for a link-card thumbnail: the og_image of html.extract to "
-            "com.atproto.repo.uploadBlob): that URL's host must be in allowed_hosts, it must answer an image/* type "
-            "within max_bytes, else {error: {code: body_source_rejected, detail}}; Content-Type is the fetched one "
-            "unless you set it; do not combine with json or body. "
-            "REDUCERS: a workflow step's output is capped at 32 KiB, and a Bluesky feed or a web page is larger, "
-            "so give at most one reducer and only its result is recorded (the raw body never is; max_response_bytes "
-            "may then go up to 1048576, else 262144): "
-            "response_query {expression} runs a JMESPath expression (as json.query) over the JSON body and returns "
-            "it as json, e.g. a getAuthorFeed without reposts: {expression: \"feed[?!reason].post.{uri: uri, text: record.text}\"}; "
-            "extract_html {mode article|links, base_url (default the request url), max_graphemes, root_selector, "
-            "include_patterns, exclude_patterns, allowed_hosts, limit, exclude_urls, exclude_terms} runs html.extract over the text and returns it "
-            "as text, e.g. {mode: \"article\", max_graphemes: 3000}; "
-            "parse_feed {max_items, max_age_hours, include_terms, exclude_terms, exclude_urls, label} runs feed.parse "
-            "over the text, e.g. {max_items: 10, exclude_urls: [\"https://example.com/already-posted\"]}. "
-            "The result keeps status, ok, headers and elapsed_ms and adds reduced {kind, input_bytes}. A failed "
-            "reduction is that tool's own {error: {code}} with request {status} alongside; two reducers are "
-            "{error: {code: reducer_conflict}}"
+            'Send one HTTPS request (GET, POST, PUT, PATCH or DELETE) with optional headers, query and a JSON or text '
+            'body, and return {status, ok, headers, json or text, elapsed_ms}. '
+            + _HTTP_RESULT_TEXT
+            + 'Private and metadata addresses are refused. '
+            + _HTTP_OPTIONS_TEXT
         ),
         side_effect=True,
         external_idempotent=False,
@@ -648,10 +681,40 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
             "drop_response_paths": ["/refreshToken"],
         },
     ),
+    HTTP_REQUEST_UNSAFE_TOOL_ID: ToolDeclaration(
+        id=HTTP_REQUEST_UNSAFE_TOOL_ID,
+        title="HTTP request (unsafe, internal hosts)",
+        summary="Sends one HTTP request to an internal host the operator listed; http is sent in plain text.",
+        category="unsafe",
+        usable_in="both",
+        description=(
+            'Send one HTTP or HTTPS request to an internal service the operator listed (for example a test ERP in the '
+            'same cluster), with the arguments and the result of http.request. UNSAFE: it may reach only the hosts '
+            'listed in EAP_HTTP_UNSAFE_ALLOW_HOSTS, private addresses included, and over http everything sent, a '
+            "secret:<name> credential too, travels in plain text. Use http.request for anything public. An agent's call "
+            "always waits for a person's approval. Every URL (redirect hops and body_from_url included) may be http or "
+            'https and must be on that list, else {error: {code: host_not_allowed}}. extract_html needs an https '
+            'base_url, so set it on an http page. '
+            + _HTTP_RESULT_TEXT
+            + _HTTP_OPTIONS_TEXT
+        ),
+        side_effect=True,
+        external_idempotent=False,
+        input_model=HttpRequestInput,
+        secret_args=HTTP_REQUEST_SECRET_ARGS,
+        repeatable_when={"method": ("GET",)},
+        result_example={"status": 200, "ok": True, "headers": {"content-type": "application/json"}, "json": {"id": "abc"}, "elapsed_ms": 120},
+        example={
+            "method": "POST", "url": "http://erp.test.svc:8069/api/orders",
+            "headers": {"Authorization": "Bearer secret:erp-key"}, "json": {"name": "x"},
+        },
+    ),
     "workflow.return": ToolDeclaration(
         id="workflow.return",
         title="Return a value",
         summary="Ends a workflow with a value, an error code or a skipped outcome.",
+        category="workflow",
+        usable_in="workflow",
         description=(
             "Return the given value unchanged. As a workflow's last step it shapes the run's output; with a value "
             "{error: {code, message}} it ends the run with that stable error code; with outcome \"skipped\" "
@@ -668,6 +731,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="feed.parse",
         title="Parse a feed",
         summary="Turns RSS or Atom documents into a filtered list of items, newest first.",
+        category="content",
+        usable_in="both",
         description=(
             "Parse RSS 2.0 or Atom into numbered items {id c1.., title, link, summary (plain text, at most 400 "
             "characters), published_at, source}, newest first, plus a one-line-per-item listing, the count and what "
@@ -691,6 +756,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="json.query",
         title="Query JSON",
         summary="Picks or reshapes parts of JSON data with a JMESPath expression.",
+        category="general",
+        usable_in="both",
         description=(
             "Run a JMESPath expression (at most 500 characters) over any JSON data (at most 1 MiB) and return "
             "{result}; a missing path is a null result. Projections, filters, pipes and multiselect hashes work: "
@@ -708,6 +775,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="workflow.history",
         title="Recent runs of this workflow",
         summary="Reads what this workflow's recent runs returned, for example to skip repeats.",
+        category="workflow",
+        usable_in="workflow",
         description=(
             "Read what the calling workflow's own recent runs returned (any version, same tenant, never the calling "
             "run; dry runs included), newest first, as {items, count}. since_hours (1-168, default 24) is the window; "
@@ -734,6 +803,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="html.extract",
         title="Extract from HTML",
         summary="Extracts the article text or the matching links from an HTML page, without a browser.",
+        category="content",
+        usable_in="both",
         description=(
             "Read an HTML page (http.request's text, up to 2 MiB) without a browser. base_url is the https URL it came "
             "from. mode article returns {title, text, published_at, canonical_url, og_image, description, lang, "
@@ -779,6 +850,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="text.check",
         title="Check a text",
         summary="Cleans a draft and checks it for length, forbidden content and copying.",
+        category="content",
+        usable_in="both",
         description=(
             "Clean a text (trim, drop think-tags, a surrounding quote pair and a leading 摘要：) and run mechanical "
             "checks on it: grapheme length, no URLs, hashtags, emoji or Simplified Chinese, forbidden terms, a "
@@ -815,6 +888,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="atproto.richtext",
         title="Bluesky rich text",
         summary="Builds a Bluesky post's text with working hashtags and links.",
+        category="integrations",
+        usable_in="both",
         description=(
             "Build the text and the facets of a Bluesky post. Hashtags and links are only real tags and links when "
             "the record carries app.bsky.richtext.facet entries with UTF-8 BYTE offsets (not character offsets, which "
@@ -853,6 +928,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="clock.sleep",
         title="Sleep",
         summary="Waits 1 to 120 seconds, for pacing and demos.",
+        category="workflow",
+        usable_in="both",
         description=(
             "Waits 1 to 120 whole seconds, then returns {slept_seconds, finished_at} (UTC ISO). For pacing and demos "
             "(for example a durability demo), not for polling: use workflow.run.wait to wait for a run. For a longer "
@@ -874,6 +951,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         id="workflows.manage",
         title="Manage workflows",
         summary="Lets the agent draft, publish, run and schedule workflows; publishing waits for a person.",
+        category="workflow",
+        usable_in="agent",
         description=(
             "Workflow management for an agent: this tool describes what a workflow may use and the agent's approval "
             "policy, and brings the workflows__* tools to draft, validate, publish and run workflows and to manage "
@@ -955,12 +1034,41 @@ KNOWLEDGE_SEARCH_DECLARATION = ToolDeclaration(
     id=KNOWLEDGE_SEARCH_TOOL_ID,
     title="Knowledge base search",
     summary="Searches one knowledge base, for the search tester.",
+    category="knowledge",
+    usable_in="both",
     description="Search one knowledge base of the tenant (the knowledge base search tester)",
     side_effect=False,
     external_idempotent=False,
     input_model=KnowledgeSearchInput,
 )
 HIDDEN_TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {KNOWLEDGE_SEARCH_TOOL_ID: KNOWLEDGE_SEARCH_DECLARATION}
+
+
+# `http.request_unsafe` exists only while the operator lists hosts for it. Every list, picker and publish check asks
+# here; the worker's own reach is the same list (eap_worker.http_tool).
+UNSAFE_HTTP_HOSTS_ENV = "EAP_HTTP_UNSAFE_ALLOW_HOSTS"
+UNSAFE_TOOL_IDS: frozenset[str] = frozenset({HTTP_REQUEST_UNSAFE_TOOL_ID})
+
+
+def unsafe_http_hosts() -> tuple[str, ...]:
+    """The entries of EAP_HTTP_UNSAFE_ALLOW_HOSTS (`host` or `host:port`), empty by default."""
+    raw = platform_settings.get(UNSAFE_HTTP_HOSTS_ENV) or ""
+    return tuple(entry.strip() for entry in str(raw).split(",") if entry.strip())
+
+
+def unavailable_tool_ids() -> frozenset[str]:
+    """The declared tools this deployment does not have."""
+    return frozenset() if unsafe_http_hosts() else UNSAFE_TOOL_IDS
+
+
+def unavailable_tool_message(tool_id: str) -> str:
+    return f"tool '{tool_id}' is not available on this platform: no host is listed in {UNSAFE_HTTP_HOSTS_ENV}"
+
+
+def offered_tool_declarations() -> dict[str, ToolDeclaration]:
+    """TOOL_DECLARATIONS without the tools this deployment does not have."""
+    missing = unavailable_tool_ids()
+    return {tool_id: d for tool_id, d in TOOL_DECLARATIONS.items() if tool_id not in missing}
 
 
 # `secrets.request` (secret input milestone): asks the person for a credential through the approval card.

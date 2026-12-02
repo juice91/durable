@@ -15,6 +15,7 @@ the section is not available. Whether the worker enforces the grants at run time
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -56,6 +57,18 @@ class PublishGrants:
     def describe(self) -> str:
         parts = [f"MCP server `{m['name']}`" for m in self.mcp_servers] + [f"secret `{n}`" for n in self.secrets]
         return ", ".join(parts)
+
+    @staticmethod
+    def card(plans: Sequence[PublishGrants]) -> dict[str, Any]:
+        """The publish card's line (`to_json`) for one approval that publishes one or several definitions."""
+        return PublishGrants(
+            plans[0].subject_kind,
+            plans[0].subject_id,
+            tuple({m["id"]: m for p in plans for m in p.mcp_servers}.values()),
+            tuple(sorted({n for p in plans for n in p.secrets})),
+            can_approve=all(p.can_approve for p in plans),
+            dynamic=any(p.dynamic for p in plans),
+        ).to_json()
 
     def to_json(self) -> dict[str, Any]:
         return {

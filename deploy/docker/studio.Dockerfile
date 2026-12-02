@@ -13,8 +13,9 @@ FROM base AS builder
 # Empty = same-origin: the browser calls /api/v1/... on the origin that served Studio (your ingress or reverse proxy, or
 # the Next.js /api rewrite). Build with a URL only to point Studio at a different API origin.
 ARG NEXT_PUBLIC_EAP_API_URL=
-# Target of the /api/:path* rewrite in next.config.ts (baked at build time).
-ARG EAP_API_INTERNAL_URL=http://api.pydanticos.svc.cluster.local:8000
+# Target of the /api/:path* rewrite in next.config.ts (baked at build time). Namespace-relative on purpose: the pod's
+# resolver completes `api` to the Service in its own namespace, so one image serves every instance of a cluster.
+ARG EAP_API_INTERNAL_URL=http://api:8000
 ENV NEXT_PUBLIC_EAP_API_URL=$NEXT_PUBLIC_EAP_API_URL
 ENV EAP_API_INTERNAL_URL=$EAP_API_INTERNAL_URL
 COPY --from=deps /app/node_modules ./node_modules
@@ -22,7 +23,7 @@ COPY --from=deps /app/apps/studio/node_modules ./apps/studio/node_modules
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/studio ./apps/studio
 # No credential is built in: on a public host people sign in (docs/iam.md), the loopback page gets its dev bearer at
-# runtime (EAP_STUDIO_LOOPBACK_DEV_BEARER). CI greps the built bundle for the dev bearer.
+# runtime (EAP_STUDIO_LOOPBACK_DEV_BEARER, dev mode without a sign-in mode only). CI greps the built bundle for the dev bearer.
 RUN pnpm --filter @eap/studio build
 
 FROM node:22-bookworm-slim AS runtime

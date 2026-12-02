@@ -138,6 +138,7 @@ What an operator must or may set. Internal knobs are in [Tuning settings](config
 | `EAP_LITELLM_EMBEDDING_API_KEY` | worker | the chat key | The embedding gateway's key. **Secret.** |
 | `EAP_MODEL_PRICES_FILE` | API, worker | `config/model-prices.json` | Price table for cost accounting. |
 | `EAP_ALLOWED_TOOLS` | API, worker | unset allows all of them | Built-in tools that may be used. Set and empty allows none. |
+| `EAP_HTTP_UNSAFE_ALLOW_HOSTS` | API, worker | unset: the tool does not exist | Hosts (`host` or `host:port`, comma-separated) the tool [`http.request_unsafe`](tools/http-request-unsafe.md) may reach, over http or https, private addresses included. **Credentials sent over http are plaintext.** Development and test deployments only. |
 
 ### Attachment storage
 
@@ -212,6 +213,7 @@ What an operator must or may set. Internal knobs are in [Tuning settings](config
 | --- | --- | --- | --- |
 | `EAP_MCP_API_SERVER_CIDRS` | API, worker | unset | Addresses of the Kubernetes API a managed server's runtime reaches. |
 | `EAP_MCP_API_SERVER_PORTS` | API, worker | 443 and 6443 | Its ports. |
+| `EAP_MCP_PLATFORM_NAMESPACE` | API, worker | `pydanticos` | The namespace this instance runs in; names its MCP cluster roles and tenant namespaces (`mcp-<namespace>-tenant-*`, `mcp-tenant-*` for the default). Set by `up.sh --namespace`. |
 | `EAP_MCP_API_SERVICE_ACCOUNT` | API, worker | `pydanticos-mcp-api` | The API's service account. |
 | `EAP_MCP_WORKER_SERVICE_ACCOUNT` | API, worker | `pydanticos-mcp-worker` | The worker's service account. |
 | `EAP_MCP_POD_CPU` | API, worker | `1` | CPU limit of a managed server's pod. |
@@ -236,6 +238,16 @@ What an operator must or may set. Internal knobs are in [Tuning settings](config
 | `COMPOSE_PROFILES` | Compose | unset | `observability` adds the Grafana stack. |
 
 <!-- generated:deployment-settings:end -->
+
+## Hosts that may use plain http
+
+Two lists, both unset by default and meant for development and test deployments, open plain http and private addresses
+to named hosts: `EAP_MCP_DEV_ALLOW_HOSTS` (MCP servers and the outbound policy) and `EAP_HTTP_UNSAFE_ALLOW_HOSTS` (only
+the tool [`http.request_unsafe`](tools/http-request-unsafe.md)). The risk is the same for both: credentials sent to a
+listed host over http travel in plaintext, and the guard against private addresses is bypassed for that host, so
+whoever can use it can reach whatever answers there. The API and the worker log a warning at start for a non-empty list,
+louder under `EAP_AUTH_MODE=production`; they do not refuse to start. See
+[Outbound policy](../packages/secrets/README.md#outbound-policy-eap_secretsoutbound).
 
 ## API processes
 

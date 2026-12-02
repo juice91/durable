@@ -48,7 +48,13 @@ from eap_schemas.models_policy import ModelPolicy
 from eap_schemas.processors import processor_models
 from eap_schemas.request_context import placeholder_errors
 from eap_schemas.tool_calling import TOOL_CALLING_MODELS_ENV, spec_tool_uses, tool_calling_support
-from eap_schemas.tools import HIDDEN_TOOL_DECLARATIONS, RESERVED_TOOL_NAMES, builtin_tool_name
+from eap_schemas.tools import (
+    HIDDEN_TOOL_DECLARATIONS,
+    RESERVED_TOOL_NAMES,
+    builtin_tool_name,
+    unavailable_tool_ids,
+    unavailable_tool_message,
+)
 from eap_schemas.workflow_tools import (
     WORKFLOW_TOOL_ARCHIVED,
     WORKFLOW_TOOL_INPUT_SCHEMA,
@@ -592,6 +598,8 @@ def _check_platform_tools(spec: AgentSpec) -> None:
             raise refuse(
                 status_code=422, detail=f"tool '{tool_id}' is a platform tool and cannot be added to an agent"
             )
+        if tool_id in unavailable_tool_ids():
+            raise refuse(status_code=422, detail=unavailable_tool_message(tool_id), code="tool_not_allowed")
 
 
 def _check_knowledge_bases(conn: Connection, tenant_id: str, spec: AgentSpec) -> None:

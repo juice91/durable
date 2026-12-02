@@ -30,6 +30,7 @@ from eap_schemas.architect import (
     walk_architect_steps,
 )
 from eap_schemas.evals import EvaluatorSpec
+from eap_schemas.http_request import HTTP_TOOL_IDS
 from eap_schemas.tools import TOOL_DECLARATIONS
 from eap_schemas.workflows import (
     ApprovalStep,
@@ -186,7 +187,7 @@ def _acts(step: Any) -> bool:
     declaration = TOOL_DECLARATIONS.get(step.tool_id)
     if declaration is None or not declaration.side_effect:
         return declaration is None
-    return not (step.tool_id == HTTP_TOOL and step.input.get("method") == "GET")
+    return not (step.tool_id in HTTP_TOOL_IDS and step.input.get("method") == "GET")
 
 
 def side_effect_steps(spec: WorkflowSpec) -> list[str]:

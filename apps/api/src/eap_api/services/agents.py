@@ -40,9 +40,10 @@ from eap_run_store.agent_checks import (  # noqa: F401 - re-exported: the API's 
     publish_warnings,
     validate_stored_draft,
 )
-from eap_run_store import AuditStore
+from eap_run_store import AuditEntry, AuditStore
 from eap_run_store.agents import bot_agent_ids
-from eap_run_store.definitions import publish_agent, restore_agent_version, set_agent_archived
+from eap_run_store.audit import add_audit
+from eap_run_store.definitions import Published, publish_agent, restore_agent_version, set_agent_archived
 from eap_run_store.revisions import RevisionMismatch, bump_row
 from eap_schemas import AgentSpec
 from eap_schemas.architect import BUILTIN_ONLY_TOOL_PREFIXES
@@ -57,6 +58,7 @@ BUILTIN_AGENT = "builtin_agent"
 APPROVAL_REQUIRED = "approval_required"
 DRAFT = "draft"
 AGENT_NOT_FOUND = "Agent not found"
+AUDIT_PUBLISH = "publish_version"  # the action an agent publish through the API is audited as (its route's name)
 
 
 class ToolRefusal(InvalidInput):
@@ -344,15 +346,42 @@ class AgentService(AccessBound):
 
     # -- versions ----------------------------------------------------------------------------------
 
-    def publish(self, tenant_id: str, user_id: str, agent_id: uuid.UUID) -> tuple[dict, int]:
-        """Publish the draft as a new version: the version and `warnings` (publish-time advice that does not
-        block). The work is eap_run_store.definitions.publish_agent, shared with the Architect's publish tool."""
+    def require_publishable(self, tenant_id: str, agent_id: uuid.UUID | str) -> PublishGrants | None:
+        """Refuse a caller who may not publish the agent's draft: the right to publish it, `run` on the workflows it
+        may call, and an admin for newly used servers and secrets. Returns what publishing it grants."""
         self._require("publish", agent_id)
         grants = self._grants()
         draft = self.tenant_agent(tenant_id, agent_id).draft_spec
         require_workflow_tool_run(self._access, draft)  # a workflow the agent may call: the publisher must run it
         plan = grants.plan("agent", str(agent_id), draft)
         grants.require_approvable(plan)  # newly used servers and secrets: an admin approves, and approving grants them
+        return plan
+
+    def publish_in(
+        self, conn: Connection, tenant_id: str, user_id: str, agent_id: str, *, created_via: str,
+        tool_calling: Any = None,
+    ) -> tuple[Published, PublishGrants | None]:
+        """The agent publish as part of a larger one (a workflow publishing its draft agents): the same checks as
+        `publish`, in the caller's transaction `conn`, which this service's session must be in. Writes the version
+        and its audit row; the caller commits, then applies the returned grants."""
+        plan = self.require_publishable(tenant_id, agent_id)
+        result = publish_agent(
+            conn, tenant_id, str(agent_id), created_by=user_id, created_via=created_via, tool_calling=tool_calling,
+        )
+        if self._access is not None:
+            principal = self._access.principal
+            add_audit(conn, AuditEntry(
+                tenant_id=tenant_id, actor_kind=principal.kind, actor_subject=principal.subject,
+                on_behalf_of=principal.on_behalf_of, action=AUDIT_PUBLISH, outcome="success",
+                resource_kind="agents", resource_id=str(agent_id), detail={"name": created_via},
+            ))
+        return result, plan
+
+    def publish(self, tenant_id: str, user_id: str, agent_id: uuid.UUID) -> tuple[dict, int]:
+        """Publish the draft as a new version: the version and `warnings` (publish-time advice that does not
+        block). The work is eap_run_store.definitions.publish_agent, shared with the Architect's publish tool."""
+        plan = self.require_publishable(tenant_id, agent_id)
+        grants = self._grants()
         tool_calling = model_discovery.tool_calling_reports()
         result = self._run_definition_op(
             lambda conn: publish_agent(

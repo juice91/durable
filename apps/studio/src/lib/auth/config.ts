@@ -9,8 +9,8 @@
 //   API identifies the user (the `cfaccess` plug-in; lib/credentials.ts).
 //
 // A mode that cannot work (unset, unknown, or missing its settings) shows "No sign-in method is configured"; nothing
-// falls back to another mode. A loopback page the server gives a dev bearer (a dev-mode deployment) uses it whatever the
-// mode says; without one it signs in like any other page.
+// falls back to another mode. A loopback page the server gives a dev bearer uses it; the server gives one only when no
+// mode is set at all (a dev-mode deployment without sign-in), so with any mode it signs in like any other page.
 
 export interface ZitadelAuthConfig {
   mode: "zitadel";

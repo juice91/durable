@@ -47,6 +47,71 @@ def test_names_are_deterministic_and_tenant_scoped() -> None:
     assert handle_for("tenant-b", SERVER).namespace != h.namespace
 
 
+def test_the_default_platform_namespace_keeps_every_name_of_the_first_instance(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(m.PLATFORM_NAMESPACE_ENV, raising=False)
+    assert m.platform_namespace() == "pydanticos"
+    assert m.namespace_prefix() == "mcp-tenant-"
+    assert m.tenant_role_name() == "pydanticos-mcp-tenant"
+    assert m.tenant_role_name(read=True) == "pydanticos-mcp-tenant-read"
+    # Existing tenant namespaces of the default instance stay valid: the hash and the prefix are as they were.
+    assert m.namespace_name("tenant-a") == "mcp-tenant-" + m.namespace_name("tenant-a", "pydanticos")[len("mcp-tenant-"):]
+    assert m.namespace_name("tenant-a", "pydanticos") == m.namespace_name("tenant-a")
+
+
+def test_another_platform_namespace_gets_its_own_tenant_namespaces_and_roles() -> None:
+    other = m.namespace_name(TENANT, "other")
+    assert other == "mcp-other-tenant-" + m.namespace_name(TENANT)[len("mcp-tenant-"):]
+    assert other != m.namespace_name(TENANT)  # the same tenant id does not collide across instances
+    assert m.namespace_name(TENANT, "other") != m.namespace_name(TENANT, "another")
+    assert m.tenant_role_name("other") == "other-mcp-tenant"
+    assert m.tenant_role_name("other", read=True) == "other-mcp-tenant-read"
+
+
+def test_the_platform_namespace_is_read_from_the_declared_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(m.PLATFORM_NAMESPACE_ENV, "other")
+    assert m.platform_namespace() == "other"
+    assert handle_for(TENANT, SERVER).namespace == m.namespace_name(TENANT, "other")
+    assert handle_for(TENANT, SERVER, "pydanticos").namespace == m.namespace_name(TENANT, "pydanticos")
+    monkeypatch.setenv(m.PLATFORM_NAMESPACE_ENV, "  ")
+    assert m.platform_namespace() == "pydanticos"  # blank is unset
+
+
+@pytest.mark.parametrize("name", ["Other", "a_b", "-a", "a-", "a" * 31, "a.b"])
+def test_an_unusable_platform_namespace_is_refused(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ValueError, match=m.PLATFORM_NAMESPACE_ENV):
+        m.platform_namespace(name)
+    monkeypatch.setenv(m.PLATFORM_NAMESPACE_ENV, name)
+    with pytest.raises(ValueError):
+        OperatorRuntime(FakeKube(), api_server_cidrs=("10.43.0.1/32",))
+
+
+def test_the_longest_tenant_namespace_still_fits_a_namespace_name() -> None:
+    assert len(m.namespace_name(TENANT, "a" * m.MAX_PLATFORM_NAMESPACE)) <= 63
+
+
+async def test_a_second_instance_writes_its_own_namespace_and_binds_its_own_cluster_role(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(m.PLATFORM_NAMESPACE_ENV, "other")
+    rt, api = runtime()
+    h = await rt.start(spec())
+    assert h.namespace == m.namespace_name(TENANT, "other") and h.namespace.startswith("mcp-other-tenant-")
+    assert ("Namespace", None, h.namespace) in api.objects
+    worker = api.objects[("RoleBinding", h.namespace, "pydanticos-mcp-tenant-worker")]
+    assert worker["roleRef"]["name"] == "other-mcp-tenant"
+    assert worker["subjects"] == [{"kind": "ServiceAccount", "name": "pydanticos-mcp-worker", "namespace": "other"}]
+    assert api.objects[("RoleBinding", h.namespace, "pydanticos-mcp-tenant-api-write")]["roleRef"]["name"] == "other-mcp-tenant"
+    policy_text = json.dumps([v for k, v in api.objects.items() if k[0] == "NetworkPolicy"])
+    assert '"kubernetes.io/metadata.name": "other"' in policy_text and '"pydanticos"' not in policy_text
+    assert rt.endpoint(h).endswith(f".{h.namespace}.svc:8080/mcp")
+
+
+async def test_an_explicit_platform_namespace_wins_over_the_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(m.PLATFORM_NAMESPACE_ENV, "other")
+    rt, api = runtime(platform_namespace="pydanticos")
+    h = await rt.start(spec())
+    assert h.namespace == m.namespace_name(TENANT, "pydanticos")
+    assert api.objects[("RoleBinding", h.namespace, "pydanticos-mcp-tenant-worker")]["roleRef"]["name"] == "pydanticos-mcp-tenant"
+
+
 def test_endpoint_follows_the_operator_proxy_service() -> None:
     rt, _ = runtime()
     h = handle_for(TENANT, SERVER)

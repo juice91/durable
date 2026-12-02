@@ -11,6 +11,12 @@ describe("stepSummary", () => {
     expect(s?.detail).toBe("GET example.com/news/list · extract_html links");
   });
 
+  it("http.request_unsafe is summarised like http.request", () => {
+    const s = stepSummary(tool("http.request_unsafe", { method: "POST", url: "http://erp.test.svc:8069/api/orders" }));
+    expect(s?.detail).toBe(stepSummary(tool("http.request", { method: "POST", url: "http://erp.test.svc:8069/api/orders" }))?.detail);
+    expect(s?.detail).toContain("POST erp.test.svc:8069/api/orders");
+  });
+
   it("http.request with a $ref url shows the path of the reference", () => {
     const s = stepSummary(tool("http.request", { method: "POST", url: { $ref: "$steps.feed.output.json" } }));
     expect(s?.detail).toBe("POST $steps.feed.output.json");

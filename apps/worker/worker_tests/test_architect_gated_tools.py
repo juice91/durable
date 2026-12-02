@@ -231,6 +231,47 @@ def test_workflow_publish_restore_archive_share_the_apis_behaviour(engine, tenan
     assert "archived" in run(restore_workflow_version(engine, tenant, "daily", 1))["error"]["message"]
 
 
+def test_publish_workflow_can_publish_the_draft_agents_with_it(engine, tenant):
+    run(save_agent(engine, tenant, agent_spec(id="helper"), allowlist=allowlist()))
+    with engine.connect() as conn:
+        row_id = conn.execute(text("SELECT id FROM agents WHERE tenant_id = :t"), {"t": tenant}).scalar_one()
+    with_agent = allowlist(agents=(AllowlistAgent(id="helper", name="Helper", row_id=str(row_id)),))
+    spec = ArchitectWorkflowSpec(name="Uses helper", id="uses-helper", steps=[
+        {"kind": "agent", "id": "ask", "agent": "helper", "prompt": "{{input}}"}])
+    run(save_workflow(engine, tenant, spec, allowlist=with_agent))
+
+    refused = run(publish_workflow(engine, tenant, "uses-helper", run_id="r-1"))
+    assert refused["error"]["code"] == "agent_not_published" and "publish_agents" in refused["error"]["message"]
+    card = approval_summary_text(engine, tenant, "architect.publish_workflow", {"id": "uses-helper", "publish_agents": True})
+    assert "Also publishes the draft agent 'Helper' as version 1." in card
+    assert versions(engine, tenant) == [] and versions(engine, tenant, "workflow_versions") == []  # a dry run
+
+    done = run(publish_workflow(engine, tenant, "uses-helper", publish_agents=True, run_id="r-2"))
+    assert done["status"] == "published" and done["version"] == 1
+    assert done["published_agents"] == [{"id": "helper", "name": "Helper", "version": 1}]
+    assert done["unpublished_agent_drafts"] == []
+    (agent_version,) = versions(engine, tenant)
+    (workflow_version,) = versions(engine, tenant, "workflow_versions")
+    assert agent_version["created_via"] == f"architect:r-2:workflow:{workflow_version['workflow_id']}"
+    assert agent_version["created_by"] == "architect"
+
+
+def test_publish_workflow_with_agents_publishes_nothing_when_an_agent_is_not_the_architects(engine, tenant):
+    run(save_agent(engine, tenant, agent_spec(id="helper"), allowlist=allowlist()))
+    with engine.connect() as conn:
+        row_id = conn.execute(text("SELECT id FROM agents WHERE tenant_id = :t"), {"t": tenant}).scalar_one()
+    with_agent = allowlist(agents=(AllowlistAgent(id="helper", name="Helper", row_id=str(row_id)),))
+    spec = ArchitectWorkflowSpec(name="Uses helper", id="uses-helper", steps=[
+        {"kind": "agent", "id": "ask", "agent": "helper", "prompt": "{{input}}"}])
+    run(save_workflow(engine, tenant, spec, allowlist=with_agent))
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE agents SET slug = NULL WHERE tenant_id = :t"), {"t": tenant})  # a hand-made agent
+
+    refused = run(publish_workflow(engine, tenant, "uses-helper", publish_agents=True))
+    assert refused["error"]["code"] == "not_the_architects" and "Helper" in refused["error"]["message"]
+    assert versions(engine, tenant) == [] and versions(engine, tenant, "workflow_versions") == []
+
+
 def test_archive_workflow_not_found_points_at_the_workflow_page(engine, tenant):
     missing = run(archive_workflow(engine, tenant, "nope"))["error"]
     assert missing["code"] == "not_found"

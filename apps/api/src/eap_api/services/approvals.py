@@ -9,7 +9,8 @@ eap_api.approvals.decide (api_tests/test_architecture_approvals.py), so the prec
 - `approve` on the workflow or agent the run belongs to;
 - approving a card that publishes, restores or archives needs that right on the target (a schedule card: `run` on the
   workflow), `run` on every workflow the published definition runs, and an admin when it newly uses a server or a
-  secret, whose grant the approval writes.
+  secret, whose grant the approval writes. A workflow publish that publishes its draft agents with it
+  (`publish_agents`) needs all of that for each of those agents too.
 
 Refusals are `ServiceError`s and `DefinitionError`s (eap_run_store), whose bodies are what the API has always answered.
 """
@@ -24,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from eap_iam import APPROVALS_OWN_SCOPE, acting_key, key_owner
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from eap_api.approvals import ApprovalKind, Decision, DecisionResult
@@ -44,8 +46,9 @@ from eap_run_store.cursor import MAX_CURSOR_LENGTH
 from eap_run_store.definition_errors import refuse
 from eap_run_store.store import TERMINAL_RUN_STATUSES
 from eap_run_store.sub_workflows import referenced_workflow_ids
+from eap_run_store.workflow_checks import agents_to_publish
 from eap_schemas.agent_messages import ASK_PARENT_TOOL_NAME
-from eap_schemas.workflows import MAX_WORKFLOW_INPUT_BYTES
+from eap_schemas.workflows import MAX_WORKFLOW_INPUT_BYTES, WorkflowSpec
 
 log = logging.getLogger("eap_api.approvals")
 
@@ -166,26 +169,49 @@ class ApprovalService(AccessBound):
 
     # -- the publish card's grants ------------------------------------------------------------------------------
 
-    def _publish_plan(self, tenant_id: str, row: dict[str, Any]) -> PublishGrants | None:
-        """What approving this publish would newly grant, or None when it is no publish, nothing can be told (an unknown
-        definition) or the policy engine keeps no grants."""
-        found = self._publish_target(tenant_id, row) if self._access is not None else None
-        if found is None:
-            return None
-        kind, definition_id, spec_json = found
-        return AgentGrantService(self._db, self._access, AuditStore(self._db.get_bind())).plan(kind, definition_id, spec_json)
+    def _publish_targets(self, tenant_id: str, row: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
+        """(kind, definition id, spec) of everything approving this card publishes: the target, and with
+        `publish_agents` the draft agents the workflow runs."""
+        found = self._publish_target(tenant_id, row)
+        return [] if found is None else [found, *self._published_agents(tenant_id, row, found)]
+
+    def _published_agents(
+        self, tenant_id: str, row: dict[str, Any], target: tuple[str, str, dict[str, Any]]
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        card = self._card(row)
+        if self._db is None or card is None or card[0] != "architect.publish_workflow" or not card[2].get("publish_agents"):
+            return []
+        try:
+            spec = WorkflowSpec.model_validate(target[2])
+        except ValidationError:
+            return []  # the publish is refused
+        agents = []
+        for agent in agents_to_publish(self._db.connection(), spec, tenant_id):
+            found = self._db.query(AgentModel).filter(
+                AgentModel.tenant_id == tenant_id, AgentModel.id == agent["agent_id"]
+            ).first()
+            if found is not None and isinstance(found.draft_spec, dict):
+                agents.append(("agent", str(found.id), found.draft_spec))
+        return agents
+
+    def _publish_plans(self, tenant_id: str, row: dict[str, Any]) -> list[PublishGrants]:
+        """What approving this publish would newly grant, one entry per published definition that newly uses something;
+        empty when it is no publish, nothing can be told (an unknown definition) or the policy engine keeps no grants."""
+        if self._access is None or self._db is None:
+            return []
+        grants = AgentGrantService(self._db, self._access, AuditStore(self._db.get_bind()))
+        plans = [grants.plan(*target) for target in self._publish_targets(tenant_id, row)]
+        return [plan for plan in plans if plan]
 
     def _require_called_workflows(self, tenant_id: str, row: dict[str, Any]) -> None:
         """Approving a publish is publishing: it needs `run` on every workflow the definition runs (a workflow's
         sub-workflow steps, an agent's workflow tools)."""
-        found = self._publish_target(tenant_id, row)
-        if found is None:
-            return
-        if found[0] == "agent":
-            require_workflow_tool_run(self._access, found[2])
-            return
-        for child_id in referenced_workflow_ids(found[2]):
-            acl.require(self._access, "run", "workflow", child_id)
+        for kind, _, spec in self._publish_targets(tenant_id, row):
+            if kind == "agent":
+                require_workflow_tool_run(self._access, spec)
+                continue
+            for child_id in referenced_workflow_ids(spec):
+                acl.require(self._access, "run", "workflow", child_id)
 
     @staticmethod
     def _card(row: dict[str, Any]) -> tuple[str, CardRight, dict[str, Any]] | None:
@@ -227,6 +253,9 @@ class ApprovalService(AccessBound):
             acl.require(self._access, "manage_settings", "tenant", None)
             return
         acl.require(self._access, right.action, right.kind, str(found.id))
+        target = self._publish_target(tenant_id, row)
+        for _, agent_id, _spec in [] if target is None else self._published_agents(tenant_id, row, target):
+            acl.require(self._access, "publish", "agent", agent_id)  # each agent published with it
 
     def _publish_target(self, tenant_id: str, row: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
         """(kind, definition id, spec) of what approving this card publishes; None when it publishes nothing or the
@@ -253,8 +282,8 @@ class ApprovalService(AccessBound):
         """The inbox item with `grants` (the publish card's line) when it is a publish that newly uses something."""
         if row["status"] != "pending":
             return item
-        plan = self._publish_plan(tenant_id, row)
-        return {**item, "grants": plan.to_json()} if plan else item
+        plans = self._publish_plans(tenant_id, row)
+        return {**item, "grants": PublishGrants.card(plans)} if plans else item
 
     def _authorize(self, action: str, agent_id: str | None, workflow_id: str | None) -> None:
         """An approval belongs to the workflow its run is part of, else to its agent."""
@@ -355,11 +384,11 @@ class ApprovalService(AccessBound):
 
     def _preconditions(
         self, tenant_id: str, run_id: uuid.UUID | str, kind: ApprovalKind, key: str, decision: Decision
-    ) -> PublishGrants | None:
+    ) -> list[PublishGrants]:
         """Refuse the decision this caller may not make, before anything is written; the grants approving it writes.
         A refusal is audited."""
         if self._access is None:
-            return None
+            return []
         target = self._store.run_target(tenant_id, str(run_id))
         if target is None:
             raise refuse(404, RUN_NOT_FOUND_DETAIL)
@@ -367,16 +396,17 @@ class ApprovalService(AccessBound):
             self._require_person(tenant_id, run_id)
             self._authorize("approve", *target)
             if kind != "tool" or decision != "approved" or self._db is None:
-                return None
+                return []
             row = self._store.get(tenant_id, str(run_id), "tool", key)
             if row is None:
-                return None
+                return []
             self._require_card_right(tenant_id, row)
             self._require_called_workflows(tenant_id, row)
-            plan = self._publish_plan(tenant_id, row)
+            plans = self._publish_plans(tenant_id, row)
             # A person who is not an admin cannot approve a publish that needs a grant.
-            AgentGrantService(self._db, self._access, AuditStore(self._db.get_bind())).require_approvable(plan)
-            return plan
+            for plan in plans:
+                AgentGrantService(self._db, self._access, AuditStore(self._db.get_bind())).require_approvable(plan)
+            return plans
         except (Forbidden, NotFound):
             self._audit_refusal(run_id, kind, key, decision)
             raise
@@ -420,14 +450,15 @@ class ApprovalService(AccessBound):
         """Record one decision, the only way there is: the preconditions, the grants of an approved publish, the
         decision event with its audit row in one transaction, then the wake-up. `settled_is_fine`: an approval
         already decided, or of an ended run, needs no right (nothing is decided); see `decide_batch`."""
-        plan = None
+        plans: list[PublishGrants] = []
         if not (settled_is_fine and not self._open(tenant_id, request)):
-            plan = self._preconditions(tenant_id, request.run_id, request.kind, request.key, request.decision)
+            plans = self._preconditions(tenant_id, request.run_id, request.kind, request.key, request.decision)
         grants = None
-        if plan:
+        if plans:
             assert self._db is not None  # a plan is only made with a session
             grants = AgentGrantService(self._db, self._access, AuditStore(self._db.get_bind()))
-            grants.apply(plan, "approved publish")  # before the run wakes: the publish is checked against the grants
+            for plan in plans:
+                grants.apply(plan, "approved publish")  # before the run wakes: the publish is checked against the grants
         result = decide_approval(
             self._events, self._launcher, tenant_id=tenant_id, run_id=request.run_id, kind=request.kind,
             key=request.key, decision=request.decision, decided_by=user_id, comment=request.comment,
@@ -435,7 +466,8 @@ class ApprovalService(AccessBound):
             audit=self._audit_entry(request.run_id, request.kind, request.key, request.decision, "success"),
         )
         if grants is not None and result.outcome in ("run_not_found", "exists", "not_waiting"):
-            grants.undo(plan)  # the decision was not recorded: the approval granted nothing
+            for plan in plans:
+                grants.undo(plan)  # the decision was not recorded: the approval granted nothing
         return result
 
     def _open(self, tenant_id: str, request: PendingDecision) -> bool:

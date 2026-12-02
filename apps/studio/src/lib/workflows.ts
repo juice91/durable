@@ -329,19 +329,50 @@ export function listWorkflowVersions(id: string): Promise<WorkflowVersion[]> {
   return getJson<WorkflowVersion[]>(`/api/v1/workflows/${enc(id)}/versions`);
 }
 
+/** An agent a workflow's agent step runs, as the publish check and the publish name it. */
+export interface WorkflowStepAgent {
+  agent_id: string;
+  slug: string | null;
+  name: string;
+}
+
+/** A published agent whose newer draft a workflow publish leaves alone. */
+export type WorkflowAgentDraft = WorkflowStepAgent & { published_version: number };
+
+export interface WorkflowPublishCheck {
+  /** No published version: the workflow publishes only together with them (`publishAgents`). */
+  unpublished_agents: WorkflowStepAgent[];
+  unpublished_agent_drafts: WorkflowAgentDraft[];
+}
+
 export interface PublishedWorkflowVersion extends WorkflowVersion {
   warnings?: { code: string; path: string; message: string }[];
+  /** With `publishAgents`: the agents published with the workflow. */
+  published_agents?: (WorkflowStepAgent & { version: number; warnings?: { code: string; path: string; message: string }[] })[];
+  unpublished_agent_drafts?: WorkflowAgentDraft[];
+}
+
+/** What publishing the draft would meet among its agent steps (`GET /workflows/{id}/publish-check`). */
+export async function getWorkflowPublishCheck(id: string): Promise<WorkflowPublishCheck> {
+  const body = await getJson<Partial<WorkflowPublishCheck>>(`/api/v1/workflows/${enc(id)}/publish-check`);
+  return {
+    unpublished_agents: Array.isArray(body.unpublished_agents) ? body.unpublished_agents : [],
+    unpublished_agent_drafts: Array.isArray(body.unpublished_agent_drafts) ? body.unpublished_agent_drafts : [],
+  };
 }
 
 /**
  * Publish the draft as the next version (`POST /workflows/{id}/versions`). Sends the revision this
  * tab last read as `If-Match` (the API checks it when it supports it): 412 throws ConflictError,
- * 409 (the draft equals the latest version) an ApiError with status 409.
+ * 409 (the draft equals the latest version) an ApiError with status 409. `publishAgents`: publish the
+ * drafts of the step agents that have no published version in the same transaction.
  */
-export async function publishWorkflow(id: string): Promise<PublishedWorkflowVersion> {
+export async function publishWorkflow(id: string, { publishAgents = false }: { publishAgents?: boolean } = {}): Promise<PublishedWorkflowVersion> {
+  const headers = { ...apiHeaders(), ...ifMatch(revisionKey.workflow(id)) };
   const response = await fetch(`${BASE_URL}/api/v1/workflows/${enc(id)}/versions`, {
     method: "POST",
-    headers: { ...apiHeaders(), ...ifMatch(revisionKey.workflow(id)) },
+    headers: publishAgents ? { ...headers, "Content-Type": "application/json" } : headers,
+    ...(publishAgents ? { body: JSON.stringify({ publish_agents: true }) } : {}),
   });
   if (!response.ok) throw await apiErrorFromResponse(response);
   return response.json();

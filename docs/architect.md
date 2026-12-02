@@ -143,6 +143,17 @@ arguments) of the tool calls of the run, and the model. The platform records it 
 and the publish card, with "N capabilities changed since this was drafted" when a capability the draft uses changed status.
 The capability snapshots are stored content-addressed (`capability_snapshots`: ids and statuses only).
 
+## Which tools the pickers offer
+
+Every tool is declared with a `category` (`general`, `content`, `knowledge`, `integrations`, `people`, `workflow`, and `unsafe`, shown last and
+badged, for tools that reach past a platform safeguard),
+a one-line `summary` and `usable_in` (`agent`, `workflow` or `both`) in `eap_schemas.tools`.
+`GET /api/v1/architect/options` and `architect.list_approved_tools` return the three with each tool. A tool that is
+`usable_in: workflow` (`workflow.return`, `workflow.history`) is listed for workflow tool steps only: the agent form
+and the agent drafter do not offer it, and saving an agent that lists it is refused (`tool_not_allowed`). The agent
+form shows the general tools first; the other groups open when one of their tools is selected, each tool shows its
+summary with the full description under "Details", and a filter searches title, summary and id.
+
 ## The capability registry
 
 What the platform can do is one registry, not prose. `GET /api/v1/capabilities` (`?kind=&status=&q=&include_schemas=`,

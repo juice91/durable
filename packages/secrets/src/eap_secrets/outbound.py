@@ -17,7 +17,13 @@ One module, used by the API (registration and connection test) and the worker (t
   variables (a proxy would make the address check meaningless) and does not follow redirects.
 
 Hosts in EAP_MCP_DEV_ALLOW_HOSTS (comma-separated, exact host names or IP literals, for local
-development and tests only) may use http and may resolve to any address.
+development and tests only) may use http and may resolve to any address. The API and the worker call
+`log_dev_allow_hosts_warning` at start: a non-empty list is one WARNING, never a refusal.
+
+`OutboundPolicy.for_listed_hosts(entries)` is the reach of the tool `http.request_unsafe`: only the
+hosts an operator listed in EAP_HTTP_UNSAFE_ALLOW_HOSTS (`host` or `host:port`, an IPv6 literal with a
+port in brackets), over http or https, whatever address they resolve to. It never consults
+EAP_MCP_DEV_ALLOW_HOSTS. `log_unsafe_hosts_warning` is the start-up warning for a non-empty list.
 
 `OutboundPolicy.for_managed_runtime(runtime_id, endpoint)` is the policy of a platform-managed MCP
 pod: it allows exactly that endpoint's scheme, host and port (the in-cluster service name resolves to
@@ -46,6 +52,7 @@ import httpx2
 log = logging.getLogger("eap_secrets.outbound")
 
 DEV_ALLOW_HOSTS_ENV = "EAP_MCP_DEV_ALLOW_HOSTS"
+UNSAFE_HOSTS_ENV = "EAP_HTTP_UNSAFE_ALLOW_HOSTS"
 MAX_URL_LENGTH = 2048
 
 Resolver = Callable[[str, int], Awaitable[list[str]]]
@@ -119,6 +126,39 @@ async def system_resolver(host: str, port: int) -> list[str]:
     return [str(info[4][0]) for info in infos]
 
 
+def _listed_entry(entry: str) -> tuple[str, int | None]:
+    """The host and the port (None: any) of one `host`, `host:port`, `[v6]:port` or bare IPv6 entry. ValueError
+    for anything else; it never repeats the entry (it could be a pasted URL with a credential)."""
+    bad = ValueError(f"{UNSAFE_HOSTS_ENV} entries must be a host name or IP address, optionally with :port")
+    text = entry.strip()
+    if not text or any(c in "/@?#%" or c.isspace() for c in text):
+        raise bad
+    port_text: str | None = None
+    if text.startswith("["):
+        host, closed, rest = text[1:].partition("]")
+        if not closed or (rest and not rest.startswith(":")):
+            raise bad
+        port_text = rest[1:] if rest else None
+    elif text.count(":") == 1:
+        host, _, port_text = text.partition(":")
+    else:
+        host = text
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise bad from None
+    if port_text is not None and not (port_text.isascii() and port_text.isdigit() and 0 < int(port_text) < 65536):
+        raise bad
+    try:
+        host = _normalise_host(host)
+    except OutboundBlocked:
+        raise bad from None
+    if not host:
+        raise bad
+    return host, None if port_text is None else int(port_text)
+
+
 def _normalise_host(host: str) -> str:
     host = host.strip().lower().rstrip(".")
     try:
@@ -142,11 +182,35 @@ class OutboundPolicy:
         self._resolver = resolver or system_resolver
         self.max_url_length = max_url_length
         self._managed: tuple[str, Target] | None = None  # (runtime id, the one allowed endpoint)
+        # `for_listed_hosts`: the ports each listed host may be reached on (None: any)
+        self._listed_ports: dict[str, frozenset[int] | None] | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, **kwargs: typing.Any) -> OutboundPolicy:
         env = os.environ if env is None else env
         return cls(dev_allow_hosts=env.get(DEV_ALLOW_HOSTS_ENV, "").split(","), **kwargs)
+
+    @classmethod
+    def for_listed_hosts(cls, entries: Iterable[str], **kwargs: typing.Any) -> OutboundPolicy:
+        """The policy that reaches exactly the listed hosts (see the module docstring); an empty list reaches
+        nothing. ValueError for a malformed entry."""
+        ports: dict[str, set[int] | None] = {}
+        for entry in entries:
+            host, port = _listed_entry(entry)
+            if port is None:
+                ports[host] = None
+            elif (known := ports.setdefault(host, set())) is not None:
+                known.add(port)
+        policy = cls(dev_allow_hosts=ports, only_hosts=ports, **kwargs)
+        policy._listed_ports = {h: None if p is None else frozenset(p) for h, p in ports.items()}
+        return policy
+
+    def _check_listed(self, host: str, port: int) -> None:
+        if self._listed_ports is None:
+            return
+        ports = self._listed_ports.get(host, frozenset())
+        if ports is not None and port not in ports:
+            raise OutboundBlocked("url_host_not_allowed")
 
     def for_managed_runtime(self, runtime_id: str, endpoint: str) -> OutboundPolicy:
         """The policy for one managed runtime: exactly `endpoint`'s scheme, host and port, by identity.
@@ -193,6 +257,7 @@ class OutboundPolicy:
             raise OutboundBlocked("url_host_missing")
         if self.only_hosts is not None and host not in self.only_hosts:
             raise OutboundBlocked("url_host_not_allowed")
+        self._check_listed(host, port if port is not None else _DEFAULT_PORTS[scheme])
         if self._managed is not None:
             allowed = self._managed[1]
             target = Target(scheme=scheme, host=host, port=port or _DEFAULT_PORTS[scheme])
@@ -209,6 +274,7 @@ class OutboundPolicy:
         Every resolved address must be allowed (not just the first), so a name with one public and
         one private record is refused."""
         host = _normalise_host(host.strip("[]"))
+        self._check_listed(host, port)
         try:
             literal: IPAddress | None = ipaddress.ip_address(host)
         except ValueError:
@@ -262,6 +328,41 @@ class OutboundPolicy:
         """The `httpx_client_factory` shape FastMCP/MCP transports accept."""
         kwargs.setdefault("timeout", httpx2.Timeout(30.0, read=300.0))
         return self.http_client(**kwargs)
+
+
+def log_dev_allow_hosts_warning(*, production: bool, env: Mapping[str, str] | None = None) -> None:
+    """One WARNING naming the hosts of a non-empty EAP_MCP_DEV_ALLOW_HOSTS and what the list gives up; nothing
+    for an empty one. `production`: EAP_AUTH_MODE=production, where the list is not meant to be set."""
+    hosts = sorted(OutboundPolicy.from_env(env).dev_allow_hosts)
+    if not hosts:
+        return
+    lead = (
+        f"EAP_AUTH_MODE=production with {DEV_ALLOW_HOSTS_ENV} set, which is meant for development and test "
+        "deployments only. " if production else ""
+    )
+    log.warning(
+        "%s%s allows these hosts to use http and private addresses (for tool calls and MCP servers): %s. "
+        "Credentials sent to them over http are not encrypted, and the private-address guard does not apply to them.",
+        lead, DEV_ALLOW_HOSTS_ENV, ", ".join(hosts),
+    )
+
+
+def log_unsafe_hosts_warning(entries: Iterable[str], *, production: bool) -> None:
+    """One WARNING naming the entries of a non-empty EAP_HTTP_UNSAFE_ALLOW_HOSTS; nothing for an empty one.
+    ValueError for a malformed entry, so a typo fails the start rather than the first call."""
+    listed = sorted(e.strip().lower() for e in entries if e.strip())
+    if not listed:
+        return
+    OutboundPolicy.for_listed_hosts(listed)
+    lead = (
+        f"EAP_AUTH_MODE=production with {UNSAFE_HOSTS_ENV} set, which is meant for development and test "
+        "deployments only. " if production else ""
+    )
+    log.warning(
+        "%s%s makes the tool http.request_unsafe available for these hosts, over http or https, private addresses "
+        "included: %s. What is sent over http, credentials included, travels in plaintext.",
+        lead, UNSAFE_HOSTS_ENV, ", ".join(listed),
+    )
 
 
 class _GuardedBackend(httpcore2.AsyncNetworkBackend):
@@ -328,5 +429,8 @@ __all__ = [
     "Resolver",
     "Target",
     "blocked_address_class",
+    "log_dev_allow_hosts_warning",
+    "log_unsafe_hosts_warning",
+    "UNSAFE_HOSTS_ENV",
     "system_resolver",
 ]

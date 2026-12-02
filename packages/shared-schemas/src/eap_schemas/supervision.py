@@ -25,7 +25,8 @@ from zoneinfo import ZoneInfo
 from pydantic import Field, field_validator, model_validator
 
 from eap_schemas._omit import OmitNoneModel
-from eap_schemas.permissions import HTTP_REQUEST_TOOL, _host_of, _strings, _walk, implied_permissions
+from eap_schemas.http_request import HTTP_TOOL_IDS
+from eap_schemas.permissions import _host_of, _strings, _walk, implied_permissions
 from eap_schemas.secrets import is_secret_ref
 
 # The capability: an agent that lists this tool id also gets the `workflows__*` management tools (the worker's
@@ -148,12 +149,12 @@ def _footprint(specs: Iterable[dict[str, Any]]) -> dict[str, set[str]]:
             template = node.get("$template")
             if template is not None and _COMPUTED_SECRET.search(_json(template)):
                 found["computes a new value at run time"].add(f"secret name {_json(template)}")
-            if node.get("type") == "tool" and node.get("tool_id") == HTTP_REQUEST_TOOL:
-                _http_footprint(node.get("input"), path, found)
+            if node.get("type") == "tool" and node.get("tool_id") in HTTP_TOOL_IDS:
+                _http_footprint(node.get("tool_id"), node.get("input"), path, found)
     return found
 
 
-def _http_footprint(args: Any, path: str, found: dict[str, set[str]]) -> None:
+def _http_footprint(tool_id: str, args: Any, path: str, found: dict[str, set[str]]) -> None:
     args = args if isinstance(args, dict) else {}
     secrets: set[str] = set()
     for _path, text in _strings(args):
@@ -166,7 +167,7 @@ def _http_footprint(args: Any, path: str, found: dict[str, set[str]]) -> None:
     urls = [args.get("url")] + ([] if source is None else [source.get("url")])
     targets: list[str] = []
     for url in urls:
-        host = _host_of(url) if isinstance(url, str) else None
+        host = _host_of(url, tool_id) if isinstance(url, str) else None
         if host is not None:
             targets.append(host)
         elif url is not None:

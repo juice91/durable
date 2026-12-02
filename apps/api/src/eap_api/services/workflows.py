@@ -12,19 +12,23 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from eap_api import model_discovery
 from eap_api.models import AgentModel
 from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.agent_grants import AgentGrantService, PublishGrants
+from eap_api.services.agents import AgentService
 from eap_api.services.errors import Conflict
 from eap_api.workflows.models import WorkflowModel, WorkflowVersionModel
 from eap_run_store import AuditStore
 from eap_run_store.definition_errors import refuse
 from eap_run_store.definitions import (
+    Published,
     publish_workflow,
     restore_workflow_version,
     set_workflow_archived,
@@ -44,6 +48,7 @@ from eap_run_store.workflow_checks import (  # noqa: F401 - re-exported: the API
     _agent_version,
     _env_cap,
     agent_step_cost_cap_warnings,
+    agents_to_publish,
     check_workflow_configuration,
     judge_cost_cap_warnings,
     judge_model_problems,
@@ -53,6 +58,7 @@ from eap_run_store.workflow_checks import (  # noqa: F401 - re-exported: the API
     output_ref_checks,
     output_ref_problem,
     output_schema_of,
+    unpublished_agent_drafts,
 )
 from eap_run_store.workflow_checks import reference_problems as _reference_problems
 from eap_schemas.architect import RESERVED_AGENT_IDS, slugify
@@ -256,12 +262,29 @@ class WorkflowService(AccessBound):
         )
         return self._grants().status("workflow", str(workflow_id), None if latest is None else latest.spec)
 
+    def publish_check(self, tenant_id: str, workflow_id: str) -> dict[str, Any]:
+        """What a publish of the draft would meet among its agent steps: the agents with no published version (what
+        `publish_agents` publishes, in order) and the published ones whose newer draft stays a draft."""
+        self._require("publish", workflow_id)
+        draft = self._get(tenant_id, workflow_id).draft_spec
+        try:
+            spec = WorkflowSpec.model_validate(draft)
+        except ValidationError:
+            return {"unpublished_agents": [], "unpublished_agent_drafts": []}  # the publish names what is wrong
+        conn = self._db.connection()
+        return {
+            "unpublished_agents": agents_to_publish(conn, spec, tenant_id),
+            "unpublished_agent_drafts": unpublished_agent_drafts(conn, spec, tenant_id),
+        }
+
     def publish(
         self, tenant_id: str, user_id: str, workflow_id: str, *, expected_revision: int | None = None,
-        created_via: str | None = None,
+        created_via: str | None = None, publish_agents: bool = False,
     ) -> Versioned:
         """Publish the draft. `expected_revision`: only the draft at that revision (a person approved exactly it);
-        `created_via`: who made the version beyond `user_id` (an agent's run)."""
+        `created_via`: who made the version beyond `user_id` (an agent's run). `publish_agents`: publish, in the same
+        transaction, the draft of every agent a step runs that has no published version, each as the caller's own
+        agent publish (AgentService.publish_in)."""
         self._require("publish", workflow_id)
         draft = self._get(tenant_id, workflow_id).draft_spec
         self._require_children(draft)
@@ -279,11 +302,27 @@ class WorkflowService(AccessBound):
             if current != expected_revision:
                 raise Conflict("the draft changed while it was being published", code="changed_since_approval")
 
+        agents = AgentService(self._db, self._access)
+        agent_grants: list[tuple[PublishGrants | None, int]] = []
+        tool_calling = model_discovery.tool_calling_reports() if publish_agents else None  # before any row is locked
+
+        def with_agent(conn: Any, agent_id: str, marker: str) -> Published:
+            published, agent_plan = agents.publish_in(
+                conn, tenant_id, user_id, agent_id, created_via=marker, tool_calling=tool_calling)
+            agent_grants.append((agent_plan, published.version["version"]))
+            return published
+
         result = self._run_op(lambda conn: publish_workflow(
             conn, tenant_id, str(workflow_id), created_by=user_id, created_via=created_via,
-            after_lock=lambda: unchanged(conn)))
+            after_lock=lambda: unchanged(conn), publish_agent=with_agent if publish_agents else None))
+        for agent_plan, version in agent_grants:
+            grants.apply(agent_plan, f"published version {version}")
         grants.apply(plan, f"published version {result.version['version']}")
-        return {**_version_json(result.version), "warnings": result.warnings}, result.revision
+        body = {**_version_json(result.version), "warnings": result.warnings}
+        if publish_agents:
+            body["published_agents"] = list(result.published_agents)
+            body["unpublished_agent_drafts"] = list(result.agent_drafts)
+        return body, result.revision
 
     def restore(
         self, tenant_id: str, user_id: str, workflow_id: str, version_num: int, *, discard_draft: bool = False

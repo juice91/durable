@@ -25,6 +25,7 @@ import anyio
 
 from eap_schemas.architect import BUILTIN_ONLY_TOOL_PREFIXES
 from eap_schemas.capabilities import DYNAMIC_KINDS, CapabilityEntry
+from eap_schemas.tools import UNSAFE_HTTP_HOSTS_ENV, unavailable_tool_ids
 
 log = logging.getLogger("eap_api.capabilities")
 
@@ -166,14 +167,17 @@ def tool_allowlist_probe(allowed: Callable[[], frozenset[str] | None]) -> Probe:
 
     async def probe(ctx: ProbeContext) -> ProbeResult:
         permitted = allowed()
+        overrides: dict[str, Override] = {
+            f"tool.{tool_id}": ("disabled", f"no host is listed in {UNSAFE_HTTP_HOSTS_ENV}")
+            for tool_id in unavailable_tool_ids() if f"tool.{tool_id}" in ctx.declared
+        }
         if permitted is None:
-            return ProbeResult()
-        overrides: dict[str, Override] = {}
+            return ProbeResult(overrides)
         for entry in ctx.declared.values():
             if entry.kind != "tool" or entry.status != "available":
                 continue
             tool_id = entry.id.removeprefix("tool.")
-            if tool_id.startswith(BUILTIN_ONLY_TOOL_PREFIXES) or tool_id in permitted:
+            if tool_id.startswith(BUILTIN_ONLY_TOOL_PREFIXES) or tool_id in permitted or entry.id in overrides:
                 continue
             overrides[entry.id] = ("disabled", "not in this deployment's EAP_ALLOWED_TOOLS")
         return ProbeResult(overrides)

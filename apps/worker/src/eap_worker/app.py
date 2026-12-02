@@ -213,8 +213,13 @@ def validate_startup(settings: WorkerSettings) -> None:
     from eap_worker.config import embedding_endpoint_problem
 
     from eap_iam import log_enforcement_warning
+    from eap_schemas.tools import unsafe_http_hosts
+    from eap_secrets.outbound import log_dev_allow_hosts_warning, log_unsafe_hosts_warning
 
     log_enforcement_warning()  # explicit EAP_AGENT_GRANTS_ENFORCE=0 in production under a grant-keeping policy
+    mode = (platform_settings.get("EAP_AUTH_MODE") or "").strip().lower()
+    log_dev_allow_hosts_warning(production=mode == "production")  # a non-empty EAP_MCP_DEV_ALLOW_HOSTS
+    log_unsafe_hosts_warning(unsafe_http_hosts(), production=mode == "production")  # likewise; a typo fails here
     _kb_ingest.validate_settings()
     _observational.max_active_observation_tokens()
     check_exact_search_max_chunks()

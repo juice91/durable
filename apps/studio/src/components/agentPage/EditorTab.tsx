@@ -1,7 +1,7 @@
 "use client";
 import { AGENT_PERMISSIONS } from "./agentPermissions";
 import { usePermissions } from "@/lib/permissions";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { MessageSquare } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
@@ -13,7 +13,8 @@ import { AgentEditor } from "@/components/agents/AgentEditor";
 import { publishWarningsOf, type PublishWarning } from "@/components/agents/agentCapabilities";
 import { PublishWarnings } from "@/components/agents/PublishWarnings";
 import { AgentVersionsPanel, useVersionRestore } from "@/components/agents/AgentVersionsPanel";
-import { canonicalJson, errorTarget } from "@/components/agents/specSections";
+import { errorTarget } from "@/components/agents/specSections";
+import { draftDiffersFromLatest } from "./agentDraft";
 import { stepForError } from "@/components/agents/stepper/registry";
 import { readableError } from "@/components/agents/readableError";
 import { CompareSheet } from "@/components/agents/stepper/CompareSheet";
@@ -31,17 +32,11 @@ import { useConflict } from "@/lib/useConflict";
 
 const notice = "rounded-md border p-3 text-label";
 
-/** The saved draft differs from the latest published version (the versions list's Draft row). */
-export function draftDiffersFromLatest(agent: Agent, versions: AgentVersion[]): boolean {
-  const latest = versions.reduce<AgentVersion | null>((best, v) => (best === null || v.version > best.version ? v : best), null);
-  if (!latest?.spec) return false;
-  return canonicalJson(agent.draft_spec) !== canonicalJson(latest.spec);
-}
-
 /**
  * The agent page's Editor tab (SL.11): the stepped editor (`?step=`), the versions column with row
  * menus, and the compare Sheet (`?compare=a..b`) with restore inside. Header actions: Save draft,
- * Compare with latest, Test draft (Chat with the draft) and Publish. Unsaved edits are guarded on
+ * Compare with latest, Test draft (Chat with the draft) and Publish (inside the agent page, Publish is
+ * the page header's instead: AgentDraftBar, which runs this tab's publish). Unsaved edits are guarded on
  * navigation. It loads the agent itself and refreshes the agent page's header and Config panel after
  * a save, publish or restore.
  */
@@ -160,6 +155,19 @@ export function EditorTab({ agentId }: { agentId: string }) {
     }
   };
 
+  // Inside the agent page the header publishes (AgentDraftBar): it runs this tab's publish, so the
+  // notices and inline errors stay here, and is held back while there are unsaved edits.
+  const publishRef = useRef(handlePublish);
+  publishRef.current = handlePublish;
+  const registerPublish = page?.setEditorPublish;
+  const loaded = agent !== null;
+  const busy = publishing || submitting;
+  useEffect(() => {
+    if (!registerPublish || !loaded) return;
+    registerPublish({ dirty: isDirty, busy, publish: () => void publishRef.current() });
+    return () => registerPublish(null);
+  }, [registerPublish, loaded, isDirty, busy]);
+
   const handleRestored = async () => {
     if (!agent) return;
     setLastPublishResult(null);
@@ -214,7 +222,6 @@ export function EditorTab({ agentId }: { agentId: string }) {
     );
   }
 
-  const busy = publishing || submitting;
   const actions = (
     <>
       {latestVersion > 0 ? (
@@ -230,7 +237,7 @@ export function EditorTab({ agentId }: { agentId: string }) {
           </Link>
         </Button>
       ) : null}
-      {mayPublish ? (
+      {mayPublish && !page ? (
         <Button size="sm" variant="primary" onClick={handlePublish} disabled={busy || isDirty}>
           {busy ? "Processing..." : "Publish"}
         </Button>
