@@ -28,7 +28,11 @@ RUN pnpm --filter @eap/studio build
 FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production PORT=3000 HOSTNAME=0.0.0.0
 WORKDIR /app
-RUN groupadd --system --gid 10001 studio \
+# The server is `node apps/studio/server.js`; nothing at run time needs npm, npx, corepack or yarn. The base image's
+# bundled npm carries its own copy of cross-spawn and other dependencies that the vulnerability scan flags, so drop them.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+        /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /opt/yarn-* /usr/local/bin/yarn /usr/local/bin/yarnpkg \
+    && groupadd --system --gid 10001 studio \
     && useradd --system --uid 10001 --gid studio --home-dir /app --shell /usr/sbin/nologin studio
 COPY --from=builder --chown=studio:studio /app/apps/studio/.next/standalone ./
 COPY --from=builder --chown=studio:studio /app/apps/studio/.next/static ./apps/studio/.next/static

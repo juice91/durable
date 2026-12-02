@@ -119,6 +119,10 @@ export const workflowRoutes = {
     ])}`,
   /** `/workflows/schedules`: every workflow schedule. */
   workflowSchedules: (): string => "/workflows/schedules",
+  /** `/workflows/templates`: the built-in templates. */
+  workflowTemplates: (): string => "/workflows/templates",
+  /** `/workflows/import`: import an n8n or Dify file. */
+  workflowImport: (): string => "/workflows/import",
   /** `/workflows/:id/schedules`: one workflow's Schedules tab. */
   workflowSchedule: (id: string): string => `/workflows/${seg(id)}/schedules`,
   /** `/workflows/:id/traces`: the workflow's Traces tab (its runs, opening the trace Sheet). */

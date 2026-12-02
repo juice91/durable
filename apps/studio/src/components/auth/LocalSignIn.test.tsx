@@ -187,7 +187,8 @@ describe("first-run setup", () => {
     window.history.replaceState(null, "", "/setup#code=FAKE-CODE-FROM-LINK");
     await gate(true);
     expect(screen.getByLabelText("Setup code")).toHaveValue("FAKE-CODE-FROM-LINK");
-    expect(window.location.hash).toBe("");
+    // An effect clears the fragment after the form is committed, so the heading can be found before it has run.
+    await waitFor(() => expect(window.location.hash).toBe(""));
     expect(window.location.pathname).toBe("/setup");
     expect(screen.getByLabelText("Username")).toHaveFocus();
   });

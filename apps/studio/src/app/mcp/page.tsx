@@ -145,7 +145,7 @@ export default function McpServersPage() {
     replaceServer(await mcpServers.get(server.id));
   });
 
-  // 412: the server changed elsewhere; 重新載入 shows their version, 覆寫 resends the toggle on top of it.
+  // 412: the server changed elsewhere; Reload shows their version, Overwrite resends the toggle on top of it.
   const conflict = useConflict<McpServer>({ onSaved: (saved) => replaceServer(saved as McpServer) });
   const toggleEnabled = (server: McpServer) => withBusy(server.id, async () => {
     const saved = await conflict.guard(() => mcpServers.setEnabled(server.id, !server.enabled));

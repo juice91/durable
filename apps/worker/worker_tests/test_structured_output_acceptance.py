@@ -23,7 +23,7 @@ from worker_tests.test_structured_output import by_type, keys, stored_messages, 
 from worker_tests.test_telemetry import telemetry  # noqa: F401 - fixture
 
 MODES = ["tool", "native", "prompted"]
-LEAK = "LEAKVALUE-4711"
+LEAK = "LEAKVALUE-zq4711"
 NESTED = {
     "type": "object",
     "properties": {
@@ -124,7 +124,7 @@ def test_error_paths_in_retry_events_and_failures_never_contain_candidate_values
     [retry] = by_type(events, "output_retry")
     assert retry["errors"] and all(p == "$" or p.startswith("$.") for p in retry["errors"])
     blob = json.dumps([retry, row["error"], by_type(events, "run_failed")])
-    assert LEAK not in blob and "4711" not in blob
+    assert LEAK not in blob and "zq4711" not in blob
     run_id, row = run(worker, client, tenant, structured(mode=mode, max_retries=0), json.dumps(INVALID))
     assert row["status"] == "failed"
     [failed] = by_type(event_rows(worker.engine, run_id), "run_failed")

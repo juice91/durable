@@ -524,6 +524,9 @@ class _Turn:
                 "matches": data.get("match_counts") or {},
             }
             return [custom("processor_result", value)], None
+        if kind == "attachment_text":
+            keys = ("attachment_id", "status", "reason", "pages", "pages_read", "truncated")
+            return [custom("attachment_text", {key: data.get(key) for key in keys})], None
         if kind == "output_retry":
             errors = [e for e in (data.get("errors") or []) if isinstance(e, str)]
             return [custom("output_retry", {"model_request": data.get("model_request"), "errors": errors})], None

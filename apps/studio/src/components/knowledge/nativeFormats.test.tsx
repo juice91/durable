@@ -15,6 +15,7 @@ import type { KnowledgeDocument } from "@/lib/knowledge";
 import { DocumentSheet } from "./DocumentSheet";
 import { KnowledgeBaseDialog } from "./KnowledgeBaseDialog";
 import { ReextractDialog, reextractRequest, reextractStartedText } from "./ReextractDialog";
+import { DEFAULT_UPLOAD_LIMITS, uploadCapsRead } from "@/test/uploadLimits";
 import { UploadSheet } from "./UploadSheet";
 import { optionsOf } from "@/test/select";
 
@@ -39,6 +40,7 @@ beforeEach(() => {
   nextRouter.reset(["/knowledge/kb1"]);
   routesTable = [];
   requests = [];
+  on("GET", /^\/knowledge-upload-limits$/, () => ({ body: DEFAULT_UPLOAD_LIMITS }));
   vi.stubEnv("NEXT_PUBLIC_EAP_DEV_TOKEN", "Bearer test");
   vi.stubGlobal("fetch", vi.fn(async (input: string, init: RequestInit = {}) => {
     const url = new URL(input);
@@ -71,8 +73,9 @@ describe("UploadSheet", () => {
     return { sheet: screen.getByTestId("knowledge-upload-sheet"), onUploaded };
   }
 
-  it("accepts .rst .pdf .yaml .yml .json and names the formats and caps", () => {
+  it("accepts .rst .pdf .yaml .yml .json and names the formats and caps", async () => {
     const { sheet } = renderUpload();
+    await uploadCapsRead(sheet);
     expect(within(sheet).getByTestId("knowledge-upload-formats")).toHaveTextContent(".md, .txt, .html, .rst, .pdf, .yaml, .yml or .json. Text up to 5 MiB, YAML and JSON up to 2 MiB, PDF up to 25 MiB.");
     const input = within(sheet).getByTestId("knowledge-upload-input");
     for (const ext of [".rst", ".pdf", ".yaml", ".yml", ".json"]) expect(input.getAttribute("accept")?.split(",")).toContain(ext);

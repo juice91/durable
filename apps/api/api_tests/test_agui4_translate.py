@@ -954,3 +954,15 @@ def test_a_sleeping_body_step_adds_no_state_and_no_event():
              log.add("step_started", step_id="nap", step_type="sleep", scope=[{"loop": "each", "index": 0}])]
     sleeping = log.add("step_sleeping", step_id="nap", wake_at="2026-11-30T00:00:00+00:00", scope=[{"loop": "each", "index": 0}])
     assert drive(wf_ctx(), [*items, sleeping])[0] == drive(wf_ctx(), items)[0]
+
+
+def test_a_pdf_sent_as_text_is_a_custom_event_with_counts_only():
+    log = Log()
+    items = [log.add("run_started"),
+             log.add("attachment_text", attachment_id="a1", status="no_text", reason="no_text_layer", pages=None,
+                     pages_read=None, chars=0, truncated=False, extra="never forwarded"),
+             log.add("model_message", model_request=0, text="ok", message={}), log.add("run_completed", output="ok")]
+    events = check(drive(agent_ctx(), items)[0])
+    custom = next(e for e in events if e.get("name") == "pydanticos.attachment_text")
+    assert custom["value"] == {"attachment_id": "a1", "status": "no_text", "reason": "no_text_layer", "pages": None,
+                               "pages_read": None, "truncated": False}

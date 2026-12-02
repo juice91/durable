@@ -14,6 +14,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import (
     ENQUEUE_FAILED_ERROR,
     KnowledgeStore,
@@ -31,8 +32,9 @@ SCHEMA = {"type": "object", "properties": {"name": {"type": "string"}, "age": {"
 def cleanup(engine, test_tenant):
     yield
     with engine.begin() as conn:
-        for table in ("execution_events", "side_effects", "working_memories", "runs", "conversations", "knowledge_bases"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": test_tenant})
+        delete_tenant_rows(
+            conn, test_tenant, "execution_events", "side_effects", "working_memories", "runs", "conversations", "knowledge_bases",
+        )
 
 
 # --------------------------------------------------------------------------- mark_running

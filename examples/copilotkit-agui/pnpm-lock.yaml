@@ -11,6 +11,7 @@ overrides:
   katex: 0.18.2
   '@hono/node-server': 2.1.8
   zod: 4.6.7
+  cross-spawn: 7.1.2
 
 importers:
 
@@ -25,6 +26,9 @@ importers:
       '@copilotkit/runtime':
         specifier: 1.83.0
         version: 1.83.0(@langchain/core@1.4.1(@opentelemetry/api@1.10.0)(openai@7.57.0(google-auth-library@10.9.1)(undici@6.29.1)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))(@langchain/langgraph-sdk@1.16.0(@langchain/core@1.4.1(@opentelemetry/api@1.10.0)(openai@7.57.0(google-auth-library@10.9.1)(undici@6.29.1)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@opentelemetry/api@1.10.0)(@types/express@5.0.6)(express@5.3.0)(langchain@1.6.6(@langchain/core@1.4.1(@opentelemetry/api@1.10.0)(openai@7.57.0(google-auth-library@10.9.1)(undici@6.29.1)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))(@opentelemetry/api@1.10.0)(openai@7.57.0(google-auth-library@10.9.1)(undici@6.29.1)(ws@8.23.0)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(ws@8.23.0))(openai@7.57.0(google-auth-library@10.9.1)(undici@6.29.1)(ws@8.23.0)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      cross-spawn:
+        specifier: 7.1.2
+        version: 7.1.2
       next:
         specifier: 15.5.29
         version: 15.5.29(@opentelemetry/api@1.10.0)(@types/node@22.10.2)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -1570,8 +1574,8 @@ packages:
     resolution: {integrity: sha512-Pcw1JTvZLSJH83iiGWt6fRcT+BjZlCDRVwYLbUcHzv/CRpB7r0MlSrGbIyQvVSNyGnbt7G4AXuyCiDR3POvZ1A==}
     engines: {node: '>=16.0.0'}
 
-  cross-spawn@7.0.6:
-    resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
+  cross-spawn@7.1.2:
+    resolution: {integrity: sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==}
     engines: {node: '>= 8'}
 
   csstype@3.2.3:
@@ -3579,7 +3583,7 @@ snapshots:
     dependencies:
       '@ai-sdk/provider': 3.0.19
       '@ai-sdk/provider-utils': 4.0.66(zod@4.6.7)
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       pkce-challenge: 5.0.1
       zod: 4.6.7
 
@@ -4259,7 +4263,7 @@ snapshots:
       ajv-formats: 3.0.1(ajv@8.20.0)
       content-type: 1.0.5
       cors: 2.8.6
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       eventsource: 3.0.7
       eventsource-parser: 3.1.1
       express: 5.3.0
@@ -5231,7 +5235,7 @@ snapshots:
     dependencies:
       tslib: 2.9.1
 
-  cross-spawn@7.0.6:
+  cross-spawn@7.1.2:
     dependencies:
       path-key: 3.1.1
       shebang-command: 2.0.0

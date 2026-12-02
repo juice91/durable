@@ -29,7 +29,8 @@ _spec.loader.exec_module(kb_import)
 
 ApiResponse = kb_import.ApiResponse
 KB = "kb-1"
-TOKEN = "dev:acme:secret-user-7f3a"
+# The parts the leak tests look for hold non-hex letters: the output also carries random uuids.
+TOKEN = "dev:acme:secret-user-7q3z"
 
 
 class FakeApi:
@@ -1059,7 +1060,7 @@ def test_a_fifo_swapped_in_after_the_scan_does_not_block(tree: Path) -> None:
     t.start()
     t.join(5)
     assert not t.is_alive(), "load_file blocked on a FIFO"
-    assert "changed after the scan" in result["error"]
+    assert result["error"] == "not a regular file"  # on every platform, whether or not the inode was reused
 
 
 # ------------------------------------------------------------------- --report-json (quality fix 3)

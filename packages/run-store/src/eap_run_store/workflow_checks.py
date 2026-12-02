@@ -9,6 +9,7 @@ database take a SQLAlchemy `Connection`.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -28,6 +29,7 @@ from eap_schemas.tools import TOOL_DECLARATIONS
 from eap_schemas.workflow_scope import LOOP_ERROR_MESSAGES
 from eap_schemas.workflows import (
     LOOP_STEP_TYPES,
+    TODO_TOOL_ID,
     REF_KEY,
     REF_PATTERN,
     AgentStep,
@@ -194,6 +196,19 @@ def tool_input_problems(spec: WorkflowSpec) -> list[str]:
     return problems
 
 
+_IDENTIFIER = re.compile(r"^[A-Za-z0-9@._/-]{1,100}$")
+
+
+def _open_item(step: ToolStep) -> str:
+    """The publish refusal of a `todo` step. Its two values are an identifier and a fixed code when the Architect format
+    wrote it; a hand-written spec may hold anything, so each is shown only when it looks like one."""
+    reason, node = (str(step.input.get(key, "")) for key in ("reason", "source_node_type"))
+    about = ""
+    if _IDENTIFIER.fullmatch(reason) and _IDENTIFIER.fullmatch(node):
+        about = f" {reason} from {node}"
+    return f"step '{step.id}': open item (todo):{about}; replace the step before publishing"
+
+
 def reference_problems(
     conn: Connection, spec: WorkflowSpec, tenant_id: str, *, lock: bool = False, workflow_id: str | None = None
 ) -> list[str]:
@@ -238,7 +253,9 @@ def reference_problems(
             ).first() is None:
                 problems.append(f"step '{step.id}': agent '{agent_id}' has no published version {step.version}")
         elif isinstance(step, ToolStep):
-            if step.tool_id not in TOOL_DECLARATIONS:
+            if step.tool_id == TODO_TOOL_ID:
+                problems.append(_open_item(step))
+            elif step.tool_id not in TOOL_DECLARATIONS:
                 problems.append(f"step '{step.id}': tool '{step.tool_id}' does not exist")
             elif allowed_tools is not None and step.tool_id not in allowed_tools:
                 problems.append(

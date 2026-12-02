@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "slugify declares its SHA-1 as non-security; every id it returns is unchanged"
+}

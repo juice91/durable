@@ -236,6 +236,25 @@ def test_an_invalid_spec_is_a_refusal(bot):
     assert bot.refused("get", {"workflow_id": "a\u0000b"})[0] == 422  # what Postgres cannot store
 
 
+def todo(step_id: str = "open_item", reason: str = "code_node") -> dict[str, Any]:
+    return step(step_id, "import.todo", source_node_type="n8n-nodes-base.code", reason=reason)
+
+
+def test_an_agent_keeps_a_todo_step_and_writes_none(bot):
+    assert bot.refused("save_draft", {"spec": routine(fetch("fetch", "https://api.example.com/a"), todo())}) == (
+        422, "todo_not_writable")
+    assert bot.ok("list")["workflows"] == []  # nothing was created
+    with bot.world.rest() as c:  # a person (or an importer) wrote the draft
+        held = routine(todo(), step())
+        wid = c.post("/workflows", json={"spec": held}, headers=bot.headers).json()["id"]
+    kept = {"workflow_id": wid, "confirm": True}
+    assert bot.ok("save_draft", {**kept, "spec": {**held, "name": "Renamed"}})["status"] == "draft"
+    for spec in (routine(todo(), todo("more"), step()), routine(todo(reason="js_expression"), step())):
+        assert bot.refused("save_draft", {**kept, "spec": spec}) == (422, "todo_not_writable")
+    assert bot.ok("get", {"workflow_id": wid})["draft_spec"]["name"] == "Renamed"
+    assert bot.ok("save_draft", {**kept, "spec": routine(step())})["status"] == "draft"  # replacing it is fine
+
+
 # ------------------------------------------------------------------------------------------- every_change
 
 

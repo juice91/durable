@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "workflows__ask_architect is a new tool: its steps (eap.workflow_handoff, eap.workflow_handoff_report) run only for a call recorded by this build or later, since a run in flight replays the tool definitions its get_tools step recorded (the workflows.manage description changes the same way). The agent-tool call keeps its step names and order (call_agent is the same code, split out). architect.save_workflow reads one event inside its own tool step."
+}

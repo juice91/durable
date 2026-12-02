@@ -1,24 +1,22 @@
-# AI 說明 (AI explanation)
+# AI explanation
 
-「AI 說明」 reads one **published** version of a workflow and writes a plain-language explanation of it, in the
+An AI explanation reads one **published** version of a workflow and writes a plain-language explanation of it, in the
 language of your browser (繁體中文 when the browser language starts with `zh`, English otherwise). Use it when
-the Graph tab shows step ids, expressions and branch conditions you cannot read at a glance: what the workflow
-does, where it reads from, where it posts or writes, and when it does nothing.
+the Graph tab shows step ids, expressions and branch conditions you cannot read at a glance.
 
 ## Use it
 
-1. Open **Workflows → a workflow → Graph** and click **AI 說明** in the header. A panel opens on the right.
-2. Click **產生說明**. The helper runs for up to 90 seconds (「正在產生…」). The panel then shows:
-   - the **summary** (2 to 4 sentences);
-   - **輸入**: what each input of the workflow means;
-   - **結束狀態**: what each ending (each `workflow.return` step) means, for example *slot_done = 這個時段已經發過了*;
-   - **步驟**: one sentence per step, with the step id.
-3. The answer is stored for that version and language. Opening the panel again, or another person opening it,
-   shows the stored one with the model and the time; **重新產生** writes a new one.
-4. With an explanation stored, every step in the Graph tab's **Steps** list shows its note under a small
-   **AI 註解** label, and the run page's step panel shows the same note for the version that run used.
+1. Open **Workflows → a workflow → Graph** and select a step. **Step details** has an **Explanation** section.
+2. Select **Generate explanation**. The helper runs for up to 90 seconds (**Generating…**) and writes the whole
+   version at once; the section then shows the selected step's note, and every other step has its own.
+3. The answer is stored for that version and language, so another person opening a step sees the stored note. The run
+   page's step panel shows the same note for the version that run used.
 
-A draft has no explanation: the panel says 「發佈後可產生說明」. Publish first.
+The stored answer also holds a summary (2 to 4 sentences), what each input means and what each ending (each
+`workflow.return` step) means. Studio does not show those; read them through the [API](#api), where
+`refresh: true` also writes a new explanation.
+
+A draft has no explanation: the section says "Publish the workflow to generate an explanation." Publish first.
 
 ## What it does not do
 
@@ -31,7 +29,7 @@ A draft has no explanation: the panel says 「發佈後可產生說明」. Publi
   the spec.
 - It does not update itself when you publish a new version: a new version has no explanation until you generate one.
 - A model must be allowed for the platform (the helper uses the same ranked default model as the Architect);
-  otherwise the panel shows 「No model is available…」.
+  otherwise the section shows "No model is available…".
 
 ## API
 

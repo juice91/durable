@@ -175,9 +175,26 @@ def test_iam_namespace_policies_default_deny_and_admit_only_the_named_peers():
         assert peer["namespaceSelector"]["matchLabels"] == {"kubernetes.io/metadata.name": "pydanticos"}
         assert peer["podSelector"]["matchExpressions"][0]["values"] == names
         assert [p["port"] for p in rule["ports"]] == ports
-    # Nothing in iam reaches the internet: the only egress rules are DNS and Postgres.
+    # The only egress rules: DNS, Postgres, and ZITADEL's HTTPS to external identity providers.
     egress_policies = {n for n, s in pol.items() if "Egress" in s["policyTypes"]}
-    assert egress_policies == {"default-deny", "allow-dns", "iam-egress-postgres"}
+    assert egress_policies == {"default-deny", "allow-dns", "iam-egress-postgres", "zitadel-egress-identity-providers"}
+
+
+def test_only_zitadel_reaches_external_identity_providers_over_https_to_public_addresses():
+    spec = _policies(iam_docs())["zitadel-egress-identity-providers"]
+    # Exactly the ZITADEL pods: OpenFGA gets no path to the internet.
+    assert spec["podSelector"] == {"matchLabels": {"app.kubernetes.io/name": "zitadel"}}
+    assert spec["policyTypes"] == ["Egress"] and "ingress" not in spec
+    assert len(spec["egress"]) == 1
+    rule = spec["egress"][0]
+    assert rule["ports"] == [{"protocol": "TCP", "port": 443}]
+    assert len(rule["to"]) == 1 and set(rule["to"][0]) == {"ipBlock"}
+    block = rule["to"][0]["ipBlock"]
+    assert block["cidr"] == "0.0.0.0/0"
+    # Private (cluster and VM ranges among them), carrier-grade NAT, link-local and loopback stay closed.
+    assert set(block["except"]) == {
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8",
+    }
 
 
 def test_platform_policies_reach_into_iam_and_every_older_policy_stays():

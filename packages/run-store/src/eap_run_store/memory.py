@@ -167,7 +167,10 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    column,
+    delete,
     literal_column,
+    select,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
@@ -198,6 +201,7 @@ from eap_run_store.knowledge import (
 from eap_run_store.store import (
     TERMINAL_RUN_STATUSES,
     Base,
+    ConversationModel,
     ConversationNotFound,
     RunNotFound,
     TurnInProgress,
@@ -427,7 +431,7 @@ class MessageEmbeddingModel(Base):
                 postgresql_ops={f"embedding_{dims}": "public.vector_cosine_ops"},
                 postgresql_using="hnsw",
                 postgresql_with={"m": HNSW_M, "ef_construction": HNSW_EF_CONSTRUCTION},
-                postgresql_where=text(f"dimensions = {dims}"),
+                postgresql_where=column("dimensions") == literal_column(str(dims)),
             )
             for dims in HNSW_DIMENSIONS
         ),
@@ -917,28 +921,39 @@ _LIVE_TURN_SQL = (
     "SELECT 1 FROM (SELECT r.status FROM runs r WHERE r.tenant_id = :t AND r.conversation_id = {conv}"
     " ORDER BY r.turn DESC LIMIT 1) l WHERE l.status <> ALL(CAST(:terminal AS text[]))"
 )
-_RETENTION_TENANTS_SQL = {
-    "message_embeddings": "SELECT DISTINCT tenant_id FROM message_embeddings WHERE created_at < :cut",
-    "observations": "SELECT DISTINCT tenant_id FROM memory_observations WHERE created_at < :cut AND content <> ''",
-    "conversation_working_memory": (
-        "SELECT DISTINCT tenant_id FROM working_memories WHERE scope = 'conversation' AND updated_at < :cut"
+# Tenants with expired rows per kind, one keyset page (`:after`, `:n`).
+_RETENTION_TENANTS = {
+    "message_embeddings": text(
+        "SELECT DISTINCT tenant_id FROM message_embeddings WHERE created_at < :cut"
+        " AND tenant_id > :after ORDER BY tenant_id LIMIT :n"
     ),
-    "resource_working_memory": (
+    "observations": text(
+        "SELECT DISTINCT tenant_id FROM memory_observations WHERE created_at < :cut AND content <> ''"
+        " AND tenant_id > :after ORDER BY tenant_id LIMIT :n"
+    ),
+    "conversation_working_memory": text(
+        "SELECT DISTINCT tenant_id FROM working_memories WHERE scope = 'conversation' AND updated_at < :cut"
+        " AND tenant_id > :after ORDER BY tenant_id LIMIT :n"
+    ),
+    "resource_working_memory": text(
         "SELECT DISTINCT tenant_id FROM working_memories WHERE scope = 'resource' AND updated_at < :cut"
+        " AND tenant_id > :after ORDER BY tenant_id LIMIT :n"
     ),
 }
 # Candidate conversations per conversation-keyed kind (retention markers are never candidates).
-_RETENTION_CANDIDATES_SQL = {
-    "observations": (
+_RETENTION_CANDIDATES = {
+    "observations": text(
         "SELECT DISTINCT conversation_id FROM memory_observations"
         " WHERE tenant_id = :t AND created_at < :cut AND content <> ''"
+        " AND conversation_id > :after ORDER BY conversation_id LIMIT :n"
     ),
-    "conversation_working_memory": (
+    "conversation_working_memory": text(
         "SELECT DISTINCT conversation_id FROM working_memories"
         " WHERE tenant_id = :t AND scope = 'conversation' AND updated_at < :cut"
+        " AND conversation_id > :after ORDER BY conversation_id LIMIT :n"
     ),
 }
-assert set(_RETENTION_TENANTS_SQL) == set(RETENTION_KINDS)
+assert set(_RETENTION_TENANTS) == set(RETENTION_KINDS)
 
 
 def _retention_kind(kind: str) -> str:
@@ -2306,12 +2321,12 @@ class MemoryStore:
         `after` (keyset paging), at most `limit`. An operator-only call (the retention sweep): it
         crosses tenants and returns ids only. Age is `created_at` for message embeddings and
         observations (immutable rows), `updated_at` for working memory."""
-        sql = _RETENTION_TENANTS_SQL[_retention_kind(kind)]
+        statement = _RETENTION_TENANTS[_retention_kind(kind)]
         _require_aware(cutoff)
         with self.engine.connect() as conn:
             return list(
                 conn.execute(
-                    text(sql + " AND tenant_id > :after ORDER BY tenant_id LIMIT :n"),
+                    statement,
                     {"cut": cutoff, "after": after or "", "n": _retention_limit(limit)},
                 ).scalars()
             )
@@ -2417,7 +2432,7 @@ class MemoryStore:
         params: dict[str, Any] = {"t": tenant_id, "cut": cutoff}
         with self.Session() as session:
             candidates = session.execute(
-                text(_RETENTION_CANDIDATES_SQL[kind] + " AND conversation_id > :after ORDER BY conversation_id LIMIT :n"),
+                _RETENTION_CANDIDATES[kind],
                 {**params, "after": after, "n": n},
             ).scalars().all()
             if not candidates:
@@ -2627,19 +2642,18 @@ class MemoryStore:
         validate_resource_id(resource_id)
         if not resource_id:
             raise ValueError("resource_id is required")
-        params: dict[str, Any] = {"t": tenant_id, "k": resource_id}
-        agent_clause = ""
-        if agent_id is not None:
-            params["a"] = _require_agent(agent_id)
-            agent_clause = " AND agent_id = :a"
+        conversations = ConversationModel.__table__
+        notes_table, embeddings_table = WorkingMemoryModel.__table__, MessageEmbeddingModel.__table__
+        agent = None if agent_id is None else _require_agent(agent_id)
+
+        def of_resource(table: Any, resource_column: str) -> list[Any]:
+            conditions = [table.c.tenant_id == tenant_id, table.c[resource_column] == resource_id]
+            return conditions if agent is None else [*conditions, table.c.agent_id == agent]
+
         with self.Session() as session:
             ids = session.execute(
-                text(
-                    "SELECT id FROM conversations WHERE tenant_id = :t AND resource_id = :k"
-                    + agent_clause
-                    + " ORDER BY id FOR UPDATE"
-                ),
-                params,
+                select(conversations.c.id).where(*of_resource(conversations, "resource_id"))
+                .order_by(conversations.c.id).with_for_update()
             ).scalars().all()
             latest = session.execute(
                 text(
@@ -2656,15 +2670,12 @@ class MemoryStore:
                     resource_id, first.conversation_id, first.id, first.status, [r.conversation_id for r in live]
                 )
             notes = session.execute(
-                text(
-                    "DELETE FROM working_memories WHERE tenant_id = :t AND scope = 'resource' AND scope_key = :k"
-                    + agent_clause
-                ),
-                params,
+                delete(notes_table).where(
+                    *of_resource(notes_table, "scope_key"), notes_table.c.scope == literal_column("'resource'")
+                )
             ).rowcount
             embeddings = session.execute(
-                text("DELETE FROM message_embeddings WHERE tenant_id = :t AND resource_id = :k" + agent_clause),
-                params,
+                delete(embeddings_table).where(*of_resource(embeddings_table, "resource_id"))
             ).rowcount
             # The watermarks: every turn that exists now is forgotten; later turns (higher numbers,
             # created under the same conversation lock after this commits) index normally.

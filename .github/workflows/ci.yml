@@ -58,6 +58,10 @@ jobs:
               - 'uv.lock'
               - 'scripts/ci/**'
               - 'tests/ci/**'
+              # tests/scripts and what it tests.
+              - 'tests/scripts/**'
+              - 'scripts/*'
+              - 'examples/copilotkit-agui/scripts/**'
               - '.github/workflows/ci.yml'
               - 'packages/**'
               - 'plugins/**'
@@ -161,9 +165,11 @@ jobs:
           packages/pricing/pricing_tests
           packages/processors/processors_tests
           packages/secrets/secrets_tests
+          packages/workflow-import/workflow_import_tests
           plugins/iam-localadmin/iam_localadmin_tests
           plugins/iam-webhook/iam_webhook_tests
-          plugins/iam-openfga/iam_openfga_tests"
+          plugins/iam-openfga/iam_openfga_tests
+          tests/scripts"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         # Hosted runners only: on the self-hosted macOS runners the toolcache build wants /Users/runner, and
         # uv provisions the interpreter from pyproject's requires-python, as ci-heavy.yml does.
@@ -203,6 +209,12 @@ jobs:
       - name: CI script tests
         # No suite list of affected.py covers tests/ci (it belongs to no workspace member), so it runs like the check above.
         run: uv run pytest -p no:eap_db -q tests/ci
+      - name: Developer script tests
+        # The shell tests of scripts/dev-*.sh: stub or temporary processes only, no database and no Docker.
+        timeout-minutes: 5
+        run: |
+          bash tests/scripts/dev-lifecycle-test.sh
+          bash tests/scripts/dev-down-dry-run-test.sh
       - name: DB-free unit tests
         if: steps.select.outputs.unit_run == 'true'
         env:

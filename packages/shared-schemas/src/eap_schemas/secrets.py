@@ -19,8 +19,13 @@ from pydantic import StringConstraints
 SECRET_NAME_PATTERN = r"^[a-z][a-z0-9_.-]{0,63}$"
 SECRET_REF_PREFIX = "secret:"
 SECRET_VALUE_MAX_CHARS = 8192
+# A tag is a plain word (`prod`) or `key:value` (`env:prod`): metadata a person writes, never part of the value.
+SECRET_TAG_PATTERN = r"^[a-z0-9][a-z0-9_.-]*(:[a-z0-9][a-z0-9_.-]*)?$"
+SECRET_TAG_MAX_CHARS = 64
+MAX_SECRET_TAGS = 16
 
 _NAME = re.compile(SECRET_NAME_PATTERN)
+_TAG = re.compile(SECRET_TAG_PATTERN)
 # A reference inside a longer string: not preceded by a name character, the name greedy.
 EMBEDDED_REF = re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(SECRET_REF_PREFIX) + "(" + SECRET_NAME_PATTERN[1:-1] + ")")
 
@@ -34,6 +39,27 @@ SecretName = Annotated[str, StringConstraints(pattern=SECRET_NAME_PATTERN)]
 def is_secret_name(value: object) -> bool:
     # `$` also matches before a trailing newline, so use fullmatch.
     return isinstance(value, str) and _NAME.fullmatch(value) is not None
+
+
+def is_secret_tag(value: object) -> bool:
+    return isinstance(value, str) and len(value) <= SECRET_TAG_MAX_CHARS and _TAG.fullmatch(value) is not None
+
+
+def normalize_secret_tags(value: object) -> list[str]:
+    """The tags of a secret, sorted and each once. ValueError names the position of a bad entry and never its text
+    (a value pasted into a tags field by mistake must not come back in an error)."""
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("tags must be a list")
+    for position, tag in enumerate(value, start=1):
+        if not is_secret_tag(tag):
+            raise ValueError(
+                f"tag {position} must be a word or key:value of lowercase letters, digits, '_', '.' or '-', "
+                f"at most {SECRET_TAG_MAX_CHARS} characters"
+            )
+    found = sorted(set(value))
+    if len(found) > MAX_SECRET_TAGS:
+        raise ValueError(f"a secret takes at most {MAX_SECRET_TAGS} tags")
+    return found
 
 
 def is_secret_ref(value: object) -> str | None:
@@ -129,4 +155,9 @@ __all__ = [
     "SecretName",
     "is_secret_name",
     "is_secret_ref",
+    "MAX_SECRET_TAGS",
+    "SECRET_TAG_MAX_CHARS",
+    "SECRET_TAG_PATTERN",
+    "is_secret_tag",
+    "normalize_secret_tags",
 ]

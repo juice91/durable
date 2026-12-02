@@ -4,6 +4,7 @@ usage: pgvector_dbos_probe.py start|recover <system database url> <workflow id>
 """
 
 import os
+import signal
 import sys
 import time
 
@@ -12,6 +13,7 @@ from dbos import DBOS, DBOSConfig, SetWorkflowID
 os.environ.setdefault("EAP_MCP_CATALOG_SCHEDULE", "off")
 
 mode, url, wf_id = sys.argv[1:4]
+signal.alarm(60)  # SIGALRM's default action ends the process, even while it is stuck
 config: DBOSConfig = {
     "name": "pgvector-upgrade-probe",
     "system_database_url": url,

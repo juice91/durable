@@ -185,6 +185,13 @@ def connected_account_context(tenant_id: str, row_id: str, field: str) -> bytes:
     return f"{tenant_id}/account/{row_id}/{field}".encode()
 
 
+def workflow_import_session_context(tenant_id: str, session_id: str) -> bytes:
+    """The associated data binding the sealed values of a workflow import preview to their row (tenant, session).
+
+    Distinct from the other contexts (the `import/` marker)."""
+    return f"{tenant_id}/import/{session_id}".encode()
+
+
 def load_keyring(env: Mapping[str, str] | None = None) -> Keyring:
     """The platform keyring from the environment; raises a clear SecretsKeyMissing when unset."""
     return Keyring.from_env(env)
@@ -207,4 +214,5 @@ __all__ = [
     "mcp_env_context",
     "mcp_header_context",
     "tenant_secret_context",
+    "workflow_import_session_context",
 ]

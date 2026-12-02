@@ -369,3 +369,10 @@ def test_a_waiter_cancelled_after_the_hand_over_passes_the_slot_on():
 
     _run(go())
     assert ran == ["after"] and gate.running == 0
+
+
+def test_first_pages_reaches_the_child():
+    data = base64.b64encode(build_pdf([body_lines(i) for i in range(4)])).decode("ascii")
+    result = _run(extract_in_sandbox("pdf", data, options={"pdf_headings": "pages"}, first_pages=2))
+    assert result.pages == 4
+    assert [s.page for s in result.document.sections] == [1, 2]

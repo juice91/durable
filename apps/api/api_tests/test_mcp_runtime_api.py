@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
 from sqlalchemy import text
 
 from .mcp_runtime_helpers import BASE, make_entry, requires_pg, runtime_world, _secrets_key  # noqa: F401
+from eap_db.testing import count_tenant_rows
 
 pytestmark = requires_pg
 
@@ -104,7 +106,7 @@ def test_delete_removes_runtime_objects_and_rows(runtime_world):
     assert fake.objects == set() and fake.calls[-1][0] == "delete"
     with app.state.database_engine.connect() as conn:
         for table in ("mcp_servers", "mcp_runtimes", "mcp_server_secrets"):
-            assert conn.execute(text(f"SELECT count(*) FROM {table} WHERE tenant_id = :t"), {"t": tenant}).scalar() == 0
+            assert count_tenant_rows(conn, tenant, table) == 0
 
 
 def test_delete_is_idempotent_across_a_crash(runtime_world):
@@ -231,7 +233,7 @@ def test_adapter_errors_on_start_stop_restart_answer_502_with_a_failed_row(runti
     for action in ("start", "restart"):
         r = client.post(f"{BASE}/{sid}/runtime/{action}", headers=h)
         assert r.status_code == 502, (action, r.text)
-        assert "abc123" not in r.text
+        assert "zq-start-token" not in r.text
         assert tuple(state(app, sid)) == ("failed", "start_failed: RuntimeError")
 
 
@@ -405,3 +407,23 @@ def test_keep_warm_is_patched_and_listed(runtime_world):
     r = client.patch(f"{BASE}/{ext['id']}", headers={**h, "If-Match": client.get(f"{BASE}/{ext['id']}", headers=h).headers["ETag"]},
                      json={"keep_warm": True})
     assert r.status_code == 422
+
+
+@pytest.mark.parametrize(("env", "expected"), [
+    ({}, 30),
+    ({"EAP_MCP_IDLE_MINUTES": "45"}, 45),
+    ({"EAP_MCP_IDLE_MINUTES": "45", "EAP_MCP_RUNTIME_SWEEP_SCHEDULE": "OFF"}, None),
+    ({"EAP_MCP_RUNTIME_SWEEP_SCHEDULE": "0 */5 * * * *"}, 30),
+])
+def test_a_managed_server_reports_the_configured_idle_stop(runtime_world, monkeypatch, env, expected):
+    for name in ("EAP_MCP_IDLE_MINUTES", "EAP_MCP_RUNTIME_SWEEP_SCHEDULE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    client, app, _fake, tenant_of = runtime_world
+    _t, h = tenant_of()
+    sid = install(client, app, h)
+    assert client.get(f"{BASE}/{sid}", headers=h).json()["idle_stop_minutes"] == expected
+    assert client.get(BASE, headers=h).json()[0]["idle_stop_minutes"] == expected
+    ext = client.post(BASE, headers=h, json={"name": "ext", "url": "https://mcp.example.com/mcp"}).json()
+    assert ext["idle_stop_minutes"] is None  # the platform never stops an external server

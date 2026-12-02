@@ -394,6 +394,18 @@ def test_studio_image_builds_same_origin_with_the_in_cluster_api_rewrite_target(
     assert '"/api/:path*"' in config and "EAP_API_INTERNAL_URL" in config
 
 
+
+def test_studio_runtime_image_ships_no_npm_or_corepack():
+    """The runtime stage runs `node apps/studio/server.js` only; the base image's bundled npm carries CVEs of its own."""
+    dockerfile = (K8S_DIR.parents[1] / "deploy/docker/studio.Dockerfile").read_text()
+    runtime = dockerfile.split("AS runtime", 1)[1]
+    assert 'CMD ["node", "apps/studio/server.js"]' in runtime
+    for path in ("/usr/local/lib/node_modules/npm", "/usr/local/lib/node_modules/corepack", "/usr/local/bin/npx"):
+        assert path in runtime
+    # corepack and pnpm stay in the build stages only
+    assert "corepack enable" not in runtime
+
+
 def test_only_studio_and_the_worker_reach_the_api_port_and_it_stays_cluster_internal():
     """Design 10 (`allow-api-ingress`): default-deny plus only these ingress peers for the API pods."""
     from kustomize_util import kustomize_docs

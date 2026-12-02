@@ -542,10 +542,12 @@ def read_scanned(f: SourceFile, max_file_bytes: int = DEFAULT_MAX_FILE_BYTES) ->
     fd = os.open(f.path, os.O_RDONLY | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
         st = os.fstat(fd)
-        if f.ino and (st.st_dev, st.st_ino) != (f.dev, f.ino):
-            raise ValueError("the file changed after the scan (a different file is now at this path)")
+        # The type first: a freed inode number is reused (Linux), so the identity of a FIFO swapped in
+        # can match; checking the type first gives the same refusal on every platform.
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("not a regular file")
+        if f.ino and (st.st_dev, st.st_ino) != (f.dev, f.ino):
+            raise ValueError("the file changed after the scan (a different file is now at this path)")
         if st.st_size > max_file_bytes:
             raise ValueError(f"the file is too large ({st.st_size} bytes; --max-file-bytes is {max_file_bytes})")
         with os.fdopen(fd, "rb", closefd=False) as fh:

@@ -332,6 +332,23 @@ def _workflows() -> list[Setting]:
                 "indexes [images](knowledge/images.md) only with one of them."),
         _deploy(s, "EAP_VISION_MODELS", "str", None, WORKER,
                 "Chat models that may be shown a knowledge base image (`view_knowledge_image`), in the same form."),
+        _deploy(s, "EAP_PDF_INPUT_MODELS", "str", None, API,
+                "Chat models that take a PDF itself, in the same form: your knowledge of your gateway. Only these and "
+                "the families the platform knows are sent the file; every other model is sent its "
+                "[extracted text](ag-ui.md#attachments-and-feedback)."),
+        _deploy(s, "EAP_IMAGE_INPUT_MODELS", "str", None, API,
+                "Chat models that take images, in the same form: your knowledge of your gateway, which wins over a "
+                "[probe](guides/agents.md#models-and-images). An image attached to a chat is refused for a model "
+                "that is not listed here, not a family the platform knows and not found to take images by a probe."),
+        _deploy(s, "EAP_MODEL_PROBE_MAX_AGE_DAYS", "int", 30, API,
+                "How old a model's [image probe](guides/agents.md#models-and-images) may be before the API probes it "
+                "again in the background; `off` probes nothing by itself.", minimum=1, maximum=MAX_RETENTION_DAYS,
+                words=("off",)),
+        _deploy(s, "EAP_CHAT_PDF_TEXT_MAX_CHARS", "int", 100_000, WORKER,
+                "Characters of one attached PDF's extracted text given to a model without PDF input; the rest is cut, "
+                "and the text says so.", minimum=1_000, maximum=500_000),
+        _deploy(s, "EAP_CHAT_PDF_TEXT_MAX_PAGES", "int", 200, WORKER,
+                "Pages of one attached PDF read for that text, from the start.", minimum=1, maximum=2_000),
         _deploy(s, "EAP_TOOL_CALLING_MODELS", "str", None, BOTH,
                 "Models that call tools, in the same form: your knowledge of your gateway, which wins over what the "
                 "provider reports. It clears the [publish warnings](guides/agents.md#models-and-tools) "
@@ -413,8 +430,12 @@ def _knobs() -> list[Setting]:
         _tuning("Knowledge bases", "EAP_KB_EXACT_SEARCH_MAX_CHUNKS", "int", 20_000, BOTH,
                 "Largest knowledge base searched exactly when the index returns too little (0 turns this off).",
                 minimum=0),
-        _tuning("MCP servers", "EAP_MCP_IDLE_MINUTES", "int", 30, WORKER,
-                "A managed server unused this long is stopped.", minimum=1, maximum=7 * 24 * 60),
+        _tuning("MCP servers", "EAP_MCP_IDLE_MINUTES", "int", 30, BOTH,
+                "A managed server unused this long is stopped. The API reports it to Studio, so set it for both processes.",
+                minimum=1, maximum=7 * 24 * 60),
+        _tuning("MCP servers", "EAP_MCP_RUNTIME_SWEEP_SCHEDULE", "str", "0 * * * * *", BOTH,
+                "How often idle managed servers are stopped (a cron, seconds first); `off` turns idle stop off. Set it "
+                "for both processes: the API tells Studio whether idle stop is on."),
         _dev("Workflow timing", "EAP_WORKFLOW_HOUR_SECONDS", "float", 3600.0, WORKER,
              "Seconds per `timeout_hours` hour; tests shorten it (at least 0.1 is used).", above=0),
         _dev("Workflow timing", "EAP_APPROVAL_POLL_SECONDS", "float", 3600.0, WORKER,

@@ -166,7 +166,7 @@ export function SuiteView({ target: givenTarget, agent = null, versions, suiteId
     }
   };
 
-  // 412: the suite changed elsewhere; 重新載入 shows their version, 覆寫 resends on top of it.
+  // 412: the suite changed elsewhere; Reload shows their version, Overwrite resends on top of it.
   const conflict = useConflict<EvalSuiteWithCases>({ onSaved: () => load() });
   const setArchived = async (value: boolean) => {
     setActionError(null);
@@ -293,7 +293,7 @@ export function SuiteView({ target: givenTarget, agent = null, versions, suiteId
       </div>
 
       <p id="eval-import-hint" className={hintClass} data-testid="eval-import-hint">
-        Import takes a pydantic_evals dataset file (YAML or JSON) or a CSV file (name, input, expected_output, metadata), at most 1 MiB; cases are matched by name.{isWorkflow ? " A workflow case's input is JSON text of an object." : ""}
+        Import takes a pydantic_evals file (YAML or JSON) or a CSV file (name, input, expected_output, metadata), at most 1 MiB; cases are matched by name.{isWorkflow ? " A workflow case's input is JSON text of an object." : ""}
       </p>
       {archived ? <p className={hintClass} data-testid="eval-suite-archived">This suite is archived: it can be viewed and exported, not edited or run.</p> : null}
       <ConflictNotice state={conflict} onReload={() => load()} />
@@ -349,7 +349,7 @@ export function SuiteView({ target: givenTarget, agent = null, versions, suiteId
           filterRow={(c, q) => `${c.name}\n${c.input}`.toLowerCase().includes(q.toLowerCase())}
           empty={{
             title: "No cases yet",
-            description: "Add a case: an input, and optionally the output you expect. Or import a pydantic_evals dataset file.",
+            description: "Add a case: an input, and optionally the output you expect. Or import a pydantic_evals file.",
             action: canAddCase ? <Button size="sm" variant="primary" onClick={() => edit.open("new")}>Add case</Button> : undefined,
           }}
           testId="eval-cases"

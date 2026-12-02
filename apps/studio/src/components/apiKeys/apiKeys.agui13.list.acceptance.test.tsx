@@ -1,4 +1,4 @@
-/** AGUI.13 acceptance: list metadata, revoke paths, picked scopes in the dialog, dev-only message, layout. */
+/** AGUI.13 acceptance: list metadata, revoke paths, picked scopes in the dialog, a refused list, layout. */
 import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -180,16 +180,22 @@ describe("scopes and allowlists in the dialog", () => {
   });
 });
 
-describe("dev-only management", () => {
-  it("shows a tailored, non-retryable message when the API refuses management (api_key mode, 401)", async () => {
-    listAnswer = () => json({ detail: "dev bearer authentication is not enabled" }, 401);
+describe("a refused or failed list", () => {
+  it("a 401 is an ordinary error with Retry: managing keys does not depend on the API's authentication mode", async () => {
+    listAnswer = () => json({ detail: "Invalid Authorization header format" }, 401);
     render(<ApiKeysSection />);
     const error = await screen.findByTestId("api-keys-error");
     expect(error).toHaveAttribute("role", "alert");
-    expect(error).toHaveTextContent("API keys can be managed only when the API runs in dev mode (EAP_AUTH_MODE=dev).");
-    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
-    expect(screen.queryByTestId("api-key-create")).toBeNull();
-    expect(screen.queryByTestId("api-keys-list")).toBeNull();
+    expect(error).toHaveTextContent("Invalid Authorization header format");
+    expect(document.body).not.toHaveTextContent("dev mode");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(screen.getByTestId("api-key-create")).toBeInTheDocument();
+  });
+  it("a 401 saying the dev bearer is off is shown the same way", async () => {
+    listAnswer = () => json({ detail: "dev bearer authentication is not enabled" }, 401);
+    render(<ApiKeysSection />);
+    expect(await screen.findByTestId("api-keys-error")).not.toHaveTextContent("EAP_AUTH_MODE");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
   it("Retry reloads", async () => {
     listAnswer = () => json({ detail: "boom" }, 500);

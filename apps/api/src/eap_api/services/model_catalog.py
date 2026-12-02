@@ -3,9 +3,11 @@ GET /models; the Architect's allowlist and seed model read the same list)."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from eap_api import model_discovery
+from eap_run_store import ProbeVerdict
 from eap_schemas.models_policy import ModelPolicy
 from eap_schemas.tool_calling import tool_calling_support
 
@@ -21,7 +23,13 @@ SCRIPTED_TEST_MODELS: tuple[tuple[str, str], ...] = (
 )
 
 
-def model_items(policy: ModelPolicy) -> list[dict[str, Any]]:
+def model_items(policy: ModelPolicy, probes: Mapping[str, ProbeVerdict] | None = None) -> list[dict[str, Any]]:
+    """The offered models; `probes` (model id -> image verdict) answers for image input nothing else knows."""
+    probes = probes or {}
+
+    def capabilities(provider: str, name: str) -> dict[str, Any]:
+        return model_discovery.capabilities_for(provider, name, probes.get(f"{provider}:{name}")).public()
+
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
     for entry in policy.entries:
@@ -38,7 +46,8 @@ def model_items(policy: ModelPolicy) -> list[dict[str, Any]]:
                     items.append({
                         "id": f"{provider}:{found}", "provider": provider, "name": found, "wildcard": False,
                         "source": entry_found.source, "description": None,
-                        "capabilities": entry_found.capabilities.public(),
+                        "capabilities": model_discovery.with_probe(
+                            entry_found.capabilities, probes.get(f"{provider}:{found}")).public(),
                         "function_calling": tool_calling_support(provider, found, entry_found.function_calling),
                     })
                 continue
@@ -53,7 +62,7 @@ def model_items(policy: ModelPolicy) -> list[dict[str, Any]]:
         items.append({
             "id": entry, "provider": provider, "name": name, "wildcard": name == "*",
             "source": "allowlist", "description": None,
-            **({} if name == "*" else {"capabilities": model_discovery.capabilities_for(provider, name).public()}),
+            **({} if name == "*" else {"capabilities": capabilities(provider, name)}),
             # A wildcard names no model: only a declaration of the whole provider says anything.
             "function_calling": tool_calling_support(
                 provider, name, None if name == "*" else model_discovery.reported_tool_calling(provider, name)),
@@ -65,7 +74,7 @@ def model_items(policy: ModelPolicy) -> list[dict[str, Any]]:
             items.append({
                 "id": model_id, "provider": "test", "name": name, "wildcard": False,
                 "source": "scripted", "description": description,
-                "capabilities": model_discovery.capabilities_for("test", name).public(),
+                "capabilities": capabilities("test", name),
                 "function_calling": tool_calling_support("test", name),
             })
     return items

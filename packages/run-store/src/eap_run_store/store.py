@@ -45,6 +45,7 @@ from sqlalchemy.sql.elements import Null
 
 from eap_run_store.actor import RunActor, current_actor
 from eap_run_store.cursor import ConversationCursor, RunCursor
+from eap_run_store.statement_timeout import set_local_statement_timeout
 from sqlalchemy.orm import (
     DeclarativeBase,
     aliased,
@@ -2536,7 +2537,7 @@ class RunStore:
 
             try:
                 # SET LOCAL: only this read's transaction, reset when the session ends it.
-                session.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
+                set_local_statement_timeout(session, timeout_ms)
                 return [_run_dict(*row) for row in session.execute(query).all()]
             except DBAPIError as exc:
                 if getattr(getattr(exc, "orig", None), "sqlstate", None) == "57014":  # query_canceled

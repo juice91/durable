@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import create_engine, text
 
+from eap_db.testing import delete_tenant_rows
 from eap_runtime import ToolRegistry
 from eap_runtime._default_registry import default_registry
 from eap_schemas.architect import (
@@ -55,8 +56,7 @@ def tenant(engine):
     tenant_id = f"t_{uuid.uuid4().hex[:10]}"
     yield tenant_id
     with engine.begin() as conn:
-        for table in ("agent_versions", "agents", "workflow_versions", "workflows", "mcp_servers"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant_id})
+        delete_tenant_rows(conn, tenant_id, "agent_versions", "agents", "workflow_versions", "workflows", "mcp_servers")
 
 
 def allowlist(**extra) -> Allowlist:
@@ -293,8 +293,14 @@ def test_save_workflow_creates_a_draft_with_marker(engine, tenant):
 
 def test_workflow_step_kinds_lists_the_supported_kinds_only():
     result = run(list_workflow_step_kinds())
-    assert [k["kind"] for k in result["step_kinds"]] == ["agent", "parallel", "tool", "workflow", "sleep", "branch"]
+    kinds = [k["kind"] for k in result["step_kinds"]]
+    assert kinds == ["agent", "parallel", "tool", "workflow", "sleep", "branch", "foreach", "loop", "approval", "input",
+                     "todo"]
     assert "{{previous}}" in result["placeholders"]
+    by_kind = {k["kind"]: k for k in result["step_kinds"]}
+    assert "Never write a new one" in by_kind["todo"]["description"]
+    assert "loop.<id>.item" in json.dumps(by_kind["foreach"]) and "resume_schema" in by_kind["input"]["fields"]
+    assert "loops and code steps are not supported" not in json.dumps(result["limits"])
 
 
 # ----------------------------------------------------------- a spec that arrives as a JSON string

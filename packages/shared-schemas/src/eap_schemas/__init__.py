@@ -710,6 +710,10 @@ RunEventType = Literal[
     "agent_message_received",  # the same, `body` as the model got it (`blocked: true` and no body when refused)
     "agent_message_undelivered",  # {message_id, reason}
     "agent_question_escalated",  # the asking run, key `agent_message:{id}:escalated`: {message_id, reason}
+    # A PDF attachment sent to a model without PDF input as extracted text (eap_worker.pdf_text), key
+    # `attachment:{id}:text`: {attachment_id, status (extracted|no_text|unreadable), reason, pages, pages_read, chars,
+    # truncated}. Never the text or the file name.
+    "attachment_text",
 ]
 
 # What a run executed (`runs.kind`): the one list behind the API's `kind` filters, the run store and the platform

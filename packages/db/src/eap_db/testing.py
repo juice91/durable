@@ -34,9 +34,11 @@ import warnings
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from psycopg import sql
 from sqlalchemy import column, create_engine, delete, table, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 DEFAULT_TEST_DATABASE_URL = "postgresql+psycopg://eap_app:eap_app_password@localhost:54329/eap_app"
 # DBOS system schemas (worker, recovery, compat suites) live in a second database.
@@ -57,6 +59,14 @@ def delete_tenant_rows(connection: Connection, tenant_id: str, *table_names: str
         connection.execute(delete(rows).where(rows.c.tenant_id == tenant_id))
 
 
+def count_tenant_rows(connection: Connection, tenant_id: str, table_name: str) -> int:
+    """How many rows of one table belong to the tenant. SQLAlchemy quotes the name and binds the tenant id."""
+    from sqlalchemy import func, select
+
+    rows = table(table_name, column("tenant_id"))
+    return connection.execute(select(func.count()).select_from(rows).where(rows.c.tenant_id == tenant_id)).scalar_one()
+
+
 _state: dict[str, str] = {}
 
 # Leaked-schema hygiene: a killed or crashed run never reaches teardown, and ~100k leaked relations
@@ -74,10 +84,16 @@ def schema_comment(now: datetime | None = None) -> str:
     return f"eap-test created={stamp} pid={os.getpid()}"
 
 
+def _comment_on_schema(conn, schema: str) -> None:
+    """COMMENT takes no bound parameters: psycopg composes the identifier and the literal."""
+    statement = sql.SQL("COMMENT ON SCHEMA {} IS {}").format(sql.Identifier(schema), sql.Literal(schema_comment()))
+    conn.exec_driver_sql(statement.as_string(conn.connection.driver_connection))
+
+
 def create_schema(conn, schema: str) -> None:
     """CREATE SCHEMA plus its creation comment, in the caller's transaction."""
-    conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-    conn.execute(text(f'COMMENT ON SCHEMA "{schema}" IS \'{schema_comment()}\''))
+    conn.execute(CreateSchema(schema))
+    _comment_on_schema(conn, schema)
 
 
 def create_commented_schema(base_url: str, schema: str) -> None:
@@ -85,8 +101,8 @@ def create_commented_schema(base_url: str, schema: str) -> None:
     engine = create_engine(base_url, connect_args={"connect_timeout": 5})
     try:
         with engine.begin() as conn:
-            conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
-            conn.execute(text(f'COMMENT ON SCHEMA "{schema}" IS \'{schema_comment()}\''))
+            conn.execute(CreateSchema(schema, if_not_exists=True))
+            _comment_on_schema(conn, schema)
     finally:
         engine.dispose()
 
@@ -144,7 +160,7 @@ def sweep_stale_schemas(
             try:
                 with engine.begin() as conn:
                     conn.execute(text("SET LOCAL lock_timeout = '2s'"))
-                    conn.execute(text(f'DROP SCHEMA IF EXISTS "{name}" CASCADE'))
+                    conn.execute(DropSchema(name, cascade=True, if_exists=True))
                 dropped += 1
             except Exception:  # lock timeout or a concurrent drop: leave it for the next session
                 continue
@@ -226,7 +242,7 @@ def drop_schema(base_url: str, schema: str) -> None:
     try:
         with engine.begin() as conn:
             conn.execute(text("SET LOCAL lock_timeout = '30s'"))
-            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            conn.execute(DropSchema(schema, cascade=True, if_exists=True))
     finally:
         engine.dispose()
 

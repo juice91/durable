@@ -193,6 +193,11 @@ What an operator must or may set. Internal knobs are in [Tuning settings](config
 | `EAP_KB_MAX_INGEST_TOKENS` | API, worker | `2000000` | Embedding budget of one ingest run, in uncached tokens. |
 | `EAP_IMAGE_EMBEDDING_MODELS` | API, worker | `test:*` | Embedding models that take images (`provider:name` or `provider:*`, comma separated). A knowledge base indexes [images](knowledge/images.md) only with one of them. |
 | `EAP_VISION_MODELS` | worker | unset | Chat models that may be shown a knowledge base image (`view_knowledge_image`), in the same form. |
+| `EAP_PDF_INPUT_MODELS` | API | unset | Chat models that take a PDF itself, in the same form: your knowledge of your gateway. Only these and the families the platform knows are sent the file; every other model is sent its [extracted text](ag-ui.md#attachments-and-feedback). |
+| `EAP_IMAGE_INPUT_MODELS` | API | unset | Chat models that take images, in the same form: your knowledge of your gateway, which wins over a [probe](guides/agents.md#models-and-images). An image attached to a chat is refused for a model that is not listed here, not a family the platform knows and not found to take images by a probe. |
+| `EAP_MODEL_PROBE_MAX_AGE_DAYS` | API | `30` | How old a model's [image probe](guides/agents.md#models-and-images) may be before the API probes it again in the background; `off` probes nothing by itself. |
+| `EAP_CHAT_PDF_TEXT_MAX_CHARS` | worker | `100000` | Characters of one attached PDF's extracted text given to a model without PDF input; the rest is cut, and the text says so. |
+| `EAP_CHAT_PDF_TEXT_MAX_PAGES` | worker | `200` | Pages of one attached PDF read for that text, from the start. |
 | `EAP_TOOL_CALLING_MODELS` | API, worker | unset | Models that call tools, in the same form: your knowledge of your gateway, which wins over what the provider reports. It clears the [publish warnings](guides/agents.md#models-and-tools) `model_cannot_call_tools` and `model_tool_calling_unknown`. |
 | `EAP_KB_IMAGE_MAX_PER_DOCUMENT` | worker | `64` | Images indexed of one document. |
 | `EAP_KB_IMAGE_MAX_BYTES_PER_DOCUMENT` | worker | `20971520` | Image bytes indexed of one document. |

@@ -53,11 +53,68 @@ its model and each fallback model, and answers with a warning, never a refusal:
 
 Both the API and the worker read the setting, so set it on both.
 
+## Models and PDFs
+
+Every agent can read an attached PDF. A model whose PDF input is known (Claude on the `anthropic` provider, or a model
+you declare in `EAP_PDF_INPUT_MODELS`) is sent the file; any other model is sent the text the server extracts from it,
+without OCR. What a LiteLLM gateway reports does not count: see
+[Attachments and feedback](../ag-ui.md#attachments-and-feedback).
+
+## Models and images
+
+A chat model is sent an attached image only when its image input is **known**. The first that answers wins:
+
+1. You declare it in `EAP_IMAGE_INPUT_MODELS` (`provider:name` or `provider:*`, comma separated; set it on the API).
+2. The platform knows the family: Claude on the `anthropic` provider, the vision models of the `openai` provider, the
+   scripted test models.
+3. A **probe** found that it sees images.
+4. Otherwise it is unknown, and an image for it is refused before the run starts: 422
+   `attachment_unsupported_by_model`, naming the model and how to enable it.
+
+What a LiteLLM gateway reports (`supports_vision`) or a provider's catalogue says is its own configuration and is not
+trusted. `GET /api/v1/models` shows the answer as `capabilities.image` with `capabilities.source` (`declared`,
+`static`, `probe` with `probed_at`, `gateway` for an embedding model, `unknown`). `EAP_VISION_MODELS` is a different
+list: it says which models may be shown [knowledge base images](../knowledge/images.md).
+
+### The probe
+
+A probe sends a model two small solid-colour pictures, made by the platform, one request each, and asks for the colour
+in one word. Only two right answers count as image input. Each model's row keeps the time and one outcome:
+
+| Outcome | Meaning | Takes images |
+| --- | --- | --- |
+| `ok` | Both colours named | Yes |
+| `wrong` | An answer did not name the colour | No |
+| `refused` | The image request was rejected (HTTP 400, 413, 415 or 422) and a text request was answered | No |
+| `error` | No usable answer: another status, a time-out, an unreadable answer, text rejected too | Unchanged |
+
+The rows hold no tenant data, no response body and no credential.
+
+The API probes by itself, one minute after it starts and then hourly: every offered chat model (`EAP_ALLOWED_MODELS`,
+with discovered names) on the `litellm`, `openai` and `cloudflare` providers that is neither declared nor a known
+family, when it was never probed or last probed more than `EAP_MODEL_PROBE_MAX_AGE_DAYS` (default 30) ago; after an
+`error`, a day later. Four models at a time, and one process per model. No request waits for a probe. `off` stops
+these runs. Until a model's first probe has answered, its images are refused: declare it to skip the wait. The probes
+call your providers with the platform's own keys; their tokens are not counted in any tenant's usage.
+
+To probe now, run the command where the API runs (the same environment):
+
+```sh
+python -m eap_api.probe_models                            # every model that is due
+python -m eap_api.probe_models --force                    # every model, whatever its age
+python -m eap_api.probe_models --model litellm:my-model   # these models, now
+```
+
+It prints one line a model and exits 1 when a probe ended in an `error` or a named model was not probed, 2 for a model
+that cannot be probed.
+
 ## Agents that manage workflows
 
 An agent with the `workflows.manage` tool can write workflows, publish them and schedule them. Drafts are free;
 publishing and activating wait for a person, according to the agent's `supervision` settings. A [Bot](#bots) supervises
-routines this way: see [Supervision](../agents/supervision.md).
+routines this way: see [Supervision](../agents/supervision.md). When a routine fails it reads whose problem that is, reports
+model, external service and platform failures, and
+[hands a problem in the definition to the Architect](../agents/supervision.md#handing-a-problem-to-the-architect).
 
 ## Bots
 
@@ -152,4 +209,7 @@ Memory can be read, edited, expired by retention settings and forgotten for one 
 ## Check quality
 
 Test suites run cases against a published version with scorers: deterministic rules such as
-[`regex`](../evals.md), or a model as judge. Experiments compare versions.
+[`regex`](../evals.md), or a model as judge. A workflow can have test suites too. Studio lists every suite on **Test
+suites** and every run on **Test runs**. To compare versions, run a suite against each, then on the agent's Tests tab
+open the suite, choose two runs as **Base** and **Target** under **Run history** and select **Compare**. Comparing runs
+is for agent suites only.

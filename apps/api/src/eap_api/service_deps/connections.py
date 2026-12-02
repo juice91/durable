@@ -11,8 +11,12 @@ from typing import Annotated
 
 from eap_mcp_runtime import McpRuntime
 from eap_observability import log_failure
-from eap_run_store import EventLog, RunStore
+from eap_run_store import AuditStore, EventLog, RunStore
+from eap_run_store.connected_accounts import ConnectedAccountStore
+from eap_run_store.kb_sources import ConnectionStore
 from eap_run_store.mcp_catalog import CatalogStore
+from eap_run_store.secret_usages import SecretUsageStore
+from eap_run_store.secrets import SecretStore
 from eap_run_store.webhooks import WebhookStore
 from eap_secrets.outbound import OutboundPolicy
 from fastapi import Depends
@@ -30,6 +34,7 @@ from eap_api.services.mcp_connection import McpConnectionService
 from eap_api.services.mcp_runtime import McpRuntimeService
 from eap_api.services.mcp_servers import McpServerService
 from eap_api.services.otlp import OtlpIngestService
+from eap_api.services.secret_usages import SecretUsageService
 from eap_api.services.secrets import SecretService, sealed_secret_store
 
 
@@ -73,10 +78,22 @@ def build_connection_service(engine: Engine, access: Access | None = None) -> Co
     return ConnectionService(engine, sealed_secret_store, access=access)
 
 
+def build_secret_usage_service(
+    db: Session, engine: Engine, webhooks: WebhookStore, access: Access | None = None
+) -> SecretUsageService:
+    return SecretUsageService(
+        db, SecretUsageStore(engine), SecretStore(engine, None), ConnectionStore(engine), webhooks,
+        ConnectedAccountStore(engine, None), access=access,
+    )
+
+
 def build_secret_service(
     db: Session, engine: Engine, runtime: McpRuntime, webhooks: WebhookStore, access: Access | None = None
 ) -> SecretService:
-    return SecretService(engine, db, McpRuntimeService(db, engine, runtime, log_failure), webhooks, access=access)
+    return SecretService(
+        engine, db, McpRuntimeService(db, engine, runtime, log_failure), webhooks, access=access,
+        audit=AuditStore(engine), usages=build_secret_usage_service(db, engine, webhooks, access),
+    )
 
 
 def get_mcp_catalog_service(engine: EngineDep, access: AccessDep) -> McpCatalogService:
@@ -116,6 +133,12 @@ def get_secret_service(
     return build_secret_service(db, engine, runtime, webhooks, access)
 
 
+def get_secret_usage_service(
+    db: SessionDep, engine: EngineDep, webhooks: WebhookStoreDep, access: AccessDep
+) -> SecretUsageService:
+    return build_secret_usage_service(db, engine, webhooks, access)
+
+
 def get_api_key_service(store: ApiKeyStoreDep, db: SessionDep, access: AccessDep) -> ApiKeyService:
     return ApiKeyService(store, db, access)
 
@@ -132,5 +155,6 @@ McpConnectionServiceDep = Annotated[McpConnectionService, Depends(get_mcp_connec
 McpTestServiceDep = Annotated[McpConnectionService, Depends(get_mcp_test_service)]
 ConnectionServiceDep = Annotated[ConnectionService, Depends(get_connection_service)]
 SecretServiceDep = Annotated[SecretService, Depends(get_secret_service)]
+SecretUsageServiceDep = Annotated[SecretUsageService, Depends(get_secret_usage_service)]
 ApiKeyServiceDep = Annotated[ApiKeyService, Depends(get_api_key_service)]
 OtlpIngestServiceDep = Annotated[OtlpIngestService, Depends(get_otlp_ingest_service)]

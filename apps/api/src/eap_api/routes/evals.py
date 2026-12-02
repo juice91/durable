@@ -37,7 +37,7 @@ Workflow targets (parity round 2, D5): a suite targets an agent or a workflow, n
   run is stored with `kind="eval"`, `workflow_id` and `workflow_version`, `agent_id` null.
 The agent routes answer 404 for a workflow suite and the other way round.
 
-Across the tenant's agents (the Studio Datasets, Scorers and Experiments pages; `eap_api.eval_overview`):
+Across the tenant's agents (the Studio Test suites, Scorers and Test runs pages; `eap_api.eval_overview`):
 - `GET  /eval-suites[?agent_id=&include_archived=&limit=&after=]`: suites by name with `agent_name`,
   `case_count` and `last_run` (the suite's newest run with `{cases, passed, failed, errors, pass_rate}`).
 - `GET  /evals/runs[?agent_id=&suite_id=&limit=&before=]`: eval runs newest first with `agent_name`,

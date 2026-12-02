@@ -45,7 +45,7 @@ def test_put_list_delete_never_returns_the_value(client, keyed, tenant_secrets_c
     assert listed.status_code == 200
     body = listed.json()
     assert [s["name"] for s in body] == ["slack-token"]
-    assert set(body[0]) == {"name", "created_at", "updated_at", "used_by"}
+    assert set(body[0]) == {"name", "tags", "created_at", "updated_at", "used_by"}
     assert FAKE_VALUE not in listed.text
     # An upsert keeps one row and moves updated_at.
     assert client.put(f"{API}/secrets/slack-token", json={"value": FAKE_VALUE + "-2"}, headers=h).status_code == 200

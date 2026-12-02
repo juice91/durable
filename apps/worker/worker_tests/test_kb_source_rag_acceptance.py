@@ -85,8 +85,10 @@ def test_an_agent_answers_from_the_synced_datasheet(env, client):
 
     rows = wait_for(ingested, timeout=120, what="the datasheets to be ingested")
     assert {r.mime_type for r in rows} == {"application/pdf"}
-    # the hand-off kept bytes out of the sync's own outputs: the report is counters only
-    assert "7.35" not in json.dumps(result["report"])
+    # the hand-off kept the documents out of the sync's own outputs: the report is counters only. Match the fact's
+    # words and the PDF header (plain or base64), never a bare number: the report's timestamps contain any digits.
+    report = json.dumps(result["report"])
+    assert not [leak for leak in (FACT, "7.35 volts", "%PDF", "JVBERi") if leak in report], report
 
     run_id, row = run(env.rt, client, env.tenant, rag_spec({"id": env.kb["id"]}), QUESTION)
     assert row["status"] == "completed", row

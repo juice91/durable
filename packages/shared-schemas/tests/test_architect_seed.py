@@ -44,10 +44,9 @@ def test_drafter_schema_is_inside_the_output_subset_and_has_no_pattern():
 
 def test_the_seeded_specs():
     spec = architect_agent_spec("test:echo")
-    assert spec.tools == (*ARCHITECT_TOOL_IDS, *ARCHITECT_PLATFORM_TOOL_IDS)
-    assert len(spec.tools) == len(ARCHITECT_TOOL_IDS) + len(ARCHITECT_PLATFORM_TOOL_IDS)
+    assert spec.tools == (*ARCHITECT_TOOL_IDS, *ARCHITECT_PLATFORM_TOOL_IDS, "secrets.request")
     assert "platform.list_capabilities" in ARCHITECT_PLATFORM_TOOL_IDS
-    assert spec.approvals is not None and spec.approvals.tools == ARCHITECT_GATED_TOOL_IDS
+    assert spec.approvals is not None and spec.approvals.tools == (*ARCHITECT_GATED_TOOL_IDS, "secrets.request")
     assert spec.memory.history.last_turns == 30 and spec.model_settings.max_steps == 12
     drafter = drafter_agent_spec("litellm:qwen")
     assert drafter.tools == () and drafter.output.effective_mode() == "tool"
@@ -300,3 +299,25 @@ def test_the_architect_is_taught_the_step_naming_convention():
     assert "kept short" in text and "Publishing warns" in text
     for example in ("check_gate", "ret_posted", "fetch_rss", "post_thumb"):
         assert example in text
+
+
+def test_the_instructions_say_how_to_configure_mcp_servers():
+    from eap_schemas.architect_seed import ARCHITECT_INSTRUCTIONS
+
+    flat = " ".join(ARCHITECT_INSTRUCTIONS.split())
+    enabled, catalog, remote = (flat.index(part) for part in (
+        "a server that is already enabled (list_mcp_servers", "then a catalog entry (list_mcp_catalog",
+        "then a remote server by URL (connect_mcp_server",
+    ))
+    assert enabled < catalog < remote
+    assert "Propose, never install" in flat and "only when the person asked for that change" in flat
+    assert "secrets__request" in flat and "only as secret:<name>" in flat
+    assert "never give yourself tools" in flat
+    assert "MCP servers, connections" not in flat  # no longer sent to the control bridge for MCP servers
+
+
+def test_a_stored_spec_that_lists_secrets_request_needs_its_approval():
+    from eap_schemas.architect_seed import gated_approvals_missing
+
+    assert gated_approvals_missing({"tools": ["secrets.request", "clock.now"]}) == ["secrets.request"]
+    assert gated_approvals_missing({"tools": ["secrets.request"], "approvals": {"tools": ["secrets.request"]}}) == []

@@ -48,7 +48,7 @@ SCHEDULE_NAME = "eap.mcp_runtime_sweep"
 STEP_NAME = "eap.mcp_runtime_sweep.run"
 SCHEDULE_ENV = "EAP_MCP_RUNTIME_SWEEP_SCHEDULE"
 IDLE_MINUTES_ENV = "EAP_MCP_IDLE_MINUTES"
-DEFAULT_SCHEDULE = "0 * * * * *"  # every minute (DBOS crons put the seconds first)
+DEFAULT_SCHEDULE = platform_settings.default(SCHEDULE_ENV)  # every minute (DBOS crons put the seconds first)
 DEFAULT_IDLE_MINUTES = platform_settings.default(IDLE_MINUTES_ENV)
 STARTING_TIMEOUT = timedelta(minutes=10)
 OFF = "off"
@@ -77,14 +77,14 @@ class RuntimeSweepConfig:
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "RuntimeSweepConfig":
         env = os.environ if environ is None else environ
-        raw = (env.get(SCHEDULE_ENV) or "").strip()
-        if raw.lower() == OFF:
+        schedule = str(platform_settings.get(SCHEDULE_ENV, env))
+        if schedule.lower() == OFF:
             return cls(off=True)
         try:
             idle_minutes(env)
         except SettingError as error:
             raise RuntimeSweepConfigError(error.name, f"must be {error.rule}") from None
-        return cls(schedule=raw or DEFAULT_SCHEDULE)  # DBOS validates the cron at apply time
+        return cls(schedule=schedule)  # DBOS validates the cron at apply time
 
 
 _FAIL_STARTING = text(

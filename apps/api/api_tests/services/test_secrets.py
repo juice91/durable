@@ -20,6 +20,7 @@ class FakeSecretStore:
 
     def put(self, *args):
         self.put_calls.append(args)
+        return [], []  # the tags before and after
 
     def delete(self, tenant_id, name):
         return self.deleted
@@ -90,7 +91,7 @@ def test_put_stores_the_value_then_restarts_only_enabled_servers_with_a_restarta
     svc, store = service(runtime=runtime, db=db)
     out = svc.put("t", "alice", "token", {"value": "s3cret"})
     assert out == {"restarted": ["a"]} and runtime.restarted == ["a"]
-    assert store.put_calls == [("t", "token", "s3cret", "alice")]
+    assert store.put_calls == [("t", "token", "s3cret", "alice", None)]  # no tags sent: kept
 
 
 def test_delete_refuses_a_secret_a_managed_server_uses(monkeypatch):

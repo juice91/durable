@@ -223,7 +223,16 @@ export function respond(url: URL): unknown {
   if (p === "/agent-access/a2a-endpoint") return { endpoint: A2A_ENDPOINT };
   if (p === "/webhook-triggers/wh1") return WEBHOOK_TRIGGER;
   if (/^\/webhook-triggers\/wh1\/(events|deliveries)$/.test(p)) return { items: [] };
+  if (p === "/workflow-imports") return { items: [{ id: "imp1", format: "n8n", file_name: "older-flow.json", sha256: "ab", source_url: null, attested_by: "dev", workflow_ids: ["w1"], agent_ids: [], created_at: T0 }] };
+  if (p === "/workflow-templates") return { items: [{ id: "feed-digest", wave: 1, title: "Feed digest", summary: "Reads a feed and posts a digest.", shows: ["schedule", "approval"], secrets: [{ name: "digest-webhook-token", purpose: "The destination's token" }], tools: ["http.request"], available: true, missing: [] }] };
   if (p === "/workflows") return [{ id: "w1", name: demoSpec.name, draft_spec: demoSpec, latest_version: 1 }];
+  if (p === "/workflows/w1/import-resolution") return {
+    workflow_id: "w1", import_id: "imp1", original: { name: "Triage", steps: [{ id: "todo_1" }] }, draft: demoSpec,
+    open_items: [{ id: "todo:todo_1", kind: "todo", step_ids: ["todo_1"], source_node_type: "n8n-nodes-base.acme", reason: "unmapped_node", service: null, reference: null, hint: null }],
+    resolution: { id: "res1", run_id: "wr1", run_status: "completed", status: "completed", complete: false, widens: ["reaches a new host: api.example.com"], changed: true, error: null,
+      items: [{ id: "todo:todo_1", kind: "todo", step_ids: ["todo_1"], source_node_type: "n8n-nodes-base.acme", reason: "unmapped_node", service: null, reference: null, hint: null, outcome: "not_possible", summary: "No tool does this.", change: null, route: null, gap: "gap.run_code", note: null,
+        proposal: { name: "acme.send", purpose: "Send a record.", input_schema: { type: "object" }, output_schema: { type: "object" }, auth: "secret", side_effects: "write", replaces_nodes: ["n8n-nodes-base.acme"], gap: null, alternatives_rejected: [] } }] },
+  };
   if (p === "/workflows/w1") return { id: "w1", name: demoSpec.name, draft_spec: demoSpec, latest_version: 1 };
   if (p === "/workflows/w1/versions") return [{ workflow_id: "w1", version: 1, spec: demoSpec, spec_hash: "wh1", created_at: T0, created_by: "dev" }];
   if (/^\/workflows\/w1\/versions\/\d+$/.test(p)) return { workflow_id: "w1", version: 1, spec: demoSpec, spec_hash: "wh1", created_at: T0, created_by: "dev" };

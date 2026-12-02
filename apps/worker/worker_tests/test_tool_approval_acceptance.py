@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import ApprovalStore
 from eap_run_store.approvals import tool_approval_topic
 from eap_schemas.approvals import TIMED_OUT_MESSAGE, denial_message
@@ -462,8 +463,7 @@ def gated_spec_from(base: dict[str, Any]) -> dict[str, Any]:
 def mem_tenant(worker, tenant):
     yield tenant
     with worker.engine.begin() as conn:
-        for table in ("memory_observations", "message_embeddings", "working_memories"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+        delete_tenant_rows(conn, tenant, "memory_observations", "message_embeddings", "working_memories")
 
 
 @pytest.mark.parametrize("shape", ["history", "recall", "observational"])

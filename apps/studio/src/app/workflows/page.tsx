@@ -42,7 +42,7 @@ function countCell(value: number | null): React.ReactNode {
 
 /**
  * `/workflows`: Name, Running, Pending input and Number of steps, matching the workflow tour.
- * A row opens the Graph tab. Schedules opens the cron list. Workflows are created through the API.
+ * A row opens the Graph tab. Schedules opens the cron list. Workflows are created with the Architect or the API.
  */
 function WorkflowsPageBody() {
   const router = useRouter();
@@ -136,6 +136,12 @@ function WorkflowsPageBody() {
                   { value: "archived", label: "Archived" },
                 ]}
               />
+              <Button variant="secondary" size="md" asChild>
+                <Link href={routes.workflowImport()} data-testid="workflows-import">Import</Link>
+              </Button>
+              <Button variant="secondary" size="md" asChild>
+                <Link href={routes.workflowTemplates()} data-testid="workflows-templates">Templates</Link>
+              </Button>
               <Button variant="primary" size="md" asChild>
                 <Link href={routes.workflowSchedules()} data-testid="workflows-schedules">Schedules</Link>
               </Button>
@@ -153,7 +159,15 @@ function WorkflowsPageBody() {
             ? { title: "No archived workflows", description: "Archive a workflow from its page to retire it; it appears here." }
             : {
                 title: "No workflows yet",
-                description: "Create a workflow definition through the API (POST /api/v1/workflows) and publish a version to run it here.",
+                description: (
+                  <>
+                    Ask the{" "}
+                    <Link href={routes.architect()} className="font-medium text-foreground underline underline-offset-4">Architect</Link>
+                    {" "}to draft a workflow, start from a{" "}
+                    <Link href={routes.workflowTemplates()} className="font-medium text-foreground underline underline-offset-4">template</Link>
+                    , or create one through the API (POST /api/v1/workflows). Publish a version to run it here.
+                  </>
+                ),
               }}
           testId="workflows-list"
         />

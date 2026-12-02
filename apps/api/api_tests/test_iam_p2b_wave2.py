@@ -96,6 +96,7 @@ def test_deny_all_refuses_every_protected_data_plane_call_and_changes_nothing(wo
         ("post", f"{kb}/sources", {"name": "s", "connection_id": UNKNOWN, "kind": "x", "provider": "y", "config": {}}),
         ("get", f"{kb}/sources/{UNKNOWN}", None), ("post", f"{kb}/sources/{UNKNOWN}/sync", {"mode": "full"}),
         ("get", f"{API}/embedding-models", None),
+        ("get", f"{API}/knowledge-upload-limits", None),
         ("get", f"{API}/kb-sources/adapters", None), ("get", f"{API}/kb-sources/workflow-template", None),
         ("put", f"{API}/secrets/crm_token", {"value": SECRET}), ("put", f"{API}/secrets/brand_new", {"value": SECRET}),
         ("delete", f"{API}/secrets/crm_token", None),

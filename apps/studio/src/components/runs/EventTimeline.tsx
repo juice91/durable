@@ -327,6 +327,31 @@ const DENIAL_REASONS: Record<string, string> = {
   authz_unavailable: "authorization unavailable",
 };
 
+const ATTACHMENT_TEXT_TITLES: Record<string, string> = {
+  extracted: "PDF sent as text",
+  no_text: "No text in the PDF",
+  unreadable: "PDF not read",
+};
+
+/** `attachment_text`: what a model without PDF input was sent for an attached PDF (counts only). */
+function AttachmentTextLine({ data }: { data: Record<string, unknown> }) {
+  const status = String(data.status ?? "");
+  const extracted = status === "extracted";
+  const reason = typeof data.reason === "string" ? data.reason.replaceAll("_", " ") : null;
+  return (
+    <div className="text-sm" data-testid="event-attachment-text">
+      <span className={`font-semibold ${extracted ? "text-muted-foreground" : "text-warning-text"}`}>
+        {ATTACHMENT_TEXT_TITLES[status] ?? "PDF attachment"}
+      </span>
+      <span className="ml-2 text-xs text-muted-foreground">
+        {extracted
+          ? `${String(data.pages_read)} of ${String(data.pages)} pages, ${String(data.chars)} characters${data.truncated ? ", cut" : ""}`
+          : reason}
+      </span>
+    </div>
+  );
+}
+
 /** A run subscription's decision about this finished run, with the turn it started. */
 function SubscriptionDeliveryLine({ data }: { data: Record<string, unknown> }) {
   const turn = typeof data.turn_run_id === "string" ? data.turn_run_id : null;
@@ -724,6 +749,8 @@ function EventItem({ event }: EventItemProps) {
         return <WorkflowToolLine event={event} />;
       case "processor_result":
         return <ProcessorLine data={event.data} />;
+      case "attachment_text":
+        return <AttachmentTextLine data={event.data as unknown as Record<string, unknown>} />;
       case "embedding":
         return <EmbeddingLine data={event.data} />;
       case "ingest_progress":

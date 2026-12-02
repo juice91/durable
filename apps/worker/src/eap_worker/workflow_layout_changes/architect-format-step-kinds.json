@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "The Architect format gains step kinds: authoring and compiling only. Architect and workflow-management tool calls run inside the recorded call_tool step, so a recorded result replays as stored; existing definitions compile to the same bytes. No operation is added, removed, renamed or reordered, and the workflow interpreter is unchanged"
+}

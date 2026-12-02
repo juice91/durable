@@ -18,6 +18,7 @@ from collections.abc import Iterator
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import MemoryStore
 from eap_worker.memory import OBSERVATIONS_DATA_GUARD
 from worker_tests.conftest import event_rows, ticket_spec, wait_for, wait_terminal
@@ -51,8 +52,7 @@ SECRET = "Zq9-secret-marker"
 def otenant(worker, tenant) -> Iterator[str]:
     yield tenant
     with worker.engine.begin() as conn:  # observations reference runs: drop them before the tenant cleanup
-        for table in ("memory_observations", "agent_versions", "agents"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+        delete_tenant_rows(conn, tenant, "memory_observations", "agent_versions", "agents")
 
 
 class Gate(threading.Event):

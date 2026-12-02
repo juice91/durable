@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import KnowledgeStore, RunStore, ScheduleStore, platform_reads
 from eap_run_store.kb_sources import ConnectionStore, SourceStore, SyncStore
 from eap_runtime import ToolRegistry
@@ -39,8 +40,9 @@ def engine(worker):
 
 def _cleanup(engine, tenant_id: str) -> None:
     with engine.begin() as conn:
-        for table in ("workflow_schedules", "agent_versions", "agents", "workflow_versions", "workflows"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant_id})
+        delete_tenant_rows(
+            conn, tenant_id, "workflow_schedules", "agent_versions", "agents", "workflow_versions", "workflows",
+        )
     cleanup_tenant(engine, tenant_id)
     cleanup_knowledge(engine, tenant_id)
     with engine.begin() as conn:

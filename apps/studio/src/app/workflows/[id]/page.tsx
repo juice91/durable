@@ -18,6 +18,8 @@ import { cn } from "@/lib/cn";
 import { PanelCard, useWorkflowLayout, WorkflowFloatingPanel } from "@/components/workflows/WorkflowFloatingPanel";
 import { WorkflowArchivedBanner, WorkflowArchiveMenu } from "@/components/workflows/WorkflowArchiveMenu";
 import { WorkflowDraftBar } from "@/components/workflows/WorkflowDraftBar";
+import { ImportResolutionPanel } from "@/components/workflows/ImportResolutionPanel";
+import { WorkflowOpenItems } from "@/components/workflows/WorkflowOpenItems";
 import { latestVersionOf } from "@/lib/workflowDraft";
 import { StepExplanation } from "@/components/workflows/StepExplanation";
 import { useWorkflowExplanation } from "@/lib/workflowExplanations";
@@ -28,6 +30,7 @@ import { routes } from "@/lib/routes";
 import { parseWorkflowTab, WORKFLOW_TAB_PARAM, WORKFLOW_TRACE_TAB_PARAM } from "@/lib/routes/workflows";
 import { Select } from "@/components/ui/Select";
 import { AccessSection } from "@/components/access/AccessSection";
+import { SecretsUsed } from "@/components/access/SecretsUsed";
 import { PermissionNotice } from "@/components/access/PermissionNotice";
 import { ResourceAccessPanel } from "@/components/access/ResourceAccessPanel";
 
@@ -165,6 +168,8 @@ function WorkflowDetail() {
           </>
         } />
         {workflow ? <WorkflowDraftBar workflow={workflow} live={latestVersionOf(workflow, versions)} onChanged={reload} canPublish={permissions.can("publish")} /> : null}
+        {workflow ? <WorkflowOpenItems spec={workflow.draft_spec} /> : null}
+        {workflow && !workflow.archived ? <ImportResolutionPanel key={workflow.id} workflowId={workflow.id} revision={workflow.revision} onChanged={reload} /> : null}
         {workflow?.archived ? <WorkflowArchivedBanner workflow={workflow} onChanged={setWorkflow} mayUnarchive={permissions.can("archive")} /> : null}
         {workflow ? <PermissionNotice kind="workflow" id={workflow.id} actions={WORKFLOW_ACTIONS} className="flex min-w-0 flex-col gap-2 px-4 pt-2 empty:hidden" /> : null}
         {notFound || error || !workflow ? (
@@ -183,7 +188,11 @@ function WorkflowDetail() {
                 {current ? (
                   <p className="text-caption text-muted-foreground">Published {formatDateTime(current.created_at)} by <span className="font-mono">{subjectLabel(current.created_by)}</span></p>
                 ) : (
-                  <p role="status" className="rounded-md border border-border bg-muted/40 p-2 text-label text-foreground">No published version: showing the draft. Publish it (POST /api/v1/workflows/{"{id}"}/versions) to run it.</p>
+                  <p role="status" data-testid="workflow-unpublished-note" className="rounded-md border border-border bg-muted/40 p-2 text-label text-foreground">
+                    No published version: showing the draft.
+                    {/* The same conditions as the draft bar's Publish button: never name a button that is not there. */}
+                    {workflow.draft_spec && !workflow.archived && permissions.can("publish") ? ` To run it, use Publish v${(workflow.latest_version ?? 0) + 1} at the top of the page.` : null}
+                  </p>
                 )}
               </div>
               {permissions.can("run") ? (
@@ -217,6 +226,16 @@ function WorkflowDetail() {
                 heading={false}
                 wrapper={(content) => (
                   <PanelCard title="Access" titleId="workflow-access-heading">
+                    {content}
+                  </PanelCard>
+                )}
+              />
+              <SecretsUsed
+                key={`${workflow.id}:${workflow.revision}:${workflow.latest_version}`}
+                kind="workflow"
+                id={workflow.id}
+                wrapper={(content) => (
+                  <PanelCard title="Secrets used" titleId="workflow-secrets-heading">
                     {content}
                   </PanelCard>
                 )}
@@ -273,6 +292,7 @@ function WorkflowDetail() {
                 </div>
               )}
             />
+            <SecretsUsed kind="workflow" id={workflow.id} />
           </div>
         ) : null}
 

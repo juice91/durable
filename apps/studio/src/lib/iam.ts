@@ -89,6 +89,12 @@ export function membersAreOpen(caps: IamCapabilities | null): boolean {
   return Boolean(caps?.policy.transitional);
 }
 
+/** Whether roles decide what a person may do: false under a transitional engine (every signed-in user may do what an
+ *  admin may), null when the answer names no engine, so a page claims neither. */
+export function rolesEnforced(caps: IamCapabilities | null): boolean | null {
+  return caps?.policy.name ? !caps.policy.transitional : null;
+}
+
 /** Cloudflare Access's sign-out path on the page's own origin; only for a person who signed in through Access. */
 export const ACCESS_LOGOUT_PATH = "/cdn-cgi/access/logout";
 export function canSignOut(me: IamMe | null): boolean {

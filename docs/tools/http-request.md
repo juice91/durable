@@ -188,7 +188,8 @@ request back does not leak it. The redaction is for accidental echoes; it does n
 holds the secret from returning it in some reversible form.
 
 A `secret:<name>` string that arrives as run data (a `$ref`, a `$template` placeholder) is sent as written: only a
-reference the step or the model writes resolves. See [How a tool call is guarded](guarded-tool-calls.md).
+reference the step or the model writes resolves. See [How a tool call is guarded](guarded-tool-calls.md), and
+[Secrets](../secrets.md) for tags and for where a secret is used.
 
 ## Gating
 

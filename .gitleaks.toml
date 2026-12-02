@@ -83,3 +83,10 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['''packages/shared-schemas/tests/test_settings\.py$''']
 regexes = ['''^EAP_BLOB_S3_SECRET_KEY$''']
+
+[[allowlists]]
+description = "Fake key by construction in the model probe tests, which assert it never reaches a log line or an error."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''apps/api/api_tests/services/test_model_probes\.py$''']
+regexes = ['''^sk-probe-SECRET-123$''']

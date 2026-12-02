@@ -169,7 +169,7 @@ from typing import Any, Callable
 from uuid import UUID
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import case, not_, or_, select, text
+from sqlalchemy import case, not_, or_, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -187,6 +187,7 @@ from eap_schemas.workflow_scope import (
     scoped_parent_step_id,
 )
 
+from eap_run_store.statement_timeout import set_local_statement_timeout
 from eap_run_store.store import (
     ExecutionEventModel,
     RunModel,
@@ -438,7 +439,7 @@ class TraceReader:
         # One snapshot for the run, its children, their events and usage rows.
         with Session(self.engine) as conn:
             conn.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-            conn.execute(text(f"SET LOCAL statement_timeout = {self.statement_timeout_ms}"))
+            set_local_statement_timeout(conn, self.statement_timeout_ms)
             # AC.17: with the open-approval flag, so a waiting run shows `waiting_approval` (as
             # RunStore.get_run does).
             root = conn.execute(
