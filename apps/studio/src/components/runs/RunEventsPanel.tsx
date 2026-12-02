@@ -5,12 +5,22 @@ import { buildLogsLink, buildTraceLink } from "@/lib/grafana";
 import { Button } from "@/components/ui/Button";
 import { BackgroundChildren, hasBackgroundChildren } from "./BackgroundChildren";
 import { EventTimeline } from "./EventTimeline";
+import type { RunFailure } from "@/lib/runs";
 import { useKnowledgeBaseNames } from "@/components/knowledge/useKnowledgeBaseNames";
 import { RunSubject } from "./RunSubject";
 import { StatusPill } from "./StatusPill";
 import { runViewStatus, useRunEvents } from "./useRunEvents";
 
 const chip = "inline-flex items-center rounded-md bg-muted px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/80";
+
+/** What the failure's class reads as; `unknown` says nothing. */
+const FAILURE_CLASS_TEXT: Partial<Record<RunFailure["classification"], string>> = {
+  model_provider: "Model provider problem",
+  external_service: "External service problem",
+  platform: "Platform problem",
+  workflow_definition: "Workflow definition problem",
+  approval_or_input: "Stopped by an approval or the input",
+};
 
 /** The run's events could not be read: the message and Retry. */
 function EventsError({ message, onRetry, className = "" }: { message: string; onRetry: () => void; className?: string }) {
@@ -50,6 +60,7 @@ export function RunEventsPanel({ runId }: { runId: string }) {
 
   const status = runViewStatus(run);
   const traceId = run.trace_id ?? null;
+  const failureText = run.failure ? FAILURE_CLASS_TEXT[run.failure.classification] : undefined;
   return (
     <div className="flex min-w-0 flex-col gap-4" data-testid="run-events-panel">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -78,6 +89,12 @@ export function RunEventsPanel({ runId }: { runId: string }) {
       ) : null}
       {status === "failed" || status === "needs_attention" ? (
         <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive-text">
+          {failureText ? (
+            <p data-testid="run-failure-class" className="mb-1 font-semibold">
+              {failureText}
+              {run.failure?.step_id ? ` · step ${run.failure.step_id}` : ""}
+            </p>
+          ) : null}
           {run.error || (status === "needs_attention" ? "This run needs attention before it can continue." : "The run failed.")}
         </div>
       ) : null}

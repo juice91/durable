@@ -3,6 +3,8 @@ kind: ConfigMap
 metadata:
   name: pydanticos-config
 data:
+  # `dev` suits a first install reached over `kubectl port-forward` only: its dev bearer has no secret. Before anyone else
+  # can reach the API, switch to `production` and remove `devloopback` below (docs/iam.md, "Production mode").
   EAP_AUTH_MODE: dev
   # Inbound webhooks (docs/webhooks.md): off, so every hook URL answers 404. Enable them once the hooks path is reachable
   # through your Ingress or reverse proxy (docs/expose.md).
@@ -16,7 +18,8 @@ data:
   # IAM plug-ins (docs/iam.md): identity providers in order (first match wins) and
   # exactly one policy engine. `zitadel` = ZITADEL access tokens (Studio's own OIDC sign-in), verified first; a
   # JWT-shaped bearer that fails is a 401 that never falls through. `apikey` = tenant API keys and the Architect run
-  # token; `devloopback` = the dev bearer, accepted only from a loopback TCP peer (kubectl port-forward, the SSH tunnel);
+  # token.
+  # `devloopback` = the dev bearer, accepted only in dev mode and only from a loopback TCP peer (kubectl port-forward);
   # `openaccess` = every user is admin. The `zitadel` plug-in is DORMANT until you have run its bootstrap
   # (plugins/iam-zitadel/README.md) and stored EAP_ZITADEL_PROJECT_ID and EAP_ZITADEL_ORG_TENANT_MAP in the deploy secrets:
   # nobody can sign in through ZITADEL without them. The membership source (the Members page) additionally needs
@@ -58,7 +61,7 @@ data:
   # audit_log keeps 400 days (eap_worker.audit_retention prunes older rows daily); `off` keeps everything.
   EAP_AUDIT_RETENTION_DAYS: "400"
   # Studio over the SSH tunnel (http://127.0.0.1:13000) calls the API's own port-forward (http://127.0.0.1:18000)
-  # directly: a loopback peer. These are the only origins that get CORS for it (loopback hosts only; no credentials).
+  # directly. These are the only origins that get CORS for it (loopback hosts only; no credentials).
   EAP_CORS_LOOPBACK_ORIGINS: http://127.0.0.1:13000,http://localhost:13000
   EAP_AGUI_CORS_ORIGINS: http://localhost:13000,http://127.0.0.1:13000
   # Connection pooling: the ordinary queries of the API and the worker on the

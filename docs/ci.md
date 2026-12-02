@@ -4,8 +4,8 @@ The test workflows live in `.github/workflows/`:
 
 | Workflow | Runs on | What it does |
 | --- | --- | --- |
-| `ci.yml` (**CI**) | pull requests, pushes to main, manual | Hosted runners: `python` (import contracts, DB-free unit tests), `studio` (lint, tsc), `studio-test` (five vitest shards), `studio-guards` (every pull request), `deploy-checks` (manifests, workflow lint, deploy tests), `site` (the website build and link check). A `changes` job decides which of them apply. |
-| `ci-heavy.yml` (**CI Heavy**) | same-repository pull requests, pushes to main, nightly, manual | The self-hosted Mac Studio: Postgres-backed package suites, run-store suite and API suite. The nightly adds the worker suite and the recovery suite in jobs of their own ([The nightly](#the-nightly)). |
+| `ci.yml` (**CI**) | pull requests, pushes to main, manual | Hosted runners: `python` (import contracts, DB-free unit tests, script tests), `studio` (lint, tsc), `studio-test` (five vitest shards), `studio-guards` (every pull request), `deploy-checks` (manifests, workflow lint, deploy tests), `site` (the website build and link check). A `changes` job decides which of them apply. |
+| `ci-heavy.yml` (**CI Heavy**) | same-repository pull requests, pushes to main, nightly, manual | The self-hosted Mac Studio: Postgres-backed package suites, run-store suite, script tests and API suite. The nightly adds the worker suite and the recovery suite in jobs of their own ([The nightly](#the-nightly)). |
 | `compose.yml` (**Compose quick start**) | pull requests that touch the quick start, pushes to main that touch what its images carry, nightly, manual | Builds the images, runs `docker compose up` from fresh volumes, creates the admin with the setup code, signs in, starts it again and removes it (`scripts/ci/compose_smoke.py`). Afterwards it removes its images and caps the build cache (`scripts/ci/compose_runner.sh`). Not part of the deploy gate. |
 | `deploy.yml` | manual | The deploy gate needs CI and CI Heavy green on the commit (or on an identical tree). |
 
@@ -33,6 +33,12 @@ A pull request runs **the tests its change affects**; a push to `main` runs ever
   may only shrink). After changing a declaration, run `uv run python scripts/ci/settings_registry.py --write`.
 - **CI script tests** (the `python` job, always, DB-free): `tests/ci`, the tests of that check. They belong to no
   workspace member, so the selection never lists them; a change under `tests/ci/` starts the `python` job.
+- **Script tests** (`tests/scripts`, the tests of `scripts/` and of one example script; they belong to no
+  workspace member): `affected.py` selects them on a full run, on a change to a member they import (`eap_api`,
+  `eap_knowledge`, `eap_schemas`) and on a change to `examples/copilotkit-agui/scripts/`; a change under `scripts/` or
+  `tests/scripts/` is a full run anyway. CI's `python` job runs them without a database (the live `kb_import` check
+  skips) and always runs the two `dev-*.sh` shell tests. CI Heavy runs them again with Postgres, and the pgvector
+  upgrade shell test on throw-away Docker containers and volumes.
 - **Studio** (`studio-test`): `vitest run --changed <merge-base>` (vitest's import-graph selection),
   still split into five shards so the check names do not change. A shard with nothing to run passes.
   `lint` and `tsc` run only when a Studio path changed (the `changes` filter), as before.
@@ -56,6 +62,7 @@ First match wins, per changed file:
 
 | Change | Result |
 | --- | --- |
+| `examples/copilotkit-agui/scripts/` (not `*.md`) | The script tests. |
 | `docs/`, `apps/docs/`, `site/`, `examples/`, `spikes/`, `.planning/`, any `*.md` | No tests. (CI Heavy does not start for these at all.) The `site` job builds the website for `docs/` and `site/` changes. |
 | `apps/studio/`, `package.json`, `pnpm-*.yaml`, `.npmrc` | Studio tests only, no Python tests. |
 | `tests/deploy/`, `deploy/`, `compose.yaml`, `.dockerignore`, other `.github/` files | The deploy checks (their own `deploy-checks` job), no member tests. |

@@ -28,13 +28,15 @@ async def lifespan(app: FastAPI):
             mcp_app = getattr(app.state, name, None)
             if mcp_app is not None:
                 await running.enter_async_context(mcp_app.router.lifespan_context(mcp_app))
-        maintenance = asyncio.create_task(_account_maintenance(app))
+        background = [asyncio.create_task(_account_maintenance(app)), asyncio.create_task(_model_probes(app))]
         try:
             yield
         finally:
-            maintenance.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await maintenance
+            for task in background:
+                task.cancel()
+            for task in background:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
     close_limiters(app)
     app.state.run_launcher.close()
 
@@ -55,6 +57,7 @@ async def _account_maintenance(app: FastAPI) -> None:
     while True:
         await asyncio.sleep(ACCOUNT_MAINTENANCE_SECONDS)
         rounds += 1
+        await _purge_import_sessions(app)
         try:
             if await asyncio.to_thread(restore_gate_of(app).quiesced):
                 continue
@@ -65,6 +68,46 @@ async def _account_maintenance(app: FastAPI) -> None:
                 await maintenance.sweep_memberships()
         except Exception as exc:  # noqa: BLE001 - the next round tries again
             log_failure(log, "connected accounts maintenance failed", exc, code="account_maintenance_failed")
+
+
+async def _purge_import_sessions(app: FastAPI) -> None:
+    """Expired workflow import preview sessions hold sealed secrets of a file: delete them. Part of the maintenance
+    round, safe in several processes; a failed round is logged and the next one tries again."""
+    from eap_api.service_deps.restore_quiesce import restore_gate_of
+    from eap_api.service_deps.workflow_imports import build_import_sessions
+
+    try:
+        if not await asyncio.to_thread(restore_gate_of(app).quiesced):
+            await asyncio.to_thread(build_import_sessions(app.state.database_engine).purge_expired)
+    except Exception as exc:  # noqa: BLE001 - the next round tries again
+        log_failure(
+            logging.getLogger(__name__), "import session cleanup failed", exc, code="import_session_cleanup_failed")
+
+
+MODEL_PROBE_FIRST_SECONDS = 60.0
+MODEL_PROBE_EVERY_SECONDS = 3600.0  # how soon a newly offered model is probed
+
+
+async def _model_probes(app: FastAPI) -> None:
+    """Ask the offered models whether they take images (eap_api.services.model_probes): soon after the start, then
+    hourly, whichever are due. Safe in several processes (each model is claimed). EAP_MODEL_PROBE_MAX_AGE_DAYS `off`
+    runs nothing, and nothing runs while a restore is quiesced."""
+    from eap_api.service_deps.model_probes import build_model_probe_service
+    from eap_api.service_deps.restore_quiesce import restore_gate_of
+    from eap_schemas import settings as platform_settings
+
+    log = logging.getLogger(__name__)
+    max_age = platform_settings.get("EAP_MODEL_PROBE_MAX_AGE_DAYS")
+    if max_age == "off":
+        return
+    await asyncio.sleep(MODEL_PROBE_FIRST_SECONDS)
+    while True:
+        try:
+            if not await asyncio.to_thread(restore_gate_of(app).quiesced):
+                await build_model_probe_service(app, max_age).run()
+        except Exception as exc:  # noqa: BLE001 - the next round tries again
+            log_failure(log, "model probes failed", exc, code="model_probes_failed")
+        await asyncio.sleep(MODEL_PROBE_EVERY_SECONDS)
 
 
 def _reconcile_architect_seeds(app: FastAPI) -> None:
@@ -98,7 +141,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
         eap_db.SchemaNotAtHead: the database is not at the latest Alembic migration. The API never
             creates or alters tables; `uv run alembic -c packages/db/alembic.ini upgrade head` does.
     """
-    from eap_api.auth import AUTH_MODE_API_KEY
+    from eap_api.auth import AUTH_MODE_DEV
     from eap_api.cors import PathScopedCORSMiddleware, agui_cors_origins_from_env, loopback_cors_origins_from_env
     from eap_iam import check_iam
 
@@ -122,6 +165,10 @@ def create_app(database_url: str | None = None) -> FastAPI:
     from eap_api.shared_limits import backend_from_env
 
     backend_from_env()
+    # A malformed EAP_PDF_INPUT_MODELS or EAP_IMAGE_INPUT_MODELS fails startup.
+    from eap_api import model_discovery
+
+    model_discovery.validate_settings()
     # A malformed EAP_AGUI_CORS_ORIGINS fails startup here (AGUI.9, D17).
     agui_cors_origins = agui_cors_origins_from_env()
     loopback_cors_origins = loopback_cors_origins_from_env()  # EAP_CORS_LOOPBACK_ORIGINS: loopback hosts only
@@ -149,9 +196,8 @@ def create_app(database_url: str | None = None) -> FastAPI:
         # not a redirect that fetch follows with the same method onto the knowledge base itself
         # (RAG milestone checkpoint review, 2026-11-14).
         redirect_slashes=False,
-        # In api_key mode nothing but /healthz and /api/v1/ag-ui/* answers without the dev bearer,
-        # so the schema and docs pages are off (AGUI.9 review); dev mode keeps them.
-        **({"openapi_url": None, "docs_url": None, "redoc_url": None} if mode == AUTH_MODE_API_KEY else {}),
+        # The schema and docs pages answer anyone who can reach the API, so only dev mode serves them.
+        **({} if mode == AUTH_MODE_DEV else {"openapi_url": None, "docs_url": None, "redoc_url": None}),
         # FastAPI's native OpenTelemetry follows any global provider; pin it to ours, or off.
         telemetry=(
             {"tracer_provider": tracer_provider}
@@ -230,6 +276,14 @@ def create_app(database_url: str | None = None) -> FastAPI:
 
     app.include_router(system_context_router, prefix="/api/v1")
     app.include_router(provenance_router, prefix="/api/v1")
+    from eap_api.routes.workflow_templates import router as workflow_templates_router
+
+    app.include_router(workflow_templates_router, prefix="/api/v1")
+    from eap_api.routes.workflow_imports import resolution_router as import_resolution_router
+    from eap_api.routes.workflow_imports import router as workflow_imports_router
+
+    app.include_router(workflow_imports_router, prefix="/api/v1")
+    app.include_router(import_resolution_router, prefix="/api/v1")
     from eap_api.routes.tools import router as tools_router
 
     app.include_router(tools_router, prefix="/api/v1")

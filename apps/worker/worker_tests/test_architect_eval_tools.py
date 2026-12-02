@@ -13,6 +13,7 @@ import uuid
 import pytest
 from sqlalchemy import create_engine, text
 
+from eap_db.testing import delete_tenant_rows
 from eap_runtime import ToolRegistry
 from eap_schemas.architect import ArchitectWorkflowSpec
 from eap_worker import architect_evals
@@ -49,8 +50,9 @@ def tenant(engine):
     tenant_id = f"t_{uuid.uuid4().hex[:10]}"
     yield tenant_id
     with engine.begin() as conn:
-        for table in ("eval_case_results", "runs", "eval_cases", "eval_suites", "workflow_versions", "workflows"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant_id})
+        delete_tenant_rows(
+            conn, tenant_id, "eval_case_results", "runs", "eval_cases", "eval_suites", "workflow_versions", "workflows",
+        )
 
 
 @pytest.fixture
@@ -252,5 +254,6 @@ def test_an_agent_suite_runs_a_published_agent_version(engine, tenant, enqueued)
         assert started["status"] == "queued" and started["version"] == 1 and len(enqueued) == 1
     finally:
         with engine.begin() as conn:
-            for table in ("eval_case_results", "runs", "eval_cases", "eval_suites", "agent_versions", "agents"):
-                conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+            delete_tenant_rows(
+                conn, tenant, "eval_case_results", "runs", "eval_cases", "eval_suites", "agent_versions", "agents",
+            )

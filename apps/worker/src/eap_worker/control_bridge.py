@@ -173,8 +173,11 @@ def _tags(tool: Any) -> set[str]:
 
 
 # Control tools the Architect has its own form of: the raw capability listing is far over MAX_RESULT_BYTES, and
-# `architect.list_capabilities` pages it.
-REPLACED_TOOLS = frozenset({"capability.list"})
+# `architect.list_capabilities` pages it; the MCP server tools are the `architect.*_mcp_*` ones
+# (eap_worker.architect_mcp), whose approval cards say what is installed or connected.
+REPLACED_TOOLS = frozenset({
+    "capability.list", "mcp.catalog.search", "mcp.server.list", "mcp.server.install", "mcp.server.runtime",
+})
 
 
 def _from_listed(tool: Any) -> ControlTool | None:

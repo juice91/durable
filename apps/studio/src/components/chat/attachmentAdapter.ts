@@ -17,8 +17,8 @@ import {
  * `send` turns the uploaded file into the message part the AG-UI runtime sends: a `file` part whose
  * data is the attachment's URL (it becomes an AG-UI `image` or `document` part with a url source).
  * `capabilities` is read at each attach, so the picker's file types and the refusals follow the
- * model chosen now (the adapter is made once per chat). `onNotice` gets the soft "may not accept"
- * note for a file the model is only assumed not to take (it is still attached), or null when a file
+ * model chosen now (the adapter is made once per chat). `onNotice` gets the note for a file that is
+ * attached but sent another way (a PDF as its text), or null when a file
  * is added without one: the notice comes from here, so every way of adding (picker, drag and drop,
  * paste) shows it.
  */

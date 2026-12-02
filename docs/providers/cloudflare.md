@@ -31,7 +31,8 @@ up to five pages of 100). Function calling and context size are read from each m
 `@cf/deepseek-ai/deepseek-v4.1-flash-1017` is known statically: 1,048,576-token context, tool calling, JSON `response_format`,
 `reasoning_effort` none, low, high or max.
 
-Models are treated as text-only (no image or PDF input) unless the catalogue marks them as vision models. Embeddings are not
+Models are treated as text-only (no image or PDF input; an attached PDF is
+[sent as its text](../ag-ui.md#attachments-and-feedback)) unless the catalogue marks them as vision models. Embeddings are not
 served by this provider; use the `litellm` embedding models.
 
 ## Pricing

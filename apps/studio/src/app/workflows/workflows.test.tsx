@@ -78,6 +78,15 @@ describe("/workflows", () => {
     expect(screen.getByTestId("workflow-row-wf-2")).toHaveTextContent("5");
     expect(screen.getByTestId("workflows-schedules")).toHaveAttribute("href", routes.workflowSchedules());
   });
+
+  it("says an empty list can be filled by the Architect (linked) or the API", async () => {
+    fetchMock.mockImplementation((url: string) => json(200, new URL(url).pathname === "/api/v1/workflows" ? [] : {}));
+    render(<WorkflowsPage />);
+    const empty = await screen.findByTestId("datalist-empty");
+    expect(within(empty).getByRole("link", { name: "Architect" })).toHaveAttribute("href", routes.architect());
+    expect(empty).toHaveTextContent("POST /api/v1/workflows");
+    expect(empty).toHaveTextContent("Publish a version to run it here.");
+  });
 });
 
 describe("/workflows/[id]", () => {
@@ -95,6 +104,22 @@ describe("/workflows/[id]", () => {
     const row = await screen.findByTestId("workflow-run-row-aaaaaaaa-1");
     expect(within(row).getByRole("link")).toHaveAttribute("href", routes.workflowRun("wf-1", "aaaaaaaa-1"));
     expect(row).toHaveTextContent("2.50 s");
+  });
+
+  it("points an unpublished workflow at the Publish button, not at the API", async () => {
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path === "/api/v1/workflows/wf-1") return json(200, { ...WF, latest_version: null });
+      if (path === "/api/v1/workflows/wf-1/versions") return json(200, []);
+      return route(url, init);
+    });
+    render(<WorkflowDetailPage />);
+    const publish = await screen.findByTestId("workflow-publish");
+    expect(publish).toHaveTextContent("Publish v1");
+    const note = screen.getByTestId("workflow-unpublished-note");
+    expect(note).toHaveTextContent("No published version: showing the draft.");
+    expect(note).toHaveTextContent("To run it, use Publish v1 at the top of the page.");
+    expect(document.body.textContent).not.toContain("/api/v1/workflows/");
   });
 
   it("opens Step details on the right for the LAST step, outside the left panel, and keeps it on re-select", async () => {
@@ -136,7 +161,7 @@ describe("/workflows/[id]", () => {
     expect(await within(details).findByTestId("step-explanation-note")).toHaveTextContent("判斷這次是否緊急。");
   });
 
-  it("offers 產生說明 in Step details when missing: one POST on click, never on load", async () => {
+  it("offers Generate explanation in Step details when missing: one POST on click, never on load", async () => {
     await renderDetail();
     fireEvent.click(within(screen.getByTestId("workflow-step-route")).getAllByRole("button")[0]);
     const details = await screen.findByTestId("workflow-step-details");

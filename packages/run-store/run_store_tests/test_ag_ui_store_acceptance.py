@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import AgUiStore, RunNotFound
 
 
@@ -20,9 +21,7 @@ def _fp(seed="x"):
 
 def _clean(engine, tenant):
     with engine.begin() as conn:
-        for sql in ("DELETE FROM ag_ui_runs", "DELETE FROM execution_events", "DELETE FROM runs",
-                    "DELETE FROM conversations"):
-            conn.execute(text(f"{sql} WHERE tenant_id = :t"), {"t": tenant})
+        delete_tenant_rows(conn, tenant, "ag_ui_runs", "execution_events", "runs", "conversations")
 
 
 @pytest.fixture

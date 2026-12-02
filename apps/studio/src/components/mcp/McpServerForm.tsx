@@ -6,6 +6,7 @@ import { ApiError } from "@/lib/api";
 import {
   buildHeadersPayload,
   describeMcpApiMessage,
+  idleStopHint,
   mcpServers,
   newRowKey,
   rowsFromServer,
@@ -43,7 +44,7 @@ export function McpServerForm({ server, onSaved, onCancel, embedded = false }: M
   const [rows, setRows] = useState<HeaderRow[]>(() => rowsFromServer(server?.header_names ?? []));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // 412: the server changed elsewhere; 重新載入 refills the form from their version, 覆寫 saves on top of it.
+  // 412: the server changed elsewhere; Reload refills the form from their version, Overwrite saves on top of it.
   const conflict = useConflict<McpServer>({ onSaved: (saved) => onSaved(saved as McpServer) });
   // Stored secret names for the "use secret" pickers; a failed list just leaves no picker.
   const [secretNames, setSecretNames] = useState<string[]>([]);
@@ -144,7 +145,7 @@ export function McpServerForm({ server, onSaved, onCancel, embedded = false }: M
             <input type="checkbox" data-testid="mcp-keep-warm" checked={keepWarm} onChange={(e) => setKeepWarm(e.target.checked)} className="h-4 w-4 rounded border-input" />
             Keep running (never stop when idle)
           </label>
-          <p className="text-xs text-muted-foreground">Without this the platform stops the server after 30 idle minutes and the next test or agent run starts it again.</p>
+          <p data-testid="mcp-idle-stop-hint" className="text-xs text-muted-foreground">{idleStopHint(server.idle_stop_minutes)}</p>
         </div>
       ) : null}
       {isCreate ? (

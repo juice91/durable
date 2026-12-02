@@ -13,6 +13,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -30,7 +31,8 @@ from eap_api.mcp_servers.models import (
 )
 from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
-from eap_api.services.mcp_runtime import McpRuntimeService, get_server_or_404, runtime_of
+from eap_api.services.errors import InvalidInput
+from eap_api.services.mcp_runtime import McpRuntimeService, get_server_or_404, idle_stop_minutes, runtime_of
 from eap_api.services.revision_conflict import stale_revision
 from eap_mcp_runtime import handle_for
 from eap_run_store.definition_errors import (
@@ -42,6 +44,7 @@ from eap_run_store.definition_errors import (
 from eap_run_store.mcp_catalog import CatalogStore
 from eap_run_store.revisions import RevisionMismatch, bump_row
 from eap_run_store.secrets import SecretStore
+from eap_schemas.secrets import SECRET_NAME_PATTERN, SECRET_REF_PREFIX
 from eap_secrets import Keyring, SecretsError, load_keyring, mcp_header_context
 from eap_secrets.outbound import OutboundBlocked, OutboundPolicy
 
@@ -51,6 +54,8 @@ NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"  # no ':' or '/': agents ref
 MAX_HEADERS = 20
 MAX_HEADER_VALUE = 8192
 REGISTRATION_DNS_TIMEOUT_S = 5.0
+# A header value of a connect by URL: one stored-secret reference, optionally behind an authorisation scheme.
+_HEADER_REF = re.compile(r"(?:(?:Bearer|Basic|Token|ApiKey) )?" + SECRET_REF_PREFIX + "(" + SECRET_NAME_PATTERN[1:-1] + ")")
 _HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$")
 # Set by the HTTP client or the MCP transport; a tenant may not override them.
 _RESERVED_HEADERS = frozenset({
@@ -68,6 +73,16 @@ class McpServerCreate(BaseModel):
     transport: Literal["streamable_http"] = TRANSPORT_STREAMABLE_HTTP
     enabled: bool = True
     headers: Any = None  # validated by validate_headers, never by pydantic (no value echo)
+
+
+class McpServerConnect(BaseModel):
+    """A remote server the catalog does not list, added by URL (`McpServerService.connect_remote`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, Field(pattern=NAME_PATTERN)]
+    url: str
+    headers: Any = None  # {name: "secret:<name>" | "Bearer secret:<name>"}, checked by _referenced_secrets
 
 
 class McpServerUpdate(BaseModel):
@@ -175,6 +190,35 @@ def check_url_sync(policy: OutboundPolicy, url: str) -> None:
         raise unprocessable(f"url refused by the outbound policy: {blocked.code}") from None
 
 
+def check_remote_url(url: str) -> None:
+    """https with a host, and nowhere to put a credential: no user info, query or fragment. The message never
+    repeats the URL. The outbound policy still decides where the host may be."""
+    try:
+        parts = urlsplit(url)
+        plain = parts.scheme == "https" and bool(parts.hostname) and "@" not in parts.netloc
+    except ValueError:
+        plain = False
+    if not plain or "?" in url or "#" in url:
+        raise InvalidInput(
+            "url must be a plain https URL: no user info, query or fragment (send a credential as a header "
+            "that refers to a stored secret)", code="url_refused",
+        )
+
+
+def _referenced_secrets(headers: dict[str, str]) -> dict[str, str]:
+    """`{header: secret name}`; refused when a value is anything but a reference to a stored secret."""
+    refs: dict[str, str] = {}
+    for name, value in headers.items():
+        found = _HEADER_REF.fullmatch(value)
+        if found is None:
+            raise InvalidInput(
+                f"headers: {name} must be secret:<name> (optionally after Bearer, Basic, Token or ApiKey); "
+                "values are refused", code="secret_value_refused",
+            )
+        refs[name] = found.group(1)
+    return refs
+
+
 def seal(ring: Keyring, tenant_id: str, server_id: str, headers: dict[str, str]) -> list[McpServerSecretModel]:
     rows = []
     for name, value in headers.items():
@@ -213,6 +257,8 @@ def server_json(
         "transport": server.transport,
         "enabled": server.enabled,
         "keep_warm": server.keep_warm,
+        # The platform stops only its own (managed) servers; None for an external one, or with idle stop off.
+        "idle_stop_minutes": idle_stop_minutes() if server.runtime == "managed" else None,
         "header_names": header_names,
         "created_at": _iso(server.created_at),
         "updated_at": _iso(server.updated_at),
@@ -328,6 +374,23 @@ class McpServerService(AccessBound):
         self._commit_or_409()
         acl.register(self._access, "mcp_server", server.id)  # before the response: the creator owns it
         return server_json(server, sorted(headers))
+
+    def connect_remote(self, tenant_id: str, payload: Any) -> dict[str, Any]:
+        """Register a remote server by URL for a caller that must never handle a secret value (the Architect, after
+        a person approved): https only, every header value a reference to a stored secret of this tenant, then the
+        same registration as `create` (outbound policy, sealed headers). Nothing is ever run."""
+        acl.require(self._access, "create", "mcp_server", None)
+        body = parse(McpServerConnect, payload)
+        check_remote_url(body.url)
+        headers = validate_headers(body.headers) if body.headers is not None else {}
+        refs = _referenced_secrets(headers)
+        try:
+            managed.require_refs(SecretStore(self._engine, None), tenant_id, refs)
+        except managed.SecretRefMissing as exc:
+            raise InvalidInput(
+                f"headers: secret {exc.name} does not exist; a person stores it first", code="secret_not_found"
+            ) from None
+        return self.create(tenant_id, {"name": body.name, "url": body.url, "headers": headers})
 
     def _plan_env_change(self, tenant_id: str, server: McpServerModel, env: Any) -> _EnvChange:
         if not isinstance(env, dict):

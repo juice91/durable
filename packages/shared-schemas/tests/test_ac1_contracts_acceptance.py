@@ -261,7 +261,7 @@ OWN = (
     "test_agent_tools.py", "test_workflow_tools.py", "test_client_context.py", "test_agui_client_context.py",
     "test_client_context_run.py", "test_supervision_contracts.py", "test_agent_bot_contracts.py", "test_agent_bots.py",
     "test_agent_bots_store.py", "test_architect_keeps_draft.py",
-    "test_architect_keeps_sections.py", "test_tool_calling.py",
+    "test_architect_keeps_sections.py", "test_tool_calling.py", "test_import_resolution.py",
 )
 
 

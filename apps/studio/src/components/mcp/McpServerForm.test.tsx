@@ -156,6 +156,34 @@ describe("McpServerForm secret refs", () => {
     expect(mcpServers.update).toHaveBeenCalledWith("srv-1", { keep_warm: true });
   });
 
+  describe("idle stop", () => {
+    const managed = (idle_stop_minutes?: number | null) =>
+      ({ ...server, url: null as unknown as string, header_names: [], runtime: "managed" as const, keep_warm: false, idle_stop_minutes });
+    const hint = (value?: number | null) => {
+      render(<McpServerForm server={managed(value)} onSaved={vi.fn()} onCancel={vi.fn()} />);
+      return screen.getByTestId("mcp-idle-stop-hint");
+    };
+
+    it("shows the configured idle time", () => {
+      expect(hint(45)).toHaveTextContent("stops the server after it has been idle for 45 minutes");
+      expect(document.body.textContent).not.toContain("30");
+    });
+
+    it("says one minute in the singular", () => {
+      expect(hint(1)).toHaveTextContent("idle for 1 minute,");
+    });
+
+    it("says when idle stop is off", () => {
+      expect(hint(null)).toHaveTextContent("Idle stop is off on this deployment");
+    });
+
+    it("names no number when the API does not say", () => {
+      const text = hint(undefined).textContent ?? "";
+      expect(text).toContain("after it has been idle for a while");
+      expect(text).not.toMatch(/\d/);
+    });
+  });
+
   it("an external server has no Keep running checkbox", () => {
     render(<McpServerForm server={server} onSaved={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.queryByTestId("mcp-keep-warm")).not.toBeInTheDocument();

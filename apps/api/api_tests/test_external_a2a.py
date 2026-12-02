@@ -731,9 +731,9 @@ def test_a_waiting_task_says_a_person_decides_and_nothing_else(a2a: A2AWorld):
 @pytest.mark.parametrize("status, kwargs, expected, extra", [
     ("completed", {"output": "plain"}, "COMPLETED", {}),
     ("skipped", {"output": "nothing to do"}, "COMPLETED", {"outcome": "skipped"}),
-    ("failed", {"error": "boom at db-1.internal", "end_data": {"error_code": "approval_rejected"}}, "FAILED",
+    ("failed", {"error": "boom at pg-host.internal", "end_data": {"error_code": "approval_rejected"}}, "FAILED",
      {"errorCode": "approval_rejected"}),
-    ("failed", {"error": "boom at db-1.internal"}, "FAILED", {"errorCode": "run_failed"}),
+    ("failed", {"error": "boom at pg-host.internal"}, "FAILED", {"errorCode": "run_failed"}),
     ("needs_attention", {"error": "step post: unknown outcome"}, "FAILED",
      {"errorCode": "outcome_unknown", "retrySafe": False}),
 ])
@@ -747,7 +747,7 @@ def test_the_states_of_section_6(a2a: A2AWorld, status: str, kwargs: dict, expec
     metadata = as_dict(got)["metadata"]
     assert extra.items() <= metadata.items(), metadata
     everything = json.dumps(as_dict(got))
-    assert "db-1" not in everything and "step post" not in everything
+    assert "pg-host" not in everything and "step post" not in everything
     if expected == "COMPLETED":
         assert as_dict(got.artifacts[0].parts[0])["data"] == kwargs["output"]
     else:
@@ -961,11 +961,11 @@ def test_an_unexpected_error_never_leaks(a2a: A2AWorld, monkeypatch):
     live = a2a.a2a()
 
     def boom(*args, **kwargs):
-        raise RuntimeError("host db-1.internal refused")
+        raise RuntimeError("host pg-host.internal refused")
 
     monkeypatch.setattr(ExternalRunService, "list", boom)
     error = raises(a2a, live, a2a_errors.InternalError, lambda agent: agent.list())
-    assert "db-1" not in error.message
+    assert "pg-host" not in error.message
 
 
 def test_the_card_declares_nothing_that_would_need_the_other_errors(a2a: A2AWorld):

@@ -54,6 +54,9 @@ from urllib.parse import quote, urlsplit
 
 import httpx2
 
+from eap_knowledge.config import EXTRACT_LIMIT_ENV
+from eap_knowledge.formats import format_for_mime
+
 from eap_kb_sources.adapter import (
     ConnectionCheck,
     ConnectionSnapshot,
@@ -63,6 +66,7 @@ from eap_kb_sources.adapter import (
     SourceStoreFacade,
     SyncSegmentRequest,
     SyncSegmentResult,
+    document_cap,
 )
 from eap_kb_sources.errors import (
     INVALID_DOCUMENT,
@@ -96,8 +100,9 @@ DEFAULT_API_URL = "https://api.github.com"
 SEGMENT_FILES = 200
 MAX_TREE_CALLS = 400  # per-directory fallback listing of a truncated tree
 INLINE_BYTES = 1024 * 1024  # the contents API returns a file's content inline up to 1 MiB
-TEXT_CAP = 5 * 1024 * 1024  # eap_api.schemas / EAP_KB_MAX_DOCUMENT_BYTES default
-PDF_CAP = 25 * 1024 * 1024
+# The largest `max_bytes` a source may name: the most the binary cap can be configured to. It only lowers the
+# configured caps, so the bound does not depend on them (lowering one never makes a stored source invalid).
+MAX_SOURCE_BYTES = EXTRACT_LIMIT_ENV["max_binary_bytes"][3]
 MAX_PATH_CHARS = 1024
 MAX_KEY_CHARS = 256
 RELATIONSHIP = "file"
@@ -202,8 +207,8 @@ class _Config:
             raise ValueError("document_policy.delete_missing must be true or false")
         self.delete_missing = delete_missing
         max_bytes = raw.get("max_bytes", policy.get("max_bytes"))
-        if max_bytes is not None and not _is_int(max_bytes, minimum=1, maximum=PDF_CAP):
-            raise ValueError(f"max_bytes must be an integer from 1 to {PDF_CAP}")
+        if max_bytes is not None and not _is_int(max_bytes, minimum=1, maximum=MAX_SOURCE_BYTES):
+            raise ValueError(f"max_bytes must be an integer from 1 to {MAX_SOURCE_BYTES}")
         self.max_bytes = max_bytes
         prefix = raw.get("key_prefix", f"source:{source_id}:" if source_id else "")
         if not isinstance(prefix, str) or len(prefix) > 120 or has_control_chars(prefix) or "\\" in prefix or prefix != prefix.strip():
@@ -211,7 +216,7 @@ class _Config:
         self.key_prefix = prefix
 
     def cap(self, ext: str) -> int:
-        base = PDF_CAP if ext == "pdf" else TEXT_CAP
+        base = document_cap(format_for_mime(EXTENSION_MIME[ext]).cap_class)
         return min(base, self.max_bytes) if self.max_bytes else base
 
     def admits(self, path: str) -> bool:

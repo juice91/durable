@@ -159,6 +159,13 @@ describe("resolving the runtime settings", () => {
     },
   );
 
+  it("with no dev bearer published (production), the loopback page signs in like the public one", () => {
+    const s = runtimeSettings("127.0.0.1:13000", { ...env, EAP_STUDIO_AUTH: "zitadel", EAP_STUDIO_LOOPBACK_API_URL: "http://127.0.0.1:18000" });
+    expect(s.signIn).toBe("oidc");
+    expect(s.config.devBearer).toBeUndefined();
+    expect(s.config).toMatchObject({ loopbackApiUrl: "http://127.0.0.1:18000", auth: { mode: "zitadel" } });
+  });
+
   it("through the public host the bearer is never published and the sign-in runs", () => {
     for (const [mode, signIn] of [["zitadel", "oidc"], ["local", "local"]] as const) {
       const s = runtimeSettings("durable.example-org.ai", { ...env, EAP_STUDIO_AUTH: mode, EAP_STUDIO_LOOPBACK_DEV_BEARER: bearer });

@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import { fetchModels, type ModelOption } from "@/components/agents/specSections";
 import { Badge } from "@/components/ui/Badge";
 import { Combobox, type ComboboxOption } from "@/components/ui/Combobox";
+import { probeDay } from "@/lib/attachments";
 import { fetchProviders, PROVIDER_STATE_LABELS, PROVIDER_STATE_VARIANTS, type ProviderStatus } from "@/lib/providers";
 import { Select } from "@/components/ui/Select";
 
@@ -57,6 +58,16 @@ export function useModelList(enabled = true): { models: ModelOption[] | null; er
 function toolsLabel(model: ModelOption | undefined): "no tools" | "tools unknown" | null {
   if (model?.function_calling === false) return "no tools";
   return model?.function_calling === null ? "tools unknown" : null;
+}
+
+/** What is worth saying about a model's image input: a probe's answer with its day, or that nothing is known. */
+function imagesHint(model: ModelOption | undefined): string | null {
+  const capabilities = model?.capabilities;
+  if (capabilities?.source === "unknown") {
+    return "Image input is not known: images cannot be attached until an operator declares or probes this model.";
+  }
+  const day = capabilities ? probeDay(capabilities) : null;
+  return day ? `Takes ${capabilities?.image ? "" : "no "}images (probed ${day}).` : null;
 }
 
 export interface ModelPickerProps {
@@ -202,7 +213,10 @@ export function ModelPicker({
   }
 
   const tools = toolHint ? toolsLabel(concrete.find((m) => m.name === name)) : null;
-  const describedBy = [describe(Boolean(modelHint)), tools ? `${modelId}-tools` : null].filter(Boolean).join(" ") || undefined;
+  const images = imagesHint(concrete.find((m) => m.name === name));
+  const describedBy =
+    [describe(Boolean(modelHint)), tools ? `${modelId}-tools` : null, images ? `${modelId}-images` : null].filter(Boolean).join(" ") ||
+    undefined;
   return (
     <div className="min-w-0 space-y-1" data-testid="model-picker" data-picker={modelId} data-mode={wildcard ? "free-text" : "list"}>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -281,6 +295,7 @@ export function ModelPicker({
           </span>
         </p>
       ) : null}
+      {images ? <p id={`${modelId}-images`} className={hintClass} data-testid="model-picker-images">{images}</p> : null}
       {problem ? <p id={problemId ?? `${modelId}-problem`} className={problemClass}>{problem}</p> : null}
     </div>
   );

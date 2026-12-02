@@ -10,11 +10,12 @@ import { ProfileSection } from "./ProfileSection";
 const fetchMock = vi.fn();
 const ISSUER = "https://auth.example.test";
 
-function respond(me: Record<string, unknown>, audit: () => Response | Promise<Response>) {
+const OPEN = { name: "openaccess", transitional: true, features: [] };
+function respond(me: Record<string, unknown>, audit: () => Response | Promise<Response>, policy: Record<string, unknown> = OPEN) {
   fetchMock.mockImplementation((url: string) => {
     if (String(url).includes("/iam/capabilities")) {
       return Promise.resolve(new Response(JSON.stringify({
-        mode: "dev", identity: [], policy: { name: "p", transitional: true, features: [] }, membership: null, actions: [],
+        mode: "dev", identity: [], policy, membership: null, actions: [],
         me: { subject: "s", email: "joyce@example.com", tenant_id: "acme", kind: "user", roles: ["admin", "viewer"], provider: "cf-access", ...me },
       }), { status: 200 }));
     }
@@ -64,6 +65,31 @@ describe("ProfileSection", () => {
     expect(await screen.findByTestId("profile-expiry")).toHaveTextContent("Studio renews it");
     expect(screen.getByTestId("profile-link-password")).toHaveAttribute("href", `${ISSUER}/ui/console/users/me`);
     expect(document.body.textContent).not.toContain("access-secret");
+  });
+
+  test("an engine that enforces roles: the Roles block says so", async () => {
+    respond({ roles: ["viewer"] }, rows, { name: "openfga", transitional: false, features: ["grants"] });
+    render(<ProfileSection />);
+    const roles = await screen.findByTestId("profile-roles");
+    expect(roles).toHaveTextContent("Roles are enforced (policy engine openfga)");
+    expect(roles).not.toHaveTextContent("not enforced");
+  });
+
+  test("a transitional engine: the Roles block says roles are not enforced", async () => {
+    respond({ roles: ["viewer"] }, rows);
+    render(<ProfileSection />);
+    const roles = await screen.findByTestId("profile-roles");
+    expect(roles).toHaveTextContent("not enforced");
+    expect(roles).toHaveTextContent("openaccess");
+    expect(roles).toHaveTextContent("every signed-in user may do what an admin may");
+  });
+
+  test("an answer with no policy claims neither", async () => {
+    respond({}, rows, { name: "", transitional: false, features: [] });
+    render(<ProfileSection />);
+    const roles = await screen.findByTestId("profile-roles");
+    expect(roles).toHaveTextContent("Roles are recorded with your account.");
+    expect(roles).not.toHaveTextContent(/enforced/);
   });
 
   test("loopback: no account section", async () => {

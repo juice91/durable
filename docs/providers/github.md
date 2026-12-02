@@ -47,7 +47,7 @@ not read a repository; a wrong repository name shows up as `not_found` in the fi
 | `ref` | branch, tag or commit; default the repository's default branch |
 | `include` | path globs (at least one); `exclude`: globs removed from that set |
 | `map` | ordered rules `{match, metadata}`; the **first** matching rule's metadata goes on the document (rules are not merged) |
-| `max_bytes` | per-file cap, never above 5 MiB for text or 25 MiB for PDF (the knowledge base's caps) |
+| `max_bytes` | per-file cap below the knowledge base's configured ones, which it can only lower: `EAP_KB_MAX_DOCUMENT_BYTES` for text (5 MiB by default), `EAP_KB_MAX_STRUCTURED_BYTES` for YAML and JSON (2 MiB, never above the text cap), `EAP_KB_MAX_BINARY_BYTES` for PDF (25 MiB). 1 to 104857600 |
 | `document_policy.types` | extensions to take; default all of `md rst html txt yaml yml json pdf`. Source code is opt-in: add any of `py ts tsx js jsx mjs cjs sh toml sql dockerfile` (`dockerfile` matches `Dockerfile`, `Dockerfile.*` and `*.dockerfile` by file name). See *Source code* below |
 | `document_policy.delete_missing` | delete knowledge-base documents whose files disappeared (see below); default `false` |
 | `key_prefix` | document-key prefix; the key is the prefix plus the path with `/` as `~` (over 256 characters: shortened with a hash) |

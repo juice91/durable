@@ -3,16 +3,18 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { loadPicture } from "@/lib/auth/avatar";
 import { getTokens, subscribeTokens } from "@/lib/auth/session";
-import { loadCapabilities, type IamMe } from "@/lib/iam";
+import { loadCapabilities, type IamCapabilities } from "@/lib/iam";
 
-/** The signed-in person (once known), their picture (ZITADEL only) and when the Studio session's token lapses (ZITADEL only). */
-export function useAccount(): { me: IamMe | null; picture: string | null; expiresAt: number | null } {
-  const [me, setMe] = useState<IamMe | null>(null);
+/** The signed-in person (once known) with the capabilities answer that names them, their picture (ZITADEL only) and when
+ *  the Studio session's token lapses (ZITADEL only). */
+export function useAccount(): { me: IamCapabilities["me"] | null; caps: IamCapabilities | null; picture: string | null; expiresAt: number | null } {
+  const [caps, setCaps] = useState<IamCapabilities | null>(null);
+  const me = caps?.me ?? null;
   const [picture, setPicture] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
     loadCapabilities()
-      .then((caps) => live && setMe(caps.me))
+      .then((answer) => live && setCaps(answer))
       .catch(() => undefined); // a failed read shows nothing; the next page load asks again
     return () => {
       live = false;
@@ -28,5 +30,5 @@ export function useAccount(): { me: IamMe | null; picture: string | null; expire
     };
   }, [zitadel]);
   const tokens = useSyncExternalStore(subscribeTokens, getTokens, () => null);
-  return { me, picture: zitadel ? picture : null, expiresAt: zitadel && tokens ? tokens.expiresAt : null };
+  return { me, caps, picture: zitadel ? picture : null, expiresAt: zitadel && tokens ? tokens.expiresAt : null };
 }

@@ -6,6 +6,101 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+### Features
+
+- **site:** Durable landing page and documentation site for GitHub Pages
+- **workflows:** Durable sleep step (duration and until)
+- **evals:** Live LLM-judge scorers on agent runs
+- **workflows:** sub-workflow step
+- **workflows:** Configurable deadlines and timeout handling
+- **agents:** Workflows as tools
+- **worker:** Take over runs of a worker that is gone
+- **api:** Shared rate limits across API processes
+- **worker:** per-worker cap and tenant-fair partitions on the run queue
+- **deploy:** Explicit pools and PgBouncer
+- **deploy:** pause-and-resume deploys with a workflow-layout fingerprint
+- **runs:** Run subscriptions that wake an agent when a run finishes
+- **ag-ui:** Accept the standard context on agent runs
+- **agents:** Supervision settings and workflow management tools for any agent
+- **deploy:** Versioned workers for incompatible releases
+- **studio:** Clearer agent tools step
+- **studio:** MCP tool badges from tool annotations
+- **agents:** Send messages to background child runs
+- **config:** One settings registry with startup validation and tiered docs
+- **agents:** ask_parent and reply_to_child with a person as fallback
+- **agents:** Report a background child's end to its parent
+- **studio:** Background children in the run view
+- **knowledge:** Image embeddings for knowledge base PDFs
+- **agents:** Agents can be marked as Bots
+- **models:** Know which models call tools, and warn when an agent's tools cannot be used
+- **accounts:** Connected accounts core (P1)
+- **knowledge:** Image settings in Studio and MCP control
+- **architect:** Workflow format step kinds and todo (P1)
+- **attachments:** Every agent can read a PDF
+- **templates:** built-in workflow templates, wave 1
+- **import:** n8n and Dify converters
+- **import:** Import surfaces
+- **models:** Image input known by a probe, not assumed
+- **secrets:** Tags and where a secret is used
+- **import:** Confirm secrets and e-mail inputs in the preview
+- **architect:** The Architect configures MCP servers behind a person's approval
+- **supervision:** Failure details for Bots
+- **supervision:** Bots hand workflow problems to the Architect
+- **import:** The Architect resolves an import's open items
+
+### Fixes
+
+- Public security-scan findings in the compose init and local-admin tests
+- **iam:** last-admin check holds across API replicas
+- **iam-zitadel:** Inactive grants and users carry no roles
+- **tools:** http.request redacts secrets on every response path
+- **worker:** Runs without a grant set cannot use secrets under enforcement
+- One error class in Studio, one run-kind list, real step events in platform reads
+- **iam:** API keys are evaluated by policy and approvals go through one service
+- **tools:** No secret values in request logs or numeric echoes
+- One run-kind list in platform reads; stream refusals are reported
+- **ag-ui:** signed-in users get no developer-only run options
+- **api:** Run options need edit on every entry point
+- **architect:** System context loads again
+- **models:** Model requests are bounded
+- **runs:** Agent turns can be stopped
+- **architect:** Capability listing arrives whole, in pages
+- **studio:** Knowledge image results use theme tokens
+- **mcp-runtime:** One masking rule for server flags and logs
+- **architect:** Saving a draft keeps the agent's Bot and supervision settings
+- **worker:** Runs survive transient database errors and stranded runs are reconciled
+- **runs:** Derived run ids cannot be claimed in advance
+- **deploy:** Each backup dump uses its own database password
+- **example:** The demo key can answer its own approvals
+- code-scanning findings
+- code-scanning findings in the connected-accounts code
+- **studio:** Seven interface inaccuracies found while writing the docs
+- **connected-accounts:** Report a non-string token error field as an OAuthError
+- **knowledge:** Show and enforce the upload caps in force
+- **kb-sources:** Apply the configured document caps to source syncs
+- **sql:** Build text() statements from constructs and bound values
+- **hashing:** Declare identifier digests as non-security use
+- **api:** API docs are served only in dev mode, and the API keys page drops a stale dev-only notice
+
+### Security
+
+- **deps:** Fix security alerts (npm)
+
+### Documentation
+
+- Connected accounts (per-person OAuth for MCP servers)
+- Workflow import and a workflow pattern knowledge base
+
+### Infrastructure
+
+- Nightly suites fit in the job timeout
+- Run Studio guard tests on every PR
+- Consistent backups and a quiesced restore
+- Declare the image embedding model
+- **iam:** ZITADEL may reach external identity providers
+
 ## [0.5.0] - 2026-11-27
 
 ### Features
@@ -209,6 +304,7 @@ All notable changes to this project are documented here. The format follows
 - Fix k3s-secrets-encryption.sh: server port and status wait
 - Stop Studio vitest shard timeouts: cap workers per CI shard
 
-[Unreleased]: https://github.com/juice91/durable/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/juice91/durable/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/juice91/durable/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/juice91/durable/compare/v0.3.0...v0.5.0
 [0.3.0]: https://github.com/juice91/durable/releases/tag/v0.3.0

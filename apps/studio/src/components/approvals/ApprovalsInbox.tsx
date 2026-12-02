@@ -254,7 +254,7 @@ export function ApprovalsInbox() {
   const looked = lookup && lookup.id === selectedId ? lookup : null;
   const selected = inRows ?? looked?.approval ?? null;
   const missing = Boolean(selectedId && !selected && looked && looked.approval === null);
-  // Bring a card chosen from a toast (「查看」) into view.
+  // Bring a card chosen from a toast ("View") into view.
   useEffect(() => {
     if (!selectedId || !inRows) return;
     const row = Array.from(document.querySelectorAll<HTMLElement>("[data-row-id]")).find((el) => el.dataset.rowId === selectedId);

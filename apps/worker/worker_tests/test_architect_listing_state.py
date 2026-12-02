@@ -5,8 +5,9 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine
 
+from eap_db.testing import delete_tenant_rows
 from eap_worker.architect_tools import (
     list_created_agents,
     list_created_workflows,
@@ -32,8 +33,9 @@ def tenant(engine):
     tenant_id = f"t_{uuid.uuid4().hex[:10]}"
     yield tenant_id
     with engine.begin() as conn:
-        for table in ("workflow_schedules", "agent_versions", "agents", "workflow_versions", "workflows"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant_id})
+        delete_tenant_rows(
+            conn, tenant_id, "workflow_schedules", "agent_versions", "agents", "workflow_versions", "workflows",
+        )
 
 
 def by_id(rows):

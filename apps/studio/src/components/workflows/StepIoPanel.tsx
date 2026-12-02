@@ -156,7 +156,7 @@ export interface StepIoPanelProps {
   children?: React.ReactNode;
   /** A loop step's iterations (its pager's): a refine loop lists its attempts from them (LP.15). */
   iterations?: readonly IterationDetail[] | null;
-  /** The 「說明」 section (a `StepExplanation` for the run's workflow version); omit for none. */
+  /** The "Explanation" section (a `StepExplanation` for the run's workflow version); omit for none. */
   explanation?: React.ReactNode;
 }
 

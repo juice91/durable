@@ -12,6 +12,7 @@ import uuid
 import pytest
 from sqlalchemy import create_engine, text
 
+from eap_db.testing import delete_tenant_rows
 from eap_runtime import ToolRegistry
 from eap_schemas.architect import (
     ARCHITECT_GATED_TOOL_IDS,
@@ -56,8 +57,9 @@ def tenant(engine):
     tenant_id = f"t_{uuid.uuid4().hex[:10]}"
     yield tenant_id
     with engine.begin() as conn:
-        for table in ("workflow_schedules", "agent_versions", "agents", "workflow_versions", "workflows"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant_id})
+        delete_tenant_rows(
+            conn, tenant_id, "workflow_schedules", "agent_versions", "agents", "workflow_versions", "workflows",
+        )
 
 
 def versions(engine, tenant, table="agent_versions"):
@@ -87,7 +89,7 @@ def test_publish_without_approval_is_impossible_from_the_tool_path():
     registry = ToolRegistry()
     register_architect_tools(registry)
     assert set(TOOL_IDS) == registry.tool_ids()
-    assert GATED_TOOL_IDS == ARCHITECT_GATED_TOOL_IDS and len(GATED_TOOL_IDS) == 11
+    assert GATED_TOOL_IDS == ARCHITECT_GATED_TOOL_IDS and len(GATED_TOOL_IDS) == 14
     for tool_id in GATED_TOOL_IDS:
         assert registry.summary_for(tool_id, {"id": "x", "version": 1, "workflow_id": "x", "action": "pause"})
         assert registry.get_metadata(tool_id)["side_effect"] is True

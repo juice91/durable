@@ -28,6 +28,7 @@ from .conftest import get_auth_header
 from .run_helpers import PG_URL, cleanup_tenant, hard_timeout, requires_pg
 from .test_approvals_api import add_tool_wait, tool_url, waiting_step
 from .test_workflow_runs_api import FakeClient, publish_demo
+from eap_db.testing import delete_tenant_rows
 
 pytestmark = requires_pg
 
@@ -91,8 +92,7 @@ def cf(monkeypatch):
     engine = app.state.database_engine
     cleanup_tenant(engine, tenant)
     with engine.begin() as conn:
-        for table in ("workflow_versions", "workflows", "audit_log", "tenant_secrets", "api_keys"):
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+        delete_tenant_rows(conn, tenant, "workflow_versions", "workflows", "audit_log", "tenant_secrets", "api_keys")
     engine.dispose()
 
 

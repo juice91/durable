@@ -12,7 +12,7 @@ from typing import Any
 
 from eap_run_store.secrets import SecretStore
 from eap_schemas.secrets import secret_names, substitute_refs
-from eap_secrets import Keyring, mcp_header_context
+from eap_secrets import Keyring, SecretsError, mcp_header_context
 
 
 class HeaderSecretError(Exception):
@@ -76,4 +76,21 @@ def open_headers(
     return OpenedHeaders(substitute_refs(sealed, value, embedded=True), tuple(used))
 
 
-__all__ = ["HeaderSecretError", "HeaderSecretMissing", "HeaderSecretRefused", "OpenedHeaders", "open_headers"]
+def referenced_names(
+    ring: Keyring | None, tenant_id: str, server_id: str, rows: Iterable[tuple[str, Any, str]]
+) -> list[str] | None:
+    """The secret names the server's sealed header `rows` refer to, without reading any stored secret; None when
+    a header cannot be opened (no platform key, or not sealed with it), so the answer is unknown."""
+    if ring is None:
+        return None
+    try:
+        opened = [
+            ring.decrypt(bytes(ciphertext), key_id, context=mcp_header_context(tenant_id, server_id, name))
+            for name, ciphertext, key_id in rows
+        ]
+    except SecretsError:  # carries no key material or value
+        return None
+    return secret_names(opened, embedded=True)
+
+
+__all__ = ["HeaderSecretError", "HeaderSecretMissing", "HeaderSecretRefused", "OpenedHeaders", "open_headers", "referenced_names"]

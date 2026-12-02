@@ -1,7 +1,7 @@
 """scripts/kb_import.py (RAG P1.A6) acceptance tests, beyond the implementer's: every registry
 extension, metadata and template edge cases, report and delete semantics, token secrecy on every
 output path, bounded concurrency, retries, exit codes, and a live check against an in-process API
-on the dev Postgres (the dev API on :8000 predates P1.A4, so it cannot serve the new CLI)."""
+on the session's migrated Postgres schema (the eap_db pytest plugin)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from eap_knowledge.formats import FORMAT_SPECS
+from eap_db.testing import SCHEMA_ENV
+from eap_knowledge.formats import CODE_LANGUAGES, FORMAT_SPECS
 
 _HERE = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("kb_import_unit_helpers", _HERE / "test_kb_import.py")
@@ -54,7 +55,7 @@ def small(tmp_path: Path) -> Path:
 
 @pytest.mark.parametrize(
     ("ext", "spec"),
-    [(ext, s) for s in FORMAT_SPECS for ext in s.extensions],
+    [(ext, s) for s in FORMAT_SPECS if s.format not in CODE_LANGUAGES for ext in s.extensions],
     ids=lambda v: v if isinstance(v, str) else v.format,
 )
 @pytest.mark.parametrize("case", ["lower", "upper", "mixed"])
@@ -77,6 +78,20 @@ def test_every_registry_extension_gets_its_canonical_mime_type(tmp_path: Path, e
     assert ("content_base64" in body) is spec.binary and ("content" in body) is not spec.binary
     if spec.binary:
         assert base64.b64decode(body["content_base64"]) == path.read_bytes()
+
+
+def test_source_code_in_the_registry_is_not_imported(tmp_path: Path) -> None:
+    """Source code is opt-in (the GitHub source's `document_policy.types`): a directory import skips it."""
+    root = tmp_path / "t"
+    write(root, "ok.md")
+    code_names = [f"file{ext}" for s in FORMAT_SPECS if s.format in CODE_LANGUAGES for ext in s.extensions]
+    for name in (*code_names, "Dockerfile"):
+        write(root, name, "x = 1\n")
+    api = FakeApi()
+    code, out, err = run_cli([str(root), "--kb", KB], api)
+    assert code == 0, err
+    assert set(put_bodies(api)) == {"ok.md"}
+    assert f"unsupported type {len(code_names) + 1}" in out
 
 
 def test_dotfiles_and_dot_directories_are_skipped_unless_asked(tmp_path: Path) -> None:
@@ -371,7 +386,7 @@ def test_token_never_appears_in_stdout_stderr_or_json_on_leaky_errors(small: Pat
     code, out, err = run_cli([str(small), "--kb", KB, "--report-json", str(report)], Leaky())
     assert code == 1
     for text in (out, err, report.read_text()):
-        assert TOKEN not in text and "secret-user" not in text and "7f3a" not in text
+        assert TOKEN not in text and "secret-user" not in text and "7q3z" not in text
     assert "FAILED a.md" in out and "FAILED sub/c.txt" in out
 
 
@@ -606,7 +621,6 @@ def test_dry_run_works_without_a_token_and_exits_0(small: Path) -> None:
 # dev Postgres, with a fake DBOS enqueue (no worker): the CLI drives the real routes over HTTP-shaped
 # calls. Token: `Bearer dev:acme:alice`; the knowledge base is throwaway and deleted in `finally`.
 
-PG_URL = os.environ.get("EAP_TEST_DATABASE_URL") or "postgresql+psycopg://eap_app:eap_app_password@localhost:54329/eap_app"
 LIVE_TOKEN = "Bearer dev:acme:alice"
 
 
@@ -631,6 +645,9 @@ class TestClientAdapter:
         return ApiResponse(r.status_code, r.json() if r.content else None)
 
 
+@pytest.mark.skipif(
+    not os.environ.get(SCHEMA_ENV), reason="needs the eap_db pytest plugin's migrated schema (dev Postgres)"
+)
 def test_live_import_into_a_throwaway_kb_then_rerun_is_unchanged(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import uuid
 
@@ -641,7 +658,8 @@ def test_live_import_into_a_throwaway_kb_then_rerun_is_unchanged(monkeypatch: py
     monkeypatch.setenv("EAP_AUTH_MODE", "dev")
     monkeypatch.setenv("EAP_ALLOWED_EMBEDDING_MODELS", "test:*")
     dbos = RecordingDBOS()
-    app = create_app(database_url=PG_URL)
+    # The plugin's schema, never the database's shared public one: that is at whatever revision it was left at.
+    app = create_app(database_url=os.environ["EAP_TEST_DATABASE_URL"])
     app.dependency_overrides[get_run_launcher] = lambda: DBOSRunLauncher(
         LauncherSettings("postgresql://unused/x", "dbos", "kb-import-acceptance"), client=dbos
     )

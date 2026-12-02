@@ -57,7 +57,7 @@ const ABBREVIATION = /\b(?:e\.g|i\.e)\.$/i;
 export function firstSentence(text: string | null | undefined): string {
   const line = (text ?? "").split("\n").map((part) => part.trim()).find(Boolean) ?? "";
   let end = line.length;
-  for (const match of line.matchAll(/[.!?](?=\s)|[。！？]/g)) {
+  for (const match of line.matchAll(/[.!?](?=\s)|[\u3002\uff01\uff1f]/g)) {
     if (ABBREVIATION.test(line.slice(0, match.index + 1))) continue;
     end = match.index + 1;
     break;

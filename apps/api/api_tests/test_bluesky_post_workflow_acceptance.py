@@ -34,6 +34,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from eap_api.app import create_app
+from eap_db.testing import delete_tenant_rows
 from eap_schemas.workflows import WorkflowSpec
 from eap_secrets import KEY_ENV, generate_key
 
@@ -253,8 +254,7 @@ def stack() -> Iterator[Stack]:
         if engine is not None:
             cleanup_tenant(engine, tenant)
             with engine.begin() as conn:
-                for table in ("tenant_secrets", "workflow_versions", "workflows"):
-                    conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+                delete_tenant_rows(conn, tenant, "tenant_secrets", "workflow_versions", "workflows")
             engine.dispose()
         _drop_schema(env["EAP_DBOS_SYSTEM_SCHEMA"])
         log.close()

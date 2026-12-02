@@ -39,9 +39,30 @@ and a membership source, and it implements `eap_iam.PasswordSignInProvider`, whi
 `EAP_STUDIO_AUTH=local`, `zitadel` or `access` (Cloudflare Access in front, with `cfaccess`); a mode that cannot work
 shows "No sign-in method is configured". All of it, side by side: [admin-account.md](admin-account.md).
 
+## Production mode
+
+`EAP_AUTH_MODE=production` is the mode of every installation that anyone besides its operator can reach. It needs
+`EAP_IAM_IDENTITY` without `devloopback`: the dev bearer has no secret, and nothing about a network should be what keeps
+it out. Then:
+
+- **People** sign in through a user identity provider (`zitadel`, `localadmin`, or `cfaccess` behind Cloudflare Access),
+  from Studio or with their access token. The management routes, API keys (Settings, API keys) included, take that person,
+  and the policy engine decides: with `openfga` only an admin creates, lists and revokes tenant API keys.
+- **Programs** use API keys on the routes that accept them (AG-UI, MCP control, OTLP, external access), and webhooks their
+  signature. A script that needs a people route sends a signed-in person's access token.
+- **The schema and docs pages** (`/openapi.json`, `/docs`, `/redoc`) are served in dev mode only.
+- A port-forward to the API is no exception: the loopback page signs in like any other once
+  `EAP_STUDIO_LOOPBACK_DEV_BEARER` is removed from the studio Deployment.
+- `EAP_WEBHOOK_PUBLIC=true` and `EAP_EXTERNAL_ACCESS_ENABLED=true` are accepted; both refuse dev mode.
+- A `transitional` policy engine (`openaccess`) is refused unless `EAP_IAM_ALLOW_TRANSITIONAL=1`.
+
+No gate in front of the host is required. A proxy that authenticates (Cloudflare Access, an identity-aware proxy) can be
+added as an extra layer; the machine paths in [Expose Studio and the API](expose.md) must pass through it.
+
 ## The dev bearer
 
-`Authorization: Bearer dev:<tenant>:<user>` is accepted only when the TCP peer is `127.0.0.1` or `::1` and the request
+`Authorization: Bearer dev:<tenant>:<user>` is a development credential, accepted in dev mode only and only when the TCP
+peer is `127.0.0.1` or `::1` and the request
 carries no `Cf-Access-Jwt-Assertion`, `X-Forwarded-For`, `CF-Connecting-IP`, `Forwarded` or `X-Real-IP` header. Run the
 API with `--no-proxy-headers` (the image does); the API refuses to start with `FORWARDED_ALLOW_IPS=*`.
 
@@ -140,6 +161,31 @@ machine user needs to read the organisation's users); when either fails, nothing
 A request signed with a ZITADEL **access token** takes its roles from the token's claim, which the plug-in verifies
 without asking ZITADEL (the capabilities answer shows these). ZITADEL leaves an inactive grant out of new tokens and
 issues none to a deactivated user; a token issued before stays valid until it expires.
+
+### Sign in with Google
+
+People of one organisation can sign in to ZITADEL with a Google account. This is configuration in Google and in ZITADEL:
+the platform's token verification does not change.
+
+1. **Google.** In the Google Cloud console, create an OAuth client of type **Web application** with the authorized
+   redirect URI `https://<zitadel host>/ui/login/login/externalidp/callback`. The consent screen's audience decides which
+   Google accounts can use it: choose an internal audience where only your Google Workspace should.
+2. **Identity provider.** In the ZITADEL console, in the organisation (not the instance), add a **Google** identity
+   provider with that client ID and secret, and the scopes `openid`, `profile` and `email`. Enter the secret only there.
+   Allow **automatic creation** and **account linking**, and determine existing accounts **by e-mail**, so that a person
+   who already has an account is offered that account instead of getting a second one.
+3. **Login policy.** In the organisation's own login policy (create it if the organisation inherits the instance
+   default), allow external identity providers and activate the Google provider. Keep it on the organisation: the
+   instance default may have external identity providers switched off.
+4. **Roles.** A Google sign-in creates or links an account; it grants nothing. The project checks roles, so a person
+   without one cannot sign in to its applications. After their first attempt, an admin adds them in **Members** with
+   their e-mail address and a role (the list can lag by about a minute). A person who already has a role keeps it when
+   their account is linked.
+
+ZITADEL calls Google itself, so its pods need outbound HTTPS. In the `iam` namespace, which denies egress by default,
+`zitadel-egress-identity-providers` (`deploy/k8s/iam/networkpolicy.yaml`) opens TCP 443 to public addresses for the
+ZITADEL pods only; private, cluster, link-local, loopback and VM ranges stay closed. Without it the sign-in fails with
+"OpenID Provider Configuration Discovery has failed" (connection refused).
 
 ### The Bot API server
 
@@ -250,7 +296,7 @@ log through the run it belongs to, so no tuple is written for them.
 | Metrics, logs | one agent's or one run's; tenant-wide | `read` on the agent or run; tenant `read_telemetry` (admin, new) |
 | Tenant API keys | create; list; revoke | `create` (admin, registered); `read` list filter (owner or admin); `revoke` |
 | Personal API keys | create, list, revoke | the caller must be a member (tenant `read`), else 403 `not_a_member`; they stay person-only and own-keys-only |
-| OTLP ingest | `POST /otlp/v1/traces` | an API key's `otlp` scope; a person (the dev bearer, or the owner of a personal key) needs tenant `otlp` (admin, new) |
+| OTLP ingest | `POST /otlp/v1/traces` | an API key's `otlp` scope; a person (signed in, the dev bearer in dev mode, or the owner of a personal key) needs tenant `otlp` (admin, new) |
 | Workflow explanations | read, generate | `read` on the workflow (the matrix has no separate right; generation costs one model call) |
 | Architect | state, options; draft; save; seed; set the model | tenant `read`; `create` agent / workflow; `create` (new, registered) or `edit` (existing) and `publish` when publishing; `create` agent; tenant `manage_settings` |
 | AG-UI | resume decisions (approve / reject) | the rules of every approval ([Approvals](#approvals)), on top of `run`; attachments: tenant `write` / `read` |
@@ -480,8 +526,8 @@ changed ConfigMap value takes effect.
 ### What changes at the switch
 
 - Every request of a person is decided by OpenFGA from their ZITADEL roles (`admin`, `editor`, `viewer`) plus per-resource
-  grants. **A caller without a role and without a grant sees nothing.** That includes the dev bearer of the SSH-tunnel
-  page and of scripts, which carries no role: sign in through ZITADEL, or use an API key (keys keep their scopes and
+  grants. **A caller without a role and without a grant sees nothing.** That includes the dev bearer of a dev-mode
+  installation, which carries no role: sign in through ZITADEL, or use an API key (keys keep their scopes and
   allowlists, unchanged).
 - Creating secrets, MCP servers and tenant API keys, approving, and managing members become admin only. Studio shows the
   Access tabs and "why can't I?" ("The Access tab and explain"); the Architect acts with its person's current roles.
@@ -826,7 +872,7 @@ A signed-in person can make API keys of their own (Studio's Profile page, `POST 
 
 ## Inbound webhook signatures (`webhook`)
 
-`POST /api/v1/hooks/{trigger_id}` is the only route that needs no sign-in (see `docs/webhooks.md`). It accepts the
+`POST /api/v1/hooks/{trigger_id}` takes no sign-in (see `docs/webhooks.md`). It accepts the
 principal kind `webhook` and no other, so the chain consults only the `webhook` provider there: a dev bearer, an Access
 JWT or an API key is never read. The provider verifies the trigger's HMAC over the raw body (`RequestView.body`, set only
 by this route together with `route_params`) and answers a `webhook` principal whose subject is the trigger id and whose

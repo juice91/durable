@@ -31,7 +31,7 @@ def test_every_typed_api_setting_is_checked_at_start(monkeypatch, name) -> None:
 @pytest.mark.parametrize("name,value", [
     ("EAP_WORKFLOW_MAX_RUN_SECONDS", "never"),  # was silently 14 days here, and any integer in the worker
     ("EAP_EXTERNAL_MAX_RUNS_PER_DAY", "-1"),  # was silently the default
-    ("EAP_MCP_IDLE_MINUTES", "20000"),  # the worker's; the API does not read it
+    ("EAP_EXECUTOR_STALE_SECONDS", "never"),  # the worker's; the API does not read it
 ])
 def test_external_settings_are_not_silently_defaulted(monkeypatch, name, value) -> None:
     _clear(monkeypatch)

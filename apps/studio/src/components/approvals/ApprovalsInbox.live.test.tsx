@@ -113,20 +113,20 @@ describe("fast poll after a decision", () => {
 });
 
 describe("new card toast", () => {
-  it("toasts the first 60 characters once with 查看 that opens the card, and announces it", async () => {
+  it("toasts the first 60 characters once with View that opens the card, and announces it", async () => {
     toast.dismiss();
     render(<><PendingApprovalToasts /><Toaster /></>);
     await waitFor(() => expect(pendingCalls()).toBe(1));
     pendingItems = [newItem, toolItem];
     await advance(PENDING_POLL_MS);
     const text = Array.from(newItem.summary as string).slice(0, 60).join("");
-    expect(await screen.findByText(`新的審核卡：${text}`, { selector: "[data-title]" })).toBeInTheDocument();
-    expect(screen.getByTestId("pending-approval-announcement")).toHaveTextContent(`新的審核卡：${text}`);
+    expect(await screen.findByText(`New approval: ${text}`, { selector: "[data-title]" })).toBeInTheDocument();
+    expect(screen.getByTestId("pending-approval-announcement")).toHaveTextContent(`New approval: ${text}`);
     expect(screen.getByTestId("pending-approval-announcement")).toHaveAttribute("role", "status");
-    act(() => screen.getByRole("button", { name: "查看" }).click());
+    act(() => screen.getByRole("button", { name: "View" }).click());
     await act(() => nextRouter.settle());
     expect(nextRouter.url).toBe(routes.approval(newItem.run_id, "publish_workflow"));
     await advance(PENDING_POLL_MS);
-    expect(toast.getHistory().filter((entry) => String((entry as { title?: unknown }).title).startsWith("新的審核卡"))).toHaveLength(1);
+    expect(toast.getHistory().filter((entry) => String((entry as { title?: unknown }).title).startsWith("New approval"))).toHaveLength(1);
   });
 });

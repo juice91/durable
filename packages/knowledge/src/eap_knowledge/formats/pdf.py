@@ -525,9 +525,11 @@ def extract_pdf(
     title: str = "",
     source_url: str | None = None,
     max_pages: int = DEFAULT_MAX_PAGES,
+    first_pages: int | None = None,
 ) -> PdfExtraction:
     """Extract a PDF (the decoded bytes). ``options`` is the knowledge base's ``chunking.extract``
-    (``pdf_headings``); ``max_pages`` is ExtractLimits.max_pdf_pages. Raises ExtractionFailed with
+    (``pdf_headings``); ``max_pages`` is ExtractLimits.max_pdf_pages. ``first_pages`` reads only that
+    many pages from the start (``pages`` is still the file's count). Raises ExtractionFailed with
     ``document_encrypted``, ``extract_limit``, ``no_text_layer`` (no text, image-only pages),
     ``no_extractable_text`` (no text, no image-only page) or ``extract_failed``."""
     from pypdf import apply_configuration
@@ -536,7 +538,7 @@ def extract_pdf(
     mode = (options.pdf_headings if options is not None else None) or "outline"
     try:
         with apply_configuration(jbig2dec_binary=None):
-            return _extract(data, mode, title, source_url, max_pages)
+            return _extract(data, mode, title, source_url, max_pages, first_pages)
     except ExtractionFailed:
         raise
     except LimitReachedError:
@@ -549,19 +551,22 @@ def extract_pdf(
         raise ExtractionFailed("extract_failed", f"pypdf: {type(exc).__name__}") from None
 
 
-def _extract(data: bytes, mode: str, title: str, source_url: str | None, max_pages: int) -> PdfExtraction:
+def _extract(
+    data: bytes, mode: str, title: str, source_url: str | None, max_pages: int, first_pages: int | None
+) -> PdfExtraction:
     reader = _open(data)
     page_count = len(reader.pages)
     if page_count > max_pages:
         raise ExtractionFailed("extract_limit", f"the PDF has more than {max_pages} pages")
-    headings = _outline_headings(reader, page_count) if mode == "outline" else []
+    read_count = page_count if first_pages is None else min(page_count, first_pages)
+    headings = _outline_headings(reader, read_count) if mode == "outline" else []
     if mode == "outline" and not headings:
         mode = "font"
     warnings: list[str] = []
     texts: list[str] = []
     fonts_by_page: list[_FontLines] = []
     image_only: list[int] = []
-    for index in range(page_count):
+    for index in range(read_count):
         page = reader.pages[index]
         fonts = _FontLines() if mode == "font" else None
         texts.append(_page_text(page, fonts, warnings))

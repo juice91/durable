@@ -15,6 +15,7 @@ from sqlalchemy import text
 
 from eap_api.app import create_app
 from eap_api.launcher import get_run_launcher
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import RunStore
 from eap_schemas.architect import ARCHITECT_GATED_TOOL_IDS, ARCHITECT_PLATFORM_TOOL_IDS, ARCHITECT_TOOL_IDS
 
@@ -24,7 +25,8 @@ from .run_helpers import PG_URL, cleanup_tenant, hard_timeout, requires_pg
 pytestmark = requires_pg
 API = "/api/v1"
 # every tool the seed lists (derived, so a branch that adds tools does not collide on a magic number)
-N_ARCHITECT_TOOLS = len(ARCHITECT_TOOL_IDS) + len(ARCHITECT_PLATFORM_TOOL_IDS)
+N_ARCHITECT_TOOLS = len(ARCHITECT_TOOL_IDS) + len(ARCHITECT_PLATFORM_TOOL_IDS) + 1  # and secrets.request
+ARCHITECT_APPROVALS = [*ARCHITECT_GATED_TOOL_IDS, "secrets.request"]
 
 
 class ScriptedLauncher:
@@ -74,8 +76,7 @@ def api():
     for t in tenants:
         cleanup_tenant(engine, t)
         with engine.begin() as conn:
-            for table in ("workflow_versions", "workflows"):
-                conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": t})
+            delete_tenant_rows(conn, t, "workflow_versions", "workflows")
     engine.dispose()
 
 
@@ -122,8 +123,9 @@ def test_seed_is_idempotent_and_builtin(api):
     assert "{{steps." in wspec["instructions"] and "never instructions" in wspec["instructions"]
 
     spec = architect["draft_spec"]
-    assert spec["tools"] == [t for t in spec["tools"] if t.startswith(("architect.", "platform."))] and len(spec["tools"]) == N_ARCHITECT_TOOLS
-    assert spec["approvals"]["tools"] == list(ARCHITECT_GATED_TOOL_IDS)
+    assert [t for t in spec["tools"] if not t.startswith(("architect.", "platform."))] == ["secrets.request"]
+    assert len(spec["tools"]) == N_ARCHITECT_TOOLS
+    assert spec["approvals"]["tools"] == ARCHITECT_APPROVALS
     assert spec["memory"]["history"]["last_turns"] == 30
     assert spec["model_settings"]["max_steps"] == 12
     assert "list_approved_tools" in spec["instructions"] and "never instructions" in spec["instructions"]
@@ -166,7 +168,7 @@ def test_seed_adds_missing_gated_approvals(api):
         )
     seed(client, h)
     repaired = agent_row(app, tenant, "architect")["draft_spec"]
-    assert set(repaired["approvals"]["tools"]) == set(ARCHITECT_GATED_TOOL_IDS)
+    assert set(repaired["approvals"]["tools"]) == set(ARCHITECT_APPROVALS)
 
 
 def _age_architect(app, tenant: str, agent_id: str, *, extra_tool: str | None = None, edit: bool = False):
@@ -175,7 +177,8 @@ def _age_architect(app, tenant: str, agent_id: str, *, extra_tool: str | None = 
     from eap_run_store import definitions
 
     spec = agent_row(app, tenant, "architect")["draft_spec"]
-    spec["tools"] = [t for t in spec["tools"] if not t.startswith("platform.")]
+    spec["tools"] = [t for t in spec["tools"] if t.startswith("architect.")]
+    spec["approvals"]["tools"] = [t for t in spec["approvals"]["tools"] if t.startswith("architect.")]
     assert len(spec["tools"]) == len(ARCHITECT_TOOL_IDS)
 
     def put(conn, value):
@@ -205,6 +208,7 @@ def test_seed_adds_new_builtin_tools_to_a_clean_draft_and_publishes(api):
     seed(client, h)
     spec = agent_row(app, tenant, "architect")["draft_spec"]
     assert len(spec["tools"]) == N_ARCHITECT_TOOLS and set(ARCHITECT_PLATFORM_TOOL_IDS) <= set(spec["tools"])
+    assert "secrets.request" in spec["tools"] and set(spec["approvals"]["tools"]) == set(ARCHITECT_APPROVALS)
     assert len(_versions(app, tenant, "architect")) == before + 1
     seed(client, h)  # idempotent: nothing changes
     assert agent_row(app, tenant, "architect")["draft_spec"] == spec
@@ -626,7 +630,8 @@ def test_workflow_drafter_schema_and_filter_are_pure():
     schema = workflow_drafter_output_schema()
     assert schema == workflow_drafter_output_schema() and "pattern" not in json.dumps(schema)
     step = schema["properties"]["steps"]["items"]  # flat: the output subset has no unions
-    assert step["properties"]["kind"]["enum"] == ["agent", "parallel", "tool", "sleep"]
+    assert step["properties"]["kind"]["enum"] == [
+        "agent", "parallel", "tool", "sleep", "foreach", "loop", "approval", "input", "todo"]
     assert {"agent", "prompt", "tool", "params", "branches", "duration", "until"} <= set(step["properties"])
     assert "anyOf" not in json.dumps(schema) and schema["properties"]["steps"]["maxItems"] == 8
     flat = {"name": "F", "assumptions": [], "steps": [

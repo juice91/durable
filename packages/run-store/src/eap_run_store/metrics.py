@@ -71,6 +71,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased, sessionmaker
 from sqlalchemy.orm import join as orm_join
 
+from eap_run_store.statement_timeout import set_local_statement_timeout
 from eap_run_store.store import ExecutionEventModel, RunModel, RunModelRequestModel, not_scoring_usage
 from eap_schemas.scorers import SCORING_USAGE_PREFIX
 
@@ -434,7 +435,7 @@ class MetricsStore:
         try:
             with self.Session() as session, session.begin():
                 session.execute(text("SET TRANSACTION READ ONLY"))
-                session.execute(text(f"SET LOCAL statement_timeout = {self.statement_timeout_ms}"))
+                set_local_statement_timeout(session, self.statement_timeout_ms)
                 yield session
         except DBAPIError as exc:
             if getattr(getattr(exc, "orig", None), "sqlstate", None) == "57014":  # query_canceled

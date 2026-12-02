@@ -9,7 +9,8 @@
 //   API identifies the user (the `cfaccess` plug-in; lib/credentials.ts).
 //
 // A mode that cannot work (unset, unknown, or missing its settings) shows "No sign-in method is configured"; nothing
-// falls back to another mode. The SSH-tunnel loopback page keeps the dev bearer whatever the mode says.
+// falls back to another mode. A loopback page the server gives a dev bearer (a dev-mode deployment) uses it whatever the
+// mode says; without one it signs in like any other page.
 
 export interface ZitadelAuthConfig {
   mode: "zitadel";
@@ -54,7 +55,7 @@ export interface RequestFacts {
 
 /** How this request signs in. `onProblem` gets, for the server log, why nothing can (setting names only). */
 export function resolveSignIn(env: AuthEnv, facts: RequestFacts, onProblem?: (problem: string) => void): SignIn {
-  if (facts.loopbackBearer) return { signIn: "none-needed" }; // the SSH path: the dev bearer, unchanged
+  if (facts.loopbackBearer) return { signIn: "none-needed" }; // a dev-mode loopback page: the dev bearer
   const mode = (env.EAP_STUDIO_AUTH ?? "").trim().toLowerCase();
   if (!mode && env.NODE_ENV !== "production" && env.NEXT_PUBLIC_EAP_DEV_TOKEN) return { signIn: "none-needed" };
   const unavailable = (problem: string): SignIn => {

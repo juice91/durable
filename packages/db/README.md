@@ -80,6 +80,12 @@ DBOS's own system database (`eap_dbos`) is managed by DBOS and is not covered he
   `0057_connected_accounts.py` adds `integration_oauth_clients`, `integration_apps`, `connected_accounts`
   (credential and account address sealed), `app_connections` and `oauth_flows`. Downgrade drops them: every
   connection is forgotten here, and no provider is told.
+  `0058_workflow_imports.py` adds `workflow_imports` (one row per imported workflow file: hash, attestation, the drafts
+  made and the conversion report; never the file). Downgrade drops it; the drafts stay.
+  `0060_workflow_import_sessions.py` adds `workflow_import_sessions` (the literal secrets a preview found, sealed, for
+  the person who read the file; expires in minutes). Downgrade drops it: an open preview must be read again.
+  `0061_model_capability_probes.py` adds `model_capability_probes` (what a probe found a model takes as input, one row
+  per model id and capability, no tenant data). Downgrade drops it: every model is probed again.
 - `src/eap_db/metadata.py` — the target metadata: the union of `eap_api.models.Base.metadata` (which
   also holds `eap_api.mcp_servers.models` and `eap_api.workflows.models`),
   `eap_run_store.Base.metadata` and `eap_worker.tickets.metadata`. Tables are defined only in those

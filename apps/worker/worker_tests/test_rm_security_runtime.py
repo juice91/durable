@@ -30,6 +30,7 @@ from typing import Any
 import pytest
 from sqlalchemy import text
 
+from eap_db.testing import delete_tenant_rows
 from eap_run_store import KnowledgeStore, MemoryStore
 from eap_worker.memory import RECALL_BLOCK_HEADING
 from eap_worker.models import hash_embedding
@@ -48,8 +49,7 @@ RM_TABLES = ("message_embeddings", "memory_forget_watermarks", "memory_observati
 
 def _drop_rm_rows(engine, tenant: str) -> None:
     with engine.begin() as conn:
-        for table in RM_TABLES:
-            conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant})
+        delete_tenant_rows(conn, tenant, *RM_TABLES)
         conn.execute(text("DELETE FROM knowledge_bases WHERE tenant_id = :t"), {"t": tenant})
 
 

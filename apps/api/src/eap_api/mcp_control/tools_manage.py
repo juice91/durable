@@ -13,8 +13,8 @@ import uuid
 from typing import Any, Literal
 
 from eap_api.mcp_control.helpers import (
-    MAX_WAIT_SECONDS, approvals, clip, guard_json, require_agent, require_unrestricted, require_workflow, schedules,
-    tenant_run, uid, wait_for_run, workflow_runs,
+    MAX_WAIT_SECONDS, approvals, clip, guard_json, require_agent, require_unrestricted, require_workflow, run_service,
+    schedules, tenant_run, uid, wait_for_run, workflow_runs,
 )
 from eap_api.mcp_control.routing import McpToolError, call_service, call_with_revision, revision_reader, translate
 from eap_api.mcp_control.server import current_ctx
@@ -53,6 +53,42 @@ def register_tools(tool: Any) -> None:
         return await call_service(
             ctx, lambda db: build_provenance_service(db, ctx.engine, get_outbound_policy(), get_mcp_runtime()),
             lambda s: s.record(viewer, kind=kind, definition_id=definition_id, card=card, version=version))
+
+    # ------------------------------------------------------------------------------- workflow import
+
+    @tool("workflow.import", manage=True)
+    async def workflow_import(
+        content: str, attest: bool, format: Literal["n8n", "dify"] | None = None, file_name: str | None = None,
+        source: str | None = None,
+    ) -> dict[str, Any]:
+        """Create drafts (agents and workflows) from an n8n workflow or Dify app file, with a conversion report.
+        `content` is the file's text; `attest` must be true: the person says they may use the file. Nothing is
+        published, scheduled or triggered. Preview first with workflow.import.preview."""
+        from eap_api.workflows.import_schemas import CreateImportRequest
+        from eap_api.service_deps.workflow_imports import build_workflow_import_service
+
+        ctx = current_ctx()
+        require_unrestricted(ctx, "import workflows")
+        body = _model(CreateImportRequest, content=content, attest=attest, format=format, file_name=file_name,
+                      source=source)
+        return await call_service(
+            ctx, lambda db: build_workflow_import_service(ctx.engine, run_service(ctx)(db)),
+            lambda s: s.create(ctx.tenant_id, ctx.actor.user_id, body.content, body.format, body.file_name,
+                               body.source))
+
+    @tool("workflow.import.resolve", manage=True, human_only=True)
+    async def workflow_import_resolve(workflow_id: str, complete: bool = False) -> dict[str, Any]:
+        """Ask the tenant's Architect to resolve the open items of an imported workflow. It saves a new draft and never
+        publishes; with `complete` it may install a catalog MCP server, each install behind a person's approval. Read
+        the outcomes with workflow.import.resolution once the run (`resolution.run_id`) has ended."""
+        from eap_api.service_deps.import_resolution import build_import_resolution_service
+
+        ctx = current_ctx()
+        require_unrestricted(ctx, "ask the Architect about an import")
+        require_workflow(ctx, workflow_id)
+        return await call_service(
+            ctx, lambda db: build_import_resolution_service(db, ctx.engine, run_service(ctx)(db)),
+            lambda s: s.start(ctx.tenant_id, workflow_id, complete=complete))
 
     # ------------------------------------------------------------------------------- agents
 
@@ -462,6 +498,36 @@ def register_tools(tool: Any) -> None:
             ctx, lambda db: build_mcp_runtime_service(db, ctx.engine, runtime),
             lambda s: s.control(ctx.tenant_id, sid, action))
 
+    @tool("mcp.server.connect", manage=True, internal=True)
+    async def mcp_server_connect(name: str, url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+        """Add a remote MCP server by URL: https only, header values only as `secret:<name>` references. Only the
+        Architect's own run may call it, from its approved `architect.connect_mcp_server`."""
+        from eap_api.mcp_servers.managed import get_mcp_runtime
+        from eap_api.service_deps.connections import build_mcp_server_service, get_outbound_policy
+
+        ctx = _architect_ctx("mcp.server.connect")
+        payload: dict[str, Any] = {"name": name, "url": url}
+        if headers:
+            payload["headers"] = headers
+        policy, runtime = _override(ctx, get_outbound_policy), _override(ctx, get_mcp_runtime)
+        return await call_service(
+            ctx, lambda db: build_mcp_server_service(db, ctx.engine, policy, runtime),
+            lambda s: s.connect_remote(ctx.tenant_id, payload))
+
+    @tool("mcp.server.set_enabled", manage=True, internal=True)
+    async def mcp_server_set_enabled(server_id: str, enabled: bool) -> dict[str, Any]:
+        """Enable or disable a registered MCP server. Only the Architect's own run may call it, from its approved
+        `architect.set_mcp_server_state`."""
+        from eap_api.mcp_servers.managed import get_mcp_runtime
+        from eap_api.service_deps.connections import build_mcp_server_service, get_outbound_policy
+
+        ctx = _architect_ctx("mcp.server.set_enabled")
+        sid = uid(server_id, "server_id")
+        policy, runtime = _override(ctx, get_outbound_policy), _override(ctx, get_mcp_runtime)
+        return await call_service(
+            ctx, lambda db: build_mcp_server_service(db, ctx.engine, policy, runtime),
+            lambda s: s.update(ctx.tenant_id, sid, {"enabled": enabled}, None))
+
     # ------------------------------------------------------------------------------- approvals
 
     @tool("approvals.decide", manage=True, human_only=True)
@@ -493,6 +559,15 @@ def register_tools(tool: Any) -> None:
             ctx, approvals(ctx), lambda s: s.decide_step(
                 ctx.tenant_id, ctx.actor.user_id, rid, key, "approved" if decision == "approve" else "rejected",
                 answer.comment))
+
+
+def _architect_ctx(tool_name: str) -> Any:
+    """The call's context, when it is the Architect's own run (whose worker calls this only after a person approved
+    the matching `architect.*` call); `architect_only` for anyone else."""
+    ctx = current_ctx()
+    if ctx.principal.kind != "architect_run":
+        raise McpToolError("architect_only", f"{tool_name} is the Architect's own; use Studio or the REST API")
+    return ctx
 
 
 def _override(ctx: Any, dependency: Any) -> Any:

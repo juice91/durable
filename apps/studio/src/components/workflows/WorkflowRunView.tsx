@@ -125,7 +125,7 @@ export function WorkflowRunView({
   const [run, setRun] = useState<Run | null>(null);
   const [spec, setSpec] = useState<WorkflowSpec | null>(null);
   // The cached AI explanation of the run's workflow version: the selected step's note shows in its panel,
-  // which also offers an explicit 「產生說明」 (never generated automatically).
+  // which also offers an explicit "Generate explanation" (never generated automatically).
   const explanationControl = useWorkflowExplanation(run?.workflow_id ?? "", run?.workflow_version ?? null);
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [status, setStatus] = useState<RunStatus>("queued");

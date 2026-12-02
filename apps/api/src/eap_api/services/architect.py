@@ -26,17 +26,21 @@ import functools
 import json
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import anyio
 import anyio.to_thread
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import false, func, insert, select, text, update
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from sqlalchemy.sql.expression import Insert, Select, Update
 
 from eap_api import model_discovery
+from eap_api.models import AgentModel, AgentVersionModel
 from eap_api.ports import RunStarter, RunWaitTimeout
 from eap_api.schemas import RunCreate
 from eap_api.services import access as acl
@@ -48,6 +52,7 @@ from eap_api.services.model_catalog import model_items
 from eap_api.services.workflow_tool_access import require_workflow_tool_run
 from eap_run_store import definitions
 from eap_run_store.agent_checks import draft_hash
+from eap_run_store.definition_tables import BY_KIND
 from eap_run_store.definition_errors import DefinitionError, refuse
 from eap_run_store.knowledge import KnowledgeStore
 from eap_run_store.seed_lock import seed_reconcile_lock
@@ -88,6 +93,7 @@ from eap_schemas.models_policy import ModelPolicy
 from eap_schemas.scorer_suggestions import SUGGESTER_NAME, SUGGESTER_SLUG, suggester_agent_spec
 from eap_schemas.tools import TOOL_DECLARATIONS
 from eap_schemas.workflow_explanations import EXPLAINER_NAME, EXPLAINER_SLUG, explainer_agent_spec
+from eap_schemas.workflow_templates import with_agent_ids
 from eap_schemas.workflows import WorkflowSpec, canonical_workflow_hash
 
 log = logging.getLogger("eap_api.architect")
@@ -427,48 +433,132 @@ def _compile_refusal(exc: ValueError) -> InvalidInput:
 
 
 class _Kind:
-    def __init__(self, table: str, versions: str, fk: str, builtin: str) -> None:
-        self.table, self.versions, self.fk, self.label = table, versions, fk, "agent" if table == "agents" else "workflow"
-        self.by_slug = text(
-            f"SELECT id, slug, name, draft_spec, archived, {builtin} AS builtin FROM {table}"
-            " WHERE tenant_id = :t AND slug = :s FOR NO KEY UPDATE"
+    """The statements of one definition kind (agents or workflows), built on its tables."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+        tables = BY_KIND[label]
+        self._definitions, self._versions = tables.definitions, tables.versions
+        self._owner = tables.versions.c[tables.owner]
+
+    def _locked(self, tenant_id: str, *conditions: Any) -> Select:
+        d = self._definitions
+        builtin = d.c.builtin if "builtin" in d.c else false()
+        return (
+            select(d.c.id, d.c.slug, d.c.name, d.c.draft_spec, d.c.archived, builtin.label("builtin"))
+            .where(d.c.tenant_id == tenant_id, *conditions)
+            .with_for_update(key_share=True)  # FOR NO KEY UPDATE
         )
-        # `spec.id` may be the UUID of an existing Architect-made definition (it has a slug): that one is updated.
-        self.by_id = text(
-            f"SELECT id, slug, name, draft_spec, archived, {builtin} AS builtin FROM {table}"
-            " WHERE tenant_id = :t AND id = :s AND slug IS NOT NULL FOR NO KEY UPDATE"
+
+    def by_slug(self, tenant_id: str, slug: str) -> Select:
+        return self._locked(tenant_id, self._definitions.c.slug == slug)
+
+    def by_id(self, tenant_id: str, row_id: str) -> Select:
+        """`spec.id` may be the UUID of an existing Architect-made definition (it has a slug): that one is updated."""
+        d = self._definitions
+        return self._locked(tenant_id, d.c.id == row_id, d.c.slug.is_not(None))
+
+    def names(self, tenant_id: str) -> Select:
+        return select(self._definitions.c.name).where(self._definitions.c.tenant_id == tenant_id)
+
+    def latest(self, tenant_id: str, row_id: str) -> Select:
+        return select(func.max(self._versions.c.version)).where(
+            self._owner == row_id, self._versions.c.tenant_id == tenant_id
         )
-        self.latest = text(
-            f"SELECT max(version) FROM {versions} WHERE {fk} = :d AND tenant_id = :t"
+
+    def update(self, tenant_id: str, row_id: str, name: str, spec: dict[str, Any]) -> Update:
+        d = self._definitions
+        return (
+            update(d).where(d.c.id == row_id, d.c.tenant_id == tenant_id)
+            .values(name=name, draft_spec=spec, updated_at=func.now(), revision=d.c.revision + 1)
         )
-        self.update = text(
-            f"UPDATE {table} SET name = :name, draft_spec = CAST(:spec AS jsonb), updated_at = now(),"
-            " revision = revision + 1"
-            " WHERE id = :id AND tenant_id = :t"
-        )
-        self.insert = text(
-            f"INSERT INTO {table} (id, tenant_id, name, draft_spec, archived, slug, created_at, updated_at"
-            f"{', builtin' if table == 'agents' else ''}) VALUES (:id, :t, :name, CAST(:spec AS jsonb), false, :s,"
-            f" now(), now(){', false' if table == 'agents' else ''})"
-        )
-        self.taken = text(f"SELECT 1 FROM {table} WHERE tenant_id = :t AND slug = :s")
+
+    def insert(self, tenant_id: str, row_id: str, slug: str, name: str, spec: dict[str, Any]) -> Insert:
+        d = self._definitions
+        values: dict[str, Any] = {
+            "id": row_id, "tenant_id": tenant_id, "name": name, "draft_spec": spec, "archived": False,
+            "slug": slug, "created_at": func.now(), "updated_at": func.now(),
+        }
+        if "builtin" in d.c:
+            values["builtin"] = False
+        return insert(d).values(values)
+
+    def taken(self, tenant_id: str, slug: str) -> Select:
+        d = self._definitions
+        return select(d.c.id).where(d.c.tenant_id == tenant_id, d.c.slug == slug)
 
 
-AGENTS = _Kind("agents", "agent_versions", "agent_id", "builtin")
-WORKFLOWS = _Kind("workflows", "workflow_versions", "workflow_id", "false")
+AGENTS = _Kind("agent")
+WORKFLOWS = _Kind("workflow")
 
 
 def _free_slug(conn: Connection, kind: _Kind, tenant_id: str, name: str) -> str:
     base = slugify(name, kind.label)  # type: ignore[arg-type]
     for n in range(1, 100):
         candidate = base if n == 1 else f"{base[: 47 - len(str(n))].rstrip('-')}-{n}"
-        if candidate not in RESERVED_AGENT_IDS and conn.execute(kind.taken, {"t": tenant_id, "s": candidate}).first() is None:
+        if candidate not in RESERVED_AGENT_IDS and conn.execute(kind.taken(tenant_id, candidate)).first() is None:
             return candidate
     raise Conflict("Could not find a free id; give the definition an id.", code="id_conflict")
 
 
 def _no_versions() -> DefinitionError:
     return refuse(409, "This definition has no versions yet.", code="version_mismatch", latest_version=None)
+
+
+@dataclass(frozen=True)
+class CreatedDraft:
+    source_id: str  # the id the definition had in what was given
+    slug: str
+    row_id: str
+    name: str
+    spec: dict[str, Any]  # the draft as it was written
+
+
+@dataclass(frozen=True)
+class DraftSet:
+    agents: tuple[CreatedDraft, ...]
+    workflows: tuple[CreatedDraft, ...]
+
+
+def _free_name(conn: Connection, kind: _Kind, tenant_id: str, name: str) -> str:
+    """`name`, or `name (n)` when the tenant already has a definition of that name."""
+    taken = set(conn.execute(kind.names(tenant_id)).scalars())
+    candidate, number = name, 1
+    while candidate in taken:
+        number += 1
+        candidate = f"{name} ({number})"
+    return candidate
+
+
+def _insert_draft(
+    conn: Connection, kind: _Kind, tenant_id: str, slug: str, name: str, spec_json: dict[str, Any]
+) -> str:
+    row_id = str(uuid.uuid4())
+    try:
+        with conn.begin_nested():
+            conn.execute(kind.insert(tenant_id, row_id, slug, name, spec_json))
+    except IntegrityError:
+        raise Conflict(f"The id {slug!r} was taken a moment ago; try again.", code="id_conflict") from None
+    return row_id
+
+
+def require_architect(db: Session, tenant_id: str) -> tuple[str, int]:
+    """`(agent id, latest version)` of the tenant's built-in Architect, for a caller that starts it on a task of its own
+    (a Bot's hand-off, an import's open items); `architect_unavailable` when it is not set up or archived."""
+    row = (
+        db.query(AgentModel.id, AgentModel.archived)
+        .filter(AgentModel.tenant_id == tenant_id, AgentModel.slug == ARCHITECT_SLUG, AgentModel.builtin)
+        .first()
+    )
+    version = None if row is None or row.archived else (
+        db.query(func.max(AgentVersionModel.version))
+        .filter(AgentVersionModel.agent_id == str(row.id), AgentVersionModel.tenant_id == tenant_id).scalar()
+    )
+    if row is None or version is None:
+        raise Conflict(
+            "the Architect is not set up here: ask a person to open the Architect page once",
+            code="architect_unavailable")
+    return str(row.id), version
 
 
 # -------------------------------------------------------------------------------------- service
@@ -725,7 +815,7 @@ class ArchitectService(AccessBound):
             spec = ArchitectWorkflowSpec.model_validate(normalize_workflow_draft(parsed))
         except ValidationError as exc:
             raise _invalid(raw, _problems(exc), "workflow") from None
-        cleaned, dropped = filter_workflow_draft(spec, allowlist)
+        cleaned, dropped = filter_workflow_draft(spec, allowlist, current)
         if bad_id is not None:
             dropped.append({"kind": "id", "id": bad_id})
         return {
@@ -772,6 +862,55 @@ class ArchitectService(AccessBound):
             expected_version=expected_version, publish=publish,
         )
 
+    def create_drafts(
+        self, tenant_id: str, agents: Sequence[ArchitectAgentSpec], workflows: Sequence[ArchitectWorkflowSpec], *,
+        number_taken_names: bool = False, also: Callable[[Connection, DraftSet], None] | None = None,
+    ) -> DraftSet:
+        """New agent drafts, then new workflow drafts, all or none (a template, an import): nothing existing is
+        touched and nothing is published. A workflow's agent steps name `agents` by their id here. `also` writes what
+        records or accompanies them, in the same transaction."""
+        if agents:
+            acl.require(self._access, "create", "agent", None)
+        if workflows:
+            acl.require(self._access, "create", "workflow", None)
+        # Before the transaction: nothing is asked of anyone while rows are being written.
+        allowlist = self.build_allowlist(tenant_id, mcp_servers={r.server for a in agents for r in a.mcp_tools})
+        made_agents: list[CreatedDraft] = []
+        made_workflows: list[CreatedDraft] = []
+        with self.engine.begin() as conn:
+            def add(kind: _Kind, source_id: str, name: str, spec_json: dict[str, Any]) -> CreatedDraft:
+                slug = _free_slug(conn, kind, tenant_id, name)
+                row_id = _insert_draft(conn, kind, tenant_id, slug, name, spec_json)
+                return CreatedDraft(source_id, slug, row_id, name, spec_json)
+
+            for agent in agents:
+                name = _free_name(conn, AGENTS, tenant_id, agent.name) if number_taken_names else agent.name
+                try:
+                    compiled = compile_agent(agent.model_copy(update={"id": None, "name": name}), allowlist, None)
+                except ValueError as exc:
+                    raise _compile_refusal(exc) from None
+                made_agents.append(add(AGENTS, str(agent.id), name, compiled.model_dump(mode="json")))
+            ids = {a.source_id: a.slug for a in made_agents}
+            with_new = allowlist.model_copy(update={"agents": allowlist.agents + tuple(
+                AllowlistAgent(id=a.slug, name=a.name, row_id=a.row_id) for a in made_agents)})
+            for workflow in workflows:
+                name = (_free_name(conn, WORKFLOWS, tenant_id, workflow.name) if number_taken_names
+                        else workflow.name)
+                renamed = with_agent_ids(workflow, ids).model_copy(update={"id": None, "name": name})
+                try:
+                    compiled_workflow = compile_workflow(renamed, with_new)
+                except ValueError as exc:
+                    raise _compile_refusal(exc) from None
+                made_workflows.append(add(
+                    WORKFLOWS, str(workflow.id), compiled_workflow.name, compiled_workflow.model_dump(mode="json")))
+            made = DraftSet(tuple(made_agents), tuple(made_workflows))
+            if also is not None:
+                also(conn, made)
+        for label, drafts in (("agent", made.agents), ("workflow", made.workflows)):
+            for draft in drafts:
+                acl.register(self._access, label, draft.row_id)  # before the response: the creator owns what it made
+        return made
+
     def _save(
         self, tenant_id: str, user_id: str, kind: _Kind, *, slug: str | None, name: str,
         build: Callable[[dict[str, Any] | None], dict[str, Any]], expected_version: int | None, publish: bool,
@@ -788,14 +927,14 @@ class ArchitectService(AccessBound):
                 if expected_version is not None:
                     raise _no_versions()
             elif as_uuid(slug) is not None:
-                row = conn.execute(kind.by_id, {"t": tenant_id, "s": as_uuid(slug)}).mappings().first()
+                row = conn.execute(kind.by_id(tenant_id, as_uuid(slug))).mappings().first()
                 if row is None:
                     raise NotFound(f"No {kind.label} made by the Architect has the uuid {slug!r}.", code="not_found")
                 slug = row["slug"]
             else:
                 if slug in RESERVED_AGENT_IDS:
                     raise InvalidInput(f"{slug!r} is a built-in id; choose another id.", code="reserved_id")
-                row = conn.execute(kind.by_slug, {"t": tenant_id, "s": slug}).mappings().first()
+                row = conn.execute(kind.by_slug(tenant_id, slug)).mappings().first()
             if row is None:
                 acl.require(self._access, "create", kind.label, None)
             else:
@@ -811,7 +950,7 @@ class ArchitectService(AccessBound):
                     raise InvalidInput(f"{slug!r} is a built-in agent; it is not edited here.", code="reserved_id")
                 if row["archived"]:
                     raise Conflict(f"The {kind.label} {slug!r} is archived; unarchive it first.", code="archived")
-                latest = conn.execute(kind.latest, {"d": row["id"], "t": tenant_id}).scalar()
+                latest = conn.execute(kind.latest(tenant_id, row["id"])).scalar()
                 if latest != expected_version:
                     raise refuse(
                         409, f"The {kind.label} {slug!r} is at version {latest}, not {expected_version}; reload it.",
@@ -820,17 +959,11 @@ class ArchitectService(AccessBound):
             elif expected_version is not None:
                 raise _no_versions()
             created = row is None
-            params = {"t": tenant_id, "name": name, "spec": json.dumps(spec_json)}
             if row is not None:
                 row_id = str(row["id"])
-                conn.execute(kind.update, {**params, "id": row_id})
+                conn.execute(kind.update(tenant_id, row_id, name, spec_json))
             else:
-                row_id = str(uuid.uuid4())
-                try:
-                    with conn.begin_nested():
-                        conn.execute(kind.insert, {**params, "id": row_id, "s": slug})
-                except IntegrityError:
-                    raise Conflict(f"The id {slug!r} was taken a moment ago; try again.", code="id_conflict") from None
+                row_id = _insert_draft(conn, kind, tenant_id, slug, name, spec_json)
             warnings: list[dict[str, str]] = []
             if publish:
                 if kind is AGENTS:
@@ -839,7 +972,7 @@ class ArchitectService(AccessBound):
                       else definitions.publish_workflow)
                 result = op(conn, tenant_id, row_id, created_by=user_id, created_via=PAGE_MARKER)
                 warnings = result.warnings
-            version = conn.execute(kind.latest, {"d": row_id, "t": tenant_id}).scalar()
+            version = conn.execute(kind.latest(tenant_id, row_id)).scalar()
         if created:
             acl.register(self._access, kind.label, row_id)  # before the response: the creator owns what it made
         return {

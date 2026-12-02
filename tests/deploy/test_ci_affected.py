@@ -181,6 +181,45 @@ def test_test_only_dependencies_are_one_step(workspace, monkeypatch):
     assert names(run(workspace, ["packages/solo/a.py"])) == {"solo"}
 
 
+@pytest.mark.parametrize(
+    ("changed", "selected"),
+    [
+        ("packages/knowledge/src/a.py", True),
+        ("apps/api/src/y.py", True),
+        ("examples/copilotkit-agui/scripts/seed.mjs", True),
+        ("scripts/kb_import.py", True),
+        ("tests/scripts/test_kb_import.py", True),
+        ("pyproject.toml", True),
+        ("packages/solo/a.py", False),
+        ("examples/copilotkit-agui/README.md", False),
+        ("examples/other/a.py", False),
+        ("docs/a.md", False),
+    ],
+)
+def test_script_tests_follow_what_they_test(workspace, changed, selected):
+    _member(workspace, "packages/knowledge", "eap-knowledge", tests=("knowledge_tests",))
+    pyproject = workspace / "apps/api/pyproject.toml"
+    pyproject.write_text(pyproject.read_text().replace('name = "top"', 'name = "eap-api"'))
+    (workspace / "tests/scripts").mkdir(parents=True)
+    assert ("tests/scripts" in run(workspace, [changed]).test_paths) is selected
+    restricted = run(workspace, [changed], restrict_to=["tests/scripts"]).test_paths
+    assert restricted == (["tests/scripts"] if selected else [])
+
+
+def test_every_workspace_import_of_the_script_tests_reruns_them():
+    """The members listed in SCRIPT_TEST_MEMBERS (with their dependencies) cover what tests/scripts and kb_import import."""
+    members = affected.load_workspace(ROOT)
+    modules = {path.name: name for name, m in members.items() for path in (ROOT / m.path / "src").glob("eap_*")}
+    imported = set()
+    for source in [*(ROOT / "tests/scripts").glob("*.py"), ROOT / "scripts/kb_import.py"]:
+        for node in ast.walk(ast.parse(source.read_text())):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else (
+                [node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+            imported |= {modules[n.split(".")[0]] for n in names if n.split(".")[0] in modules}
+    # eap-db is global (a change runs everything).
+    assert imported - affected.GLOBAL_MEMBERS <= set(affected.SCRIPT_TEST_MEMBERS)
+
+
 def test_cli_json_github_and_summary(workspace, tmp_path):
     summary = tmp_path / "summary.md"
     files = tmp_path / "files.txt"

@@ -2,7 +2,8 @@
 
 A workflow is a published graph of typed steps that runs durably. Use one when each run should behave the same way:
 read a feed, ask an agent to choose, check the result, ask a person, post it. A workflow is a JSON document, so it can be
-reviewed, versioned, compared and drafted by the [Architect](../architect.md). Nothing in it is evaluated as code.
+reviewed, versioned, compared and drafted by the [Architect](../architect.md), which writes the shorter
+[Architect format](../architect-format.md). Nothing in it is evaluated as code.
 
 ## Step types
 
@@ -47,7 +48,8 @@ Loops are described in detail in [Workflow loops](../workflows/loops.md), waitin
 ```
 
 `{"$ref": "input.change"}` reads the run's input; `{"$ref": "steps.draft.output"}` reads an earlier step's output.
-The directory [`examples/workflows`](../../examples/workflows) holds complete definitions.
+The directory [`examples/workflows`](../../examples/workflows) holds complete definitions, and
+[workflow templates](../workflows/templates.md) are ready to copy into your tenant as drafts.
 
 ## Create, publish, run
 

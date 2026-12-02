@@ -6,11 +6,14 @@ A stub replaces the HTTP call (eap_api.model_discovery.http_get): no real networ
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 
 import pytest
+from sqlalchemy import text
 
 from api_tests.conftest import get_auth_header
 from eap_api import model_discovery
+from eap_run_store import ModelProbeStore, ProbeVerdict
 
 LITELLM_KEY = "sk-litellm-SECRET-123"
 ANTHROPIC_KEY = "sk-ant-SECRET-456"
@@ -68,7 +71,7 @@ def test_wildcard_is_expanded_with_the_discovered_models(client, tenant, litellm
     found = items[1]
     assert found == {"id": "litellm:gpt-x", "provider": "litellm", "name": "gpt-x", "wildcard": False,
                      "source": "discovered", "description": None,
-                     "capabilities": {"image": True, "pdf": True, "source": "assumed"}, "function_calling": None}
+                     "capabilities": {"image": False, "pdf": False, "source": "unknown"}, "function_calling": None}
     assert items[0]["source"] == "allowlist"
     url, headers = stub.calls[0]
     assert url == "https://user:pw@gateway.example.test:4000/v1/models"  # a base ending in /v1 is not doubled
@@ -298,33 +301,24 @@ def info_body(**models):
     return {"data": [{"model_name": n, "model_info": info} for n, info in models.items()]}
 
 
-def test_litellm_model_info_fills_capabilities(client, tenant, litellm_env, monkeypatch):
+def test_the_gateways_image_flag_is_not_trusted(client, tenant, litellm_env, monkeypatch):
     stub = install(monkeypatch, Stub({
         "/model/info": info_body(**{"vision-pdf": {"supports_vision": True, "supports_pdf_input": True},
-                                    "vision-only": {"supports_vision": True, "supports_pdf_input": False},
                                     "text-only": {"supports_vision": False, "supports_pdf_input": False}}),
-        "/models": models_body("vision-pdf", "vision-only", "text-only"),
+        "/models": models_body("vision-pdf", "text-only"),
     }))
     by_name = {i["name"]: i["capabilities"] for i in get_models(client, tenant) if i["provider"] == "litellm"}
-    assert by_name["vision-pdf"] == {"image": True, "pdf": True, "source": "gateway"}
-    assert by_name["vision-only"] == {"image": True, "pdf": False, "source": "gateway"}
-    assert by_name["text-only"] == {"image": False, "pdf": False, "source": "gateway"}
+    # What the gateway says is its own configuration, unverified: neither input is taken from it.
+    assert by_name["vision-pdf"] == by_name["text-only"] == {"image": False, "pdf": False, "source": "unknown"}
     assert stub.info_calls == ["https://user:pw@gateway.example.test:4000/model/info"]  # once, root of the base
-    assert model_discovery.capabilities_for("litellm", "vision-only").pdf is False
+    assert model_discovery.capabilities_for("litellm", "vision-pdf").image is False
     assert len(stub.info_calls) == 1  # capabilities_for is served by the same cache
-
-
-def test_a_gateway_model_without_the_flags_uses_the_assumed_values_for_them(client, tenant, litellm_env, monkeypatch):
-    install(monkeypatch, Stub({"/model/info": info_body(odd={"supports_vision": False, "supports_pdf_input": None}),
-                               "/models": models_body("odd")}))
-    caps = model_discovery.capabilities_for("litellm", "odd")
-    assert (caps.image, caps.pdf, caps.source) == (False, True, "gateway")  # pdf unknown: the old provider rule
 
 
 def test_static_table_covers_claude_and_gpt4o():
     for name in ("claude-sonnet-4-5", "claude-3-5-haiku", "claude-opus-5-5", "claude-haiku-5-5"):
         assert model_discovery.static_capabilities("anthropic", name) == model_discovery.Capabilities(True, True, "static")
-    for name in ("gpt-4o-mini", "gpt-4.1", "o3", "o4-mini"):  # OpenAI: images yes, PDFs only if the gateway says so
+    for name in ("gpt-4o-mini", "gpt-4.1", "o3", "o4-mini"):  # OpenAI: images yes, PDFs only if declared
         assert model_discovery.static_capabilities("openai", name) == model_discovery.Capabilities(True, False, "static")
     for provider, name in (("anthropic", "claude-2.1"), ("anthropic", "claude-instant-1.2"),
                            ("openai", "o1-mini"), ("openai", "o3-mini")):
@@ -333,34 +327,69 @@ def test_static_table_covers_claude_and_gpt4o():
     assert model_discovery.static_capabilities("litellm", "claude-x") is None
 
 
-def test_duplicate_gateway_rows_are_anded_and_wildcards_fall_to_static(client, tenant, litellm_env, monkeypatch):
-    body = {"data": [
-        {"model_name": "dup", "model_info": {"supports_vision": True, "supports_pdf_input": True}},
-        {"model_name": "dup", "model_info": {"supports_vision": True, "supports_pdf_input": False}},
-        {"model_name": "claude-*", "model_info": {"supports_vision": True, "supports_pdf_input": True}},
-    ]}
-    install(monkeypatch, Stub({"/model/info": body, "/models": models_body("dup", "claude-x")}))
-    dup = model_discovery.capabilities_for("litellm", "dup")
-    assert (dup.image, dup.pdf, dup.source) == (True, False, "gateway")
-    wild = model_discovery.capabilities_for("litellm", "claude-x")  # a wildcard row is not matched by name
-    assert wild.source == "assumed"
-
-
-def test_unknown_model_is_assumed_with_the_old_provider_rules(monkeypatch):
+def test_an_unknown_model_takes_no_images(monkeypatch):
     install(monkeypatch, Stub())
-    caps = model_discovery.capabilities_for("litellm", "mystery")
-    assert caps == model_discovery.Capabilities(True, True, "assumed")  # not configured: nothing discovered
-    assert model_discovery.capabilities_for("test", "ticket") == model_discovery.Capabilities(False, False, "assumed")
-    assert model_discovery.capabilities_for("test", "echo") == model_discovery.Capabilities(True, True, "assumed")
-    assert model_discovery.capabilities_for("mistral", "x") == model_discovery.Capabilities(True, False, "assumed")
+    unknown = model_discovery.Capabilities(False, False, "unknown")
+    for provider, name in (("litellm", "mystery"), ("test", "ticket"), ("mistral", "x"), ("anthropic", "claude-2.1")):
+        assert model_discovery.capabilities_for(provider, name) == unknown
+    assert model_discovery.capabilities_for("test", "echo") == model_discovery.Capabilities(True, True, "static")
 
 
-def test_model_info_outage_falls_back_to_assumed(client, tenant, litellm_env, monkeypatch):
+PROBED_AT = datetime(2026, 12, 1, 8, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_a_probe_answers_for_a_model_nothing_else_knows(monkeypatch, supported):
+    install(monkeypatch, Stub())
+    caps = model_discovery.capabilities_for("litellm", "m", ProbeVerdict(supported, PROBED_AT))
+    assert caps.public() == {"image": supported, "pdf": False, "source": "probe",
+                             "probed_at": "2026-12-01T08:30:00+00:00"}
+    assert caps.recorded() == {"image": supported, "pdf": False, "source": "probe"}
+
+
+def test_a_declaration_and_the_static_table_win_over_a_probe(monkeypatch):
+    install(monkeypatch, Stub())
+    no = ProbeVerdict(False, PROBED_AT)
+    assert model_discovery.capabilities_for("anthropic", "claude-sonnet-5-5", no).public() == {
+        "image": True, "pdf": True, "source": "static"}
+    monkeypatch.setenv("EAP_IMAGE_INPUT_MODELS", "litellm:m, anthropic:claude-sonnet-5-5")
+    assert model_discovery.capabilities_for("litellm", "m", no).public() == {
+        "image": True, "pdf": False, "source": "declared"}
+    assert model_discovery.capabilities_for("anthropic", "claude-sonnet-5-5").source == "declared"
+    assert model_discovery.capabilities_for("anthropic", "claude-sonnet-5-5").pdf is True  # PDF rule unchanged
+    assert model_discovery.capabilities_for("litellm", "other").image is False  # only what is named
+
+
+def test_the_knowledge_image_list_is_not_an_image_input_declaration(monkeypatch):
+    install(monkeypatch, Stub())
+    monkeypatch.setenv("EAP_VISION_MODELS", "litellm:*")
+    assert model_discovery.capabilities_for("litellm", "m").image is False
+
+
+def test_get_models_shows_a_probe_with_its_date(client, tenant, litellm_env, monkeypatch):
+    install(monkeypatch, Stub({"/model/info": info_body(), "/models": models_body("seen", "blind", "new")}))
+    engine = client.app.state.database_engine
+    store = ModelProbeStore(engine)
+    store.record("litellm:seen", "image", "ok")
+    store.record("litellm:blind", "image", "wrong")
+    try:
+        by_name = {i["name"]: i["capabilities"] for i in get_models(client, tenant) if i["provider"] == "litellm"}
+        at = store.verdict("litellm:seen", "image").probed_at
+        assert by_name["seen"] == {"image": True, "pdf": False, "source": "probe",
+                                   "probed_at": at.astimezone(UTC).isoformat()}
+        assert (by_name["blind"]["image"], by_name["blind"]["source"]) == (False, "probe")
+        assert by_name["new"] == {"image": False, "pdf": False, "source": "unknown"}
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM model_capability_probes WHERE model_id IN ('litellm:seen', 'litellm:blind')"))
+
+
+def test_model_info_outage_leaves_the_models_unknown(client, tenant, litellm_env, monkeypatch):
     install(monkeypatch, Stub({"/model/info": None, "/models": models_body("a", "b")},
                               failures={"/model/info": ConnectionError("gateway down")}))
     items = get_models(client, tenant)  # still 200, the models are still listed
     caps = [i["capabilities"] for i in items if i["provider"] == "litellm"]
-    assert caps == [{"image": True, "pdf": True, "source": "assumed"}] * 2
+    assert caps == [{"image": False, "pdf": False, "source": "unknown"}] * 2
 
 
 def test_get_models_items_carry_capabilities(client, tenant, litellm_env, monkeypatch):
@@ -368,10 +397,57 @@ def test_get_models_items_carry_capabilities(client, tenant, litellm_env, monkey
     monkeypatch.setenv("ANTHROPIC_API_KEY", ANTHROPIC_KEY)
     install(monkeypatch, Stub({"/model/info": info_body(), "/models": models_body("a")}))
     items = {i["id"]: i for i in get_models(client, tenant)}
-    assert items["test:ticket"]["capabilities"] == {"image": False, "pdf": False, "source": "assumed"}
+    assert items["test:ticket"]["capabilities"] == {"image": False, "pdf": False, "source": "unknown"}
     assert items["test:echo"]["capabilities"]["image"] is True  # a scripted item
-    assert items["litellm:a"]["capabilities"]["source"] == "assumed"  # the gateway lists no info for it
+    assert items["litellm:a"]["capabilities"]["source"] == "unknown"
     assert items["anthropic:claude-sonnet-4-5"]["capabilities"] == {"image": True, "pdf": True, "source": "static"}
+
+
+# ---- PDF input: only a static family or the operator's declaration (EAP_PDF_INPUT_MODELS) ------
+
+
+def test_an_embedding_model_takes_no_files(client, tenant, litellm_env, monkeypatch):
+    monkeypatch.setenv("EAP_PDF_INPUT_MODELS", "litellm:*")  # a declaration does not make an embedder a chat model
+    monkeypatch.setenv("EAP_IMAGE_INPUT_MODELS", "litellm:*")
+    install(monkeypatch, Stub({
+        "/model/info": info_body(embed={"mode": "embedding"},
+                                 flagged={"mode": "embedding", "supports_vision": True, "supports_pdf_input": True},
+                                 chat={"mode": "chat"}),
+        "/models": models_body("chat", "embed", "flagged"),
+    }))
+    by_name = {i["name"]: i["capabilities"] for i in get_models(client, tenant) if i["provider"] == "litellm"}
+    assert by_name["embed"] == by_name["flagged"] == {"image": False, "pdf": False, "source": "gateway"}
+    assert by_name["chat"] == {"image": True, "pdf": True, "source": "declared"}
+    probed = model_discovery.capabilities_for("litellm", "embed", ProbeVerdict(True, PROBED_AT))
+    assert probed.image is False
+
+
+@pytest.mark.parametrize("declared", ["litellm:says-yes,litellm:silent", "litellm:*"])
+def test_a_declared_model_takes_pdfs_whatever_the_gateway_says(client, tenant, litellm_env, monkeypatch, declared):
+    monkeypatch.setenv("EAP_PDF_INPUT_MODELS", declared)
+    install(monkeypatch, Stub({
+        "/model/info": info_body(**{"says-yes": {"supports_vision": True, "supports_pdf_input": False}}),
+        "/models": models_body("says-yes", "silent"),
+    }))
+    by_name = {i["name"]: i["capabilities"] for i in get_models(client, tenant) if i["provider"] == "litellm"}
+    assert by_name["says-yes"] == by_name["silent"] == {"image": False, "pdf": True, "source": "unknown"}
+    assert model_discovery.capabilities_for("litellm", "says-yes").pdf is True
+
+
+def test_a_declaration_covers_a_static_no_and_an_undiscovered_model(monkeypatch):
+    install(monkeypatch, Stub())
+    assert model_discovery.capabilities_for("openai", "gpt-4o").pdf is False  # static: OpenAI says no
+    monkeypatch.setenv("EAP_PDF_INPUT_MODELS", "openai:gpt-4o, mistral:*")
+    assert model_discovery.capabilities_for("openai", "gpt-4o") == model_discovery.Capabilities(True, True, "static")
+    assert model_discovery.capabilities_for("mistral", "x") == model_discovery.Capabilities(False, True, "unknown")
+    assert model_discovery.capabilities_for("openai", "gpt-4o-mini").pdf is False  # only what is named
+
+
+@pytest.mark.parametrize("setting", ["EAP_PDF_INPUT_MODELS", "EAP_IMAGE_INPUT_MODELS"])
+def test_a_bad_declaration_names_the_setting(monkeypatch, setting):
+    monkeypatch.setenv(setting, "qwen")
+    with pytest.raises(ValueError, match=setting):
+        model_discovery.validate_settings()
 
 
 # ---- cloudflare (Workers AI) -----------------------------------------------------------------

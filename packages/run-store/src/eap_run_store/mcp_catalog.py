@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import column, select, table, text
 from sqlalchemy.engine import Engine
 
 from eap_schemas import CatalogEntry
@@ -18,6 +18,7 @@ _COLUMNS = (
     "name, title, description, version, status, is_latest, packages, remotes, licence, fetched_at, hidden,"
     " source, meta"
 )
+_ENTRIES = table("mcp_catalog_entries", *(column(name.strip()) for name in _COLUMNS.split(",")))
 _SOURCES = ("official", "toolhive")
 _RANK = "CASE WHEN source = 'toolhive' THEN 0 ELSE 1 END"
 
@@ -167,9 +168,7 @@ class CatalogStore:
     def get(self, name: str) -> CatalogEntry | None:
         """One entry by exact name, whatever its status or visibility (an installed server keeps resolving)."""
         with self._engine.connect() as conn:
-            row = conn.execute(
-                text(f"SELECT {_COLUMNS} FROM mcp_catalog_entries WHERE name = :name"), {"name": name}
-            ).first()
+            row = conn.execute(select(_ENTRIES).where(_ENTRIES.c.name == name)).first()
         return _entry(row) if row else None
 
     def set_hidden(self, name: str, hidden: bool) -> bool:

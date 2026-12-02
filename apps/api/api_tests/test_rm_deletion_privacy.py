@@ -127,7 +127,7 @@ def test_delete_conversation_drops_numeric_tool_args_and_text_keyed_results(w):
     run_id = t.runs[t.c1]
     planted = [
         ("tool:n1:call", "tool_call",
-         {"tool_name": "lookup", "tool_call_id": "n1", "args": {"phone": 5551234567, "card_last4": 4242}}),
+         {"tool_name": "lookup", "tool_call_id": "n1", "args": {"phone": 5551234567, "card_last4": 424242424242}}),
         ("tool:n1:result", "tool_result",
          {"tool_name": "lookup", "tool_call_id": "n1", "content": {"Ada, ada@example.com": 1}}),
         ("tool:n2:result", "tool_result",
@@ -144,7 +144,7 @@ def test_delete_conversation_drops_numeric_tool_args_and_text_keyed_results(w):
 
     w.delete(f"{API}/conversations/{t.c1}", status=204)
     w.assert_conversation_gone("c1")
-    for leak in ("5551234567", "4242", "ada@example.com", "card_last4"):
+    for leak in ("5551234567", "424242424242", "ada@example.com", "card_last4"):
         assert w.n("SELECT count(*) FROM execution_events x WHERE tenant_id = :t AND run_id = :r AND x.data::text LIKE :p",
                    r=run_id, p=f"%{leak}%") == 0, leak
     with w.engine.connect() as conn:

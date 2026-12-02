@@ -78,7 +78,7 @@ export function EditorTab({ agentId }: { agentId: string }) {
     void refreshPage?.();
   }
 
-  /** 重新載入: the current draft replaces the editor's content, local edits are discarded. */
+  /** Reload: the current draft replaces the editor's content, local edits are discarded. */
   const reloadCurrent = (current: Agent | undefined) => {
     if (current) {
       setAgent(current);

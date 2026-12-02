@@ -20,11 +20,21 @@ Providers (the same environment the worker reads; see eap_worker.models / config
   catalogue (`/ai/models/search?task=Text Generation`, up to CLOUDFLARE_MAX_PAGES pages), ids as returned
   (`@cf/...`), with function-calling and context size read from each model's `properties`.
 
-Each discovered model carries `Capabilities` (image and PDF input, and where that came from):
-`gateway` (LiteLLM `GET <root>/model/info`: `supports_vision`, `supports_pdf_input`, fetched with the
-model list and cached with it), `static` (a table of the Anthropic and OpenAI families) or `assumed`
-(the old provider rules of eap_run_store.chat_attachments.model_accepts, used for anything else and
-whenever `/model/info` fails). A failed `/model/info` never fails discovery.
+Each discovered model carries `Capabilities` (image and PDF input, and the basis of the image answer).
+
+`image` is True only when that is known. In this order: the operator's declaration (EAP_IMAGE_INPUT_MODELS,
+`provider:name` or `provider:*`; source `declared`), a family of the static table (`static`: Anthropic, OpenAI and
+the scripted test models), the model's probe (`probe`, with `probed_at`; eap_api.services.model_probes, passed in by
+the caller), else False (`unknown`). What a gateway or a catalogue reports about image input is its own
+configuration, unverified: it is not read. A LiteLLM model whose `mode` (`GET <root>/model/info`, fetched with the
+model list and cached with it; a failed lookup never fails discovery) is `embedding` takes neither images nor PDFs
+(`gateway`).
+
+`pdf` means the platform sends the model the PDF itself, so it is True only when that is known: a
+family of the static table, or the operator's declaration (EAP_PDF_INPUT_MODELS, `provider:name` or
+`provider:*`), which wins over a static no. The gateway's `supports_pdf_input` is its own configuration,
+unverified: it does not make it True. Every other model is sent the PDF's extracted text
+(eap_worker.pdf_text).
 
 The same info carries `supports_function_calling` (Cloudflare: the catalogue's `function_calling` property), kept as
 `ModelEntry.function_calling`; eap_schemas.tool_calling decides what a model supports from it.
@@ -43,12 +53,14 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-from eap_run_store.chat_attachments import IMAGE_TYPES, PDF_TYPE, model_accepts
+from eap_run_store import ProbeVerdict
+from eap_schemas import settings as platform_settings
+from eap_schemas.embedding_policy import check_model_list, model_listed
 from eap_schemas.models_policy import ANTHROPIC_FALLBACK
 from eap_schemas.tool_calling import cloudflare_function_calling, gateway_tool_calling
 
@@ -56,6 +68,8 @@ log = logging.getLogger(__name__)
 
 CACHE_TTL_S = 300.0
 REQUEST_TIMEOUT_S = 5.0
+PDF_INPUT_MODELS_SETTING = "EAP_PDF_INPUT_MODELS"
+IMAGE_INPUT_MODELS_SETTING = "EAP_IMAGE_INPUT_MODELS"
 
 OK = "ok"
 UNREACHABLE = "unreachable"
@@ -115,13 +129,20 @@ PROVIDER_BY_ID: dict[str, ProviderDef] = {p.id: p for p in PROVIDERS}
 
 @dataclass(frozen=True)
 class Capabilities:
-    """Whether a model takes images and PDFs as input, and the basis: "gateway" | "static" | "assumed"."""
+    """Whether a model takes images and PDFs as input, and the basis of the image answer: "declared" | "static" |
+    "probe" | "gateway" (an embedding model) | "unknown"."""
 
     image: bool
     pdf: bool
     source: str
+    probed_at: datetime | None = None  # of a "probe" answer
 
     def public(self) -> dict[str, Any]:
+        probed = {} if self.probed_at is None else {"probed_at": self.probed_at.astimezone(UTC).isoformat()}
+        return {**self.recorded(), **probed}
+
+    def recorded(self) -> dict[str, Any]:
+        """What a run records of the decision (eap_run_store.chat_attachments.ATTACHMENT_CAPABILITIES_KEY)."""
         return {"image": self.image, "pdf": self.pdf, "source": self.source}
 
 
@@ -136,21 +157,25 @@ class ModelEntry:
     function_calling: bool | None = None
     structured_output: bool | None = None
     context_window: int | None = None
+    # False for a model the gateway says is not for chat (an embedder, speech, reranking): never probed.
+    chat: bool = True
 
 
 # Families known to take images (and PDFs), per provider; (pattern, image, pdf), first match wins.
 # Anthropic `^claude-(3|4|opus|sonnet|haiku)`: the Claude 3 and 4 generations and the later
 #   unnumbered-family names (claude-fable-5-2, claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5) read images and
-#   PDFs; claude-2 and claude-instant take no files, so they are not matched (they fall to `assumed`).
+#   PDFs; claude-2 and claude-instant take no files, so they are not matched (they are `unknown`).
 # OpenAI `gpt-4o`, `gpt-4.1`, `gpt-4.5`, `gpt-5`, `chatgpt-4o`: vision models; `o1`, `o3`, `o4` reasoning
 #   models with image input (`o1-mini` and `o3-mini` are text-only and excluded by the lookahead).
 #   PDF is False: PDF input over OpenAI's chat API depends on the endpoint, so it is only offered when
-#   the gateway reports `supports_pdf_input` (the plan's wording); the safe side is to refuse the file.
+#   declared (EAP_PDF_INPUT_MODELS); the safe side is to send the text.
 STATIC_CAPABILITIES: dict[str, tuple[tuple[re.Pattern[str], bool, bool], ...]] = {
     "anthropic": ((re.compile(r"^claude-(3|4|opus|sonnet|haiku|fable)"), True, True),),
     "openai": (
         (re.compile(r"^(gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|chatgpt-4o|o1(?!-mini)|o3(?!-mini)|o4)"), True, False),
     ),
+    # The platform's own scripted models that show their input.
+    "test": ((re.compile(r"^(echo|history|vision)$"), True, True),),
 }
 
 
@@ -161,13 +186,22 @@ def static_capabilities(provider: str, name: str) -> Capabilities | None:
     return None
 
 
-def assumed_capabilities(provider: str, name: str) -> Capabilities:
-    """The old rules (model_accepts): images for any real provider, PDFs where the provider reads them."""
-    return Capabilities(
-        image=model_accepts(provider, name, next(iter(sorted(IMAGE_TYPES)))),
-        pdf=model_accepts(provider, name, PDF_TYPE),
-        source="assumed",
-    )
+def validate_settings() -> None:
+    """ValueError naming the declaration variable with a malformed entry (checked at start)."""
+    for setting in (PDF_INPUT_MODELS_SETTING, IMAGE_INPUT_MODELS_SETTING):
+        check_model_list(setting, platform_settings.get(setting))
+
+
+def _known_capabilities(provider: str, name: str) -> Capabilities:
+    """What is known of a chat model without a probe (module docstring)."""
+    model_id = f"{provider}:{name}"
+    static = static_capabilities(provider, name)
+    pdf = model_listed(platform_settings.get(PDF_INPUT_MODELS_SETTING), model_id) or bool(static and static.pdf)
+    if model_listed(platform_settings.get(IMAGE_INPUT_MODELS_SETTING), model_id):
+        return Capabilities(True, pdf, "declared")
+    if static is not None and static.image:
+        return Capabilities(True, pdf, "static")
+    return Capabilities(False, pdf, "unknown")
 
 
 @dataclass(frozen=True)
@@ -233,11 +267,9 @@ def _info_url(base: str) -> str:
 
 
 def _gateway_info(body: Any) -> dict[str, dict[str, Any]]:
-    """`model_name` -> `model_info` out of a LiteLLM /model/info body. A model served by several
-    deployments has several rows: their `supports_vision` / `supports_pdf_input` flags are ANDed (the
-    most conservative answer, since a request may land on any of them; a flag a row leaves out is
-    ignored). Rows are matched by exact `model_name`, so a wildcard row (`claude-*`) never matches a
-    model and those models fall to the static table or `assumed`."""
+    """`model_name` -> `model_info` out of a LiteLLM /model/info body (the `mode` and tool calling are read). A
+    model served by several deployments has several rows; the first one's `mode` counts. Rows are matched by exact
+    `model_name`, so a wildcard row (`claude-*`) never matches a model."""
     rows = body.get("data") if isinstance(body, dict) else None
     if not isinstance(rows, list):
         raise ValueError("unexpected response")
@@ -246,44 +278,32 @@ def _gateway_info(body: Any) -> dict[str, dict[str, Any]]:
         info = row.get("model_info") if isinstance(row, dict) else None
         if isinstance(row, dict) and isinstance(row.get("model_name"), str) and isinstance(info, dict):
             name = row["model_name"]
-            if name not in out:
-                out[name] = dict(info)
-                continue
-            merged = out[name]
-            for flag in ("supports_vision", "supports_pdf_input"):
-                a, b = merged.get(flag), info.get(flag)
-                if a is None or b is None:
-                    merged[flag] = b if a is None else a
-                else:
-                    merged[flag] = bool(a) and bool(b)
+            out.setdefault(name, dict(info))
     tools = gateway_tool_calling(body)
     for name, merged in out.items():
         merged["supports_function_calling"] = tools.get(name)
     return out
 
 
+# The gateway's `mode` of a model that answers chat completions (none reported counts as one).
+_CHAT_MODES = (None, "chat", "completion", "responses")
+
+
 def _entry(provider: str, name: str, gateway: dict[str, dict[str, Any]]) -> ModelEntry:
-    assumed = assumed_capabilities(provider, name)
     info = gateway.get(name)
     function_calling = None if info is None else info.get("supports_function_calling")
-    if info is not None and (info.get("supports_vision") is not None or info.get("supports_pdf_input") is not None):
-        vision, pdf = info.get("supports_vision"), info.get("supports_pdf_input")
-        return ModelEntry(name, Capabilities(
-            image=assumed.image if vision is None else bool(vision),
-            pdf=assumed.pdf if pdf is None else bool(pdf),
-            source="gateway",
-        ), function_calling=function_calling)
-    return ModelEntry(name, static_capabilities(provider, name) or assumed, function_calling=function_calling)
+    mode = None if info is None else info.get("mode")
+    if mode == "embedding":
+        return ModelEntry(name, Capabilities(False, False, "gateway"), function_calling=function_calling, chat=False)
+    return ModelEntry(name, _known_capabilities(provider, name), function_calling=function_calling,
+                      chat=mode in _CHAT_MODES)
 
 
 def _fallback(provider: str) -> tuple[ModelEntry, ...]:
     """Anthropic's small static set, offered only when its own listing cannot be read."""
     if provider != "anthropic":
         return ()
-    return tuple(
-        ModelEntry(n, static_capabilities(provider, n) or assumed_capabilities(provider, n), "fallback")
-        for n in ANTHROPIC_FALLBACK
-    )
+    return tuple(ModelEntry(n, _known_capabilities(provider, n), "fallback") for n in ANTHROPIC_FALLBACK)
 
 
 ANTHROPIC_PAGE_LIMIT = 1000
@@ -311,10 +331,6 @@ CLOUDFLARE_STATIC: dict[str, dict[str, Any]] = {
         "function_calling": True, "structured_output": True, "context_window": 1_048_576,
     },
 }
-# Text-only unless the catalogue says otherwise: the generic "assumed" rule would offer images to every model.
-_CLOUDFLARE_TEXT_ONLY = Capabilities(image=False, pdf=False, source="static")
-
-
 def _property_map(properties: Any) -> dict[str, Any]:
     """Cloudflare's `properties` is a list of `{property_id, value}` (values are strings); a plain dict is accepted too."""
     if isinstance(properties, dict):
@@ -327,14 +343,6 @@ def _property_map(properties: Any) -> dict[str, Any]:
     return out
 
 
-def _truthy(value: Any) -> bool | None:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
-        return value.strip().lower() == "true"
-    return None
-
-
 def _cloudflare_entry(row: dict[str, Any]) -> ModelEntry:
     name = row["name"]
     props = _property_map(row.get("properties"))
@@ -345,10 +353,8 @@ def _cloudflare_entry(row: dict[str, Any]) -> ModelEntry:
         context_window = int(str(context).replace(",", "")) if context is not None else None
     except ValueError:
         context_window = None
-    vision = _truthy(props.get("vision"))
-    caps = Capabilities(True, False, "gateway") if vision else _CLOUDFLARE_TEXT_ONLY
     return ModelEntry(
-        name, caps,
+        name, _known_capabilities("cloudflare", name),
         function_calling=function_calling if function_calling is not None else static.get("function_calling"),
         structured_output=static.get("structured_output"),
         context_window=context_window or static.get("context_window"),
@@ -410,13 +416,13 @@ def _now() -> str:
 
 def _fetch_gateway_info(provider: ProviderDef, base: str, headers: Mapping[str, str]) -> dict[str, dict[str, Any]]:
     """The LiteLLM gateway's per-model capability info, once per refresh and with the model list's
-    timeout. Any failure is logged (no detail: it may carry a URL) and leaves the models `assumed`."""
+    timeout. Any failure is logged (no detail: it may carry a URL) and leaves every model a chat model."""
     if provider.id != "litellm":
         return {}
     try:
         return _gateway_info(http_get(_info_url(base), headers, REQUEST_TIMEOUT_S))
     except Exception as exc:  # noqa: BLE001 - never fail discovery for the capability lookup
-        log.warning("model capability lookup failed (%s); models are assumed", type(exc).__name__)
+        log.warning("model info lookup failed (%s)", type(exc).__name__)
         return {}
 
 
@@ -515,13 +521,56 @@ def _discovered(provider: str, name: str) -> ModelEntry | None:
     return None
 
 
-def capabilities_for(provider: str, name: str) -> Capabilities:
-    """What a model takes as input: the provider's listing answers first, else the static table, then the assumed
-    old provider rules."""
+def capabilities_for(provider: str, name: str, probe: ProbeVerdict | None = None) -> Capabilities:
+    """What a model takes as input: the provider's listing answers first, else the declarations and the static table;
+    `probe`, the model's recorded image verdict, answers for image input nothing else knows (module docstring)."""
     entry = _discovered(provider, name)
-    if entry is not None:
-        return entry.capabilities
-    return static_capabilities(provider, name) or assumed_capabilities(provider, name)
+    return with_probe(_known_capabilities(provider, name) if entry is None else entry.capabilities, probe)
+
+
+def with_probe(capabilities: Capabilities, probe: ProbeVerdict | None) -> Capabilities:
+    """`capabilities` with the model's recorded image verdict, which answers only where nothing else does."""
+    if probe is not None and capabilities.source == "unknown":
+        return replace(capabilities, image=probe.supported, source="probe", probed_at=probe.probed_at)
+    return capabilities
+
+
+def is_chat_model(provider: str, name: str) -> bool:
+    """False only for a model its provider's listing says is not for chat."""
+    entry = _discovered(provider, name)
+    return entry is None or entry.chat
+
+
+# The providers a probe can ask: an OpenAI-compatible chat completions endpoint. Anthropic's image models are all in
+# the static table.
+PROBEABLE_PROVIDERS = ("litellm", "openai", "cloudflare")
+
+
+def chat_endpoint(provider: str, environ: Mapping[str, str] | None = None) -> tuple[str, dict[str, str]] | None:
+    """The `chat/completions` URL and headers of a probeable provider; None when it is not one or is not configured."""
+    if provider not in PROBEABLE_PROVIDERS:
+        return None
+    env = os.environ if environ is None else environ
+    definition = PROVIDER_BY_ID[provider]
+    key_env = _first_set(definition.key_envs, env)
+    base_env = _first_set(definition.base_url_envs, env)
+    base = env[base_env].strip() if base_env else definition.default_base_url
+    headers: dict[str, str] = {}
+    if provider == "cloudflare":
+        account = (env.get(CLOUDFLARE_ACCOUNT_ENV) or "").strip()
+        if not account:
+            return None
+        base = base or f"{CLOUDFLARE_API}/accounts/{quote(account, safe='')}/ai/v1"
+        gateway = (env.get(CLOUDFLARE_GATEWAY_ENV) or "").strip()
+        if gateway:
+            headers["cf-aig-gateway-id"] = gateway
+    if not key_env or not base:
+        return None
+    headers["Authorization"] = f"Bearer {env[key_env].strip()}"
+    base = base.rstrip("/")
+    if provider != "cloudflare" and not base.endswith("/v1"):
+        base = f"{base}/v1"
+    return f"{base}/chat/completions", headers
 
 
 def reported_tool_calling(provider: str, name: str) -> bool | None:

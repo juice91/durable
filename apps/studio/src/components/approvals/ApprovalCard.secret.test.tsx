@@ -51,6 +51,15 @@ describe("ApprovalCard secrets__request", () => {
     await waitFor(() => expect(onRefresh).toHaveBeenCalled());
   });
 
+  it("stores the tags typed on the card with the value, and none when left empty", async () => {
+    render(<ApprovalCard approval={tool} onRefresh={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText(/Value for slack-token/), { target: { value: FAKE } });
+    fireEvent.change(screen.getByLabelText("Tags (optional)"), { target: { value: "env:prod alerts" } });
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(mocks.decideToolApproval).toHaveBeenCalled());
+    expect(mocks.putSecret).toHaveBeenCalledWith("slack-token", FAKE, ["env:prod", "alerts"]);
+  });
+
   it("shows a readable error and does not approve when the PUT fails; never echoes the value", async () => {
     mocks.putSecret.mockRejectedValue(new Error("Secret names are lowercase letters, digits and dashes."));
     render(<ApprovalCard approval={tool} onRefresh={vi.fn()} />);

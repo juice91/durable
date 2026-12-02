@@ -14,11 +14,11 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import text
 
 from eap_api.app import create_app
 from eap_api.concurrency import WARNING_MISSING
 from eap_api.routes.mcp_servers import get_outbound_policy
+from eap_db.testing import delete_tenant_rows
 from eap_kb_sources.fake import FakeCatalogAdapter
 from eap_kb_sources.registry import register_adapter
 from eap_secrets import KEY_ENV, generate_key
@@ -59,8 +59,7 @@ def world(monkeypatch):
     engine = app.state.database_engine
     for t in tenants:
         with engine.begin() as conn:
-            for table in TABLES:
-                conn.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": t})
+            delete_tenant_rows(conn, t, *TABLES)
         cleanup_tenant(engine, t)
     engine.dispose()
 

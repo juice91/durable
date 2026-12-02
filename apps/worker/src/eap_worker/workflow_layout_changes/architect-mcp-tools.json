@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Adds Architect tools and their card summaries; no operation or recorded value of a running workflow changes: an older run keeps its recorded tool definitions (a recorded control__mcp_server_* call still runs from them), and the built-in allowlist only grows by secrets.request."
+}

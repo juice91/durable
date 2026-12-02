@@ -11,12 +11,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import CheckConstraint, DateTime, Index, Integer, PrimaryKeyConstraint, String, delete, select, text
+from sqlalchemy import (
+    CheckConstraint, DateTime, Index, Integer, PrimaryKeyConstraint, String, Text, cast, delete, or_, select, text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Mapped, mapped_column, sessionmaker
 
+from eap_run_store.definition_tables import BY_KIND
 from eap_run_store.store import Base
 
 KINDS = ("agent", "workflow")
@@ -127,25 +130,27 @@ class ProvenanceStore:
 
     def find_definition(self, tenant_id: str, kind: str, ref: str) -> dict[str, Any] | None:
         """`{id, slug, draft_spec}` of the tenant's agent or workflow named by a slug or a UUID, else None."""
-        table = "agents" if kind == "agent" else "workflows"
         if kind not in KINDS:
             return None
+        table = BY_KIND[kind].definitions
+        by_slug = table.c.slug == ref
         with self.Session() as db:
             row = db.execute(
-                text(
-                    f"SELECT id, slug, draft_spec FROM {table} "
-                    "WHERE tenant_id = :t AND (slug = :r OR CAST(id AS text) = :r) ORDER BY (slug = :r) DESC LIMIT 1"
-                ),
-                {"t": tenant_id, "r": ref},
+                select(table.c.id, table.c.slug, table.c.draft_spec)
+                .where(table.c.tenant_id == tenant_id, or_(by_slug, cast(table.c.id, Text) == ref))
+                .order_by(by_slug.desc()).limit(1)
             ).mappings().first()
         return None if row is None else {"id": str(row["id"]), "slug": row["slug"], "draft_spec": row["draft_spec"]}
 
     def version_hash(self, tenant_id: str, kind: str, definition_uuid: str, version: int) -> str | None:
-        table, fk = ("agent_versions", "agent_id") if kind == "agent" else ("workflow_versions", "workflow_id")
+        tables = BY_KIND["agent" if kind == "agent" else "workflow"]
+        versions = tables.versions
         with self.Session() as db:
             return db.execute(
-                text(f"SELECT spec_hash FROM {table} WHERE tenant_id = :t AND {fk} = :d AND version = :v"),
-                {"t": tenant_id, "d": definition_uuid, "v": version},
+                select(versions.c.spec_hash).where(
+                    versions.c.tenant_id == tenant_id, versions.c[tables.owner] == definition_uuid,
+                    versions.c.version == version,
+                )
             ).scalar_one_or_none()
 
     def run_model(self, tenant_id: str, run_id: str) -> str | None:

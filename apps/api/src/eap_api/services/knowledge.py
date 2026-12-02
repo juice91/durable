@@ -822,6 +822,16 @@ class KnowledgeService(AccessBound):
     def _require(self, action: str, kb_id: str) -> None:
         acl.require(self._access, action, "knowledge_base", str(kb_id))
 
+    # ------------------------------------------------------------------ upload limits
+
+    def upload_limits(self) -> dict[str, int]:
+        """The decoded-size caps `prepare_upload` enforces now, per format class (`FormatSpec.cap_class`): text is also
+        the cap on a text upload's request body; structured (YAML, JSON) never exceeds it. 503 when misconfigured."""
+        acl.require(self._access, "read", "tenant", None)
+        limits = _limits_or_503()
+        text_cap = max_document_bytes()
+        return {f"{kind}_bytes": limits.max_bytes_for(kind, text_cap) for kind in ("text", "structured", "binary")}
+
     # ------------------------------------------------------------------ embedding models
 
     def embedding_models(self) -> list[dict[str, Any]]:

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC
 from typing import Any
 
 import pytest
 from sqlalchemy import text
+
+from eap_run_store import ModelProbeStore
 
 from .conftest import get_auth_header
 from .run_helpers import iter_frames, requires_pg
@@ -217,24 +220,40 @@ def test_attachment_only_message_gets_a_text_turn(ag, tenant, worker):
     assert worker.calls[0][1].startswith("Attached:")
 
 
-def test_pdf_refused_for_a_model_that_cannot_take_it(ag, tenant, worker):
+def message_with(client, h, name: str, data: bytes, media_type: str, mid="u1"):
+    meta = upload(client, h, name, data, media_type).json()
+    kind = "image" if media_type.startswith("image/") else "document"
+    return {"id": mid, "role": "user", "content": [{"type": "text", "text": "read"}, part(meta, kind)]}
+
+
+def test_an_image_is_refused_for_a_model_that_cannot_take_it(ag, tenant, worker):
     client, _ = ag
     h = get_auth_header(tenant, "alice")
     # make_agent's scripted model (test:*) takes only echo/history/vision as binary.
     agent_id = make_agent(client, h, "ticket")
-    meta = upload(client, h, "d.pdf", b"%PDF-1.4 x", "application/pdf").json()
-    msg = {"id": "u1", "role": "user", "content": [{"type": "text", "text": "read"}, part(meta, "document")]}
+    msg = message_with(client, h, "a.png", PNG, "image/png")
     status, detail, _ = post(client, agent_id, body("t", "r1", msg), h)
     assert status == 422 and detail["detail"][0]["type"] == "attachment_unsupported_by_model"
-    text_file = upload(client, h, "n.txt", b"ok", "text/plain").json()
-    msg = {"id": "u2", "role": "user", "content": [{"type": "text", "text": "read"}, part(text_file, "document")]}
+    msg = message_with(client, h, "n.txt", b"ok", "text/plain", "u2")
     assert post(client, agent_id, body("t", "r2", msg), h)[0] == 200
+
+
+def test_a_pdf_is_accepted_for_a_model_that_cannot_take_it(ag, tenant, worker):
+    client, app = ag
+    h = get_auth_header(tenant, "alice")
+    agent_id = make_agent(client, h, "ticket")
+    status, detail, _ = post(client, agent_id, body("t", "r1", pdf_message(client, h)), h)
+    assert status == 200, detail
+    # The recorded decision tells the worker to send the PDF's text.
+    assert recorded_settings(app, tenant) == [{"attachment_capabilities": {"image": False, "pdf": False, "source": "unknown"}}]
+    assert len(worker.calls) == 1
 
 
 GATEWAY_INFO = {
     "data": [
         {"model_name": "no-pdf", "model_info": {"supports_vision": True, "supports_pdf_input": False}},
         {"model_name": "with-pdf", "model_info": {"supports_vision": True, "supports_pdf_input": True}},
+        {"model_name": "no-vision", "model_info": {"supports_vision": False, "supports_pdf_input": False}},
     ]
 }
 
@@ -247,11 +266,13 @@ def gateway(monkeypatch):
     monkeypatch.setenv("EAP_LITELLM_BASE_URL", "https://gw.example.test")
     monkeypatch.setenv("EAP_LITELLM_API_KEY", "sk-test")
     monkeypatch.setenv("EAP_ALLOWED_MODELS", "test:*,litellm:*")
+    monkeypatch.setenv("EAP_PDF_INPUT_MODELS", "litellm:with-pdf")
+    monkeypatch.setenv("EAP_IMAGE_INPUT_MODELS", "litellm:with-pdf")
 
     def get(url, headers, timeout_s):
         if "/model/info" in url:
             return GATEWAY_INFO
-        return {"data": [{"id": "no-pdf"}, {"id": "with-pdf"}]}
+        return {"data": [{"id": "no-pdf"}, {"id": "with-pdf"}, {"id": "no-vision"}]}
 
     monkeypatch.setattr(model_discovery, "http_get", get)
     model_discovery.clear_cache()
@@ -275,31 +296,55 @@ def recorded_settings(app, tenant) -> list[dict | None]:
         )]
 
 
-def test_pdf_refused_by_gateway_capability_names_the_source(ag, tenant, worker, gateway):
-    client, _ = ag
+def test_an_image_for_a_model_without_known_image_input_says_how_to_enable_it(ag, tenant, worker, gateway):
+    client, app = ag
     h = get_auth_header(tenant, "alice")
     agent_id = make_agent(client, h)
-    payload = body("t", "r1", pdf_message(client, h), forwardedProps=litellm_model("no-pdf"))
-    status, detail, _ = post(client, agent_id, payload, h)
+    # The gateway says "no-pdf" takes images: that alone is not knowledge.
+    msg = message_with(client, h, "a.png", PNG, "image/png")
+    status, detail, _ = post(client, agent_id, body("t", "r1", msg, forwardedProps=litellm_model("no-pdf")), h)
     assert status == 422, detail
     item = detail["detail"][0]
     assert item["type"] == "attachment_unsupported_by_model"
-    assert item["media_type"] == "application/pdf" and item["source"] == "gateway"
-    assert "does not accept" in item["msg"]
-    assert worker.calls == []
+    assert item["media_type"] == "image/png" and item["source"] == "unknown"
+    for words in ("litellm:no-pdf", "EAP_IMAGE_INPUT_MODELS", "python -m eap_api.probe_models --model litellm:no-pdf"):
+        assert words in item["msg"]
+    assert worker.calls == [] and recorded_settings(app, tenant) == []
 
 
-def test_assumed_capability_is_named_in_the_422(ag, tenant, worker, gateway):
+@pytest.fixture
+def probed(ag):
+    """Record probe results; they are removed afterwards (the table is shared by every tenant)."""
+    store = ModelProbeStore(ag[1].state.database_engine)
+    yield store
+    with ag[1].state.database_engine.begin() as conn:
+        conn.execute(text("DELETE FROM model_capability_probes WHERE model_id LIKE 'litellm:no-%'"))
+
+
+def test_a_probed_model_takes_images(ag, tenant, worker, gateway, probed):
+    client, app = ag
+    h = get_auth_header(tenant, "alice")
+    agent_id = make_agent(client, h)
+    probed.record("litellm:no-vision", "image", "ok")
+    msg = message_with(client, h, "a.png", PNG, "image/png")
+    status, detail, _ = post(client, agent_id, body("t", "r1", msg, forwardedProps=litellm_model("no-vision")), h)
+    assert status == 200, detail
+    assert recorded_settings(app, tenant) == [{"attachment_capabilities": {"image": True, "pdf": False, "source": "probe"}}]
+
+
+def test_a_failed_probe_is_named_in_the_422(ag, tenant, worker, gateway, probed):
     client, _ = ag
     h = get_auth_header(tenant, "alice")
     agent_id = make_agent(client, h)
-    # test:ticket is not a gateway model: the old provider rules apply, and the answer says so.
-    payload = body("t", "r1", pdf_message(client, h), forwardedProps={"pydanticos": {"model": {"provider": "test", "name": "ticket"}}})
-    status, detail, _ = post(client, agent_id, payload, h)
+    probed.record("litellm:no-vision", "image", "refused", "http_400")
+    msg = message_with(client, h, "a.png", PNG, "image/png")
+    status, detail, _ = post(client, agent_id, body("t", "r1", msg, forwardedProps=litellm_model("no-vision")), h)
     assert status == 422
     item = detail["detail"][0]
-    assert item["source"] == "assumed"
-    assert "assumed" in item["msg"] and "does not accept" not in item["msg"]
+    assert item["source"] == "probe"
+    day = probed.verdict("litellm:no-vision", "image").probed_at.astimezone(UTC).date().isoformat()
+    assert day in item["msg"] and "EAP_IMAGE_INPUT_MODELS" in item["msg"] and "probe_models" in item["msg"]
+    assert worker.calls == []
 
 
 def test_run_records_the_capability_decision(ag, tenant, worker, gateway):
@@ -308,7 +353,7 @@ def test_run_records_the_capability_decision(ag, tenant, worker, gateway):
     agent_id = make_agent(client, h)
     status, detail, _ = post(client, agent_id, body("t", "r1", pdf_message(client, h), forwardedProps=litellm_model("with-pdf")), h)
     assert status == 200, detail
-    assert recorded_settings(app, tenant) == [{"attachment_capabilities": {"image": True, "pdf": True, "source": "gateway"}}]
+    assert recorded_settings(app, tenant) == [{"attachment_capabilities": {"image": True, "pdf": True, "source": "declared"}}]
     # A turn without files records nothing, and the decision is the run's own: it keeps what it was.
     assert post(client, agent_id, body("t", "r2", user("u2", "hi")), h)[0] == 200
     assert recorded_settings(app, tenant)[1] is None
@@ -322,7 +367,7 @@ def test_the_recorded_decision_merges_with_the_callers_model_settings(ag, tenant
     status, detail, _ = post(client, agent_id, body("t", "r1", pdf_message(client, h), forwardedProps=props), h)
     assert status == 200, detail
     settings = recorded_settings(app, tenant)[0]
-    assert settings["temperature"] == 0.3 and settings["attachment_capabilities"]["source"] == "gateway"
+    assert settings["temperature"] == 0.3 and settings["attachment_capabilities"]["source"] == "declared"
     # The run reads back through the API with the decision in it.
     run_id = worker.calls[0][0]
     got = client.get(f"/api/v1/runs/{run_id}", headers=h).json()

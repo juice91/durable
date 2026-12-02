@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Only the byte caps a sync segment applies inside its step changed (DocumentPolicy and the GitHub adapter read the configured document caps); no workflow, step name, step order or recorded step value changed."
+}

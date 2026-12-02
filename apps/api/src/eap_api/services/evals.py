@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator
 
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -513,6 +514,24 @@ class EvalService(AccessBound):
         self._suite_access(tenant_id, suite_id, "read")
         with _store_refusals():
             return self.store.list_cases(tenant_id, suite_id)
+
+    def add_starter_suite(
+        self, conn: Connection, tenant_id: str, workflow_id: str, *, name: str, description: str, evaluators: Any,
+        cases: list[dict[str, Any]],
+    ) -> str:
+        """A suite and its cases for a workflow the caller creates in `conn`'s transaction (so there is nothing yet
+        to check a right on, and no published version to check the inputs against). Returns the suite's id."""
+        store = EvalStore.in_transaction(conn)
+        with _store_refusals():
+            check_regex_evaluators(evaluators, "evaluators")
+            suite = store.create_workflow_suite(
+                tenant_id, workflow_id, name, description=description, evaluators=evaluators)
+            for case in cases:
+                if (problem := workflow_input_problem(None, case["name"], case["input"])) is not None:
+                    raise problem
+                check_regex_evaluators(case.get("evaluators"), "case.evaluators")
+                store.add_case(tenant_id, suite.id, case)
+        return str(suite.id)
 
     def add_case(
         self, tenant_id: str, suite_id: uuid.UUID, case: dict[str, Any], *, position: int | None,

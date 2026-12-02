@@ -100,6 +100,8 @@ Names are the platform's functional namespace (`agent.*`, `workflow.*`, `kb.*`, 
 | `webhook.trigger.get` | `trigger_id` | one trigger with its `config_hash`, status and publish-style warnings |
 | `webhook.trigger.events` | `trigger_id`, `limit?` | the trigger's lifecycle audit rows |
 | `webhook.delivery.list` / `.get` | `trigger_id?`, `outcome?`, `limit?` / `delivery_id` | authenticated deliveries: outcome, reason, size, skew, the run started (no body, no signature) |
+| `workflow.import.preview` | `content`, `format?`, `file_name?` | what importing an n8n or Dify file would create, and the [conversion report](workflows/import.md); creates nothing, and answers no secret value or e-mail address |
+| `workflow.import.resolution` | `workflow_id` | what is open in an imported workflow, the Architect's [outcome per item](workflows/import.md#ask-the-architect) with any tool proposal, and the imported and current drafts |
 | `approvals.list` | `status?`, `kind?`, `agent_id?`, `limit?`, `cursor?` | gated tool calls and workflow approval steps |
 | `scorer.list` | `limit?`, `offset?` | reusable scorers with the agents each is attached to |
 | `eval.suite.list` | `agent_id` or `workflow_id`, `include_archived?`, `limit?`, `offset?` | the target's test suites with their evaluators and case counts |
@@ -118,6 +120,8 @@ Names are the platform's functional namespace (`agent.*`, `workflow.*`, `kb.*`, 
 | `workflow.archive` | `workflow_id`, `archived?`, `force?` | archive or unarchive any workflow; pauses its schedules, refused (`runs_active`) while runs are queued or running unless `force` |
 | `workflow.run.start` | `workflow_id`, `input`, `version?`, `run_id?` | start a run (`run_id`, a version 4 UUID, makes a retry idempotent) |
 | `workflow.run.cancel` | `run_id` | cancel the run and its tree |
+| `workflow.import` | `content`, `attest`, `format?`, `file_name?`, `source?` | create drafts from an n8n or Dify file ([import](workflows/import.md)); stores no secret (people only); refused for a key restricted to listed ids |
+| `workflow.import.resolve` | `workflow_id`, `complete?` | [ask the Architect](workflows/import.md#ask-the-architect) to resolve the open items: it saves a draft and never publishes; refused for a restricted key, and not available to the Architect itself |
 | `workflow.schedule.set` | `workflow_id`, `name?`, `cron?`, `timezone?`, `input?`, `schedule_id?`, `active?` | create a schedule, or change / pause one |
 | `run.subscription.create` | `conversation_id`, `workflow_id` or `schedule_id`, `on?`, `enabled?` | wake the conversation's agent when a run of the source finishes |
 | `run.subscription.update` / `.delete` | `subscription_id`, `on?`, `enabled?` | change, pause or remove it |
@@ -129,6 +133,7 @@ Names are the platform's functional namespace (`agent.*`, `workflow.*`, `kb.*`, 
 | `settings.connection.create` | `name`, `config`, `credential_refs?`, `base_url?`, `kind?`, `enabled?` | register a connection (references only) |
 | `mcp.server.install` | `catalog_name`, `package_index?`, `remote_index?`, `name?`, `env?` | install a catalog entry |
 | `mcp.server.runtime` | `server_id`, `action` (`start` / `stop` / `restart`) | control a managed server's pod |
+| `mcp.server.connect`, `mcp.server.set_enabled` | `name`, `url`, `headers?` / `server_id`, `enabled` | the [built-in Architect's](architect.md#mcp-servers) own (a key gets `architect_only`) |
 | `approvals.decide` | `run_id`, `kind` (`tool` / `step`), `key`, `decision` (`approve` / `deny`), `comment?`, `resume_data?` | decide an approval of a run this key started (scope `approvals:own`) |
 | `webhook.trigger.create` | `name`, `workflow_id`, `version`, `preset`, `secrets`, `actions`, `description?`, `preset_config?`, `tolerance_seconds?`, `limits?` | create a **disabled** trigger; `secrets` are existing `secret:<name>` references, never values (`generate` is Studio-only); a restricted key cannot |
 | `webhook.trigger.update` | `trigger_id`, `changes`, `if_revision?` | change a trigger; a grant change returns it to `disabled` |
@@ -197,5 +202,5 @@ read the resource again before saving. See [concurrency.md](concurrency.md).
 
 The built-in Architect discovers these tools itself (`platform__list_capabilities`) and calls them as
 `control__<name with dots as underscores>`; the tools that change something ask the person for approval first, and
-`approvals.decide` and `agent.chat` are not available to it. Its audit actor is `architect-run:<run id>`. See
+`approvals.decide`, `agent.chat` and `workflow.import.resolve` are not available to it. Its audit actor is `architect-run:<run id>`. See
 [The Architect](architect.md#what-the-architect-can-operate).

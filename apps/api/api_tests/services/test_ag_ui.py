@@ -19,7 +19,7 @@ KEY = {"scope_kind": "agent", "scope_id": "a1", "external_thread_id": "th", "ext
 def make(cls=AgUiService, **over):
     parts = dict(engine=MagicMock(), run_store=MagicMock(), event_log=MagicMock(), ag_ui=MagicMock(),
                  approvals=MagicMock(), api_keys=MagicMock(), attachments=MagicMock(), feedback=MagicMock(),
-                 launcher=MagicMock())
+                 launcher=MagicMock(), model_probes=MagicMock())
     parts.update(over)
     return cls(*parts.values())
 

@@ -50,8 +50,8 @@ revision = :expected`), so two writers that read the same revision cannot both w
 ## Studio
 
 Studio remembers the last `revision` it read (or saved) per resource and sends it as `If-Match` on every
-edit. When a save is refused it shows 「這份內容已被他人修改」 with two actions: **重新載入** loads the
-current version into the editor and drops your local edits; **覆寫** resends your save on top of the
+edit. When a save is refused it shows "Someone else changed this" with two actions: **Reload** loads the
+current version into the editor and drops your local edits; **Overwrite** resends your save on top of the
 current version.
 
 ## Architect and MCP tools

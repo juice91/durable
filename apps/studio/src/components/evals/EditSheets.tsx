@@ -132,7 +132,7 @@ function formKey(form: CaseForm): string {
  * metadata and the case's own evaluators. */
 export function CaseSheet({ suite, record, onSaved, onDeleted, onClose }: CaseSheetProps) {
   const id = useId();
-  // `base` is what "unsaved" is measured against; 重新載入 after a 412 moves it to the current version.
+  // `base` is what "unsaved" is measured against; Reload after a 412 moves it to the current version.
   const [base, setBase] = useState(record);
   const initial = useMemo(() => caseForm(base), [base]);
   const [form, setForm] = useState<CaseForm>(initial);
@@ -327,7 +327,7 @@ function suiteKey(form: SuiteForm): string {
 /** The suite editor (`?edit=suite`): name, description and the evaluators every case runs. */
 export function SuiteSheet({ suite, onSaved, onClose }: SuiteSheetProps) {
   const id = useId();
-  // `base` is what "unsaved" is measured against; 重新載入 after a 412 moves it to the current version.
+  // `base` is what "unsaved" is measured against; Reload after a 412 moves it to the current version.
   const [base, setBase] = useState(suite);
   const initial = useMemo(() => suiteForm(base), [base]);
   const [form, setForm] = useState<SuiteForm>(initial);

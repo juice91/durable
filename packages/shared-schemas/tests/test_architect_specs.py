@@ -164,13 +164,10 @@ def test_compile_workflow_parallel_joins_at_the_next_step():
             allowlist())
 
 
-def test_compile_workflow_rejects_loops_and_unknown_placeholders():
-    for kind in ("loop", "foreach", "branch", "code", "approval"):
-        with pytest.raises(ValidationError):
+def test_compile_workflow_rejects_incomplete_steps_and_unknown_placeholders():
+    for kind in ("loop", "foreach", "branch", "code", "approval", "input", "todo", "evaluate"):
+        with pytest.raises(ValidationError):  # no code or evaluate kind; every other needs its fields
             wf([{"kind": kind, "id": "s1"}])
-    with pytest.raises(ValidationError):  # a branch of a parallel step may only be an agent step
-        wf([{"kind": "parallel", "id": "p", "branches": [
-            {"kind": "tool", "id": "a", "tool": "clock.now"}, {"id": "b", "agent": "writer", "prompt": "x"}]}])
     with pytest.raises(ValidationError):
         wf([{"kind": "agent", "id": "run_end", "agent": "writer", "prompt": "x"}])  # reserved
     with pytest.raises(ValidationError):

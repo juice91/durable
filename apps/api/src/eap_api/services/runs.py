@@ -23,6 +23,7 @@ from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.run_access import authorize_run
 from eap_api.services.run_cancel import RunCancelService
+from eap_api.services.run_failures import RunFailureReader
 from eap_api.ports import RunLauncher, RunWaitTimeout, StartedRun
 from eap_api.services.agent_archive import refuse_if_archived
 from eap_api.services.run_authoring import require_run_options
@@ -40,6 +41,7 @@ from eap_api.services.run_filters import (
 from eap_api.services.run_options import (
     DRAFT_HANDOFF_VERSION,
     check_spec_payload_size,  # noqa: F401 - re-exported
+    effective_model,
     resolve_run_options,
     same_options,
     version_row,
@@ -60,7 +62,7 @@ from eap_run_store import (
 from eap_run_store.chat_attachments import ATTACHMENT_CAPABILITIES_KEY
 from eap_run_store.cursor import MAX_CURSOR_LENGTH  # noqa: F401 - re-exported for the routes' query limits
 from eap_run_store.store import run_tags
-from eap_schemas import ModelRef, ModelSettings
+from eap_schemas import AgentSpec, ModelRef, ModelSettings
 
 log = logging.getLogger("eap_api")
 
@@ -354,6 +356,27 @@ class RunService(AccessBound):
         run = launch_recorded_run(self.db, self.launcher, self.run_store, tenant_id, run, created)
         return run, created
 
+    def start_snapshot_run(
+        self, tenant_id: str, agent_id: uuid.UUID, *, run_id: uuid.UUID, spec: dict[str, Any], input_text: str,
+    ) -> dict[str, Any]:
+        """A run of a published agent with a spec the platform narrowed for one task (the Architect resolving an
+        import): recorded like a draft test run, as the snapshot, never the agent's draft. The caller needs `run` on
+        the agent."""
+        acl.require(self._access, "run", "agent", str(agent_id))
+        agent = lock_agent(self.db, tenant_id, agent_id)
+        refuse_if_archived(agent)
+        parsed = AgentSpec.model_validate(spec)
+        snapshot = parsed.model_dump(mode="json")
+        check_spec_payload_size(snapshot, input_text)
+        trace_id, traceparent = current_trace_context()
+        recording = self.run_store.within(self.db)
+        recording.create_run(
+            tenant_id, agent_id, None, input_text, run_id, trace_id=trace_id, traceparent=traceparent,
+            draft_spec=snapshot, model_id=effective_model(parsed, None)[0],
+        )
+        run = get_run_or_404(recording, tenant_id, run_id)
+        return launch_recorded_run(self.db, self.launcher, self.run_store, tenant_id, run, True)
+
     def start_agent_run(
         self,
         tenant_id: str,
@@ -395,7 +418,10 @@ class RunService(AccessBound):
         run = self.require_run(tenant_id, run_id)
         chat = self.run_store.chat_usage(tenant_id, [run["id"]])
         recovery = recovery_for(self.launcher, [str(run["id"])])
-        return run_json(run, chat.get(str(run["id"])), recovery.get(str(run["id"]), 0))
+        shown = run_json(run, chat.get(str(run["id"])), recovery.get(str(run["id"]), 0))
+        # Whose problem a failed run is (eap_api.services.run_failures); the key is absent for every other run.
+        failure = RunFailureReader(self.db).failure_of(tenant_id, run)
+        return shown if failure is None else {**shown, "failure": failure}
 
     async def wait_for_run(
         self, tenant_id: str, run_id: uuid.UUID, *, timeout: float, poll_interval: float = 0.5

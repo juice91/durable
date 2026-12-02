@@ -21,6 +21,9 @@ Rules, first match wins:
     the rest of tests/ (tests/deploy is deploy-only), packages/db (its pytest plugin runs in every session), and any path no
     rule knows (config/, infrastructure/, scripts/, ...)                -> everything
   * a path inside a workspace member                                   -> that member and its dependents
+
+tests/scripts (the tests of the developer and import scripts) belongs to no member. It is selected by
+a full run, by a change to a member its tests import and by a change to the example script it runs.
 """
 
 from __future__ import annotations
@@ -36,6 +39,12 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# Tests of scripts/ and of one example script. They belong to no workspace member, so the members whose
+# change reruns them are listed here (kb_import imports eap_knowledge and eap_schemas; its live test serves
+# eap_api in process), with the one path under examples/ that they execute.
+SCRIPT_TESTS = "tests/scripts"
+SCRIPT_TEST_MEMBERS = ("eap-api", "eap-knowledge", "eap-schemas")
+SCRIPT_TEST_PREFIXES = ("examples/copilotkit-agui/scripts/",)
 NOTHING_PREFIXES = ("docs/", "apps/docs/", "site/", "examples/", "spikes/", ".planning/")
 STUDIO_FILES = {"package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc"}
 STUDIO_PREFIXES = ("apps/studio/",)
@@ -181,7 +190,9 @@ class Result:
 
 
 def classify(path: str, members: dict[str, Member]) -> tuple[str, str | None, str]:
-    """(kind, member name, reason) for one changed file; kind is nothing|studio|deploy|everything|member."""
+    """(kind, member name, reason) for one changed file; kind is nothing|studio|deploy|scripts|everything|member."""
+    if path.startswith(SCRIPT_TEST_PREFIXES) and not path.endswith(".md"):
+        return "scripts", None, "a script the script tests run"
     if path.startswith(NOTHING_PREFIXES) or path.endswith(".md"):
         return "nothing", None, "docs, examples or notes: no tests"
     if path.startswith(STUDIO_PREFIXES) or path in STUDIO_FILES:
@@ -220,6 +231,7 @@ def select(
     result = Result(changed_files=sorted(files), restricted_to=restrict_to)
     result.member_paths = {n: m.path for n, m in members.items()}
     seeds: dict[str, str] = {}
+    script_tests = False
     if force_full:
         result.full = True
         result.notes.append("full run requested")
@@ -235,6 +247,8 @@ def select(
             result.studio = True
         elif kind == "deploy":
             result.deploy = True
+        elif kind == "scripts":
+            script_tests = True
         elif kind == "member" and member:
             seeds.setdefault(member, f"changed ({path})")
     if result.full:
@@ -248,6 +262,9 @@ def select(
             candidates.extend(members[name].test_dirs)
     if result.deploy:
         candidates.append("tests/deploy")
+    script_tests = script_tests or result.full or any(m in result.members for m in SCRIPT_TEST_MEMBERS)
+    if script_tests and (root / SCRIPT_TESTS).is_dir():
+        candidates.append(SCRIPT_TESTS)
     if restrict_to is None:
         result.test_paths = candidates
     else:
