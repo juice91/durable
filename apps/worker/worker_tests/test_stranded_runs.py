@@ -113,7 +113,18 @@ def test_config_defaults_env_off_and_bad_values():
         "EAP_STRANDED_RUNS_SCHEDULE": "*/5 * * * * *", "EAP_STRANDED_RUNS_GRACE_SECONDS": "7",
         "EAP_STRANDED_RUNS_MISSING_GRACE_SECONDS": "9", "EAP_STRANDED_RUNS_LIMIT": "3",
     })
-    assert given.to_context() == {"grace_seconds": 7, "missing_grace_seconds": 9, "limit": 3}
+    assert given.to_context() == {
+        "grace_seconds": 7, "missing_grace_seconds": 9, "limit": 3,
+        "handoff_grace_seconds": 60, "handoff_attempts": 3, "handoff_limit": 20,
+    }
+    handoff = StrandedRunsConfig.from_env({
+        "EAP_STRANDED_RUNS_HANDOFF_GRACE_SECONDS": "15", "EAP_STRANDED_RUNS_HANDOFF_ATTEMPTS": "0",
+        "EAP_STRANDED_RUNS_HANDOFF_LIMIT": "2",
+    })
+    assert (handoff.handoff_grace_seconds, handoff.handoff_attempts, handoff.handoff_limit) == (15, 0, 2)
+    assert StrandedRunsConfig.from_context(handoff.to_context()) == handoff  # 0 attempts survives the context
+    with pytest.raises(SettingError):
+        StrandedRunsConfig.from_env({"EAP_STRANDED_RUNS_HANDOFF_GRACE_SECONDS": "5"})
     assert StrandedRunsConfig.from_env({"EAP_STRANDED_RUNS_SCHEDULE": "OFF"}).off
     with pytest.raises(StrandedRunsConfigError):
         StrandedRunsConfig.from_env({"EAP_STRANDED_RUNS_SCHEDULE": "often"})

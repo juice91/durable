@@ -88,6 +88,16 @@ def _core() -> list[Setting]:
                 "The same for a run that has no workflow at all.", minimum=1),
         _tuning(s, "EAP_STRANDED_RUNS_LIMIT", "int", 100, WORKER, "Most stranded runs finished per sweep.",
                 minimum=1, maximum=1000),
+        _tuning(s, "EAP_STRANDED_RUNS_HANDOFF_GRACE_SECONDS", "int", 60, WORKER,
+                "How long a recorded run must stay `queued` with no workflow before the sweep launches it as "
+                "recorded (a request that died between recording the run and handing it over). Also the pause "
+                "between two launch attempts of one run.", minimum=10),
+        _tuning(s, "EAP_STRANDED_RUNS_HANDOFF_ATTEMPTS", "int", 3, WORKER,
+                "Most launch attempts per recorded run; after them the run is closed as failed once "
+                "`EAP_STRANDED_RUNS_MISSING_GRACE_SECONDS` have passed. `0` turns the launch off (such a run is "
+                "closed as before).", minimum=0, maximum=20),
+        _tuning(s, "EAP_STRANDED_RUNS_HANDOFF_LIMIT", "int", 20, WORKER,
+                "Most recorded runs launched per sweep.", minimum=1, maximum=1000),
         _deploy(s, "EAP_SECRETS_KEY", "str", None, BOTH,
                 "Key that encrypts stored secrets (base64 of 32 random bytes).", secret=True),
         _deploy(s, "EAP_SECRETS_OLD_KEYS", "str", None, BOTH,
@@ -143,8 +153,10 @@ def _access() -> list[Setting]:
         _deploy(s, "EAP_IAM_MEMBERSHIP", "str", None, BOTH, "The membership source, at most one."),
         _deploy(s, "EAP_IAM_ALLOW_TRANSITIONAL", "str", None, BOTH,
                 "`1` accepts, in production, a policy under which every signed-in user is admin."),
-        _deploy(s, "EAP_AGENT_GRANTS_ENFORCE", "bool", False, BOTH,
-                "Enforce the [agent and workflow grants](iam.md) at run time."),
+        _deploy(s, "EAP_AGENT_GRANTS_ENFORCE", "bool", None, BOTH,
+                "Enforce the [agent and workflow grants](iam.md) at run time. `0` turns it off, with a warning at "
+                "start in production under a policy that keeps grants.",
+                default_note="on under a policy that keeps grants (`openfga`), off under `openaccess`"),
         _deploy(s, "EAP_STUDIO_AUTH", "str", None, ("studio",),
                 "How Studio signs people in: `local`, `zitadel` or `access` ([admin account](admin-account.md))."),
         _deploy(s, "EAP_REQUIRE_IF_MATCH", "bool", False, API,

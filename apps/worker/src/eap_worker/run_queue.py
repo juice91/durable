@@ -31,11 +31,11 @@ from contextlib import contextmanager
 from typing import Any
 
 from dbos import DBOS, SetEnqueueOptions, SetWorkflowID
-from dbos._core import ActiveWorkflowById
 
 from eap_schemas.run_queue import LEGACY_RUN_QUEUE_NAME, RUN_QUEUE_NAME, run_queue_partition_key
 
 from eap_worker.config import run_queue_limits
+from eap_worker.dbos_private import ActiveWorkflowById, get_active_workflows, set_active_workflows
 
 __all__ = ["install", "link_child", "parked", "register_run_queues", "run_queue_limits", "start_run"]
 
@@ -102,11 +102,11 @@ _active: _ParkableWorkflows | None = None
 def install(dbos: Any) -> None:
     """Make this process's queue counts skip parked runs. After DBOS(...), before DBOS.launch()."""
     global _active
-    current = getattr(dbos, "_active_workflows_set", None)
+    current = get_active_workflows(dbos)
     if type(current) is not ActiveWorkflowById:
         raise RuntimeError("this DBOS version keeps running workflows differently: eap_worker.run_queue must follow it")
     _active = _ParkableWorkflows()
-    dbos._active_workflows_set = _active
+    set_active_workflows(dbos, _active)
 
 
 @contextmanager

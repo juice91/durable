@@ -22,7 +22,9 @@ ARGS = {"method": "POST", "url": "https://hooks.example.com/x", "headers": {"Aut
 def engine(monkeypatch):
     fake = FakeGrantEngine()
     grants.set_policy_engine(fake)
-    monkeypatch.setenv("EAP_AGENT_GRANTS_ENFORCE", "1")
+    # S-1 stays closed without the switch: `openfga` selected, EAP_AGENT_GRANTS_ENFORCE unset.
+    monkeypatch.setenv("EAP_IAM_POLICY", "openfga")
+    monkeypatch.delenv("EAP_AGENT_GRANTS_ENFORCE", raising=False)
     yield fake
     grants.set_policy_engine(None)
 
@@ -70,7 +72,7 @@ def test_a_direct_tool_run_uses_the_secrets_stored_on_it_at_start(worker, client
 
 
 def test_a_direct_tool_run_is_unchanged_while_enforcement_is_off(worker, client, tenant, engine, outbound, monkeypatch):
-    monkeypatch.delenv("EAP_AGENT_GRANTS_ENFORCE")
+    monkeypatch.setenv("EAP_AGENT_GRANTS_ENFORCE", "0")  # the explicit opt-out under openfga
     run_id, content = _tool_run(worker, client, tenant)
     assert "error" not in content and len(outbound) == 1
     assert worker.run_store.get_grant_set(tenant, run_id) is None

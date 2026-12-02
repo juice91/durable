@@ -212,6 +212,9 @@ def validate_startup(settings: WorkerSettings) -> None:
 
     from eap_worker.config import embedding_endpoint_problem
 
+    from eap_iam import log_enforcement_warning
+
+    log_enforcement_warning()  # explicit EAP_AGENT_GRANTS_ENFORCE=0 in production under a grant-keeping policy
     _kb_ingest.validate_settings()
     _observational.max_active_observation_tokens()
     check_exact_search_max_chunks()

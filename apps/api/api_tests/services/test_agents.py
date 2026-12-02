@@ -207,7 +207,8 @@ def _secret_run_service(access, *, created=True, stored=None):
 
 
 def test_a_tool_run_stores_the_secrets_its_starter_may_grant(monkeypatch):
-    monkeypatch.setenv("EAP_AGENT_GRANTS_ENFORCE", "1")
+    monkeypatch.setenv("EAP_IAM_POLICY", "openfga")  # no EAP_AGENT_GRANTS_ENFORCE: openfga enforces by default
+    monkeypatch.delenv("EAP_AGENT_GRANTS_ENFORCE", raising=False)
     svc, store, _launcher, args = _secret_run_service(_grant_holder("mine"))
     run_id = uuid.uuid4()
     svc.start_run(TENANT, "http.request", args, run_id)
@@ -226,6 +227,20 @@ def test_a_tool_run_stores_no_grant_set_when_nothing_is_enforced(monkeypatch, en
     svc.start_run(TENANT, "http.request", args, None)
     assert "grant_set" not in store.create_tool_run.call_args.kwargs
     assert all(c.args[0] != "grant_use" for c in access.allowed.call_args_list)
+
+
+@pytest.mark.parametrize("policy,switch,stores", [
+    ("openfga", None, True), ("openaccess", None, False), ("openfga", "0", False), ("openfga", "1", True),
+])
+def test_a_tool_run_grant_set_follows_the_policy_unless_the_switch_is_explicit(monkeypatch, policy, switch, stores):
+    monkeypatch.setenv("EAP_IAM_POLICY", policy)
+    if switch is None:
+        monkeypatch.delenv("EAP_AGENT_GRANTS_ENFORCE", raising=False)
+    else:
+        monkeypatch.setenv("EAP_AGENT_GRANTS_ENFORCE", switch)
+    svc, store, _launcher, args = _secret_run_service(_grant_holder("mine"))
+    svc.start_run(TENANT, "http.request", args, uuid.uuid4())
+    assert ("grant_set" in store.create_tool_run.call_args.kwargs) is stores
 
 
 def test_a_retry_may_not_start_a_run_holding_secrets_the_caller_may_not_grant(monkeypatch):

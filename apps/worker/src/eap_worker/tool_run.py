@@ -298,7 +298,7 @@ async def _tool_run_body(run_id: str, tenant_id: str, tool_id: str, input_json: 
             run_id, tenant_id, "end", "run_failed",
             {"status": status, "error": failure.error, "error_code": failure.code},
         )
-        await finish_run_step(run_id, tenant_id, status, None, failure.error)
+        status = await finish_run_step(run_id, tenant_id, status, None, failure.error) or status
         await record_spans(run_id, tenant_id)
         return {"status": status, "error": failure.error, "error_code": failure.code}
     finally:

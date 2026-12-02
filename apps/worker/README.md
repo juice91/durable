@@ -33,6 +33,19 @@ doubling from 0.5 s: about a minute of waiting. Any other error fails at once. D
 the retries change no step layout. Add `**DB_STEP_RETRY` (`eap_worker.db_retry`) only to a step that a second
 execution cannot duplicate anything of; never to one that calls a model, a tool or another service.
 
+**Lost hand-offs.** The API records a run (one commit) and then enqueues its workflow, so a crash between the two leaves
+a `queued` run with no workflow. `eap.stranded_runs` launches it as recorded (what a client's retry does; the workflow id
+is the run id, so a retry or another tick attaches to the one workflow) once it has been quiet for
+`EAP_STRANDED_RUNS_HANDOFF_GRACE_SECONDS` (60), and before `_MISSING_GRACE_SECONDS` closes it: kinds `agent`,
+`workflow`, `tool`, `eval` and `kb_ingest`, from the row alone (`eap_run_store.handoff_relaunch`, enqueued by
+`eap_worker.run_handoff` through a `DBOSClient`, as the API's launcher does: the worker cannot import `eap_api`, and
+`tests/ci/test_handoff_relaunch_parity.py` keeps the two equal). Each attempt is audited (`run.handoff_relaunch`) and
+counted from that audit row; `_HANDOFF_ATTEMPTS` (3) per run, `_HANDOFF_LIMIT` (20) per tick, one grace between two
+attempts of a run. Never launched: a run with a cancel request, a child run, a scheduled run, a run another sweep starts
+(external clients, run subscriptions, agent messages), a `kb_source_sync` run (its request's retry starts it), a run
+whose agent or workflow version is gone. What is not launched, or still has no workflow after the attempts, is finished
+as below.
+
 **Stranded runs.** A run whose workflow ended without finishing it (an outage longer than the retries, an `ERROR`,
 `CANCELLED` or `MAX_RECOVERY_ATTEMPTS_EXCEEDED` workflow, or none at all) is finished by the scheduled
 `eap.stranded_runs`: `failed` with `error_code` `run_stranded`, or `needs_attention` while a side effect's outcome is
@@ -41,7 +54,8 @@ by `system:stranded-runs`), and a knowledge base ingest or source sync leaves it
 Live workflows (`PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED`) are never touched, nor is a `SUCCESS` one, a run
 with a heartbeat or change inside the grace, a cancel `eap.cancel_reconcile` finishes, an absent child of an
 unfinished run, or a queued run another sweep still starts. Settings:
-`EAP_STRANDED_RUNS_SCHEDULE`, `_GRACE_SECONDS` (300), `_MISSING_GRACE_SECONDS` (900), `_LIMIT`
+`EAP_STRANDED_RUNS_SCHEDULE`, `_GRACE_SECONDS` (300), `_MISSING_GRACE_SECONDS` (900), `_LIMIT`, `_HANDOFF_GRACE_SECONDS`
+(60), `_HANDOFF_ATTEMPTS` (3; 0 turns the launch off), `_HANDOFF_LIMIT` (20)
 ([docs/configuration-tuning.md](../../docs/configuration-tuning.md)).
 
 The first sweep after an upgrade also finishes the runs that were already stranded. The API and the workers must use
@@ -255,6 +269,14 @@ warning) by the next worker that starts.
 session uses a private DBOS system schema and a freshly migrated `eap_app` schema (the `eap_db`
 pytest plugin), and drops both. `test_live_litellm.py` runs only when
 `EAP_LITELLM_API_KEY` or `LITELLM_API_KEY` is set.
+
+## Upgrading DBOS
+
+The worker uses a few private DBOS symbols (the running-workflow registry, `_recover_pending_workflows`, some error
+classes). `eap_worker/dbos_private.py` names each with its reason, and `worker_tests/test_dbos_private.py` pins their
+shape, so `dbos` is capped below the next minor in `pyproject.toml`. To upgrade: raise the bound, run
+`uv run pytest -p no:eap_db -q apps/worker/worker_tests/test_dbos_private.py`, fix what it names, then run the recovery
+suite (`tests/recovery`, Postgres needed).
 
 ## Crash hook
 

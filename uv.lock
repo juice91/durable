@@ -1357,7 +1357,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dbos", extras = ["otel"], specifier = ">=3.5.0" },
+    { name = "dbos", extras = ["otel"], specifier = ">=3.5.0,<3.6" },
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "eap-agent-runtime", editable = "packages/agent-runtime" },
     { name = "eap-blob-store", editable = "packages/blob-store" },

@@ -43,7 +43,6 @@ import uuid
 from typing import Any
 
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
-from dbos._error import DBOSAwaitedWorkflowCancelledError  # not re-exported by dbos
 from pydantic_ai import RunContext, ToolFailed
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ToolCallPart
@@ -79,6 +78,7 @@ from eap_worker.db_retry import DB_STEP_RETRY
 from eap_worker import run_queue
 from eap_worker.agent_tools import GRACE_SECONDS, bounded_output
 from eap_worker.crash import crash_point
+from eap_worker.dbos_private import DBOSAwaitedWorkflowCancelledError
 from eap_worker.derived_runs import DERIVED_RUN_MESSAGE, adopting
 from eap_worker.runtime import get_runtime
 

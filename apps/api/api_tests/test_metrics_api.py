@@ -296,6 +296,49 @@ def test_run_list_drill_down(seeded):
     assert many.status_code == 422
 
 
+_EVENT_INDEXES = (
+    "ix_execution_events_tenant_run",
+    "ix_execution_events_tenant_type_ts",
+    "execution_events_pkey",
+    "uq_run_event_key",
+)
+
+
+def _event_plan_is_index_served(plan_text: str) -> bool:
+    """True when every access to execution_events in an EXPLAIN plan is index-served: a plain
+    "Index (Only) Scan using <event index>", or a "Bitmap Heap Scan on execution_events" with at least
+    one "Bitmap Index Scan on <event index>" child. A bitmap child is named by its index alone (no
+    table), so it is recognised by the index name. Any Seq Scan on execution_events fails."""
+    lines = plan_text.splitlines()
+    heap = [ln for ln in lines if " on execution_events" in ln and "Bitmap Index Scan" not in ln]
+    if not heap:
+        return False
+    names = "|".join(_EVENT_INDEXES)
+    for ln in heap:
+        if not re.search(rf"(Bitmap Heap Scan|Index (Only )?Scan using ({names}))\b", ln):
+            return False
+    if any("Bitmap Heap Scan on execution_events" in ln for ln in heap):
+        return any(re.search(rf"Bitmap Index Scan on ({names})\b", ln) for ln in lines)
+    return True
+
+
+def test_event_plan_classification():
+    plain = "Index Scan using ix_execution_events_tenant_run on execution_events e  (cost=0.1..8.2 rows=1)"
+    assert _event_plan_is_index_served(plain)
+    for index in _EVENT_INDEXES:
+        bitmap = (
+            "Bitmap Heap Scan on execution_events e  (cost=4.3..12.0 rows=3)\n"
+            f"  ->  Bitmap Index Scan on {index}  (cost=0.0..4.3 rows=3)"
+        )
+        assert _event_plan_is_index_served(bitmap), index
+    assert not _event_plan_is_index_served("Seq Scan on execution_events e  (cost=0.0..99.0 rows=5000)")
+    # A bitmap heap scan whose child is an index of another table is not event-index-served.
+    assert not _event_plan_is_index_served(
+        "Bitmap Heap Scan on execution_events e\n  ->  Bitmap Index Scan on ix_runs_tenant_created"
+    )
+    assert not _event_plan_is_index_served("Index Scan using ix_runs_tenant_created on runs r")
+
+
 def test_queries_use_the_tenant_indexes(pg, tenant_of):
     """With realistic statistics (5000 runs and 20000 requests of another tenant, ANALYZEd), the
     run side scans a tenant-prefixed runs index and the usage side the 0008 request indexes."""
@@ -363,15 +406,7 @@ def test_queries_use_the_tenant_indexes(pg, tenant_of):
     # (tenant_id, type, …), the (run_id, seq) primary key or uq_run_event_key (run_id, event_key).
     # Which one wins depends on statistics (an empty tenant makes them cost the same), so assert
     # only that it is one of those, never a scan. No index is missing.
-    events = [line for line in runs_plan.splitlines() if " on execution_events" in line]
-    event_indexes = (
-        "ix_execution_events_tenant_run|ix_execution_events_tenant_type_ts|execution_events_pkey|uq_run_event_key"
-    )
-    assert events and all(
-        re.search(rf"(Bitmap Heap Scan|Index (Only )?Scan using ({event_indexes}))", line) for line in events
-    ), runs_plan
-    if any("Bitmap Heap Scan on execution_events" in line for line in events):
-        assert re.search(rf"Bitmap Index Scan on ({event_indexes})", runs_plan), runs_plan
+    assert _event_plan_is_index_served(runs_plan), runs_plan
     usage_plan = plan(usage_sql)
     assert "ix_run_model_requests_tenant_" in usage_plan and "Seq Scan" not in usage_plan, usage_plan
     model_plan = plan(model_sql)

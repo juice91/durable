@@ -107,7 +107,8 @@ def start_run(
     """Insert the run idempotently (client run_id), then enqueue its workflow (durability rule 1).
 
     201 when this call created the run, 200 when the same tenant already has it. The enqueue is
-    attempted in both cases, so a crash between insert and enqueue heals when the client retries;
+    attempted in both cases, so a crash between insert and enqueue heals when the client retries (and, when it
+    does not, the worker's stranded-runs sweep launches the recorded run after a short grace: eap_worker.stranded_runs);
     DBOS attaches a repeated workflow_id to the existing workflow. A run without a conversation;
     conversation turns start through POST /conversations/{id}/runs.
 

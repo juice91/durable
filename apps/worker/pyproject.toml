@@ -31,7 +31,9 @@ dependencies = [
     # The model price override file and cost arithmetic (shared by the worker and the API).
     "eap-pricing",
     "pydantic-ai-slim[anthropic,dbos,openai]>=2.67.0",
-    "dbos[otel]>=3.5.0",
+    # Capped below the next minor: the worker uses private DBOS symbols, pinned by
+    # worker_tests/test_dbos_private.py (eap_worker.dbos_private lists them). See README, "Upgrading DBOS".
+    "dbos[otel]>=3.5.0,<3.6",
     # MCP tools in agents (task 3.5): the MCP client Pydantic AI's [mcp] extra builds on.
     "fastmcp-slim[client]>=3.3.0,<5",
     # Checks a model's MCP tool arguments against the tool's JSON schema before any call.

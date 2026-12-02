@@ -218,7 +218,9 @@ def launch_recorded_run(
 
     Enqueues exactly what the stored row says (hand-off contract), so a retry starts the recorded
     run, whether or not this request created the row: DBOS attaches a repeated workflow_id to the
-    existing workflow, so a crash between insert and enqueue heals when the client retries.
+    existing workflow, so a crash between insert and enqueue heals when the client retries. When none comes, the
+    worker's sweep makes this same enqueue from the row (eap_worker.run_handoff) once the run has been `queued` with no
+    workflow for a short grace; one workflow per run id keeps a retry and the sweep from starting it twice.
 
     Same semantics as tool runs (POST /tools/{id}/runs). This request owns the hand-off of a row it
     created, or of one an earlier failed hand-off left failed and it re-queues now. A failed
@@ -312,7 +314,8 @@ class RunService(AccessBound):
 
         `(run, created)`: created when this call inserted the run, not when the tenant already had it. The
         enqueue is attempted in both cases, so a crash between insert and enqueue heals when the client
-        retries. The request's trace id and traceparent are stored on the run."""
+        retries, or else when the worker's stranded-runs sweep launches the recorded run
+        (eap_run_store.handoff_relaunch). The request's trace id and traceparent are stored on the run."""
         acl.require(self._access, "run", "agent", str(agent_id))
         require_run_options(
             self._access, "agent", str(agent_id), version=version, model=model, model_settings=model_settings

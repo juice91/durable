@@ -143,12 +143,14 @@ def create_app(database_url: str | None = None) -> FastAPI:
     """
     from eap_api.auth import AUTH_MODE_DEV
     from eap_api.cors import PathScopedCORSMiddleware, agui_cors_origins_from_env, loopback_cors_origins_from_env
-    from eap_iam import check_iam
+    from eap_iam import check_iam, log_enforcement_warning
 
     # EAP_AUTH_MODE is `dev` (the loopback dev bearer plus keys), `production` or the deprecated `api_key` (tenant
     # API keys on /api/v1/ag-ui/* only). Unset, unknown, no identity provider or no single policy engine refuses to
     # start (eap_iam.require_iam_configured); the plug-ins are built once the database engine exists, below.
     mode = check_iam().mode
+    # An explicit EAP_AGENT_GRANTS_ENFORCE=0 in production under a grant-keeping policy starts, with a warning.
+    log_enforcement_warning()
     # A malformed EAP_WEBHOOK_BASE_URL, or a public hook path (EAP_WEBHOOK_PUBLIC=true) under the forgeable dev bearer, fails startup.
     from eap_api.inbound_guard import check_webhook_startup
 

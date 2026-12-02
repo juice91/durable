@@ -245,11 +245,6 @@ from decimal import Decimal
 from typing import Any
 
 from dbos import DBOS, SetWorkflowID
-from dbos._error import (  # not re-exported by dbos
-    DBOSAwaitedWorkflowCancelledError,
-    DBOSWorkflowCancelledError,
-    DBOSWorkflowConflictIDError,
-)
 from pydantic import ValidationError
 from sqlalchemy import text
 
@@ -350,6 +345,11 @@ from eap_worker.config import (
     WORKFLOW_RUN_NAME,
 )
 from eap_worker.crash import crash_point
+from eap_worker.dbos_private import (
+    DBOSAwaitedWorkflowCancelledError,
+    DBOSWorkflowCancelledError,
+    DBOSWorkflowConflictIDError,
+)
 from eap_worker.eval_run import run_judge
 from eap_worker.grants import ensure_grant_set
 from eap_worker.guarded_call import ToolPolicy
@@ -2525,9 +2525,9 @@ async def _workflow_body(
         {**(failure.data or {}), "status": failure.status, "error": failure.error, "error_code": failure.code,
          "step_id": failed_step},
     )
-    await finish_run_step(run_id, tenant_id, failure.status, None, failure.error)
+    status = await finish_run_step(run_id, tenant_id, failure.status, None, failure.error) or failure.status
     await record_spans(run_id, tenant_id)
-    return {"status": failure.status, "error": failure.error, "error_code": failure.code, "step_id": failed_step}
+    return {"status": status, "error": failure.error, "error_code": failure.code, "step_id": failed_step}
 
 
 @DBOS.workflow(name=WORKFLOW_BRANCH_NAME)
