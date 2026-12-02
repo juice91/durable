@@ -98,3 +98,15 @@ def test_api_server_addresses_are_substituted_by_up_sh() -> None:
     assert "get endpoints kubernetes" in up and "EAP_MCP_API_SERVER_CIDRS" in up and "EAP_MCP_API_SERVER_PORTS" in up
     assert re.search(r"get svc kubernetes", up)
     assert "EAP_MCP_API_SERVER_CIDRS" in (K8S / "configmap.yaml").read_text()
+
+
+def test_the_committed_cluster_scoped_names_are_the_default_instances_names() -> None:
+    """deploy/scripts/lib.sh renames these for another namespace; the runtime derives the same names from
+    EAP_MCP_PLATFORM_NAMESPACE (k8s_models.tenant_role_name, namespace_prefix). The committed ones are the default's."""
+    from eap_mcp_runtime import k8s_models as m
+
+    items = docs("rbac-mcp.yaml")
+    roles = by_kind(items, "ClusterRole")
+    assert {m.tenant_role_name(m.DEFAULT_PLATFORM_NAMESPACE), m.tenant_role_name(m.DEFAULT_PLATFORM_NAMESPACE, read=True)} <= set(roles)
+    (policy,) = by_kind(items, "ValidatingAdmissionPolicy").values()
+    assert f"startsWith('{m.namespace_prefix(m.DEFAULT_PLATFORM_NAMESPACE)}')" in yaml.safe_dump(policy).replace("''", "'")

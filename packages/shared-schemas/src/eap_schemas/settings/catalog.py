@@ -245,6 +245,10 @@ def _models() -> list[Setting]:
                 default_note="`config/model-prices.json`"),
         _deploy(s, "EAP_ALLOWED_TOOLS", "str", None, BOTH,
                 "Built-in tools that may be used. Set and empty allows none.", default_note="unset allows all of them"),
+        _deploy(s, "EAP_HTTP_UNSAFE_ALLOW_HOSTS", "str", None, BOTH,
+                "Hosts (`host` or `host:port`, comma-separated) the tool [`http.request_unsafe`](tools/http-request-unsafe.md) "
+                "may reach, over http or https, private addresses included. **Credentials sent over http are plaintext.** "
+                "Development and test deployments only.", default_note="unset: the tool does not exist"),
     ]
 
 
@@ -388,6 +392,9 @@ def _mcp() -> list[Setting]:
         _deploy(s, "EAP_MCP_API_SERVER_CIDRS", "str", None, BOTH,
                 "Addresses of the Kubernetes API a managed server's runtime reaches."),
         _deploy(s, "EAP_MCP_API_SERVER_PORTS", "str", None, BOTH, "Its ports.", default_note="443 and 6443"),
+        _deploy(s, "EAP_MCP_PLATFORM_NAMESPACE", "str", "pydanticos", BOTH,
+                "The namespace this instance runs in; names its MCP cluster roles and tenant namespaces "
+                "(`mcp-<namespace>-tenant-*`, `mcp-tenant-*` for the default). Set by `up.sh --namespace`."),
         _deploy(s, "EAP_MCP_API_SERVICE_ACCOUNT", "str", "pydanticos-mcp-api", BOTH, "The API's service account."),
         _deploy(s, "EAP_MCP_WORKER_SERVICE_ACCOUNT", "str", "pydanticos-mcp-worker", BOTH,
                 "The worker's service account."),

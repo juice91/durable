@@ -401,6 +401,11 @@ generated:
     scope: agent
     side_effect: true
     writable_by_architect: true
+  - id: http.request_unsafe
+    requires_approval: true
+    scope: agent
+    side_effect: true
+    writable_by_architect: true
   - id: json.query
     requires_approval: false
     scope: agent
@@ -503,7 +508,7 @@ generated:
     writable_by_architect: true
   - id: workflow.return
     requires_approval: false
-    scope: workflow
+    scope: workflow_only
     side_effect: false
     writable_by_architect: true
   - id: workflow.run.result

@@ -5,7 +5,8 @@
  * version (or nothing is published yet), "Review changes" (draft vs live, by step and raw JSON) and
  * "Publish vN+1" behind a confirmation dialog. The compare is canonical, so key order never counts.
  */
-import React, { useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { ApiError, ConflictError } from "@/lib/api";
 import {
   canonicalJson,
@@ -14,7 +15,17 @@ import {
   summarizeChanges,
   type WorkflowChanges,
 } from "@/lib/workflowDraft";
-import { getWorkflow, publishWorkflow, type PublishedWorkflowVersion, type Workflow, type WorkflowVersion } from "@/lib/workflows";
+import { routes } from "@/lib/routes";
+import {
+  getWorkflow,
+  getWorkflowPublishCheck,
+  publishWorkflow,
+  type PublishedWorkflowVersion,
+  type Workflow,
+  type WorkflowAgentDraft,
+  type WorkflowPublishCheck,
+  type WorkflowVersion,
+} from "@/lib/workflows";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { Button } from "@/components/ui/Button";
 import { Sheet, SheetBody, SheetContent, SheetHeader } from "@/components/ui/Sheet";
@@ -22,6 +33,7 @@ import { toast } from "@/components/ui/Toaster";
 import { PublishWarnings } from "@/components/agents/PublishWarnings";
 import { sideBySideRows } from "@/components/agents/VersionCompare";
 import { publishWarningsOf } from "@/components/agents/agentCapabilities";
+import { PublishAgentsChoice } from "./PublishAgentsChoice";
 
 export const NOT_PUBLISHED_TEXT = "Not published yet: this workflow has a draft only. Publish it to run it.";
 
@@ -111,6 +123,29 @@ function ReviewSheet({ workflow, live, changes, onClose, onPublish, canPublish }
   );
 }
 
+/** The publish check could not be read: publishing is still offered, and the API refuses what it must. */
+const NO_CHECK: WorkflowPublishCheck = { unpublished_agents: [], unpublished_agent_drafts: [] };
+
+function AgentLink({ agentId, children }: { agentId: string; children: React.ReactNode }) {
+  return <Link href={routes.agentTab(agentId, "editor")} className="underline underline-offset-4">{children}</Link>;
+}
+
+function AgentDraftsNote({ drafts }: { drafts: readonly WorkflowAgentDraft[] }) {
+  if (drafts.length === 0) return null;
+  return (
+    <p data-testid="publish-agent-drafts">
+      These agents have newer drafts that stay drafts; runs use the published version:{" "}
+      {drafts.map((a, i) => (
+        <React.Fragment key={a.agent_id}>
+          {i > 0 ? ", " : null}
+          <AgentLink agentId={a.agent_id}>{a.name} (v{a.published_version})</AgentLink>
+        </React.Fragment>
+      ))}
+      .
+    </p>
+  );
+}
+
 export interface WorkflowDraftBarProps {
   workflow: Workflow;
   /** The latest published version, or null when none is published. */
@@ -129,6 +164,28 @@ export function WorkflowDraftBar({ workflow, live, onChanged, canPublish = true 
   const [notice, setNotice] = useState<string | null>(null);
   const [published, setPublished] = useState<PublishedWorkflowVersion | null>(null);
   const publishRef = useRef<HTMLButtonElement>(null);
+  // The agents the draft runs, read when the dialog opens (null: being read).
+  const [check, setCheck] = useState<WorkflowPublishCheck | null>(null);
+  const [publishAgents, setPublishAgents] = useState(true);
+  const asked = useRef(0);
+
+  const readCheck = useCallback(async () => {
+    const ticket = ++asked.current;
+    const found = await getWorkflowPublishCheck(workflow.id).catch(() => NO_CHECK);
+    if (ticket === asked.current) setCheck(found);
+  }, [workflow.id]);
+
+  useEffect(() => {
+    if (!confirming) return;
+    setCheck(null);
+    setPublishAgents(true);
+    void readCheck();
+    return () => {
+      asked.current += 1;
+    };
+  }, [confirming, readCheck]);
+
+  const unpublished = check?.unpublished_agents ?? [];
 
   const draft = workflow.draft_spec;
   const dirty = draftDiffers(draft, live?.spec);
@@ -151,7 +208,7 @@ export function WorkflowDraftBar({ workflow, live, onChanged, canPublish = true 
         onChanged();
         return;
       }
-      const result = await publishWorkflow(workflow.id);
+      const result = await publishWorkflow(workflow.id, { publishAgents: unpublished.length > 0 && publishAgents });
       setConfirming(false);
       setReviewing(false);
       setNotice(null);
@@ -169,18 +226,36 @@ export function WorkflowDraftBar({ workflow, live, onChanged, canPublish = true 
         onChanged();
       } else {
         setError(err instanceof ApiError && err.message ? `Could not publish: ${err.message}` : "Could not publish the workflow. Try again.");
+        // The agents may have changed since the dialog opened: read them again, so the choice shows them.
+        if (err instanceof ApiError && err.status === 422) void readCheck();
       }
     } finally {
       setBusy(false);
     }
   };
 
-  const publishedWarnings = published ? publishWarningsOf(published) : [];
+  const publishedWarnings = published
+    ? [
+        ...publishWarningsOf(published),
+        ...(published.published_agents ?? []).flatMap((a) => publishWarningsOf(a).map((w) => ({ ...w, message: `${a.name}: ${w.message}` }))),
+      ]
+    : [];
   return (
     <>
       {published ? (
         <div role="status" data-testid="workflow-published-notice" className="space-y-2 border-b border-border bg-muted px-4 py-2 text-label text-foreground md:px-6">
           <p>Published v{published.version}.</p>
+          {published.published_agents?.length ? (
+            <p>
+              Also published:{" "}
+              {published.published_agents.map((a, i) => (
+                <React.Fragment key={a.agent_id}>
+                  {i > 0 ? ", " : null}
+                  <AgentLink agentId={a.agent_id}>{a.name} v{a.version}</AgentLink>
+                </React.Fragment>
+              ))}
+            </p>
+          ) : null}
           <PublishWarnings warnings={publishedWarnings} />
         </div>
       ) : null}
@@ -217,10 +292,19 @@ export function WorkflowDraftBar({ workflow, live, onChanged, canPublish = true 
             <div className="space-y-2" data-testid="workflow-publish-confirm">
               <p>{live ? `Live v${live.version} will be replaced for new runs by the draft: ${countsLine(changes)}.` : "The draft becomes the first published version."}</p>
               {live ? <ChangeSummary changes={changes} live /> : null}
+              {check === null ? <p role="status">Checking the agents this workflow runs…</p> : null}
+              <PublishAgentsChoice
+                agents={unpublished.map((a) => ({ key: a.agent_id, name: a.name, agentId: a.agent_id }))}
+                checked={publishAgents}
+                onChange={setPublishAgents}
+                disabled={busy}
+              />
+              <AgentDraftsNote drafts={check?.unpublished_agent_drafts ?? []} />
               <p>A published version never changes. Any publish warnings are shown after it is published.</p>
             </div>
           }
           confirmLabel={`Publish v${nextVersion}`}
+          confirmDisabled={check === null || (unpublished.length > 0 && !publishAgents)}
           busy={busy}
           error={error}
           onConfirm={() => void publish()}

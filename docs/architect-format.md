@@ -332,7 +332,7 @@ answer 422 with `code` unless noted.
 | `version_mismatch` (409) | the page: `expected_version` is not the latest version |
 | `revision_mismatch` | the tools: someone else changed the draft during the save |
 | `needs_confirmation` | the tools: the latest version was edited by hand; call again with `confirm` only after the person agrees (a status, not an error) |
-| `agent_not_published` | publishing a workflow whose agent has no published version |
+| `agent_not_published` | publishing a workflow whose agent has no published version, without [publishing it too](workflows/authoring.md#publishing-with-draft-agents) |
 
 Publishing then applies the platform's own checks to the compiled spec (tool inputs, sub-workflows, limits, open todo
 items).

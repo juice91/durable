@@ -2,7 +2,7 @@
 
 import { PermissionNotice } from "@/components/access/PermissionNotice";
 import { useCan } from "@/lib/permissions";
-import React, { useId, useMemo, useState } from "react";
+import React, { useId, useState } from "react";
 import Link from "next/link";
 import { PublishWarnings } from "@/components/agents/PublishWarnings";
 import { Button } from "@/components/ui/Button";
@@ -23,6 +23,7 @@ import {
 } from "@/lib/architect";
 import { routes } from "@/lib/routes";
 import { DrafterFailure } from "./ArchitectModel";
+import { agentTools, toolGroups, ToolGroups } from "./ToolGroups";
 import { Select } from "@/components/ui/Select";
 
 const labelClass = "mb-1 block text-label font-medium text-foreground";
@@ -53,7 +54,7 @@ export interface ArchitectFormProps {
 function limitToOptions(spec: ArchitectAgentSpec, options: ArchitectOptions | null): AgentFormValues {
   const form = specToForm(spec);
   if (!options) return form;
-  const tools = new Set(options.tools.map((tool) => tool.id));
+  const tools = new Set(agentTools(options.tools).map((tool) => tool.id));
   const kbs = new Set(options.knowledge_bases.map((kb) => kb.id));
   const mcp = new Set(options.mcp_servers.flatMap((server) => server.tools.map((tool) => `${server.name}\u0000${tool}`)));
   const models = new Set(options.models.map((model) => model.id));
@@ -102,7 +103,23 @@ export function ArchitectForm({ options, source, onSaved, onReload }: ArchitectF
   const maySave = existing ? mayEditThis : mayCreate;
   const mayPublish = existing ? mayPublishThis : mayCreate;
   const canSave = form.name.trim() !== "" && form.instructions.trim() !== "" && !saving;
-  const approvalTools = useMemo(() => new Set((options?.tools ?? []).filter((tool) => tool.requires_approval).map((tool) => tool.id)), [options]);
+  const offeredTools = agentTools(options?.tools ?? []);
+  const mcpGroups = (options?.mcp_servers ?? []).map((server) => ({
+    key: server.id,
+    title: server.name,
+    items: server.tools.map((tool) => ({
+      key: `${server.name}\u0000${tool}`,
+      title: tool,
+      label: `${server.name} · ${tool}`,
+      summary: "",
+      checked: form.mcp_tools.some((ref) => ref.server === server.name && ref.tool === tool),
+    })),
+  }));
+
+  function toggleMcp(key: string, on: boolean) {
+    const [server, tool] = key.split("\u0000");
+    set("mcp_tools", toggled(form.mcp_tools, { server, tool }, on, (a, b) => a.server === b.server && a.tool === b.tool));
+  }
 
   async function fillIn() {
     setDrafting(true);
@@ -230,52 +247,14 @@ export function ArchitectForm({ options, source, onSaved, onReload }: ArchitectF
 
         <fieldset className="min-w-0">
           <legend className={labelClass}>Tools</legend>
-          {(options?.tools ?? []).length === 0 ? <p className={hintClass}>No tools are available.</p> : null}
-          <ul className="space-y-2">
-            {(options?.tools ?? []).map((tool) => (
-              <li key={tool.id}>
-                <label className="flex items-start gap-2 text-label">
-                  <input type="checkbox" className={checkboxClass} checked={form.tools.includes(tool.id)} onChange={(event) => set("tools", toggled(form.tools, tool.id, event.target.checked))} />
-                  <span className="min-w-0">
-                    <span className="font-medium">{tool.title}</span>
-                    {approvalTools.has(tool.id) ? (
-                      <span data-testid="architect-needs-approval" className="ms-2 rounded-sm bg-warning/10 px-1.5 py-0.5 text-badge text-warning-text">needs approval</span>
-                    ) : null}
-                    <span className="block text-caption text-muted-foreground">{tool.description}</span>
-                  </span>
-                </label>
-              </li>
-            ))}
-          </ul>
+          {offeredTools.length === 0 ? <p className={hintClass}>No tools are available.</p> : null}
+          <ToolGroups groups={toolGroups(offeredTools, form.tools)} filterLabel="Filter tools" onToggle={(key, on) => set("tools", toggled(form.tools, key, on))} />
         </fieldset>
 
-        {(options?.mcp_servers ?? []).length > 0 ? (
+        {mcpGroups.length > 0 ? (
           <fieldset className="min-w-0">
             <legend className={labelClass}>MCP tools</legend>
-            <div className="space-y-3">
-              {(options?.mcp_servers ?? []).map((server) => (
-                <div key={server.id}>
-                  <p className="text-caption font-medium text-muted-foreground">{server.name}</p>
-                  <ul className="space-y-1">
-                    {server.tools.map((tool) => (
-                      <li key={tool}>
-                        <label className="flex items-center gap-2 text-label">
-                          <input
-                            type="checkbox"
-                            className={checkboxClass}
-                            checked={form.mcp_tools.some((ref) => ref.server === server.name && ref.tool === tool)}
-                            onChange={(event) =>
-                              set("mcp_tools", toggled(form.mcp_tools, { server: server.name, tool }, event.target.checked, (a, b) => a.server === b.server && a.tool === b.tool))
-                            }
-                          />
-                          <span>{server.name} · {tool}</span>
-                        </label>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ))}
-            </div>
+            <ToolGroups groups={mcpGroups} filterLabel="Filter MCP tools" onToggle={toggleMcp} />
           </fieldset>
         ) : null}
 

@@ -93,7 +93,7 @@ const CASES: Case[] = [
   { page: "Architect agent chat (the exception)", path: "/agents/arch/chat", params: { id: "arch" }, element: inLayout(AgentChatRoute), shows: "#agent-chat", controls: [["composer", textbox("Message the agent…"), "viewer"]] },
   { page: "agent editor", path: "/agents/a1/editor", params: { id: "a1" }, element: inLayout(AgentEditorRoute), shows: "Identity", controls: [
     ["Save draft", button("Save draft"), "editor"],
-    ["Publish", button("Publish"), "editor"],
+    ["Publish", byId("agent-publish"), "editor"],
     ["Test draft", byId("editor-test-draft"), "editor"],
   ] },
   { page: "agent memory", path: "/agents/a2/memory", params: { id: "a2" }, search: "resource=alice", element: inLayout(AgentMemoryRoute), shows: "#memory-user-title", controls: [

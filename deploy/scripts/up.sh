@@ -11,9 +11,19 @@ SECRETS_ENV=""
 while (($#)); do
   case "$1" in
     --secrets-env) SECRETS_ENV=${2:?missing path after --secrets-env}; shift 2 ;;
-    *) printf 'Usage: %s [--secrets-env FILE]\n' "$0" >&2; exit 64 ;;
+    # Read by lib.sh (a second instance in another namespace, deploy/k8s/README.md); skipped here.
+    --namespace) shift 2 ;;
+    --namespace=*) shift ;;
+    *) printf 'Usage: %s [--namespace NAME] [--secrets-env FILE]\n' "$0" >&2; exit 64 ;;
   esac
 done
+
+# Instances of one cluster share the data directory, and each one's backup job prunes its own dumps: two of them in one
+# folder would prune each other's. The second instance names its own (a folder under the data directory needs no new mount).
+if ! is_default_namespace && [[ -z "${PYDANTICOS_BACKUP_DIR:-}" ]]; then
+  printf 'Refusing to start --namespace %s without PYDANTICOS_BACKUP_DIR: this instance needs its own backup folder (for example %s/backups-%s).\n' "$NAMESPACE" "${PYDANTICOS_DATA_DIR:-~/pydanticos-data}" "$NAMESPACE" >&2
+  exit 64
+fi
 
 # Refuse a broad, symlinked, or writable-by-others data directory before touching Colima.
 validate_and_prepare_data_dir
@@ -56,7 +66,7 @@ make_tmp() {
 
 # Keys the Secret must carry. The two URLs are derived from the passwords unless supplied.
 base_keys=(POSTGRES_PASSWORD EAP_APP_DATABASE_PASSWORD EAP_DBOS_DATABASE_PASSWORD EAP_SECRETS_KEY EAP_LITELLM_API_KEY EAP_LITELLM_EMBEDDING_API_KEY EAP_AUDIT_HASH_SALT EAP_BLOB_S3_ACCESS_KEY EAP_BLOB_S3_SECRET_KEY)
-postgres_host=postgres.pydanticos.svc.cluster.local
+postgres_host=postgres.${NAMESPACE}.svc.cluster.local
 
 # Value of KEY in a dotenv file (first match, everything after the first "="). Used only to fill
 # shell variables; callers never print it.
@@ -381,8 +391,11 @@ case "$deploy_mode" in
     ;;
 esac
 
-kubectl_for_profile apply -f "$REPO_ROOT/deploy/k8s/namespace.yaml"
-kubectl_for_profile apply -f "$REPO_ROOT/deploy/k8s/iam/namespace.yaml"
+namespace_rewrite <"$REPO_ROOT/deploy/k8s/namespace.yaml" | kubectl_for_profile apply -f -
+# The identity namespace (ZITADEL, OpenFGA) is shared by the instances of a cluster and owned by the first one.
+if is_default_namespace; then
+  kubectl_for_profile apply -f "$REPO_ROOT/deploy/k8s/iam/namespace.yaml"
+fi
 
 gateway_line=$(colima ssh -p "$PROFILE" -- awk '/host\.lima\.internal/ {print; exit}' /etc/hosts)
 IFS=$' \t' read -r host_gateway _ <<<"$gateway_line"
@@ -520,6 +533,13 @@ require_url_safe() { # KEY MIN_LENGTH
 }
 zitadel_state=$(iam_service_state "${zitadel_keys[@]}") || exit 1
 openfga_state=$(iam_service_state "${openfga_keys[@]}") || exit 1
+# ZITADEL and OpenFGA run once per cluster, in `iam`, for the first instance: their network policies admit that
+# instance's namespace only, and they keep their databases in its Postgres. Another instance runs without them (local
+# admin or open access, deploy/k8s/README.md) and neither deploys nor touches them.
+if ! is_default_namespace && [[ "$zitadel_state" == on || "$openfga_state" == on ]]; then
+  printf 'Refusing the ZITADEL and OpenFGA fields with --namespace %s: the identity services (namespace iam) belong to the first instance (%s). Remove those fields from the secrets input.\n' "$NAMESPACE" "$DEFAULT_NAMESPACE" >&2
+  exit 1
+fi
 if [[ "$zitadel_state" == on ]]; then
   [[ "$(dotenv_get "$secret_file" ZITADEL_MASTERKEY | tr -d '\n' | wc -c | tr -d ' ')" == 32 ]] || {
     printf 'ZITADEL_MASTERKEY must be exactly 32 characters.\n' >&2
@@ -544,12 +564,14 @@ fi
 
   kubectl_for_profile -n "$NAMESPACE" create secret generic pydanticos-secrets \
     --from-env-file="$platform_secret_file" --dry-run=client -o yaml | kubectl_for_profile apply -f - >/dev/null
-  kubectl_for_profile -n iam create secret generic zitadel-secrets \
-    --from-env-file="$zitadel_secret_file" --dry-run=client -o yaml | kubectl_for_profile apply -f - >/dev/null
-  kubectl_for_profile -n iam create secret generic openfga-secrets \
-    --from-env-file="$openfga_secret_file" --dry-run=client -o yaml | kubectl_for_profile apply -f - >/dev/null
-  # iam-secrets held both services' fields before the split; nothing reads it any more.
-  kubectl_for_profile -n iam delete secret iam-secrets --ignore-not-found >/dev/null
+  if is_default_namespace; then
+    kubectl_for_profile -n iam create secret generic zitadel-secrets \
+      --from-env-file="$zitadel_secret_file" --dry-run=client -o yaml | kubectl_for_profile apply -f - >/dev/null
+    kubectl_for_profile -n iam create secret generic openfga-secrets \
+      --from-env-file="$openfga_secret_file" --dry-run=client -o yaml | kubectl_for_profile apply -f - >/dev/null
+    # iam-secrets held both services' fields before the split; nothing reads it any more.
+    kubectl_for_profile -n iam delete secret iam-secrets --ignore-not-found >/dev/null
+  fi
 
 # A hash of the values each workload reads, stamped on its pod template (@@CHECKSUM_*@@ in the manifests): a rotated
 # value changes the pod spec, so the next deploy restarts exactly the workloads that read it, under the drain above
@@ -678,8 +700,11 @@ done
 worker_before=$(running_state "$NAMESPACE" "statefulset/$current_set" worker)
 api_before=$(running_state "$NAMESPACE" deployment/api api)
 studio_before=$(running_state "$NAMESPACE" deployment/studio studio)
-openfga_before=$(running_state iam deployment/openfga)
-zitadel_before=$(running_state iam deployment/zitadel)
+openfga_before="" zitadel_before=""
+if is_default_namespace; then
+  openfga_before=$(running_state iam deployment/openfga)
+  zitadel_before=$(running_state iam deployment/zitadel)
+fi
 
 api_exists=0
 [[ -z "$api_before" ]] || api_exists=1
@@ -1117,6 +1142,7 @@ fi
 
 make_tmp rendered rendered_file
 kubectl_for_profile kustomize "$REPO_ROOT/deploy/k8s" \
+  | namespace_rewrite | namespace_rewrite_instance \
   | sed "${cluster_sed[@]}" \
     -e "s|pydanticos-python:dev|${python_image}|g" \
     -e "s|pydanticos-studio:dev|${studio_image}|g" \
@@ -1294,36 +1320,39 @@ SQL
     sh -c 'IFS= read -r pw; PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1 --set=pw="$pw" -f - >/dev/null'
 }
 
-make_tmp iam-rendered iam_rendered_file
-kubectl_for_profile kustomize "$REPO_ROOT/deploy/k8s/iam" \
-  | sed "${cluster_sed[@]}" -e "s|@@CHECKSUM_ZITADEL@@|${checksum_zitadel}|g" -e "s|@@CHECKSUM_OPENFGA@@|${checksum_openfga}|g" >"$iam_rendered_file"
-# While the API serves it asks these services: applying the manifests must not stop them.
-if ((serving)); then
-  iam_running=""
-  [[ "$openfga_state" != on || ! "${openfga_before%% *}" =~ ^[1-9] ]] || iam_running+=" openfga=${openfga_before%% *}"
-  [[ "$zitadel_state" != on || ! "${zitadel_before%% *}" =~ ^[1-9] ]] || iam_running+=" zitadel=${zitadel_before%% *}"
-  make_tmp iam-rendered-running iam_running_file
-  partition_manifests "$iam_rendered_file" "$iam_running_file" "$iam_running_file" "$iam_running"
-  iam_rendered_file=$iam_running_file
-fi
-iam_armed=1
-kubectl_for_profile apply -f "$iam_rendered_file"
+# Another instance neither deploys nor scales the shared identity services (see the refusal above).
+if is_default_namespace; then
+  make_tmp iam-rendered iam_rendered_file
+  kubectl_for_profile kustomize "$REPO_ROOT/deploy/k8s/iam" \
+    | sed "${cluster_sed[@]}" -e "s|@@CHECKSUM_ZITADEL@@|${checksum_zitadel}|g" -e "s|@@CHECKSUM_OPENFGA@@|${checksum_openfga}|g" >"$iam_rendered_file"
+  # While the API serves it asks these services: applying the manifests must not stop them.
+  if ((serving)); then
+    iam_running=""
+    [[ "$openfga_state" != on || ! "${openfga_before%% *}" =~ ^[1-9] ]] || iam_running+=" openfga=${openfga_before%% *}"
+    [[ "$zitadel_state" != on || ! "${zitadel_before%% *}" =~ ^[1-9] ]] || iam_running+=" zitadel=${zitadel_before%% *}"
+    make_tmp iam-rendered-running iam_running_file
+    partition_manifests "$iam_rendered_file" "$iam_running_file" "$iam_running_file" "$iam_running"
+    iam_rendered_file=$iam_running_file
+  fi
+  iam_armed=1
+  kubectl_for_profile apply -f "$iam_rendered_file"
 
-if [[ "$openfga_state" == on ]]; then
-  create_iam_database openfga OPENFGA_DB_PASSWORD NOCREATEDB
-  kubectl_for_profile -n iam scale deployment/openfga --replicas=1
-  kubectl_for_profile -n iam rollout status deployment/openfga --timeout=5m
-else
-  kubectl_for_profile -n iam scale deployment/openfga --replicas=0
-  printf 'No OpenFGA fields in the deploy secrets: OpenFGA stays at 0 replicas.\n'
-fi
-if [[ "$zitadel_state" == on ]]; then
-  create_iam_database zitadel ZITADEL_DB_PASSWORD CREATEDB
-  kubectl_for_profile -n iam scale deployment/zitadel --replicas=1
-  kubectl_for_profile -n iam rollout status deployment/zitadel --timeout=10m
-else
-  kubectl_for_profile -n iam scale deployment/zitadel --replicas=0
-  printf 'No ZITADEL fields in the deploy secrets: ZITADEL stays at 0 replicas.\n'
+  if [[ "$openfga_state" == on ]]; then
+    create_iam_database openfga OPENFGA_DB_PASSWORD NOCREATEDB
+    kubectl_for_profile -n iam scale deployment/openfga --replicas=1
+    kubectl_for_profile -n iam rollout status deployment/openfga --timeout=5m
+  else
+    kubectl_for_profile -n iam scale deployment/openfga --replicas=0
+    printf 'No OpenFGA fields in the deploy secrets: OpenFGA stays at 0 replicas.\n'
+  fi
+  if [[ "$zitadel_state" == on ]]; then
+    create_iam_database zitadel ZITADEL_DB_PASSWORD CREATEDB
+    kubectl_for_profile -n iam scale deployment/zitadel --replicas=1
+    kubectl_for_profile -n iam rollout status deployment/zitadel --timeout=10m
+  else
+    kubectl_for_profile -n iam scale deployment/zitadel --replicas=0
+    printf 'No ZITADEL fields in the deploy secrets: ZITADEL stays at 0 replicas.\n'
+  fi
 fi
 
 # ---- Older worker versions --------------------------------------------------------------------------------------------

@@ -144,6 +144,8 @@ def create_app(database_url: str | None = None) -> FastAPI:
     from eap_api.auth import AUTH_MODE_DEV
     from eap_api.cors import PathScopedCORSMiddleware, agui_cors_origins_from_env, loopback_cors_origins_from_env
     from eap_iam import check_iam, log_enforcement_warning
+    from eap_schemas.tools import unsafe_http_hosts
+    from eap_secrets.outbound import log_dev_allow_hosts_warning, log_unsafe_hosts_warning
 
     # EAP_AUTH_MODE is `dev` (the loopback dev bearer plus keys), `production` or the deprecated `api_key` (tenant
     # API keys on /api/v1/ag-ui/* only). Unset, unknown, no identity provider or no single policy engine refuses to
@@ -187,6 +189,9 @@ def create_app(database_url: str | None = None) -> FastAPI:
     tracer_provider = setup_telemetry("eap-api")
     if tracer_provider is not None:
         setup_logging("eap-api")
+    # EAP_MCP_DEV_ALLOW_HOSTS opens http and private addresses: said at start, after logging is set up.
+    log_dev_allow_hosts_warning(production=mode == "production")
+    log_unsafe_hosts_warning(unsafe_http_hosts(), production=mode == "production")  # a malformed entry fails here
 
     app = FastAPI(
         title="EAP Control Plane API",

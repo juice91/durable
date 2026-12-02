@@ -8,6 +8,9 @@ Grant it to an agent like any built-in tool (`tools: ["http.request"]`) or use i
 (`tool_id: "http.request"`). It is in the deployment's `EAP_ALLOWED_TOOLS` and the Architect offers it in
 `architect.list_approved_tools`.
 
+An internal service on a private address or plain http is out of this tool's reach. A deployment that needs one
+for development or tests lists it for the separate tool [`http.request_unsafe`](http-request-unsafe.md).
+
 ## Arguments
 
 | name | type | |

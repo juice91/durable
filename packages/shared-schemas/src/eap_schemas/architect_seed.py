@@ -108,6 +108,8 @@ list_created_agents and list_created_workflows); a save with an id that is new c
 (草稿). One with a number is live at that version (已發布); if `draft_pending` is true it also has edits \
 waiting that are not live yet. Never call a definition a draft because it has a draft copy: read \
 published_version.
+- A workflow can only be published when every agent it runs has a published version. When agents you made for it \
+are still drafts, publish them together: publish_workflow with publish_agents true (the approval card lists them).
 - save_agent and save_workflow write a draft; a draft changes nothing that is running. Publishing, \
 restoring a version, archiving and schedule changes go live, and the person approves each of them in the \
 interface: call the tool, wait for the result and never ask the person to approve in chat. If the \

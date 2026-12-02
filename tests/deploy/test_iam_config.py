@@ -12,8 +12,7 @@ from kustomize_util import kustomize_docs
 ROOT = Path(__file__).resolve().parents[2]
 # The policy engine, the OpenFGA ids and the grant enforcement the shipped ConfigMap selects.
 # The authentication mode, and how the shipped ConfigMap signs people in: identity chain, membership source, Studio mode.
-# `LOOPBACK_BEARER`: what Studio gives its loopback page (None: nothing; people sign in there too).
-MODE, LOOPBACK_BEARER = "dev", "Bearer dev:studio:operator"
+MODE = "dev"
 IDENTITY, MEMBERSHIP, STUDIO_AUTH = "localadmin,apikey,devloopback", "localadmin", "local"
 ISSUER = None  # the public tree's is the operator's replaced one: whatever the export wrote
 POLICY, STORE_ID, MODEL_ID, GRANTS = "openaccess", "", "", None  # unset: follows the policy
@@ -135,12 +134,30 @@ def test_studio_gets_the_tunnel_api_url_at_runtime_not_at_build():
     assert "EAP_STUDIO_LOOPBACK_API_URL" not in (ROOT / "deploy" / "docker" / "studio.Dockerfile").read_text()
 
 
-def test_the_dev_bearer_is_never_built_in_and_studio_gets_one_only_in_a_dev_mode_deployment():
+def _studio_env() -> dict:
+    studio = next(d for d in kustomize_docs() if d.get("kind") == "Deployment" and d["metadata"]["name"] == "studio")
+    return {e["name"]: e for e in studio["spec"]["template"]["spec"]["containers"][0]["env"]}
+
+
+def test_the_dev_bearer_is_never_built_in_and_never_hard_coded_in_the_studio_deployment():
     dockerfile = (ROOT / "deploy" / "docker" / "studio.Dockerfile").read_text()
     assert "NEXT_PUBLIC_EAP_DEV_TOKEN" not in dockerfile and "Bearer dev:" not in dockerfile
-    studio = next(d for d in kustomize_docs() if d.get("kind") == "Deployment" and d["metadata"]["name"] == "studio")
-    env = {e["name"]: e.get("value") for e in studio["spec"]["template"]["spec"]["containers"][0]["env"]}
-    assert env.get("EAP_STUDIO_LOOPBACK_DEV_BEARER") == LOOPBACK_BEARER
+    bearer = _studio_env().get("EAP_STUDIO_LOOPBACK_DEV_BEARER")
+    # Studio reads it from the ConfigMap, optionally: a literal value here would reach every deployment, whatever its mode.
+    if bearer is not None:
+        assert "value" not in bearer
+        ref = bearer["valueFrom"]["configMapKeyRef"]
+        assert ref["name"] == "pydanticos-config" and ref["key"] == "EAP_STUDIO_LOOPBACK_DEV_BEARER" and ref["optional"] is True
+
+
+def test_the_shipped_config_gives_studio_a_dev_bearer_only_in_dev_mode_without_a_sign_in_mode():
+    data = _config()
+    if data.get("EAP_STUDIO_LOOPBACK_DEV_BEARER"):
+        assert data["EAP_AUTH_MODE"] == "dev"
+        assert not data.get("EAP_STUDIO_AUTH")
+    # Both variants ship a sign-in mode, so neither ships a dev bearer for Studio.
+    assert data.get("EAP_STUDIO_AUTH") == STUDIO_AUTH
+    assert not data.get("EAP_STUDIO_LOOPBACK_DEV_BEARER")
 
 
 # ---- OpenFGA wiring for the API and the worker (IAM P2c): present and active since the switch to openfga ----

@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Tool declarations and allowlist entries gain picker metadata (summary, category, usable_in) with defaults, so recorded allowlists still load, and a new agent save refuses workflow.return; no operation or recorded value of a running workflow changes: a replayed save keeps its recorded result."
+}

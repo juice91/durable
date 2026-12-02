@@ -45,6 +45,8 @@ from eap_api.ports import RunStarter, RunWaitTimeout
 from eap_api.schemas import RunCreate
 from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
+from eap_api.services.agent_grants import PublishGrants
+from eap_api.services.agents import AgentService
 from eap_api.services.drafter_start import start_in_turn
 from eap_api.services.errors import Conflict, InvalidInput, NotFound
 from eap_api.services.mcp_connection import McpConnectionService
@@ -91,7 +93,7 @@ from eap_schemas.architect_seed import (
 )
 from eap_schemas.models_policy import ModelPolicy
 from eap_schemas.scorer_suggestions import SUGGESTER_NAME, SUGGESTER_SLUG, suggester_agent_spec
-from eap_schemas.tools import TOOL_DECLARATIONS
+from eap_schemas.tools import offered_tool_declarations
 from eap_schemas.workflow_explanations import EXPLAINER_NAME, EXPLAINER_SLUG, explainer_agent_spec
 from eap_schemas.workflow_templates import with_agent_ids
 from eap_schemas.workflows import WorkflowSpec, canonical_workflow_hash
@@ -390,7 +392,8 @@ def drafter_input(description: str, current: ArchitectAgentSpec | None, allowlis
     """The drafter's prompt: the description as written, then what it may grant, then the current
     definition when the person is editing one."""
     lines = [description.strip(), "", "--- Available to grant (only what the description names) ---"]
-    lines.append("Tools: " + ("; ".join(f"{t.id} ({t.title})" for t in allowlist.tools) or "none"))
+    tools = [t for t in allowlist.tools if t.usable_in != "workflow"]
+    lines.append("Tools: " + ("; ".join(f"{t.id} ({t.title})" for t in tools) or "none"))
     mcp = [f"{s.id}/{t}" for s in allowlist.mcp_servers for t in s.tools]
     lines.append("MCP tools (server/tool): " + ("; ".join(mcp) or "none"))
     lines.append("Knowledge bases (id): " + ("; ".join(f"{kb.id} ({kb.name})" for kb in allowlist.knowledge_bases) or "none"))
@@ -692,7 +695,7 @@ class ArchitectService(AccessBound):
         acl.require(self._access, "read", "tenant", None)
         allowed = allowed_tool_ids()
         tools = tuple(
-            offered for decl in TOOL_DECLARATIONS.values()
+            offered for decl in offered_tool_declarations().values()
             if (allowed is None or decl.id in allowed)
             and (offered := offer_tool(
                 decl.id, decl.title, decl.description, side_effect=decl.side_effect,
@@ -848,7 +851,8 @@ class ArchitectService(AccessBound):
         )
 
     def save_workflow(
-        self, tenant_id: str, user_id: str, spec: ArchitectWorkflowSpec, *, expected_version: int | None, publish: bool
+        self, tenant_id: str, user_id: str, spec: ArchitectWorkflowSpec, *, expected_version: int | None, publish: bool,
+        publish_agents: bool = False,
     ) -> dict[str, Any]:
         """`save_agent` for a workflow: the restricted format compiles to a full workflow spec."""
         allowlist = self.build_allowlist(tenant_id, mcp_servers=set())
@@ -859,7 +863,7 @@ class ArchitectService(AccessBound):
         spec_json = compiled.model_dump(mode="json")
         return self._save(
             tenant_id, user_id, WORKFLOWS, slug=spec.id, name=compiled.name, build=lambda _draft: spec_json,
-            expected_version=expected_version, publish=publish,
+            expected_version=expected_version, publish=publish, publish_agents=publish and publish_agents,
         )
 
     def create_drafts(
@@ -914,12 +918,23 @@ class ArchitectService(AccessBound):
     def _save(
         self, tenant_id: str, user_id: str, kind: _Kind, *, slug: str | None, name: str,
         build: Callable[[dict[str, Any] | None], dict[str, Any]], expected_version: int | None, publish: bool,
+        publish_agents: bool = False,
     ) -> dict[str, Any]:
         """Write the draft of one Architect definition by slug (a new row, or the Architect-made row that has
         the slug) and optionally publish it, in one transaction. `build` makes the spec to write from the row's
         draft (None: a new row), which stays locked until it is written."""
         # Before the transaction: no provider is asked while a row is locked.
-        tool_calling = model_discovery.tool_calling_reports() if publish and kind is AGENTS else None
+        tool_calling = model_discovery.tool_calling_reports() if publish and (kind is AGENTS or publish_agents) else None
+        agent_grants: list[tuple[PublishGrants | None, int]] = []
+        result = None
+
+        def with_agent(conn: Connection, agent_id: str, marker: str) -> definitions.Published:
+            with Session(bind=conn) as session:  # the agent's own publish, inside this transaction
+                published, plan = AgentService(session, self._access).publish_in(
+                    conn, tenant_id, user_id, agent_id, created_via=marker, tool_calling=tool_calling)
+            agent_grants.append((plan, published.version["version"]))
+            return published
+
         with self.engine.begin() as conn:
             if slug is None:
                 slug = _free_slug(conn, kind, tenant_id, name)
@@ -969,13 +984,23 @@ class ArchitectService(AccessBound):
                 if kind is AGENTS:
                     require_workflow_tool_run(self._access, spec_json)
                 op = (functools.partial(definitions.publish_agent, tool_calling=tool_calling) if kind is AGENTS
-                      else definitions.publish_workflow)
+                      else functools.partial(definitions.publish_workflow,
+                                             publish_agent=with_agent if publish_agents else None))
                 result = op(conn, tenant_id, row_id, created_by=user_id, created_via=PAGE_MARKER)
                 warnings = result.warnings
             version = conn.execute(kind.latest(tenant_id, row_id)).scalar()
         if created:
             acl.register(self._access, kind.label, row_id)  # before the response: the creator owns what it made
-        return {
+        body = {
             "id": slug, f"{kind.label}_id": row_id, "version": version, "published": bool(publish),
             "warnings": warnings,
         }
+        if publish_agents:
+            assert result is not None
+            with Session(self.engine) as session:
+                grants = AgentService(session, self._access).access_grants(tenant_id)
+                for plan, published_version in agent_grants:
+                    grants.apply(plan, f"published version {published_version}")
+            body["published_agents"] = list(result.published_agents)
+            body["unpublished_agent_drafts"] = list(result.agent_drafts)
+        return body

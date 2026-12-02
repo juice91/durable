@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
+from eap_schemas.tools import TOOL_DECLARATIONS
 from eap_api.app import create_app
 from eap_api.launcher import get_run_launcher
 from eap_db.testing import delete_tenant_rows
@@ -336,6 +337,34 @@ def test_options_are_the_allowlist_without_platform_tools(api):
     assert theirs["mcp_servers"] == [] and theirs["knowledge_bases"] == []
 
 
+def test_options_say_how_to_group_each_tool_and_where_it_may_be_used(api):
+    client, _app, _, tenant_of = api
+    _tenant, h = tenant_of()
+    tools = {t["id"]: t for t in client.get(f"{API}/architect/options", headers=h).json()["tools"]}
+    clock = tools["clock.now"]
+    assert (clock["category"], clock["usable_in"]) == ("general", "both")
+    assert clock["summary"] == TOOL_DECLARATIONS["clock.now"].summary
+    assert clock["description"] == TOOL_DECLARATIONS["clock.now"].description and clock["title"] == "Current time"
+    assert tools["atproto.richtext"]["category"] == "integrations"
+    # Listed for the workflow form; no agent is offered them.
+    assert {i for i, t in tools.items() if t["usable_in"] == "workflow"} == {"workflow.return", "workflow.history"}
+
+
+def test_the_agent_drafter_is_not_offered_workflow_only_tools(api):
+    client, _app, launcher, tenant_of = api
+    _tenant, h = tenant_of()
+    launcher.script = lambda _in: {
+        "name": "Helper", "id": "helper", "instructions": "Help.", "tools": ["clock.now", "workflow.return"],
+        "assumptions": [],
+    }
+    r = draft(client, h)
+    assert r.status_code == 200, r.text
+    offered = next(line for line in launcher.inputs[-1].splitlines() if line.startswith("Tools: "))
+    assert "clock.now" in offered and "workflow.return" not in offered and "workflow.history" not in offered
+    assert r.json()["spec"]["tools"] == ["clock.now"]
+    assert r.json()["dropped"] == [{"kind": "tool", "id": "workflow.return"}]
+
+
 # ----------------------------------------------------------------------------------------- draft
 
 
@@ -565,6 +594,22 @@ def test_a_workflow_draft_may_name_a_draft_agent_but_publishing_needs_a_publishe
     gone = {**wf, "id": "other-flow", "steps": [{"kind": "agent", "id": "hi", "agent": "nobody", "prompt": "x"}]}
     r = client.post(f"{API}/architect/workflows", json={"spec": gone, "publish": False}, headers=h)
     assert r.status_code == 422 and r.json()["code"] == "agent_not_allowed"
+
+
+def test_page_go_live_can_publish_the_draft_agents_with_the_workflow(api):
+    client, app, _, tenant_of = api
+    tenant, h = tenant_of("alice")
+    assert save(client, h).status_code == 200  # greeter: a draft
+    wf = {"name": "Greet flow", "id": "greet-flow", "steps": [{"kind": "agent", "id": "hi", "agent": "greeter", "prompt": "{{input}}"}]}
+    r = client.post(f"{API}/architect/workflows", json={"spec": wf, "publish": True, "publish_agents": True}, headers=h)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["published"] is True and body["version"] == 1
+    assert [(a["slug"], a["version"]) for a in body["published_agents"]] == [("greeter", 1)]
+    assert body["unpublished_agent_drafts"] == []
+    row = agent_row(app, tenant, "greeter")
+    (version,) = client.get(f"{API}/agents/{row['id']}/versions", headers=h).json()
+    assert (version["created_by"], version["created_via"]) == ("alice", f"architect-page:workflow:{body['workflow_id']}")
 
 
 def test_page_save_workflow_publishes_with_marker(api):

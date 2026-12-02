@@ -36,7 +36,14 @@ from eap_schemas import AgentSpec, ApprovalPolicy, KnowledgeBaseRef, McpToolRef,
 from eap_schemas.bot import BotSpec
 from eap_schemas.output import OutputSpec
 from eap_schemas.supervision import SupervisionSpec
-from eap_schemas.tools import ARCHITECT_GATED_TOOL_IDS, ungated_always_gated_tools
+from eap_schemas.tools import (
+    ARCHITECT_GATED_TOOL_IDS,
+    TOOL_DECLARATIONS,
+    ToolCategory,
+    ToolUsableIn,
+    tool_summary,
+    ungated_always_gated_tools,
+)
 from eap_schemas.agent_tools import AGENT_TOOL_NAME_PATTERN
 from eap_schemas.workflow_tools import (
     MAX_WORKFLOW_DESCRIPTION_CHARS,
@@ -200,9 +207,10 @@ def is_generic_id(value: str | None) -> bool:
 
 
 # `workflow.` tools a created workflow's tool step may use. `workflow.return` only shapes a result;
-# `workflow.history` reads the calling workflow's own runs, so a created agent is never granted it.
+# `workflow.history` reads the calling workflow's own runs.
 WORKFLOW_STEP_TOOL_IDS: tuple[str, ...] = ("workflow.return", "workflow.history")
-WORKFLOW_ONLY_TOOL_IDS: tuple[str, ...] = ("workflow.history",)
+# What only a workflow tool step can use, as the declarations say: a created agent is never granted one.
+WORKFLOW_ONLY_TOOL_IDS: tuple[str, ...] = tuple(i for i, d in TOOL_DECLARATIONS.items() if d.usable_in == "workflow")
 
 
 def is_denied_tool(tool_id: str) -> bool:
@@ -228,8 +236,12 @@ def offer_tool(
     allowlists cannot drift apart."""
     if host_only or is_denied_tool(tool_id):
         return None
+    declared = TOOL_DECLARATIONS.get(tool_id)
     return AllowlistTool(
         id=tool_id, title=title, description=description or title,
+        summary=tool_summary(description or title, declared.summary if declared else None),
+        category=(declared and declared.category) or "general",
+        usable_in=(declared and declared.usable_in) or "both",
         requires_approval=bool(side_effect) or tool_id in GATED_TOOL_IDS,
         input_schema=input_schema, example=example, result_example=result_example, result_schema=result_schema,
     )
@@ -244,6 +256,11 @@ class AllowlistTool(BaseModel):
     id: str
     title: str
     description: str
+    # For pickers (the tool's declaration): one line, the group it is listed in, and whether an agent, a workflow
+    # tool step or both may use it. This list holds both kinds; an agent is offered no `workflow` one.
+    summary: str = ""
+    category: ToolCategory = "general"
+    usable_in: ToolUsableIn = "both"
     # Kept for the Studio: true when an agent that is granted the tool waits for a person on each call.
     requires_approval: bool = False
     # Where that applies: `agent_runs` an agent's own call waits for approval; `workflow_steps` is always false,

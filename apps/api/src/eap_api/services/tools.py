@@ -25,7 +25,12 @@ from eap_observability.context import current_trace_context
 from eap_observability.redaction import log_failure
 from eap_run_store import ENQUEUE_FAILED_ERROR, RunIdConflict, RunStore
 from eap_run_store.workflow_checks import allowed_tool_ids as _allowed_tool_ids
-from eap_schemas.tools import TOOL_DECLARATIONS, ToolDeclaration, tool_summary
+from eap_schemas.tools import (
+    TOOL_DECLARATIONS,
+    ToolDeclaration,
+    offered_tool_declarations,
+    tool_summary,
+)
 
 log = logging.getLogger("eap_api")
 
@@ -108,11 +113,11 @@ class ToolService(AccessBound):
         """Platform tool declarations and their current allowlist state (tenant-agnostic)."""
         acl.require(self._access, "read", "tenant", None)
         allowed_tools = _allowed_tool_ids()
-        return [tool_response(declaration, allowed_tools) for declaration in TOOL_DECLARATIONS.values()]
+        return [tool_response(declaration, allowed_tools) for declaration in offered_tool_declarations().values()]
 
     def get(self, tool_id: str) -> dict:
         acl.require(self._access, "read", "tenant", None)
-        declaration = TOOL_DECLARATIONS.get(tool_id)
+        declaration = offered_tool_declarations().get(tool_id)
         if declaration is None:
             raise NotFound(TOOL_NOT_FOUND)
         return tool_response(declaration, _allowed_tool_ids())
@@ -134,7 +139,7 @@ class ToolService(AccessBound):
         acl.require(self._access, "run", "tenant", None)
         assert self.run_store is not None and self.launcher is not None
         run_store, launcher = self.run_store, self.launcher
-        declaration = TOOL_DECLARATIONS.get(tool_id)
+        declaration = offered_tool_declarations().get(tool_id)
         if declaration is None:
             raise NotFound(TOOL_NOT_FOUND)
         allowed_tools = _allowed_tool_ids()

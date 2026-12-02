@@ -178,7 +178,10 @@ export interface WfOptions {
 
 /** One item of GET /architect `agents` (what the form needs of it). */
 export interface WfAgentListItem {
+  /** The slug a step names. */
   id: string;
+  /** The row id, for a link to the agent page. */
+  agent_id?: string;
   name: string;
   versions?: number;
   archived?: boolean;
@@ -190,6 +193,8 @@ export interface WfSaved {
   version: number | null;
   published: boolean;
   warnings: PublishWarning[];
+  /** With `publishAgents`: the agents published with the workflow. */
+  published_agents?: { agent_id: string; slug: string | null; name: string; version: number; warnings?: PublishWarning[] }[];
 }
 
 export interface WfDraftResult {
@@ -224,6 +229,12 @@ function nestedSteps(step: WfStep): readonly WfStep[] {
 
 export function allStepIds(steps: readonly WfStep[]): string[] {
   return steps.flatMap((step) => [step.id, ...allStepIds(nestedSteps(step))]);
+}
+
+/** The slugs of the agents the steps run, at any depth, each once. */
+export function referencedAgents(steps: readonly WfStep[]): string[] {
+  const found = steps.flatMap((step) => (step.kind === "agent" ? [step.agent] : referencedAgents(nestedSteps(step))));
+  return [...new Set(found.filter(Boolean))];
 }
 
 export function newStep(kind: WfStep["kind"], steps: readonly WfStep[], defaultAgent = ""): WfStep {
@@ -579,9 +590,11 @@ export async function draftWorkflow(description: string, current?: WfSpec | null
   return (await call("/api/v1/architect/draft-workflow", body)) as WfDraftResult;
 }
 
-/** Save the draft, or save and publish. `expectedVersion` is the latest version the page last saw (null: none). */
-export async function saveWorkflow(spec: WfSpec, opts: { publish: boolean; expectedVersion: number | null }): Promise<WfSaved> {
+/** Save the draft, or save and publish. `expectedVersion` is the latest version the page last saw (null: none).
+ *  `publishAgents`: going live also publishes the step agents that have no published version. */
+export async function saveWorkflow(spec: WfSpec, opts: { publish: boolean; expectedVersion: number | null; publishAgents?: boolean }): Promise<WfSaved> {
   const body: Record<string, unknown> = { spec: toApiSpec(spec), publish: opts.publish };
+  if (opts.publish && opts.publishAgents) body.publish_agents = true;
   if (opts.expectedVersion !== null) body.expected_version = opts.expectedVersion;
   const saved = (await call("/api/v1/architect/workflows", body)) as WfSaved;
   return { ...saved, warnings: Array.isArray(saved.warnings) ? saved.warnings : [] };
@@ -670,7 +683,7 @@ export function problemsFor(error: ArchitectApiError, spec: WfSpec): StepProblem
       const named = Array.isArray(error.body.agents) ? (error.body.agents as { id?: string | null; name?: string }[]) : [];
       for (const agent of named) {
         const label = agent.id ?? agent.name ?? "";
-        add(findStepIds(steps, (s) => s.kind === "agent" && s.agent === agent.id), `The agent "${label}" has no published version yet: publish it first, then go live.`);
+        add(findStepIds(steps, (s) => s.kind === "agent" && s.agent === agent.id), `The agent "${label}" has no published version yet: tick "Publish these agents too", or publish it first, then go live.`);
       }
       if (named.length === 0) result.general.push(message);
       break;

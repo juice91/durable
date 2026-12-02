@@ -150,8 +150,9 @@ In the list and in `GET /api/v1/agents/{id}`:
 
 Open **Agents**, then **New agent**, or describe what you want in the [Architect](../architect.md) and review the draft
 it writes. The editor walks through the parts above; the **Bot** toggle is on its **Identity and model** step, and
-the list's **Bots only** filter shows the Bots. **Test draft** opens a chat on the unpublished draft; **Publish**
-creates a version.
+the list's **Bots only** filter shows the Bots. **Test draft** opens a chat on the unpublished draft. While the draft is not published, the agent page says so under
+its header on every tab, and **Publish vN** there creates the version after a confirmation. A workflow that runs
+draft agents can [publish them with it](../workflows/authoring.md#publishing-with-draft-agents).
 
 ## Through the API
 

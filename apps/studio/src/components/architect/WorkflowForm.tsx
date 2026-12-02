@@ -4,7 +4,7 @@
  * The Architect page's workflow form: describe a workflow and let the drafter fill it in, or build it as
  * rows (agent, parallel, tool, workflow, sleep, foreach, loop, approval and input steps, run in order; an open todo item
  * from an import is shown, never added), see the graph it compiles to, save a draft or save
- * and go live, and once it is live put it on a schedule. Everything is the restricted format of
+ * and go live (with its agents that have no published version, if the person keeps that ticked), and once it is live put it on a schedule. Everything is the restricted format of
  * `lib/architect-workflow.ts`; the API validates and compiles the real workflow. Tokens only.
  */
 import { PermissionNotice } from "@/components/access/PermissionNotice";
@@ -13,7 +13,10 @@ import React, { useCallback, useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { IconButton } from "@/components/ui/IconButton";
+import Link from "next/link";
 import { PublishWarnings } from "@/components/agents/PublishWarnings";
+import { PublishAgentsChoice } from "@/components/workflows/PublishAgentsChoice";
+import { routes } from "@/lib/routes";
 import { WorkflowCanvas } from "@/components/workflows/WorkflowGraph";
 import { cronPreview } from "@/components/workflows/cronPreview";
 import { ICON_STROKE_WIDTH } from "@/lib/icons";
@@ -31,6 +34,7 @@ import {
   nextStepId,
   placeholdersFor,
   problemsFor,
+  referencedAgents,
   rowsFromSteps,
   saveWorkflow,
   stepsFromRows,
@@ -161,6 +165,15 @@ function Problems({ messages }: { messages: readonly string[] | undefined }) {
 
 const CREATE_ACTION = ["create"] as const;
 
+/** The `agents` of an `agent_not_published` refusal (`slug`, or `id`, is what a step names). */
+function refusedAgents(list: unknown): { slug: string; name: string; agentId?: string }[] {
+  if (!Array.isArray(list)) return [];
+  return (list as { id?: string | null; slug?: string | null; name?: string; agent_id?: string }[]).flatMap((a) => {
+    const slug = a.slug ?? a.id;
+    return slug ? [{ slug, name: a.name ?? slug, agentId: a.agent_id }] : [];
+  });
+}
+
 export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowFormProps) {
   const [name, setName] = useState(initial?.spec.name ?? "");
   const [slug, setSlug] = useState(initial?.spec.id ?? "");
@@ -184,7 +197,22 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
   const [paramErrors, setParamErrors] = useState<Record<string, string>>({});
   const [conflict, setConflict] = useState<{ latest: number | null; message: string } | null>(null);
 
+  // Going live publishes the step agents that have no published version too, unless unticked.
+  const [publishAgents, setPublishAgents] = useState(true);
+  // Agents the API refused to go live without: the page's list may be older than the agents.
+  const [refused, setRefused] = useState<{ slug: string; name: string; agentId?: string }[]>([]);
+
   const { steps } = useMemo(() => stepsFromRows(rows), [rows]);
+  const draftAgents = useMemo(
+    () =>
+      referencedAgents(steps).flatMap((slug) => {
+        const known = agents.find((a) => a.id === slug);
+        const named = refused.find((a) => a.slug === slug);
+        if (known && known.versions === 0 && !known.archived) return [{ key: slug, name: known.name, agentId: known.agent_id }];
+        return named ? [{ key: slug, name: named.name, agentId: named.agentId }] : [];
+      }),
+    [steps, agents, refused],
+  );
   const current: WfSpec = useMemo(
     () => ({ name, id: slug.trim() || null, description, input_description: inputDescription, max_run_duration: runDuration, steps }),
     [name, slug, description, inputDescription, runDuration, steps],
@@ -264,7 +292,8 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
     setProblems(NO_PROBLEMS);
     setConflict(null);
     try {
-      const result = await saveWorkflow({ ...current, steps: built.steps }, { publish, expectedVersion: expected });
+      const result = await saveWorkflow({ ...current, steps: built.steps }, { publish, expectedVersion: expected, publishAgents: publishAgents && draftAgents.length > 0 });
+      if (result.published) setRefused([]);
       setSaved(result);
       setVersion(result.version);
       setSlug(result.id);
@@ -273,6 +302,7 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
       if (reason instanceof ArchitectApiError && reason.code === "version_mismatch") {
         setConflict({ latest: reason.latestVersion, message: reason.message });
       } else if (reason instanceof ArchitectApiError && reason.status === 422) {
+        if (reason.code === "agent_not_published") setRefused(refusedAgents(reason.body.agents));
         setProblems(problemsFor(reason, { ...current, steps: built.steps }));
       } else {
         setFormErrors([reason instanceof Error ? reason.message : "Could not save the workflow."]);
@@ -552,6 +582,8 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
         </div>
       ) : null}
 
+      {mayCreate ? <PublishAgentsChoice agents={draftAgents} checked={publishAgents} onChange={setPublishAgents} disabled={saving !== null} /> : null}
+
       <div className="flex flex-wrap items-center gap-2">
         {mayCreate ? (
           <Button variant="secondary" onClick={() => void save(false)} disabled={saving !== null}>{saving === "draft" ? "Saving…" : "Save draft"}</Button>
@@ -568,7 +600,18 @@ export function WorkflowForm({ options, agents, initial, onSaved }: WorkflowForm
           <p className="text-label text-foreground">
             {saved.published ? `Live as version ${saved.version}.` : "Saved as a draft. Nothing that is running changed."}
           </p>
-          <PublishWarnings warnings={saved.warnings} />
+          {saved.published_agents?.length ? (
+            <p className="text-label text-foreground">
+              Also published:{" "}
+              {saved.published_agents.map((a, i) => (
+                <React.Fragment key={a.agent_id}>
+                  {i > 0 ? ", " : null}
+                  <Link href={routes.agentTab(a.agent_id, "editor")} className="underline underline-offset-4">{a.name} v{a.version}</Link>
+                </React.Fragment>
+              ))}
+            </p>
+          ) : null}
+          <PublishWarnings warnings={[...saved.warnings, ...(saved.published_agents ?? []).flatMap((a) => (a.warnings ?? []).map((w) => ({ ...w, message: `${a.name}: ${w.message}` })))]} />
         </div>
       ) : null}
 

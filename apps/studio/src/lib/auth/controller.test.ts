@@ -62,7 +62,7 @@ describe("credentials under zitadel", () => {
     await signIn();
     expect(authorizationValue()).toBe(`Bearer ${getTokens()!.accessToken}`);
   });
-  it("sends nothing before sign-in, and the loopback dev bearer still wins on a loopback page", async () => {
+  it("sends nothing before sign-in, and a published loopback dev bearer wins on a loopback page", async () => {
     expect(authorizationValue()).toBeUndefined();
     const bearer = ["Bearer", "dev:studio:operator"].join(" ");
     Object.defineProperty(window, "location", { configurable: true, value: { ...window.location, hostname: "127.0.0.1" } });
@@ -70,6 +70,17 @@ describe("credentials under zitadel", () => {
     setTokens({ accessToken: "t", expiresAt: Date.now() + 1000 });
     expect(authorizationValue()).toBe(bearer);
   });
+  it.each([{ auth: { mode: "local" as const } }, { localSetup: true }])(
+    "never uses a dev bearer on a page that has a sign-in configured (%j)",
+    async (signInSettings) => {
+      const bearer = ["Bearer", "dev:studio:operator"].join(" ");
+      Object.defineProperty(window, "location", { configurable: true, value: { ...window.location, hostname: "127.0.0.1" } });
+      window.__EAP_RUNTIME_CONFIG__ = { devBearer: bearer, ...signInSettings };
+      expect(authorizationValue()).toBeUndefined();
+      setTokens({ accessToken: "t", expiresAt: Date.now() + 1000 });
+      expect(authorizationValue()).toBe("Bearer t");
+    },
+  );
 });
 
 describe("a 401 renews once, then goes to the login", () => {
@@ -140,26 +151,45 @@ describe("resolving the runtime settings", () => {
     expect(s.config.localSetup).toBe(true);
   });
 
-  it("local keeps /setup reachable on the loopback page, and an explicit mode beats a development token", () => {
-    const loopback = runtimeSettings("127.0.0.1:13000", { EAP_STUDIO_AUTH: "local", EAP_STUDIO_LOOPBACK_DEV_BEARER: bearer });
-    expect(loopback.signIn).toBe("none-needed");
-    expect(loopback.config).toMatchObject({ localSetup: true, devBearer: bearer });
-    expect(loopback.config.auth).toBeUndefined();
+  it("local on the loopback page signs in and keeps /setup reachable: the dev bearer is not published, nor the loopback API URL", () => {
+    const loopback = runtimeSettings("127.0.0.1:13000", {
+      EAP_STUDIO_AUTH: "local",
+      EAP_STUDIO_LOOPBACK_DEV_BEARER: bearer,
+      EAP_STUDIO_LOOPBACK_API_URL: "http://127.0.0.1:18000",
+    });
+    expect(loopback.signIn).toBe("local");
+    expect(loopback.config).toEqual({ loopbackApiUrl: "", auth: { mode: "local" }, localSetup: true });
     expect(runtimeSettings("localhost:3000", { EAP_STUDIO_AUTH: "local", NODE_ENV: "development", NEXT_PUBLIC_EAP_DEV_TOKEN: bearer }).signIn).toBe("local");
     expect(runtimeSettings("studio.example.test", { EAP_STUDIO_AUTH: "zitadel" }).config.localSetup).toBeUndefined();
   });
 
-  it.each(["zitadel", "local", "access", undefined, "nonsense"])(
-    "the loopback page keeps the dev bearer and starts no sign-in (EAP_STUDIO_AUTH=%s)",
+  it.each(["zitadel", "local", "access", "nonsense"])(
+    "with a sign-in mode set (EAP_STUDIO_AUTH=%s) the dev bearer is never published, on a loopback host either",
     (mode) => {
-      const s = runtimeSettings("127.0.0.1:13000", { ...env, EAP_STUDIO_AUTH: mode, EAP_STUDIO_LOOPBACK_DEV_BEARER: bearer });
-      expect(s.signIn).toBe("none-needed");
-      expect(s.config.devBearer).toBe(bearer);
-      expect(s.config.auth).toBeUndefined();
+      for (const host of ["127.0.0.1:13000", "localhost:13000", "[::1]:13000", "studio.example.test"]) {
+        const s = runtimeSettings(host, { ...env, EAP_STUDIO_AUTH: mode, EAP_STUDIO_LOOPBACK_DEV_BEARER: bearer });
+        expect(s.config.devBearer).toBeUndefined();
+        if (mode === "nonsense") expect(s.signIn).toBe("unavailable");
+      }
     },
   );
 
-  it("with no dev bearer published (production), the loopback page signs in like the public one", () => {
+  it("with no mode, a dev-mode loopback page keeps the dev bearer and the loopback API URL, and starts no sign-in", () => {
+    const s = runtimeSettings("127.0.0.1:13000", {
+      EAP_STUDIO_AUTH: undefined,
+      EAP_STUDIO_LOOPBACK_DEV_BEARER: bearer,
+      EAP_STUDIO_LOOPBACK_API_URL: "http://127.0.0.1:18000",
+    });
+    expect(s.signIn).toBe("none-needed");
+    expect(s.config).toEqual({ loopbackApiUrl: "http://127.0.0.1:18000", devBearer: bearer });
+  });
+
+  it("with no mode the bearer is still published to a loopback Host only", () => {
+    const s = runtimeSettings("studio.example.test", { EAP_STUDIO_LOOPBACK_DEV_BEARER: bearer });
+    expect(s.config.devBearer).toBeUndefined();
+  });
+
+  it("zitadel on the loopback page signs in through the tunnel's API URL", () => {
     const s = runtimeSettings("127.0.0.1:13000", { ...env, EAP_STUDIO_AUTH: "zitadel", EAP_STUDIO_LOOPBACK_API_URL: "http://127.0.0.1:18000" });
     expect(s.signIn).toBe("oidc");
     expect(s.config.devBearer).toBeUndefined();
@@ -177,7 +207,7 @@ describe("resolving the runtime settings", () => {
   it("access, set explicitly, sends nothing of its own (Cloudflare Access in front)", () => {
     const s = runtimeSettings("studio.example.test", { EAP_STUDIO_AUTH: "access", EAP_STUDIO_LOOPBACK_API_URL: "http://127.0.0.1:18000" });
     expect(s.signIn).toBe("none-needed");
-    expect(s.config).toEqual({ loopbackApiUrl: "http://127.0.0.1:18000" });
+    expect(s.config).toEqual({ loopbackApiUrl: "" });
   });
 
   it.each([undefined, "", "locl"])("EAP_STUDIO_AUTH=%s is no sign-in method: nothing falls back to access", (mode) => {

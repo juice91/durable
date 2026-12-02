@@ -60,7 +60,14 @@ The SSRF guard for tenant-supplied URLs (MCP servers):
   checked address (DNS rebinding cannot swap it). Proxy environment variables are ignored and
   redirects are not followed.
 - `EAP_MCP_DEV_ALLOW_HOSTS` (comma-separated exact hosts): those hosts may use http and private
-  addresses. Local development and tests only.
+  addresses. Local development and tests only: credentials sent to those hosts over http travel in
+  plaintext, and the private-address guard is bypassed for them. The API and the worker log a warning at
+  start when the list is not empty (`log_dev_allow_hosts_warning`), and do not refuse to start.
+
+- `OutboundPolicy.for_listed_hosts(entries)`: the reach of the tool
+  [`http.request_unsafe`](../../docs/tools/http-request-unsafe.md), from `EAP_HTTP_UNSAFE_ALLOW_HOSTS`: only the
+  listed `host` / `host:port` entries, over http or https, private addresses included. Credentials sent over http are
+  plaintext. `log_unsafe_hosts_warning` is its start-up warning.
 
 Refusals raise `OutboundBlocked` with a stable `code` (`url_scheme_not_allowed`, `url_credentials`,
 `url_too_long`, `url_invalid`, `url_host_missing`, `host_unresolvable`, `address_blocked` plus

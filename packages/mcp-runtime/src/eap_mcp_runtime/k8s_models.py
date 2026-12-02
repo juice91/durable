@@ -25,6 +25,8 @@ Verified facts (`kubectl get crd mcpservers.toolhive.stacklok.dev`, operator 0.6
 from __future__ import annotations
 
 import hashlib
+import os
+import re
 import uuid
 from typing import Any
 
@@ -43,8 +45,39 @@ POD_LABEL = "toolhive-name"
 MANAGED_BY = {"app.kubernetes.io/managed-by": "pydanticos-mcp-runtime"}
 
 
-def namespace_name(tenant_id: str | uuid.UUID) -> str:
-    return "mcp-tenant-" + hashlib.sha256(str(tenant_id).encode()).hexdigest()[:12]
+# The namespace the platform pods run in. It names one platform instance: with the default, every name below is what the
+# first instance has always used; another value (a second instance in the same cluster, deploy/k8s/README.md) gets its own
+# cluster role names and tenant namespaces, so two instances with the same tenant id do not share anything.
+PLATFORM_NAMESPACE_ENV = "EAP_MCP_PLATFORM_NAMESPACE"
+DEFAULT_PLATFORM_NAMESPACE = "pydanticos"
+_DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?")
+# `mcp-<namespace>-tenant-<12 hex>` must stay a namespace name (63 characters at most).
+MAX_PLATFORM_NAMESPACE = 30
+
+
+def platform_namespace(value: str | None = None) -> str:
+    """The platform namespace: `value`, else EAP_MCP_PLATFORM_NAMESPACE, else `pydanticos`. Refuses what is not a
+    short DNS label, because the name goes into namespace and ClusterRole names."""
+    name = (value if value is not None else os.environ.get(PLATFORM_NAMESPACE_ENV, "")).strip() or DEFAULT_PLATFORM_NAMESPACE
+    if len(name) > MAX_PLATFORM_NAMESPACE or not _DNS_LABEL.fullmatch(name):
+        raise ValueError(f"{PLATFORM_NAMESPACE_ENV} must be a DNS label of at most {MAX_PLATFORM_NAMESPACE} characters")
+    return name
+
+
+def tenant_role_name(platform_ns: str | None = None, *, read: bool = False) -> str:
+    """The ClusterRole bound inside a tenant namespace (deploy/k8s/rbac-mcp.yaml): cluster scoped, so it carries the
+    instance name. `pydanticos-mcp-tenant[-read]` for the default instance."""
+    return f"{platform_namespace(platform_ns)}-mcp-tenant" + ("-read" if read else "")
+
+
+def namespace_prefix(platform_ns: str | None = None) -> str:
+    """`mcp-tenant-` for the default instance (existing tenant namespaces stay valid), `mcp-<namespace>-tenant-` else."""
+    ns = platform_namespace(platform_ns)
+    return "mcp-tenant-" if ns == DEFAULT_PLATFORM_NAMESPACE else f"mcp-{ns}-tenant-"
+
+
+def namespace_name(tenant_id: str | uuid.UUID, platform_ns: str | None = None) -> str:
+    return namespace_prefix(platform_ns) + hashlib.sha256(str(tenant_id).encode()).hexdigest()[:12]
 
 
 def cr_name(server_id: str | uuid.UUID) -> str:

@@ -59,6 +59,10 @@ data:
   # EAP_ZITADEL_PROJECT_ID are in the deploy secrets) or `access` (an identity-aware proxy in front, with its identity plug-in). The loopback page of a
   # port-forward keeps the dev bearer either way. A mode that cannot work shows "No sign-in method is configured".
   EAP_STUDIO_AUTH: local
+  # Dev bearer for Studio's loopback page (`kubectl port-forward`), only for the dev-mode flow WITHOUT a sign-in mode:
+  # set EAP_AUTH_MODE to `dev`, remove EAP_STUDIO_AUTH above, then uncomment the next line. Studio ignores it whenever
+  # EAP_STUDIO_AUTH is set, and the API refuses the bearer outside dev mode (docs/iam.md, "The dev bearer").
+  # EAP_STUDIO_LOOPBACK_DEV_BEARER: "Bearer dev:studio:operator"
   # audit_log keeps 400 days (eap_worker.audit_retention prunes older rows daily); `off` keeps everything.
   EAP_AUDIT_RETENTION_DAYS: "400"
   # Studio over the SSH tunnel (http://127.0.0.1:13000) calls the API's own port-forward (http://127.0.0.1:18000)
@@ -80,7 +84,7 @@ data:
   EAP_ALLOWED_EMBEDDING_MODELS: "litellm:Qwen3-VL-Embedding-8B-mlx-8bit=1024"
   # Embedding models that take images: a knowledge base indexes images only with one of them (docs/knowledge/images.md).
   EAP_IMAGE_EMBEDDING_MODELS: "litellm:Qwen3-VL-Embedding-8B-mlx-8bit"
-  EAP_ALLOWED_TOOLS: "clock.now,clock.sleep,secrets.request,http.request,workflow.return,workflow.history,feed.parse,json.query,text.check,html.extract,atproto.richtext,tickets.create,kb.source.get,settings.connection.check,kb.source.sync,workflow.run.wait,workflow.run.result,workflows.manage"
+  EAP_ALLOWED_TOOLS: "clock.now,clock.sleep,secrets.request,http.request,http.request_unsafe,workflow.return,workflow.history,feed.parse,json.query,text.check,html.extract,atproto.richtext,tickets.create,kb.source.get,settings.connection.check,kb.source.sync,workflow.run.wait,workflow.run.result,workflows.manage"
   EAP_LOKI_URL: http://lgtm:3100
   # The worker reaches the API's MCP control endpoint as the Architect's run (the `control__*` tools); the bearer is a
   # two-minute run token signed with a key derived from EAP_SECRETS_KEY, so nothing else is configured.

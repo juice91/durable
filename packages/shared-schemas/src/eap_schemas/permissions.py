@@ -19,9 +19,9 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 from eap_schemas._omit import OmitNoneModel
+from eap_schemas.http_request import HTTP_REQUEST_UNSAFE_TOOL_ID, HTTP_TOOL_IDS
 from eap_schemas.secrets import secret_names
 
-HTTP_REQUEST_TOOL = "http.request"
 MAX_ENTRIES = 200
 
 
@@ -97,12 +97,13 @@ def _is_dynamic(value: Any) -> bool:
     return isinstance(value, dict) and any(str(k).startswith("$") for k in value)
 
 
-def _host_of(url: str) -> str | None:
+def _host_of(url: str, tool_id: str = "http.request") -> str | None:
     try:
         parts = urlsplit(url)
     except ValueError:
         return None
-    if parts.scheme != "https" or not parts.hostname:
+    schemes = ("https", "http") if tool_id == HTTP_REQUEST_UNSAFE_TOOL_ID else ("https",)
+    if parts.scheme not in schemes or not parts.hostname:
         return None
     return parts.hostname.lower() + (f":{parts.port}" if parts.port else "")
 
@@ -154,11 +155,11 @@ def implied_permissions(spec: dict[str, Any], kind: Literal["agent", "workflow"]
             elif step_type == "tool":
                 tool_id = step.get("tool_id")
                 add_tool(tool_id)
-                if tool_id == HTTP_REQUEST_TOOL:
+                if tool_id in HTTP_TOOL_IDS:
                     args = step.get("input") if isinstance(step.get("input"), dict) else {}
                     url = args.get("url")
                     if isinstance(url, str):
-                        host = _host_of(url)
+                        host = _host_of(url, tool_id)
                         if host is None:
                             dynamic.append(f"{path}.input.url")
                         else:

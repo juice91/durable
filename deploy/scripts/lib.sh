@@ -6,12 +6,116 @@ set -euo pipefail
 PROFILE=pydanticos
 # shellcheck disable=SC2034
 EXPECTED_CONTEXT=colima-pydanticos
+# The namespace the platform runs in. `pydanticos` is the default instance; another value is a second instance in the
+# same cluster (deploy/k8s/README.md, "A second instance in another namespace"). It comes from PYDANTICOS_NAMESPACE or
+# a `--namespace NAME` argument of the script that sources this file (see "Namespace" below).
 # shellcheck disable=SC2034
-NAMESPACE=pydanticos
+DEFAULT_NAMESPACE=pydanticos
+NAMESPACE=${PYDANTICOS_NAMESPACE:-$DEFAULT_NAMESPACE}
 # shellcheck disable=SC2034
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC2034
 REPO_ROOT=$(cd "${SCRIPT_DIR}/../.." && pwd)
+
+# ---- Namespace ----------------------------------------------------------------------------------------------------
+# A namespace is accepted when it is a short DNS label that cannot collide with something this tooling or the cluster
+# owns. It is substituted into manifests with sed, so only these characters are allowed. The length leaves room for the
+# MCP tenant namespaces `mcp-<namespace>-tenant-<12 hex>` (63 characters at most).
+reserved_namespaces=(default iam external-secrets toolhive-system kube-system kube-public kube-node-lease)
+validate_namespace() { # NAME ; prints the reason and returns 1 when refused
+  local name=$1 reserved
+  if [[ ! "$name" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ || ${#name} -gt 30 ]]; then
+    printf 'Refusing the namespace "%s": use lowercase letters, digits and "-", starting and ending with a letter or digit, at most 30 characters.\n' "$name" >&2
+    return 1
+  fi
+  for reserved in "${reserved_namespaces[@]}"; do
+    if [[ "$name" == "$reserved" ]]; then
+      printf 'Refusing the namespace "%s": it is reserved (%s).\n' "$name" "${reserved_namespaces[*]}" >&2
+      return 1
+    fi
+  done
+  if [[ "$name" == kube-* || "$name" == mcp-* ]]; then
+    printf 'Refusing the namespace "%s": kube-* and mcp-* are taken by the cluster and the per-tenant MCP namespaces.\n' "$name" >&2
+    return 1
+  fi
+}
+
+# `--namespace NAME` and `--namespace=NAME` in the arguments of the script that sources this file (a sourced file without
+# arguments sees the caller's) win over PYDANTICOS_NAMESPACE. The script's own argument loop skips the option.
+_lib_args=("$@")
+for ((_lib_i = 0; _lib_i < ${#_lib_args[@]}; _lib_i++)); do
+  case "${_lib_args[_lib_i]}" in
+    --namespace)
+      NAMESPACE=${_lib_args[_lib_i + 1]:-}
+      [[ -n "$NAMESPACE" ]] || { printf 'Missing name after --namespace.\n' >&2; exit 64; }
+      ;;
+    --namespace=*) NAMESPACE=${_lib_args[_lib_i]#--namespace=} ;;
+  esac
+done
+unset _lib_args _lib_i
+validate_namespace "$NAMESPACE" || exit 64
+
+is_default_namespace() { [[ "$NAMESPACE" == "$DEFAULT_NAMESPACE" ]]; }
+
+# The local ports of the SSH tunnel (tunnel.sh): Studio, the API and Grafana. The default instance owns 13000, 18000 and
+# 13002; the manifests carry the first two (CORS origins, Studio's loopback API URL), so they follow these values.
+STUDIO_PORT=${PYDANTICOS_STUDIO_PORT:-13000}
+API_PORT=${PYDANTICOS_API_PORT:-18000}
+GRAFANA_PORT=${PYDANTICOS_GRAFANA_PORT:-13002}
+for _lib_port in "$STUDIO_PORT" "$API_PORT" "$GRAFANA_PORT"; do
+  [[ "$_lib_port" =~ ^[0-9]{4,5}$ && "$_lib_port" -ge 1024 && "$_lib_port" -le 65535 ]] || {
+    printf 'Not a usable port: %s (PYDANTICOS_STUDIO_PORT, PYDANTICOS_API_PORT, PYDANTICOS_GRAFANA_PORT).\n' "$_lib_port" >&2
+    exit 64
+  }
+done
+unset _lib_port
+
+# Manifests on stdin, rendered for NAMESPACE on stdout. The committed manifests are the default instance's, so with
+# the default namespace this is `cat` and nothing changes. Otherwise:
+#   - the namespace, the service FQDNs inside it and the ServiceAccount subjects follow NAMESPACE;
+#   - the cluster-scoped names (ClusterRoles, ClusterRoleBinding, ValidatingAdmissionPolicy and Binding) become
+#     `<namespace>-mcp-tenant*`, so two instances do not overwrite each other's;
+#   - the MCP tenant namespaces become `mcp-<namespace>-tenant-<hash>` (the admission policy's prefix follows); the
+#     ConfigMap gets EAP_MCP_PLATFORM_NAMESPACE (namespace_rewrite_instance), from which the MCP runtime derives the
+#     same names.
+# With any namespace, PYDANTICOS_STUDIO_PORT / PYDANTICOS_API_PORT and PYDANTICOS_BLOB_S3_BUCKET rewrite the loopback
+# ports and the attachments bucket.
+# Image names, the Secret and ConfigMap names, labels and annotations stay: they are namespaced or product names.
+namespace_rewrite() {
+  local d=$DEFAULT_NAMESPACE n=$NAMESPACE
+  local args=()
+  if ! is_default_namespace; then
+    args+=(
+      -e "s|^\( *\)namespace: ${d}\$|\1namespace: ${n}|"
+      -e "s|^  name: ${d}\$|  name: ${n}|"
+      -e "s|kubernetes\.io/metadata\.name: ${d}\$|kubernetes.io/metadata.name: ${n}|"
+      -e "s|\.${d}\.svc\.cluster\.local|.${n}.svc.cluster.local|g"
+      -e "s|system:serviceaccount:${d}:|system:serviceaccount:${n}:|g"
+      -e "s|${d}-mcp-tenant|@@CLUSTER_ROLE@@|g"
+      -e "s|mcp-tenant-|mcp-${n}-tenant-|g"
+      -e "s|@@CLUSTER_ROLE@@|${n}-mcp-tenant|g"
+    )
+  fi
+  # The loopback ports are in the CORS origins and in Studio's loopback API URL: they follow the tunnel's ports.
+  [[ "$STUDIO_PORT" == 13000 ]] || args+=(-e "s|:13000|:${STUDIO_PORT}|g")
+  [[ "$API_PORT" == 18000 ]] || args+=(-e "s|:18000|:${API_PORT}|g")
+  # Attachments live in one object-storage bucket keyed by tenant: instances must not share it (PYDANTICOS_BLOB_S3_BUCKET).
+  if [[ -n "${PYDANTICOS_BLOB_S3_BUCKET:-}" ]]; then
+    [[ "$PYDANTICOS_BLOB_S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{2,62}$ ]] || {
+      printf 'PYDANTICOS_BLOB_S3_BUCKET %s is not a bucket name (3 to 63 lowercase letters, digits, "." and "-").\n' "$PYDANTICOS_BLOB_S3_BUCKET" >&2
+      return 64
+    }
+    args+=(-e "s|EAP_BLOB_S3_BUCKET: pydanticos-attachments|EAP_BLOB_S3_BUCKET: ${PYDANTICOS_BLOB_S3_BUCKET}|")
+  fi
+  if ((${#args[@]} == 0)); then cat; return; fi
+  sed "${args[@]}"
+}
+
+# Rendered separately so the default stays `cat`: the ConfigMap setting that tells the MCP runtime its instance.
+namespace_rewrite_instance() {
+  if is_default_namespace; then cat; return; fi
+  awk -v n="$NAMESPACE" '{print} /^  EAP_DATABASE_POOLER: / {print "  EAP_MCP_PLATFORM_NAMESPACE: " n}'
+}
 
 require_command() {
   command -v "$1" >/dev/null 2>&1 || { printf 'Required command not found: %s\n' "$1" >&2; exit 127; }

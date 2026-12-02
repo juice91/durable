@@ -19,8 +19,8 @@ holds this account is the administrator. For several users or roles, [switch to 
 
 Nothing falls back to another mode. When the setting is missing or unknown, `zitadel` lacks its settings, or `local`
 finds no `localadmin` provider in the API, Studio shows **"No sign-in method is configured"** (its server log, or the
-page, says where to look). A page reached over a port-forward on a loopback address keeps the development bearer in every
-mode.
+page, says where to look). A page reached over a port-forward on a loopback address signs in like any other: the development bearer applies only to
+a dev-mode deployment with no sign-in mode (`EAP_STUDIO_AUTH` unset), never when a mode is set.
 
 ## Quick start
 

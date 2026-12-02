@@ -11,6 +11,7 @@ const AGENT = {
   id: "a1",
   name: "Support bot",
   latest_version: 2,
+  draft_dirty: true, // the page header shows its draft bar and Publish
   draft_spec: {
     spec_version: 1,
     name: "Support bot",

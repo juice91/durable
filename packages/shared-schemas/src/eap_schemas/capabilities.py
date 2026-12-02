@@ -116,6 +116,7 @@ TOOL_DOCS: dict[str, str] = {
     "feed.parse": "docs/tools/feed-parse.md",
     "html.extract": "docs/tools/html-extract.md",
     "http.request": "docs/tools/http-request.md",
+    "http.request_unsafe": "docs/tools/http-request-unsafe.md",
     "json.query": "docs/tools/json-query.md",
     "text.check": "docs/tools/text-check.md",
     "workflow.history": "docs/tools/workflow-history.md",
@@ -173,8 +174,6 @@ def _tool_scope(tool_id: str) -> CapabilityScope:
         return "workflow_only"
     if tool_id.startswith(("architect.", "platform.")):
         return "architect_only"
-    if tool_id == "workflow.return":
-        return "workflow"
     if is_denied_tool(tool_id):
         return "platform_only"
     return "agent"
@@ -198,7 +197,7 @@ def _tool_entries() -> list[CapabilityEntry]:
     out: list[CapabilityEntry] = []
     for tool_id, decl in {**TOOL_DECLARATIONS, **HIDDEN_TOOL_DECLARATIONS}.items():
         limits: dict[str, int | str] = {}
-        if tool_id == "http.request":
+        if tool_id in ("http.request", "http.request_unsafe"):
             limits = {"max_response_bytes": HTTP_MAX_RESPONSE_BYTES_CAP, "max_reduced_response_bytes": HTTP_MAX_REDUCED_RESPONSE_BYTES_CAP}
         out.append(CapabilityEntry(
             id=f"tool.{tool_id}", kind="tool", title=decl.title, description=_short(decl.description),

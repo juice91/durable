@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Adds the tool http.request_unsafe and shares http.request's implementation with it; http.request records the same operations and results. The new approval gate and the availability filter concern only the new tool, which no recorded run can name."
+}

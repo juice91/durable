@@ -19,6 +19,9 @@ export interface AgentPageValue {
   loadError: string | null;
   /** Re-read the agent and its versions (after a save, publish or restore in the Editor tab). */
   reload: () => Promise<void>;
+  /** The Editor tab's publish, while it is mounted: the header's Publish runs it. */
+  editorPublish: EditorPublish | null;
+  setEditorPublish: (editor: EditorPublish | null) => void;
   /** The version the chat targets; the Config panel describes it. Null: the latest. */
   configVersion: VersionRef;
   setConfigVersion: (ref: VersionRef) => void;
@@ -56,6 +59,14 @@ export interface AgentPageValue {
   /** The chat's current address (conversation and options), so the Chat tab returns to it. */
   chatHref: string | null;
   setChatHref: (href: string | null) => void;
+}
+
+export interface EditorPublish {
+  /** The editor has unsaved edits: publishing would leave them out. */
+  dirty: boolean;
+  /** A save or publish is running. */
+  busy: boolean;
+  publish: () => void;
 }
 
 /** Asked before the threads pane closes; calls `close` when the close may go ahead. */

@@ -98,7 +98,7 @@ from eap_worker import run_queue
 from eap_worker.grants import denial_for_secrets
 from eap_worker.guarded_call import secrets_needing_approval
 from eap_worker.workflow_management import assess_step, gated_action
-from eap_schemas.tools import HTTP_REQUEST_TOOL_ID, builtin_tool_name
+from eap_schemas.tools import HTTP_REQUEST_TOOL_ID, UNSAFE_TOOL_IDS, builtin_tool_name
 from eap_schemas.output import MAX_OUTPUT_ERROR_BYTES, MAX_OUTPUT_ERRORS, OUTPUT_TOOL_NAME
 from eap_worker.crash import crash_point
 from eap_worker.runtime import get_runtime
@@ -392,6 +392,8 @@ def _call_args(call: ToolCallPart) -> Any:
 
 
 HTTP_REQUEST_TOOL_NAME = builtin_tool_name(HTTP_REQUEST_TOOL_ID)
+# Every call of these waits for a person, whatever the spec's `approvals` and whether or not it names a secret.
+UNSAFE_TOOL_NAMES = frozenset(builtin_tool_name(tool_id) for tool_id in UNSAFE_TOOL_IDS)
 
 
 def _secrets_to_approve(deps: Any, tool_name: str, args: Any) -> list[str]:
@@ -695,6 +697,8 @@ class SpecCapability(AbstractCapability[Any]):
             )
             if denial is None:
                 raise ApprovalRequired()
+        elif not ctx.tool_call_approved and tool_def.name in UNSAFE_TOOL_NAMES:
+            raise ApprovalRequired()
         if not ctx.tool_call_approved and (action := gated_action(getattr(ctx.deps, "spec", None), tool_def.name)):
             # The API decides whether this publish or activation waits for a person (eap_worker.workflow_management); it
             # checks again when the call runs. A call id the card could not address is left for it to refuse.
@@ -715,6 +719,7 @@ class SpecCapability(AbstractCapability[Any]):
         calls = [c for c in requests.approvals
                  if c.tool_name in gated or c.tool_name.startswith(CONTROL_TOOL_PREFIX)
                  or _secrets_to_approve(ctx.deps, c.tool_name, _call_args(c))
+                 or c.tool_name in UNSAFE_TOOL_NAMES
                  or gated_action(spec, c.tool_name)]  # deferred by after_tool_validate on the API's answer
         if not calls:
             return None

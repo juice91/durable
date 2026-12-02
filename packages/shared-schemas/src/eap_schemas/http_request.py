@@ -11,6 +11,12 @@ from urllib.parse import urlsplit
 
 from eap_schemas.secrets import EMBEDDED_REF, SecretArguments
 
+HTTP_REQUEST_TOOL_ID = "http.request"
+# The same request to the hosts an operator listed in EAP_HTTP_UNSAFE_ALLOW_HOSTS only, over http or https.
+HTTP_REQUEST_UNSAFE_TOOL_ID = "http.request_unsafe"
+# Whatever reads an `http.request` step (its hosts, its secrets, whether it only reads) reads both.
+HTTP_TOOL_IDS: tuple[str, ...] = (HTTP_REQUEST_TOOL_ID, HTTP_REQUEST_UNSAFE_TOOL_ID)
+
 # The arguments of `http.request` whose references are resolved; a header value may also contain one.
 HTTP_REQUEST_SECRET_ARGS = SecretArguments(only=("headers", "query", "json", "body"), embedded=("headers",))
 
@@ -43,4 +49,7 @@ def http_request_summary(args: dict[str, Any]) -> str:
     return f"{method} {host}{path}{used if names else ''}"
 
 
-__all__ = ["EMBEDDED_REF", "HTTP_REQUEST_SECRET_ARGS", "http_request_secret_names", "http_request_summary"]
+__all__ = [
+    "EMBEDDED_REF", "HTTP_REQUEST_SECRET_ARGS", "HTTP_REQUEST_TOOL_ID", "HTTP_REQUEST_UNSAFE_TOOL_ID", "HTTP_TOOL_IDS",
+    "http_request_secret_names", "http_request_summary",
+]

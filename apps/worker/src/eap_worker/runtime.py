@@ -25,7 +25,7 @@ from eap_runtime import RequestContext, RunDeps, ToolRegistry, default_registry
 from eap_schemas import AgentSpec
 from eap_schemas.architect import BUILTIN_ONLY_TOOL_PREFIXES
 from eap_schemas.request_context import RESERVED_CONTEXT_NAMES
-from eap_schemas.tools import SECRETS_REQUEST_TOOL_ID
+from eap_schemas.tools import SECRETS_REQUEST_TOOL_ID, unavailable_tool_ids
 from eap_worker.config import APP_DB_POOL_PREFIX, DEFAULT_APP_DB_POOL, DELTA_CHANNEL, WorkerSettings
 from eap_worker.crash import crash_point
 from eap_worker.tickets import FakeExternalTicketService, TenantTicketService
@@ -124,9 +124,10 @@ class WorkerRuntime:
         # only a tool run may call one (eap_worker.tool_run.check_tool_step, hidden_ok).
         from eap_worker.platform_tools import HIDDEN_TOOL_IDS
 
+        absent = HIDDEN_TOOL_IDS | unavailable_tool_ids()
         if self.settings.allowed_tools is None:
-            return frozenset(self.registry.tool_ids()) - HIDDEN_TOOL_IDS
-        return self.settings.allowed_tools - HIDDEN_TOOL_IDS
+            return frozenset(self.registry.tool_ids()) - absent
+        return self.settings.allowed_tools - absent
 
     def allowed_tools_for(self, *, builtin: bool) -> frozenset[str]:
         """The tools one run may use. The Architect's `architect.*` tools belong to built-in agent

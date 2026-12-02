@@ -66,6 +66,7 @@ def test_an_agent_runs_side_effect_call_is_on_the_ledger(tool_id):
 # A call of each declared side-effect tool (only a declared tool can be a workflow step or a tool run).
 STEP_ARGS = {
     "http.request": {"method": "POST", "url": "https://a.example/"},
+    "http.request_unsafe": {"method": "POST", "url": "http://erp.test.svc/"},
     "kb.source.sync": {"source_id": "s-1", "mode": "full"},
     "secrets.request": {"name": "token", "purpose": "post"},
     "tickets.create": {"title": "t", "body": "b"},
@@ -113,7 +114,8 @@ def test_only_a_get_of_http_request_is_repeatable():
     policy = ToolPolicy.of(REGISTRY, "http.request")
     assert not policy.needs_ledger({"method": "GET"})
     assert all(policy.needs_ledger({"method": m}) for m in ("POST", "PUT", "PATCH", "DELETE"))
-    assert [t for t in SIDE_EFFECT_TOOLS if ToolPolicy.of(REGISTRY, t).repeatable_when] == ["http.request"]
+    repeatable = [t for t in SIDE_EFFECT_TOOLS if ToolPolicy.of(REGISTRY, t).repeatable_when]
+    assert repeatable == ["http.request", "http.request_unsafe"]
 
 
 def test_a_provider_reusing_a_call_id_is_another_call():

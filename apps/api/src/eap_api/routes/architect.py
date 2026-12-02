@@ -91,11 +91,14 @@ def state(principal: PrincipalDep, service: ArchitectServiceDep) -> JSONResponse
 
 @router.get("/options")
 def options(principal: PrincipalDep, service: ArchitectServiceDep) -> JSONResponse:
-    """The allowlist for the page: `{tools: [{id, title, description, requires_approval}], mcp_servers:
+    """The allowlist for the page: `{tools: [{id, title, description, requires_approval, summary, category,
+    usable_in}], mcp_servers:
     [{id, name, tools: [name]}], knowledge_bases: [{id, name}], models: [{id, provider, capabilities:
     {image, pdf, source}}], agents: [{id (slug), name}] (Architect-made, draft or published, not archived: what a
     workflow step may run), default_model}`. Tools exclude the platform and host tools; a tool marked
-    `requires_approval` is gated when granted (the save writes the approvals entry). MCP tools of a server
+    `requires_approval` is gated when granted (the save writes the approvals entry). `category` and `summary` group
+    and describe a tool in pickers; one with `usable_in: workflow` is for workflow tool steps, and neither the agent
+    form, the drafter nor an agent save offers it. MCP tools of a server
     that does not answer are not listed."""
     return JSONResponse(content=service.build_allowlist(principal.tenant_id).model_dump(mode="json"))
 
@@ -156,6 +159,7 @@ class SaveWorkflowRequest(BaseModel):
     spec: ArchitectWorkflowSpec
     expected_version: int | None = Field(default=None, ge=1)
     publish: bool = False
+    publish_agents: bool = False
 
 
 @router.post("/agents", responses={409: {"description": "version_mismatch"}, 422: {"description": "not allowed"}})
@@ -178,7 +182,12 @@ def save_workflow(body: SaveWorkflowRequest, principal: PrincipalDep, service: A
     name any Architect-made agent, draft or published; publishing needs each to have a published version, 422
     `agent_not_published`; tool steps only offered tools). 200 `{id,
     workflow_id, version, published, warnings}`; 422 `agent_not_allowed`, `tool_not_allowed`,
-    `unknown_placeholder`, `workflow_invalid`, `reserved_id`; 409 `version_mismatch`."""
+    `unknown_placeholder`, `workflow_invalid`, `reserved_id`; 409 `version_mismatch`.
+
+    `publish: true` with `publish_agents: true` also publishes the drafts of the agents that have no published
+    version (as POST /workflows/{id}/versions does; a refused one saves nothing), and the 200 then lists
+    `published_agents` and `unpublished_agent_drafts`."""
     return JSONResponse(content=service.save_workflow(
         principal.tenant_id, principal.user_id, body.spec, expected_version=body.expected_version, publish=body.publish,
+        publish_agents=body.publish_agents,
     ))

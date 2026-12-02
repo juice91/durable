@@ -20,21 +20,31 @@ export interface RuntimeSettings {
 
 /**
  * Runtime (not build-time) settings for the browser: the loopback API URL of the SSH tunnel, the dev bearer for that same
- * loopback page, and the sign-in settings. The bearer is included only when the request's Host is a loopback name (the
- * tunnel), never through the public host, and the browser honours it only on a loopback page (lib/credentials.ts). On
- * that loopback page the dev bearer wins: no sign-in settings are published for it. Nothing here is in the build, and
- * nothing secret is published (an OIDC public client has no secret).
+ * loopback page, and the sign-in settings. Nothing here is in the build, and nothing secret is published (an OIDC public
+ * client has no secret).
+ *
+ * The rule: a configured sign-in mode (EAP_STUDIO_AUTH set to anything: local, zitadel, access, even a mistyped value)
+ * means people sign in, on every host. Then no dev bearer is published (the API refuses it outside dev mode anyway, so
+ * publishing it only replaced the sign-in page with a wall of 401s), and the loopback API URL is published only where
+ * the sign-in works against that other origin: `zitadel` (the page sends its access token as a bearer, and the API's
+ * loopback CORS allows that). `local` and `access` use the same-origin /api rewrite.
+ * With no mode set (the dev flow: the operator's SSH tunnel to a dev-mode API) the loopback URL is published as before,
+ * and the dev bearer too when EAP_STUDIO_LOOPBACK_DEV_BEARER is set and the request's Host is a loopback name; the
+ * browser honours it only on a loopback page (lib/credentials.ts). On that page no sign-in settings are published.
  */
 export function runtimeSettings(host: string | null, env: Record<string, string | undefined> = process.env): RuntimeSettings {
-  const config: RuntimeConfig = { loopbackApiUrl: env.EAP_STUDIO_LOOPBACK_API_URL ?? "" };
+  const mode = (env.EAP_STUDIO_AUTH ?? "").trim().toLowerCase();
+  const signInConfigured = mode !== "";
+  const loopbackApiUrl = !signInConfigured || mode === "zitadel" ? (env.EAP_STUDIO_LOOPBACK_API_URL ?? "") : "";
+  const config: RuntimeConfig = { loopbackApiUrl };
   const bearer = env.EAP_STUDIO_LOOPBACK_DEV_BEARER;
-  const loopbackBearer = Boolean(bearer) && LOOPBACK_HOSTS.has(hostName(host));
+  const loopbackBearer = !signInConfigured && Boolean(bearer) && LOOPBACK_HOSTS.has(hostName(host));
   if (bearer && loopbackBearer) config.devBearer = bearer;
   const resolved = resolveSignIn(env as AuthEnv, { loopbackBearer }, (problem) =>
     console.warn(`No sign-in method is configured: ${problem}`),
   );
   if (resolved.signIn === "oidc" || resolved.signIn === "local") config.auth = resolved.config;
-  const localSetup = (env.EAP_STUDIO_AUTH ?? "").trim().toLowerCase() === "local";
+  const localSetup = mode === "local";
   if (localSetup) config.localSetup = true;
   return { config, signIn: resolved.signIn, localSetup };
 }

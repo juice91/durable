@@ -22,6 +22,7 @@ SITES = {
     "apps/worker/src/eap_worker/kb_source_sync.py",  # kb_ingest queue, test_kb_ingest_queue.py
     "apps/worker/src/eap_worker/kb_source_tools.py",  # below
     "apps/worker/src/eap_worker/observational.py",  # memory queue, partitioned by conversation
+    "apps/worker/src/eap_worker/run_handoff.py",  # run and kb_ingest queues, test_handoff_relaunch.py
     "apps/worker/src/eap_worker/run_queue.py",  # test_run_queue.py (schedules, external sweep)
 }
 
