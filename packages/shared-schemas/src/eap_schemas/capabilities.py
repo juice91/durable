@@ -119,6 +119,7 @@ TOOL_DOCS: dict[str, str] = {
     "http.request_unsafe": "docs/tools/http-request-unsafe.md",
     "json.query": "docs/tools/json-query.md",
     "text.check": "docs/tools/text-check.md",
+    "ui.suggest_replies": "docs/tools/suggest-replies.md",
     "workflow.history": "docs/tools/workflow-history.md",
 }
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 
+import pytest
+
 from eap_schemas.architect import (
     ARCHITECT_GATED_TOOL_IDS,
     ARCHITECT_PLATFORM_TOOL_IDS,
@@ -44,7 +46,7 @@ def test_drafter_schema_is_inside_the_output_subset_and_has_no_pattern():
 
 def test_the_seeded_specs():
     spec = architect_agent_spec("test:echo")
-    assert spec.tools == (*ARCHITECT_TOOL_IDS, *ARCHITECT_PLATFORM_TOOL_IDS, "secrets.request")
+    assert spec.tools == (*ARCHITECT_TOOL_IDS, *ARCHITECT_PLATFORM_TOOL_IDS, "secrets.request", "ui.suggest_replies")
     assert "platform.list_capabilities" in ARCHITECT_PLATFORM_TOOL_IDS
     assert spec.approvals is not None and spec.approvals.tools == (*ARCHITECT_GATED_TOOL_IDS, "secrets.request")
     assert spec.memory.history.last_turns == 30 and spec.model_settings.max_steps == 12
@@ -321,3 +323,58 @@ def test_a_stored_spec_that_lists_secrets_request_needs_its_approval():
 
     assert gated_approvals_missing({"tools": ["secrets.request", "clock.now"]}) == ["secrets.request"]
     assert gated_approvals_missing({"tools": ["secrets.request"], "approvals": {"tools": ["secrets.request"]}}) == []
+
+
+# ------------------------------------------------------------------------------ no typed confirmations, buttons
+
+
+def _flat() -> str:
+    return " ".join(ARCHITECT_INSTRUCTIONS.split())
+
+
+def test_saving_a_draft_never_asks_for_confirmation():
+    flat = _flat()
+    assert "Saving a draft needs no permission" in flat and "save it and say what you saved" in flat
+    assert "never ask whether to save or to overwrite your draft" in flat.lower()
+
+
+def test_a_gated_action_goes_straight_to_its_approval_card():
+    flat = _flat()
+    assert "The approval card is the confirmation" in flat
+    assert "or the goal of the conversation implies it, call the tool directly" in flat
+    assert 'never ask "shall I' in flat and "never ask them to type a confirmation" in flat
+    assert "never claim, or offer to do, something you have no tool for" in flat.lower()
+    assert "run the tests only after they say they want them" not in flat  # asking in text again
+
+
+def test_a_choice_is_offered_as_suggested_replies():
+    flat = _flat()
+    assert "ui__suggest_replies" in flat and "Choices are buttons" in flat
+    assert "has no approval card" in flat
+
+
+def test_a_test_run_is_started_from_the_chat_behind_its_card_and_followed():
+    flat = _flat()
+    assert "call control__workflow_run_start" in flat and "as version" in flat.replace("`", "")
+    assert "control__workflow_run_wait" in flat and "control__workflow_run_result" in flat
+    assert "waits for an approval or an input" in flat and "do not start it again" in flat.lower()
+
+
+def test_suggested_replies_are_a_plain_tool_any_agent_may_list_and_a_viewers_architect_keeps():
+    from eap_schemas.architect import ARCHITECT_FIX_TOOL_IDS, ARCHITECT_READ_TOOL_IDS
+    from eap_schemas.tools import ALWAYS_GATED_TOOL_IDS, TOOL_DECLARATIONS
+
+    decl = TOOL_DECLARATIONS["ui.suggest_replies"]
+    assert decl.side_effect is False and decl.usable_in == "agent" and "ui.suggest_replies" not in ALWAYS_GATED_TOOL_IDS
+    assert offer_tool("ui.suggest_replies", decl.title, decl.description, side_effect=False) is not None
+    assert "ui.suggest_replies" in ARCHITECT_READ_TOOL_IDS and "ui.suggest_replies" not in ARCHITECT_FIX_TOOL_IDS
+
+
+@pytest.mark.parametrize("replies", [[], ["a"] * 7, [""], ["x" * 121], [{"html": "<b>"}]])
+def test_suggested_replies_are_a_short_list_of_short_strings(replies):
+    from pydantic import ValidationError
+
+    from eap_schemas.tools import TOOL_DECLARATIONS
+
+    with pytest.raises(ValidationError):
+        TOOL_DECLARATIONS["ui.suggest_replies"].input_model.model_validate({"replies": replies})

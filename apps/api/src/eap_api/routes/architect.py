@@ -8,6 +8,7 @@
                              filtered through the allowlist.
 - POST /architect/draft-workflow  the same for the workflow form (the built-in workflow drafter).
 - POST /architect/agents     save (and optionally publish) an agent from the restricted format.
+- GET  /architect/workflows/{id}  an Architect-made workflow's draft in the restricted format, for the page's form.
 - POST /architect/workflows  the same for a workflow.
 
 Ids on this surface are the Architect's slugs (`^[a-z][a-z0-9-]{1,47}$`); a row id appears only as
@@ -158,6 +159,7 @@ class SaveWorkflowRequest(BaseModel):
 
     spec: ArchitectWorkflowSpec
     expected_version: int | None = Field(default=None, ge=1)
+    expected_revision: int | None = Field(default=None, ge=1)
     publish: bool = False
     publish_agents: bool = False
 
@@ -176,18 +178,29 @@ def save_agent(body: SaveAgentRequest, principal: PrincipalDep, service: Archite
     ))
 
 
+@router.get("/workflows/{ref}", responses={404: {"description": "not_found"}, 422: {"description": "not_editable"}})
+def read_workflow(ref: str, principal: PrincipalDep, service: ArchitectServiceDep) -> JSONResponse:
+    """An Architect-made workflow by its id (slug) or row id, for the page's workflow form: `{id (slug), workflow_id,
+    version (latest, null when unpublished), revision, archived, spec}`, where `spec` is the stored draft restated in
+    the restricted format (`ArchitectWorkflowSpec`). 404 `not_found` (also for a workflow without an Architect id);
+    422 `not_editable` when the draft says something the format cannot."""
+    return JSONResponse(content=service.workflow_form(principal.tenant_id, ref))
+
+
 @router.post("/workflows", responses={409: {"description": "version_mismatch"}, 422: {"description": "not allowed"}})
 def save_workflow(body: SaveWorkflowRequest, principal: PrincipalDep, service: ArchitectServiceDep) -> JSONResponse:
-    """The same for a workflow: the restricted format compiles to a full workflow spec (agent steps may
-    name any Architect-made agent, draft or published; publishing needs each to have a published version, 422
-    `agent_not_published`; tool steps only offered tools). 200 `{id,
-    workflow_id, version, published, warnings}`; 422 `agent_not_allowed`, `tool_not_allowed`,
-    `unknown_placeholder`, `workflow_invalid`, `reserved_id`; 409 `version_mismatch`.
+    """The same for a workflow: the restricted format compiles to a full workflow spec; the stored draft's
+    `permissions` and cost cap, which the format cannot state, are kept. Agent steps may name any Architect-made
+    agent, draft or published (publishing needs each to have a published version, 422 `agent_not_published`); tool
+    steps only offered tools. `expected_revision` is the revision of the draft the page read. 200 `{id, workflow_id,
+    version, revision, published, warnings}`; 422 `agent_not_allowed`, `tool_not_allowed`, `unknown_placeholder`,
+    `workflow_invalid`, `reserved_id`; 409 `version_mismatch`, or `revision_mismatch` with `current_revision` and
+    `latest_version`.
 
     `publish: true` with `publish_agents: true` also publishes the drafts of the agents that have no published
     version (as POST /workflows/{id}/versions does; a refused one saves nothing), and the 200 then lists
     `published_agents` and `unpublished_agent_drafts`."""
     return JSONResponse(content=service.save_workflow(
         principal.tenant_id, principal.user_id, body.spec, expected_version=body.expected_version, publish=body.publish,
-        publish_agents=body.publish_agents,
+        publish_agents=body.publish_agents, expected_revision=body.expected_revision,
     ))

@@ -35,6 +35,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -45,8 +46,10 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_core import SchemaValidator, core_schema
+from sqlalchemy.engine import Engine
 
 from eap_observability import log_failure
+from eap_run_store import platform_reads
 from eap_run_store.run_tokens import mint_run_token, signing_key
 from eap_runtime import RunDeps, run_side_effect
 from eap_schemas.secrets import SecretArguments
@@ -134,6 +137,35 @@ def control_summary_for_call(tool_name: str, args: dict[str, Any]) -> str:
         if tool.tool_name == tool_name:
             return control_approval_summary(tool.name, tool.description, args)
     return control_approval_summary(tool_name[len(CONTROL_TOOL_PREFIX):], None, args)
+
+
+RUN_START_TOOL_NAME = control_tool_name("workflow.run.start")
+MAX_SUMMARY_INPUT_CHARS = 600
+
+
+def run_start_summary(engine: Engine, tenant_id: str, args: dict[str, Any]) -> str | None:
+    """The card of a gated workflow run start in the person's words: the workflow's name, the version and the
+    input (bounded). It reads the name for this tenant (blocking: call it in the approval's begin step); None
+    when the call names no workflow of the tenant, so the generic summary stands."""
+    try:
+        workflow_id = str(uuid.UUID(str(args.get("workflow_id"))))
+    except ValueError:
+        return None
+    found = platform_reads.get_workflow(engine, tenant_id, workflow_id)
+    if found is None:
+        return None
+    latest, asked = found["published_version"], args.get("version")
+    if asked is None:
+        version = f"the latest published version (now {latest})" if latest is not None else "no published version"
+    elif asked == latest:
+        version = f"version {asked}"
+    else:
+        version = f"version {asked} (the latest is {latest})"
+    given = args.get("input")
+    shown = json.dumps(given, ensure_ascii=False) if given else "none"
+    if len(shown) > MAX_SUMMARY_INPUT_CHARS:
+        shown = shown[:MAX_SUMMARY_INPUT_CHARS] + "…"
+    return f"Start a run of workflow '{found['name']}', {version}. Input: {shown}."
 
 
 # ------------------------------------------------------------------------------------------- the client

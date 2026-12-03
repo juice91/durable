@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "a new pure tool: only a run whose recorded spec lists it can call it; no operation or recorded value of an older run changes"
+}

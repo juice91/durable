@@ -14,6 +14,7 @@ output schemas; `EAP_ALLOWED_TOOLS` limits which may be used. Tools from other s
 | [`atproto.richtext`](atproto-richtext.md) | Builds rich text for AT Protocol posts. |
 | [`workflow.history`](workflow-history.md) | Reads results of the workflow's own earlier runs. |
 | [`clock.now`](clock.md) | The current time. |
+| [`ui.suggest_replies`](suggest-replies.md) | Shows the person short replies as buttons under an agent's answer in Studio's chat. |
 | `clock.sleep` | Waits 1 to 120 seconds, for pacing and demonstrations. For a longer wait use a workflow [`sleep` step](../workflows/sleep.md). |
 | `workflow.return` | Ends a workflow run with a result. |
 | `secrets.request` | Asks a person for a secret on an approval card with a masked input. |

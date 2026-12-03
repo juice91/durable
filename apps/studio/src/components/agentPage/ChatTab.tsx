@@ -12,7 +12,7 @@ import {
   type ThreadTurn,
 } from "@/components/chat/thread";
 import type { TurnView } from "@/components/chat/TurnFooter";
-import { toolCallInfoKey, toolCallInfos, type ToolCallInfo } from "@/components/chat/toolCalls";
+import { startedRuns, toolCallInfoKey, toolCallInfos, type ToolCallInfo } from "@/components/chat/toolCalls";
 import {
   DEFAULT_MODEL_CHOICE,
   NO_OPTION_ERRORS,
@@ -119,6 +119,7 @@ import { AgentChatPanes } from "./AgentChatPanes";
 import { AgUiChatPane, ChatPane } from "./ChatPane";
 import { Composer } from "./Composer";
 import type { FeedbackScope } from "@/components/chat/MessageFeedback";
+import { suggestedReplies, type QuickReplyOffer } from "@/components/chat/quickReplies";
 import type { FeedbackMap } from "@/lib/messageFeedback";
 import { ComposerFieldError } from "./ComposerChip";
 import { ComposerModelChip, MODEL_ERROR_ID } from "./ComposerModelChip";
@@ -1543,6 +1544,12 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
 
   const latest = turns.length > 0 ? turns[turns.length - 1] : null;
   const status = latest ? effectiveTurnStatus(latest.displayStatus, latest.events) : undefined;
+  // The suggested replies of the latest turn, once it has completed: any newer turn replaces them.
+  const quickReplies = useMemo<QuickReplyOffer | null>(() => {
+    if (!latest || status !== "completed") return null;
+    const replies = suggestedReplies(latest.events);
+    return replies.length > 0 ? { key: latest.runId, replies } : null;
+  }, [latest, status]);
   // Only the latest turn can be in flight: the one Stop cancels.
   const stopRunId = latest && status && !TERMINAL_STATUSES.has(status) ? latest.runId : null;
   const stop = stopRunId === null ? null : () => void handleStop(stopRunId);
@@ -1573,6 +1580,8 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
     }
     return infos;
   }, [turns]);
+
+  const started = useMemo(() => turns.flatMap((turn) => startedRuns(turn.events)), [turns]);
 
   const memorySpec = selectedAgent ? effectiveConfig(selectedAgent, versions, versionRef).spec : null;
   const memoryConfig = memoryOf(memorySpec);
@@ -1829,6 +1838,8 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
                 toolInfos={toolInfos}
                 landingTitle={selectedAgent?.name ?? "Chat"}
                 header={header}
+                quickReplies={chatRefused ? null : quickReplies}
+                startedRuns={started}
                 restoreDraft={restoreDraft}
                 onDraftRestored={clearRestoreDraft}
                 onRefreshRun={refreshTurnAction}
@@ -1869,6 +1880,8 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
               toolInfos={toolInfos}
               landingTitle={selectedAgent?.name ?? "Chat"}
               header={header}
+              quickReplies={chatRefused ? null : quickReplies}
+              startedRuns={started}
               restoreDraft={restoreDraft}
               onDraftRestored={clearRestoreDraft}
               onRefreshRun={refreshRun}

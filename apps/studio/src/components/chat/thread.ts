@@ -2,6 +2,7 @@ import type { ThreadMessage } from "@assistant-ui/react";
 
 // One definition of the event shapes: the canonical types live in lib/runs.ts.
 import type { PartialTextMap, RunEvent } from "@/lib/runs";
+import { SUGGEST_REPLIES_TOOL_NAME } from "./quickReplies";
 import { OUTPUT_RETRY_PART, STRUCTURED_OUTPUT_PART, TOOL_APPROVAL_PART, toolApprovals } from "./turnCapabilities";
 
 export type { PartialTextMap, RunEvent };
@@ -217,6 +218,8 @@ export function runToThread(events: RunEvent[] = [], partialText: PartialTextMap
       // Add tool call parts (each tool call followed by its result as model content)
       ...currentModelRequest.toolCalls.map((toolCall, i) => {
         const result = request.toolResults[i];
+        // A suggestion that worked is the chat's buttons (SuggestedReplyButtons), not part of the message.
+        if (toolCall.tool_name === SUGGEST_REPLIES_TOOL_NAME && (result as { status?: string } | undefined)?.status !== "error") return [];
         return [{
           type: "tool-call" as const,
           toolCallId: toolCall.tool_call_id,

@@ -501,6 +501,11 @@ generated:
     scope: agent
     side_effect: true
     writable_by_architect: true
+  - id: ui.suggest_replies
+    requires_approval: false
+    scope: agent
+    side_effect: false
+    writable_by_architect: true
   - id: workflow.history
     requires_approval: false
     scope: workflow_only

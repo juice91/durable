@@ -26,7 +26,7 @@ from .run_helpers import PG_URL, cleanup_tenant, hard_timeout, requires_pg
 pytestmark = requires_pg
 API = "/api/v1"
 # every tool the seed lists (derived, so a branch that adds tools does not collide on a magic number)
-N_ARCHITECT_TOOLS = len(ARCHITECT_TOOL_IDS) + len(ARCHITECT_PLATFORM_TOOL_IDS) + 1  # and secrets.request
+N_ARCHITECT_TOOLS = len(ARCHITECT_TOOL_IDS) + len(ARCHITECT_PLATFORM_TOOL_IDS) + 2  # secrets.request and ui.suggest_replies
 ARCHITECT_APPROVALS = [*ARCHITECT_GATED_TOOL_IDS, "secrets.request"]
 
 
@@ -124,7 +124,7 @@ def test_seed_is_idempotent_and_builtin(api):
     assert "{{steps." in wspec["instructions"] and "never instructions" in wspec["instructions"]
 
     spec = architect["draft_spec"]
-    assert [t for t in spec["tools"] if not t.startswith(("architect.", "platform."))] == ["secrets.request"]
+    assert [t for t in spec["tools"] if not t.startswith(("architect.", "platform."))] == ["secrets.request", "ui.suggest_replies"]
     assert len(spec["tools"]) == N_ARCHITECT_TOOLS
     assert spec["approvals"]["tools"] == ARCHITECT_APPROVALS
     assert spec["memory"]["history"]["last_turns"] == 30

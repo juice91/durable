@@ -7,7 +7,7 @@ then check. This page is the reference for both: every field, every step kind, w
 | Who writes it | Where |
 |---|---|
 | The Architect in chat | `architect.save_agent`, `architect.save_workflow` (a draft; publishing asks a person) |
-| The Architect page's forms and drafter | `POST /api/v1/architect/agents`, `POST /api/v1/architect/workflows` with `{spec, expected_version?, publish}` |
+| The Architect page's forms and drafter | `POST /api/v1/architect/agents`, `POST /api/v1/architect/workflows` with `{spec, expected_version?, publish}` (a workflow also `expected_revision?`); `GET /api/v1/architect/workflows/{id}` reads a workflow's draft back in this format |
 | An agent with the `workflows.manage` tool | `workflows__save_draft` ([supervision](agents/supervision.md)) |
 
 The source of truth is `eap_schemas.architect`. An unknown field is refused. Compiling is pure: the same definition and
@@ -91,9 +91,10 @@ every granted MCP tool. A save over an existing draft keeps what the format cann
 | `max_run_duration` | seconds or ISO 8601, at most 365 days | `limits.max_run_duration` |
 | `steps` | 1 to 50, counted at every depth | `steps`; `start` is the first step |
 
-A save **replaces the whole draft**. What the format cannot state (an `evaluate` step, `timeout_hours`,
-`remind_before`, a cost cap, `permissions`, more than 4 parallel branches) is not kept, so edit such a workflow in the
-editor.
+A save **replaces the draft**. What the format cannot state (an `evaluate` step, a pinned agent version,
+`timeout_hours`, `remind_before`, more than 4 parallel branches) is not kept, so edit such a workflow with the
+workflows API; the page's form refuses to open it (422 `not_editable`). The page's save keeps the draft's `permissions`
+and cost cap; the tools' save does not.
 
 ### Step ids, order and `next`
 
@@ -330,7 +331,8 @@ answer 422 with `code` unless noted.
 | `todo_not_writable` | the Architect, or an agent with `workflows.manage`, tried to add a todo step |
 | `reserved_id`, `id_conflict`, `archived`, `builtin_agent`, `not_found` | the definition's id |
 | `version_mismatch` (409) | the page: `expected_version` is not the latest version |
-| `revision_mismatch` | the tools: someone else changed the draft during the save |
+| `revision_mismatch` | the tools: someone else changed the draft during the save. The page (409): the draft is not at `expected_revision` |
+| `not_editable` | the page: reading a workflow whose draft the format cannot say in full |
 | `needs_confirmation` | the tools: the latest version was edited by hand; call again with `confirm` only after the person agrees (a status, not an error) |
 | `agent_not_published` | publishing a workflow whose agent has no published version, without [publishing it too](workflows/authoring.md#publishing-with-draft-agents) |
 

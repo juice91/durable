@@ -11,7 +11,7 @@ const agents = [item("agent-9a54", "球棒"), item("definition", "definition", {
 const workflows = [item("agent-b50e", "球棒棒球貼文")];
 
 function mount() {
-  return render(<CreatedList agents={agents} workflows={workflows} selectedAgentId={null} onNew={() => {}} onSelectAgent={() => {}} />);
+  return render(<CreatedList agents={agents} workflows={workflows} selectedAgentId={null} onNew={() => {}} onSelectAgent={() => {}} onSelectWorkflow={() => {}} />);
 }
 
 describe("CreatedList", () => {

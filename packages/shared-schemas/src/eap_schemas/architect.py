@@ -38,6 +38,7 @@ from eap_schemas.output import OutputSpec
 from eap_schemas.supervision import SupervisionSpec
 from eap_schemas.tools import (
     ARCHITECT_GATED_TOOL_IDS,
+    SUGGEST_REPLIES_TOOL_ID,
     TOOL_DECLARATIONS,
     ToolCategory,
     ToolUsableIn,
@@ -152,6 +153,7 @@ ARCHITECT_PLATFORM_TOOL_IDS: tuple[str, ...] = (
 ARCHITECT_READ_TOOL_IDS: tuple[str, ...] = (
     *(t for t in ARCHITECT_TOOL_IDS if t.startswith(("architect.list_", "architect.get_"))),
     *ARCHITECT_PLATFORM_TOOL_IDS,
+    SUGGEST_REPLIES_TOOL_ID,  # buttons under an answer: changes nothing
 )
 # The Architect's bridge to the MCP control plane: every control tool `a.b.c` is callable as
 # `control__a_b_c` (a run's tool names are discovered at run time with `platform.list_capabilities`, never
@@ -160,8 +162,8 @@ CONTROL_TOOL_PREFIX = "control__"
 CONTROL_LIST_TOOL_ID = "platform.list_capabilities"
 # What a run that another part of the platform starts to finish one workflow is offered (a Bot's hand-off, an import's
 # open items): the read tools without the control bridge, and the one draft save.
-ARCHITECT_FIX_TOOL_IDS: frozenset[str] = frozenset(
-    (set(ARCHITECT_READ_TOOL_IDS) - {CONTROL_LIST_TOOL_ID}) | {"architect.save_workflow"})
+ARCHITECT_FIX_TOOL_IDS: frozenset[str] = frozenset(  # such a run has no chat, so no suggested replies
+    (set(ARCHITECT_READ_TOOL_IDS) - {CONTROL_LIST_TOOL_ID, SUGGEST_REPLIES_TOOL_ID}) | {"architect.save_workflow"})
 
 
 def control_tool_name(control_name: str) -> str:
@@ -1201,19 +1203,32 @@ class _Compiler:
         )
 
 
-def compile_workflow(spec: ArchitectWorkflowSpec, allowlist: Allowlist) -> WorkflowSpec:
+def default_input_schema(description: str) -> dict[str, Any]:
+    """The input of a workflow that states no `input_schema`: one text, `{input: string}`."""
+    return {
+        "type": "object",
+        "properties": {"input": {"type": "string", "description": description}},
+        "required": ["input"],
+        "additionalProperties": False,
+    }
+
+
+def compile_workflow(
+    spec: ArchitectWorkflowSpec, allowlist: Allowlist, draft: Mapping[str, Any] | None = None
+) -> WorkflowSpec:
     """The full `WorkflowSpec` for a restricted spec, input schema `{input: string}`. An agent step
     must name an agent of `allowlist.agents` (with a row id), a tool step a tool of `allowlist.tools`;
     otherwise ValueError("tool_not_allowed: <id>") or ("agent_not_allowed: <id>"). A parallel step
     joins at the step after it, so it cannot be last. A todo step compiles to the placeholder tool step
-    `import.todo`, which saves and never publishes. Pure: the same input gives the same spec."""
+    `import.todo`, which saves and never publishes. Pure: the same input gives the same spec.
+
+    `draft` is the stored draft this one replaces (None: a new workflow): what the format has no field for, its
+    `permissions` and its limits other than `max_run_duration`, is kept from it."""
     steps, _previous = _Compiler(spec, allowlist).graph(spec.steps, None, set())
-    input_schema = spec.input_schema or {
-        "type": "object",
-        "properties": {"input": {"type": "string", "description": spec.input_description}},
-        "required": ["input"],
-        "additionalProperties": False,
-    }
+    input_schema = spec.input_schema or default_input_schema(spec.input_description)
+    limits = {k: v for k, v in ((draft or {}).get("limits") or {}).items() if k != "max_run_duration"}
+    if spec.max_run_duration is not None:
+        limits["max_run_duration"] = spec.max_run_duration
     return _built(
         WorkflowSpec,
         name=spec.name,
@@ -1222,7 +1237,8 @@ def compile_workflow(spec: ArchitectWorkflowSpec, allowlist: Allowlist) -> Workf
         output_schema=spec.output_schema,
         steps=tuple(steps),
         start=spec.steps[0].id,
-        limits=None if spec.max_run_duration is None else {"max_run_duration": spec.max_run_duration},
+        limits=limits or None,
+        permissions=(draft or {}).get("permissions"),
     )
 
 
@@ -1279,6 +1295,7 @@ __all__ = [
     "RESERVED_AGENT_IDS",
     "compile_agent",
     "compile_workflow",
+    "default_input_schema",
     "WORKFLOW_ONLY_TOOL_IDS",
     "WORKFLOW_STEP_TOOL_IDS",
     "is_denied_tool",

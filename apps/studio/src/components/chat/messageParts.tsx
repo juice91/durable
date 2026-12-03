@@ -13,6 +13,7 @@ import { Badge, type BadgeProps } from "@/components/ui/Badge";
 import { focusRing } from "@/components/ui/Button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/Collapsible";
 import { SafeLink, SafeMarkdown } from "@/components/markdown/SafeMarkdown";
+import { SUGGEST_REPLIES_TOOL_NAME } from "./quickReplies";
 import { ToolDecisionView } from "./ToolDecisionView";
 import type { ToolDecision } from "./turnCapabilities";
 import { CITATION_ATTR, citationHref, citationSourcesForRun, citationTitle, pageLabel, type CitationSource } from "./citations";
@@ -78,7 +79,9 @@ function WorkflowCallLine({ workflow }: { workflow: WorkflowCallInfo }) {
   return (
     <p data-testid="tool-call-workflow" className="-mt-1 mb-2 flex min-w-0 flex-wrap items-center gap-x-2 px-1 text-caption text-muted-foreground">
       <span className="min-w-0 break-words" role="status">
-        {workflow.waiting ? `Waiting on workflow ${workflow.name}` : workflow.background ? `Workflow ${workflow.name} runs on its own` : `Workflow ${workflow.name}`}
+        {workflow.started
+          ? workflow.started.version === null ? "Started a run" : `Started a run of version ${workflow.started.version}`
+          : workflow.waiting ? `Waiting on workflow ${workflow.name}` : workflow.background ? `Workflow ${workflow.name} runs on its own` : `Workflow ${workflow.name}`}
       </span>
       <Link href={routes.workflowRun(workflow.workflowId, workflow.childRunId)} className={cn("rounded-sm text-foreground underline underline-offset-2", focusRing)}>
         Open workflow run
@@ -99,6 +102,8 @@ export function ToolCallCard({ toolCallId, toolName, args, result }: ToolCallMes
   const [open, setOpen] = useState(false);
   const decisions = useContext(ToolDecisionsContext);
   const decision = runId === null ? undefined : decisions?.get(toolCallInfoKey(runId, toolCallId));
+  // Suggested replies are the buttons under the transcript (SuggestedReplyButtons); only a failed call is worth a card.
+  if (toolName === SUGGEST_REPLIES_TOOL_NAME && (status === "ok" || status === "running")) return null;
   return (
     <>
     <Collapsible open={open} onOpenChange={setOpen} asChild>

@@ -57,6 +57,7 @@ from eap_run_store.agent_checks import draft_hash
 from eap_run_store.definition_tables import BY_KIND
 from eap_run_store.definition_errors import DefinitionError, refuse
 from eap_run_store.knowledge import KnowledgeStore
+from eap_run_store import architect_reads
 from eap_run_store.seed_lock import seed_reconcile_lock
 from eap_run_store.sub_workflows import callable_workflows, referenced_workflow_ids
 from eap_run_store.workflow_checks import allowed_tool_ids
@@ -78,6 +79,7 @@ from eap_schemas.architect import (
     offer_tool,
     slugify,
 )
+from eap_schemas.architect_restate import restate_workflow
 from eap_schemas.architect_seed import (
     ARCHITECT_SLUG,
     DRAFTER_SLUG,
@@ -448,7 +450,7 @@ class _Kind:
         d = self._definitions
         builtin = d.c.builtin if "builtin" in d.c else false()
         return (
-            select(d.c.id, d.c.slug, d.c.name, d.c.draft_spec, d.c.archived, builtin.label("builtin"))
+            select(d.c.id, d.c.slug, d.c.name, d.c.draft_spec, d.c.archived, d.c.revision, builtin.label("builtin"))
             .where(d.c.tenant_id == tenant_id, *conditions)
             .with_for_update(key_share=True)  # FOR NO KEY UPDATE
         )
@@ -468,6 +470,10 @@ class _Kind:
         return select(func.max(self._versions.c.version)).where(
             self._owner == row_id, self._versions.c.tenant_id == tenant_id
         )
+
+    def revision(self, tenant_id: str, row_id: str) -> Select:
+        d = self._definitions
+        return select(d.c.revision).where(d.c.id == row_id, d.c.tenant_id == tenant_id)
 
     def update(self, tenant_id: str, row_id: str, name: str, spec: dict[str, Any]) -> Update:
         d = self._definitions
@@ -502,6 +508,13 @@ def _free_slug(conn: Connection, kind: _Kind, tenant_id: str, name: str) -> str:
         if candidate not in RESERVED_AGENT_IDS and conn.execute(kind.taken(tenant_id, candidate)).first() is None:
             return candidate
     raise Conflict("Could not find a free id; give the definition an id.", code="id_conflict")
+
+
+def _stale_draft(label: str, slug: str, revision: int | None, latest: int | None) -> DefinitionError:
+    return refuse(
+        409, f"The {label} {slug!r} changed since you read it; reload it.", code="revision_mismatch",
+        current_revision=revision, latest_version=latest,
+    )
 
 
 def _no_versions() -> DefinitionError:
@@ -829,6 +842,27 @@ class ArchitectService(AccessBound):
             "model": model,
         }
 
+    # ------------------------------------------------------------------------------- page read
+
+    def workflow_form(self, tenant_id: str, ref: str) -> dict[str, Any]:
+        """An Architect-made workflow (by slug or row id) with its draft in the restricted format the page's form
+        edits. 404 `not_found`; 422 `not_editable` when the format cannot say what the draft says."""
+        with self.engine.connect() as conn:
+            row = architect_reads.architect_workflow(conn, tenant_id, ref)
+            if row is None:
+                raise NotFound(f"No workflow made by the Architect has the id {ref!r}.", code="not_found")
+            acl.require(self._access, "read", "workflow", str(row.id))
+            agents = architect_reads.architect_agent_ids(conn, tenant_id)
+            workflows = architect_reads.architect_workflow_ids(conn, tenant_id)
+        try:
+            spec = restate_workflow(row.draft_spec or {}, slug=row.slug, agents=agents, workflows=workflows)
+        except ValueError as exc:
+            raise _compile_refusal(exc) from None
+        return {
+            "id": row.slug, "workflow_id": str(row.id), "version": row.version, "revision": row.revision,
+            "archived": bool(row.archived), "spec": spec,
+        }
+
     # ------------------------------------------------------------------------------- page save
 
     def save_agent(
@@ -852,18 +886,23 @@ class ArchitectService(AccessBound):
 
     def save_workflow(
         self, tenant_id: str, user_id: str, spec: ArchitectWorkflowSpec, *, expected_version: int | None, publish: bool,
-        publish_agents: bool = False,
+        publish_agents: bool = False, expected_revision: int | None = None,
     ) -> dict[str, Any]:
-        """`save_agent` for a workflow: the restricted format compiles to a full workflow spec."""
+        """`save_agent` for a workflow: the restricted format compiles to a full workflow spec. What the format has no
+        field for in the stored draft is kept (see `compile_workflow`). `expected_revision`: the revision of the draft
+        the caller read; another one is 409 `revision_mismatch`."""
         allowlist = self.build_allowlist(tenant_id, mcp_servers=set())
-        try:
-            compiled = compile_workflow(spec, allowlist)
-        except ValueError as exc:
-            raise _compile_refusal(exc) from None
-        spec_json = compiled.model_dump(mode="json")
+
+        def build(draft: dict[str, Any] | None) -> dict[str, Any]:
+            try:
+                return compile_workflow(spec, allowlist, draft).model_dump(mode="json")
+            except ValueError as exc:
+                raise _compile_refusal(exc) from None
+
         return self._save(
-            tenant_id, user_id, WORKFLOWS, slug=spec.id, name=compiled.name, build=lambda _draft: spec_json,
+            tenant_id, user_id, WORKFLOWS, slug=spec.id, name=spec.name, build=build,
             expected_version=expected_version, publish=publish, publish_agents=publish and publish_agents,
+            expected_revision=expected_revision,
         )
 
     def create_drafts(
@@ -918,7 +957,7 @@ class ArchitectService(AccessBound):
     def _save(
         self, tenant_id: str, user_id: str, kind: _Kind, *, slug: str | None, name: str,
         build: Callable[[dict[str, Any] | None], dict[str, Any]], expected_version: int | None, publish: bool,
-        publish_agents: bool = False,
+        publish_agents: bool = False, expected_revision: int | None = None,
     ) -> dict[str, Any]:
         """Write the draft of one Architect definition by slug (a new row, or the Architect-made row that has
         the slug) and optionally publish it, in one transaction. `build` makes the spec to write from the row's
@@ -971,8 +1010,12 @@ class ArchitectService(AccessBound):
                         409, f"The {kind.label} {slug!r} is at version {latest}, not {expected_version}; reload it.",
                         code="version_mismatch", latest_version=latest,
                     )
+                if expected_revision is not None and row["revision"] != expected_revision:
+                    raise _stale_draft(kind.label, slug, row["revision"], latest)
             elif expected_version is not None:
                 raise _no_versions()
+            elif expected_revision is not None:
+                raise _stale_draft(kind.label, slug, None, None)
             created = row is None
             if row is not None:
                 row_id = str(row["id"])
@@ -989,11 +1032,12 @@ class ArchitectService(AccessBound):
                 result = op(conn, tenant_id, row_id, created_by=user_id, created_via=PAGE_MARKER)
                 warnings = result.warnings
             version = conn.execute(kind.latest(tenant_id, row_id)).scalar()
+            revision = conn.execute(kind.revision(tenant_id, row_id)).scalar()
         if created:
             acl.register(self._access, kind.label, row_id)  # before the response: the creator owns what it made
         body = {
             "id": slug, f"{kind.label}_id": row_id, "version": version, "published": bool(publish),
-            "warnings": warnings,
+            "warnings": warnings, "revision": revision,
         }
         if publish_agents:
             assert result is not None

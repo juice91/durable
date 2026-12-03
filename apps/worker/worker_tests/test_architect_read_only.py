@@ -79,7 +79,8 @@ def scripted_spec(model: str, **over: Any) -> dict[str, Any]:
 
 
 def test_the_read_tools_are_exactly_the_ones_that_change_nothing():
-    assert set(ARCHITECT_READ_TOOL_IDS) <= {*ARCHITECT_TOOL_IDS, *ARCHITECT_PLATFORM_TOOL_IDS}
+    # `ui.suggest_replies` only shows buttons: a viewer's Architect keeps it.
+    assert set(ARCHITECT_READ_TOOL_IDS) <= {*ARCHITECT_TOOL_IDS, *ARCHITECT_PLATFORM_TOOL_IDS, "ui.suggest_replies"}
     assert set(ARCHITECT_PLATFORM_TOOL_IDS) <= set(ARCHITECT_READ_TOOL_IDS)
     assert {t.split(".", 1)[1].split("_")[0] for t in ARCHITECT_READ_TOOL_IDS if t.startswith("architect.")} == {"list", "get"}
     assert {"architect.save_agent", "architect.save_workflow", "architect.publish_agent"} <= set(WRITE_TOOLS)
@@ -137,7 +138,7 @@ def test_a_read_only_architect_is_offered_read_tools_only(worker, tenant, monkey
     from eap_schemas.agent_tools import AgentToolRef
 
     extra = {
-        "tools": (*ARCHITECT_TOOL_IDS, *ARCHITECT_PLATFORM_TOOL_IDS, "secrets.request", "clock.now"),
+        "tools": (*ARCHITECT_TOOL_IDS, *ARCHITECT_PLATFORM_TOOL_IDS, "secrets.request", "clock.now", "ui.suggest_replies"),
         "agent_tools": (AgentToolRef(agent_id=str(uuid.uuid4()), name="ask_helper", description="Ask."),),
     }
     names = _listed(worker, tenant, readonly=True, spec_over=extra, monkeypatch=monkeypatch)

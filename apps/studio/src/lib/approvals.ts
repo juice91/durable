@@ -165,6 +165,14 @@ export async function listApprovals(
   return response.json();
 }
 
+/** What a run, and the runs under it, wait for now (`GET /approvals?run_id=`). */
+export async function listRunApprovals(runId: string, { signal }: { signal?: AbortSignal } = {}): Promise<Approval[]> {
+  const query = new URLSearchParams({ status: "pending", run_id: runId, limit: String(APPROVALS_PAGE_LIMIT) });
+  const response = await fetch(`${BASE_URL}/api/v1/approvals?${query.toString()}`, { headers: apiHeaders(), signal });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return ((await response.json()) as ApprovalPage).items;
+}
+
 /** One approval, pending or decided (`GET /approvals/{run_id}/{kind}/{key}`); null on 404. */
 export async function getApproval(runId: string, kind: ApprovalKind, key: string, { signal }: { signal?: AbortSignal } = {}): Promise<Approval | null> {
   const response = await fetch(
