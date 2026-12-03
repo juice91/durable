@@ -6,7 +6,7 @@ import os
 import re
 from collections.abc import Mapping
 
-from eap_iam import EXTRA_DEV_BEARER, AuthError, PluginContext, Principal, RequestView
+from eap_iam import EXTRA_DEV_BEARER, AuthError, PluginContext, Principal, RequestView, SignInDeclaration
 
 TENANT_USER_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 PROVIDER = "loopback-dev"
@@ -18,6 +18,9 @@ INVALID_FORMAT = "Invalid Authorization header format"
 class DevLoopbackProvider:
     name = "devloopback"
     kinds = frozenset({"user"})
+    # A developer's shell, not a person: no personal API keys. Dev mode lets it try connected accounts through
+    # `EXTRA_DEV_BEARER`, not through this declaration.
+    sign_in_declaration = SignInDeclaration(display_name="Loopback dev", sign_in_label="Dev bearer (SSH loopback)")
 
     def __init__(self, env: Mapping[str, str]) -> None:
         self._extra_peers = {p.strip() for p in env.get("EAP_IAM_DEVLOOPBACK_EXTRA_PEERS", "").split(",") if p.strip()}

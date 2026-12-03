@@ -2,23 +2,22 @@
 import { authConfig } from "./auth/controller";
 import type { IamMe } from "./iam";
 
-/** The issuer's self-service console page for the signed-in user (ZITADEL docs, "Self-service": `<custom domain>/ui/console/users/me`).
- * Password, second factor and passkeys are tabs on that one page; the console is separate from the login UI, so it
- * does not depend on the instance using login v1. */
-export function accountConsoleUrl(): string | null {
-  const config = authConfig();
-  return config ? `${config.issuer}/ui/console/users/me` : null;
-}
-
 export interface AccountLink {
   id: "manage" | "password" | "two-factor";
   label: string;
   href: string;
 }
 
-/** ZITADEL users only; empty for every other sign-in (the SSH loopback page, Cloudflare Access, API keys). */
+/** The identity provider's self-service page for the signed-in person, as its plug-in declares it. Only where Studio
+ *  itself signed them in through that provider, and only a web address. */
+function accountPageUrl(me: IamMe): string | null {
+  const url = me.sign_in?.account_url;
+  return authConfig() && url && /^https?:\/\//.test(url) ? url : null;
+}
+
+/** Empty for a sign-in with no account page (the SSH loopback page, Cloudflare Access, the built-in admin, API keys). */
 export function accountLinks(me: IamMe): AccountLink[] {
-  const href = me.provider === "zitadel" ? accountConsoleUrl() : null;
+  const href = accountPageUrl(me);
   if (!href) return [];
   return [
     { id: "manage", label: "Manage account", href },
@@ -27,13 +26,8 @@ export function accountLinks(me: IamMe): AccountLink[] {
   ];
 }
 
-export function signInMethod(provider: string): string {
-  if (provider === "zitadel") return "ZITADEL single sign-on";
-  if (provider === "localadmin") return "Built-in admin account";
-  if (provider === "cf-access") return "Cloudflare Access";
-  if (provider === "loopback-dev") return "Dev bearer (SSH loopback)";
-  if (provider === "api-key" || provider === "apikey") return "API key";
-  return provider || "Unknown";
+export function signInMethod(me: IamMe): string {
+  return me.sign_in?.label || me.provider || "Unknown";
 }
 
 export const ROLE_MEANING: Record<string, string> = {

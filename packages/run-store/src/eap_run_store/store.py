@@ -3342,6 +3342,19 @@ class EventLog:
             ).scalar_one_or_none()
             return None if event is None else _run_event_from_model(event)
 
+    def tool_results(self, tenant_id: str, run_id: UUID | str, tool_name: str) -> list[Any]:
+        """The `content` of each `tool_result` event of one tool in the run, in order (another tenant's run: [])."""
+        with self.Session() as session:
+            events = session.execute(
+                select(ExecutionEventModel).where(
+                    ExecutionEventModel.tenant_id == tenant_id,
+                    ExecutionEventModel.run_id == str(run_id),
+                    ExecutionEventModel.type == "tool_result",
+                ).order_by(ExecutionEventModel.seq)
+            ).scalars().all()
+            data = [_run_event_from_model(e).data for e in events]
+        return [d.get("content") for d in data if d.get("tool_name") == tool_name]
+
     def read_outputs(self, tenant_id: str, run_id: UUID | str, keys: list[str] | tuple[str, ...]) -> dict[str, RunEvent]:
         """The run's committed events with these keys, by key (keys without an event are absent).
         Tenant-scoped: another tenant's run gives {}. An immutable read for the loop iterations

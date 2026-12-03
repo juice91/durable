@@ -39,6 +39,7 @@ from eap_schemas.system_context import (
     PrincipalSummary,
     ResourceLine,
     TenantResources,
+    line_note,
     safe_text,
 )
 from eap_schemas.tools import ALWAYS_GATED_TOOL_IDS
@@ -196,7 +197,8 @@ class SystemContextService:
                 CapabilityLine(
                     id=e.id, kind=e.kind, status=e.status, requires_approval=e.requires_approval,
                     writable_by_architect=e.writable_by_architect,
-                    note=safe_text(e.status_reason, 120) if e.status_reason and e.status != "available" else None,
+                    note=(safe_text(e.status_reason, 120) if e.status_reason and e.status != "available"
+                          else line_note(e.id, e.kind, e.writable_by_architect)),
                 )
                 for e in snap.entries
             )

@@ -63,8 +63,6 @@ log = logging.getLogger("eap_api.connected_accounts")
 FLOW_TTL = timedelta(minutes=10)
 FLOW_KEEP = timedelta(days=1)
 NOT_MEMBER_GRACE = timedelta(hours=24)
-# The sign-ins that are a person: not an API key, a run, a webhook, or a provider whose subject is an e-mail address.
-PERSON_PROVIDERS = frozenset({"zitadel", "localadmin"})
 NOT_A_PERSON = "Connected accounts belong to a person. Sign in yourself to manage them."
 
 
@@ -218,8 +216,10 @@ class AppService(AccessBound):
     connections, needs a person who may `manage_connections` (members: `manage_members`)."""
 
     def __init__(
-        self, accounts: Accounts, secret_names: Callable[[str], set[str]], access: Access | None = None
+        self, accounts: Accounts, secret_names: Callable[[str], set[str]], access: Access | None = None,
+        *, account_prefixes: Sequence[str] = (),
     ) -> None:
+        self._account_prefixes = tuple(account_prefixes)  # of the sign-ins whose people may hold accounts
         self._access = access
         self._accounts = accounts
         self._store = accounts.store
@@ -416,20 +416,22 @@ class AppService(AccessBound):
                 "connected_at": c.connected_at.isoformat(),
                 "last_used_at": c.account.last_used_at.isoformat() if c.account.last_used_at else None,
             }
-            for subject in member_subjects(member_id) for c in self._store.connections(tenant_id, subject)
+            for subject in member_subjects(member_id, self._account_prefixes)
+            for c in self._store.connections(tenant_id, subject)
         ]}
 
     async def disconnect_member(self, tenant_id: str, member_id: str) -> None:
         actor = await anyio.to_thread.run_sync(self._admin, "manage_members")
-        await disconnect_subjects(self._accounts, tenant_id, member_subjects(member_id), actor, "by_admin")
+        subjects = member_subjects(member_id, self._account_prefixes)
+        await disconnect_subjects(self._accounts, tenant_id, subjects, actor, "by_admin")
 
 
-def member_subjects(member_id: str, providers: Sequence[str] = tuple(sorted(PERSON_PROVIDERS))) -> tuple[str, ...]:
-    """The subjects a member id can be recorded under: a full subject (`localadmin:<name>`) is itself; a bare id is
-    tried as it is and under each of `providers` (a ZITADEL user id, the built-in admin's name)."""
+def member_subjects(member_id: str, prefixes: Sequence[str]) -> tuple[str, ...]:
+    """The subjects a member id can be recorded under: a full subject (`<prefix><id>`) is itself; a bare id is tried as
+    it is and under each of `prefixes`, as the identity plug-ins declare them."""
     if ":" in member_id:
         return (member_id,)
-    return (member_id, *(f"{provider}:{member_id}" for provider in providers))
+    return (member_id, *(f"{prefix}{member_id}" for prefix in prefixes))
 
 
 async def disconnect_subjects(
@@ -447,7 +449,7 @@ async def disconnect_subjects(
 def require_person(principal: Principal) -> None:
     # The loopback dev bearer counts in development only (EAP_AUTH_MODE=dev).
     dev = bool(principal.extra.get(EXTRA_DEV_BEARER)) and auth_mode(os.environ) == MODE_DEV
-    if principal.kind != "user" or not (principal.provider in PERSON_PROVIDERS or dev):
+    if principal.kind != "user" or not (principal.sign_in.connected_accounts or dev):
         raise Forbidden(NOT_A_PERSON, code="not_a_person")
 
 
@@ -790,7 +792,10 @@ class ConnectCallbackService:
 class AccountMaintenance:
     """What nobody asks for: retry revocations, drop old flows, disconnect people who left."""
 
-    def __init__(self, accounts: Accounts, membership: MembershipSource | None) -> None:
+    def __init__(
+        self, accounts: Accounts, membership: MembershipSource | None, account_prefixes: Sequence[str] = ()
+    ) -> None:
+        self._account_prefixes = tuple(account_prefixes)
         self._accounts = accounts
         self._store = accounts.store
         self._membership = membership if membership is not None and getattr(membership, "configured", True) else None
@@ -806,8 +811,8 @@ class AccountMaintenance:
         """A member was removed through the platform: their accounts end at once."""
         if self._store.ring is not None:
             # The removal was made in this source: only its own subjects end.
-            source = getattr(self._membership, "name", None)
-            subjects = member_subjects(member_id, (source,)) if source else member_subjects(member_id)
+            source = getattr(self._membership, "name", None)  # a source's subjects are `<its name>:<id>`
+            subjects = member_subjects(member_id, (f"{source}:",) if source else self._account_prefixes)
             await disconnect_subjects(self._accounts, tenant_id, subjects, PLATFORM, "member_removed")
 
     async def sweep_memberships(self) -> None:

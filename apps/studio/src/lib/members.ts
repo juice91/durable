@@ -1,5 +1,5 @@
 // The Members page's API: GET/POST /api/v1/iam/members, PATCH/DELETE /api/v1/iam/members/{id} (design 7.3). The change is
-// made in the identity provider (ZITADEL); the API answers 404 when no membership source is configured.
+// made in the identity provider; the API answers 404 when no membership source is configured.
 import { apiErrorFromResponse, apiHeaders, BASE_URL } from "./api";
 import { rememberMember } from "./subjects";
 
@@ -28,9 +28,9 @@ const JSON_HEADERS = { "Content-Type": "application/json" };
 export async function listMembers(): Promise<MemberList> {
   const response = await fetch(URL_BASE, { headers: apiHeaders(), cache: "no-store" });
   if (!response.ok) throw await apiErrorFromResponse(response);
-  const body = (await response.json()) as { items?: Member[]; mutable?: boolean; can_create_users?: boolean };
+  const body = (await response.json()) as { items?: Member[]; mutable?: boolean; can_create_users?: boolean; subject_prefix?: string | null };
   const items = body.items ?? [];
-  for (const member of items) rememberMember(member.id, member.email); // so `decided_by` / audit subjects show as e-mails
+  for (const member of items) rememberMember(member.id, member.email, body.subject_prefix); // so `decided_by` / audit subjects show as e-mails
   return { items, mutable: body.mutable === true, canCreateUsers: body.can_create_users !== false };
 }
 

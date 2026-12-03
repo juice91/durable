@@ -21,7 +21,7 @@ from typing import Any
 
 import httpx2
 import jwt
-from eap_iam import MEMBER_ROLES, AuthError, Principal, RequestView
+from eap_iam import MEMBER_ROLES, AuthError, Principal, RequestView, SignInDeclaration
 
 from eap_iam_zitadel.jwks import JwksCache, JwksUnavailable
 from eap_iam_zitadel.settings import ZitadelSettings
@@ -107,6 +107,10 @@ def _clean_email(value: Any) -> str | None:
 class ZitadelProvider:
     name = "zitadel"
     kinds = frozenset({"user", "service"})
+    sign_in_declaration = SignInDeclaration(
+        personal_api_keys=True, connected_accounts=True, subject_prefix=SUBJECT_PREFIX, display_name="ZITADEL",
+        sign_in_label="ZITADEL single sign-on", subject_label="ZITADEL user",
+    )
 
     def __init__(
         self,
@@ -117,6 +121,11 @@ class ZitadelProvider:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._settings = settings
+        if settings is not None:
+            # The issuer's self-service page for the signed-in user: password, second factor and passkeys.
+            self.sign_in_declaration = type(self).sign_in_declaration.model_copy(
+                update={"account_url": f"{settings.issuer}/ui/console/users/me"}
+            )
         self._jwks = jwks
         self._userinfo = userinfo or (self._fetch_userinfo if settings else None)
         self._clock = clock

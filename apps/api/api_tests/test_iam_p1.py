@@ -102,7 +102,10 @@ def members_app(monkeypatch):
 
 def test_capabilities_offer_the_membership_source_and_the_manage_action(members_app):
     body = members_app.client.get(CAPABILITIES, headers=members_app.headers).json()
-    assert body["membership"] == {"name": "memory", "mutable": True}
+    assert body["membership"] == {
+        "name": "memory", "mutable": True, "display_name": None, "subject_prefix": None, "about": None,
+        "read_only_note": None,
+    }
     assert "tenant.manage_members" in body["actions"]
 
 
@@ -230,7 +233,13 @@ def test_a_zitadel_token_authenticates_through_the_chain(zt):
     assert body["me"] == {
         "subject": "zitadel:user-1", "email": "zed@example.test", "tenant_id": zt.tenant, "kind": "user",
         "roles": ["admin"], "provider": "zitadel",
+        "sign_in": {
+            "display_name": "ZITADEL", "label": "ZITADEL single sign-on",
+            "account_url": zt.app.state.iam.providers[0].sign_in_declaration.account_url,
+            "personal_api_keys": True, "connected_accounts": True,
+        },
     }
+    assert body["me"]["sign_in"]["account_url"].endswith("/ui/console/users/me")
     assert zt.client.get("/api/v1/agents", headers=auth(zt.mint())).status_code == 200
 
 

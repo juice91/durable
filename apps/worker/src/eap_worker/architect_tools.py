@@ -533,10 +533,14 @@ def _list_versions(engine: Engine, tenant_id: str, kind: _Kind, slug: str) -> di
     }
 
 
+# `(row being replaced or None, compiled spec)`; raises ValueError(`code: message`) to refuse the write.
+AgentGuard = Callable[[Any, dict[str, Any]], None]
+
+
 def _save(
     engine: Engine, tenant_id: str, kind: _Kind, *, slug: str | None, derived_from: str, name: str,
     build: Callable[[dict[str, Any] | None], dict[str, Any]], confirm: bool,
-    before_write: Callable[[int], None] | None = None,
+    before_write: Callable[[int], None] | None = None, may_write: AgentGuard | None = None,
 ) -> dict[str, Any]:
     """Write the draft of one definition (blocking). `slug` None derives one from the name. `build` makes the spec
     to write from the row's draft (None: a new row); its ValueError is the tool error of its code.
@@ -552,6 +556,7 @@ def _save(
             return _save_once(
                 engine, tenant_id, kind, slug=slug, derived_from=derived_from, name=name, build=build,
                 confirm=confirm, before_write=(lambda: before_write(attempt)) if before_write else None,
+                may_write=may_write,
             )
         except RevisionMismatch as exc:
             mismatch = exc
@@ -571,7 +576,7 @@ def _save(
 def _save_once(
     engine: Engine, tenant_id: str, kind: _Kind, *, slug: str | None, derived_from: str, name: str,
     build: Callable[[dict[str, Any] | None], dict[str, Any]], confirm: bool,
-    before_write: Callable[[], None] | None,
+    before_write: Callable[[], None] | None, may_write: AgentGuard | None,
 ) -> dict[str, Any]:
     label = "agent" if kind is AGENTS else "workflow"
     with engine.begin() as conn:
@@ -606,6 +611,8 @@ def _save_once(
                 return error("builtin_agent", f"{slug!r} is a built-in agent; the Architect does not edit it.")
             if row["archived"]:
                 return error("archived", f"The {label} {slug!r} is archived; it cannot be edited.")
+            if may_write is not None:  # before the confirmation: what this run may not write, it never asks about
+                may_write(row, build(row["draft_spec"]))
             latest = conn.execute(kind.latest(tenant_id, row["id"])).mappings().first()
             if latest is not None and not _marked(latest["created_via"]) and not confirm:
                 return {
@@ -629,6 +636,8 @@ def _save_once(
             revision = int(written)
         else:
             spec_json = build(None)
+            if may_write is not None:
+                may_write(None, spec_json)
             try:
                 with conn.begin_nested():
                     conn.execute(kind.insert(tenant_id, str(uuid.uuid4()), slug, name, spec_json, _now()))
@@ -686,8 +695,9 @@ async def record_provenance(
 
 async def save_agent(
     engine: Engine, tenant_id: str, spec: ArchitectAgentSpec | dict[str, Any] | str, confirm: bool = False,
-    *, allowlist: Allowlist | None = None, run_id: str | None = None,
+    *, allowlist: Allowlist | None = None, run_id: str | None = None, may_write: AgentGuard | None = None,
 ) -> dict[str, Any]:
+    """`may_write(row, compiled)` refuses a write with a ValueError(`code: message`); `row` None for a new agent."""
     spec, problem = coerce_spec(ArchitectAgentSpec, spec)
     if problem is not None:
         return problem
@@ -700,7 +710,7 @@ async def save_agent(
 
     result = await asyncio.to_thread(
         _save, engine, tenant_id, AGENTS, slug=None if is_generic_id(spec.id) else spec.id, derived_from=spec.name,
-        name=spec.name, build=build, confirm=confirm,
+        name=spec.name, build=build, confirm=confirm, may_write=may_write,
     )
     if "error" in result or result.get("status") != "draft":
         return result
@@ -1332,7 +1342,13 @@ def _summarised(entry: dict[str, Any]) -> dict[str, Any]:
         line["kind"] = entry.get("kind")
     if entry.get("requires_approval"):
         line["requires_approval"] = True
-    if entry.get("writable_by_architect") is False:
+    # `writable_by_architect: false` on the Architect's own tools and the control operations only means "never granted
+    # to what you build"; said as that flag, a model reads it as "I cannot do this" (the page's `details` explains).
+    if entry.get("scope") == "architect_only":
+        line["your_own_tool"] = True
+    elif entry.get("scope") == "control":
+        line["control_operation"] = True
+    elif entry.get("writable_by_architect") is False:
         line["writable_by_architect"] = False
     if entry.get("status") != "available" and entry.get("status_reason"):
         line["status_reason"] = str(entry["status_reason"])[:SUMMARY_CHARS]
@@ -1350,7 +1366,9 @@ def capability_page(answer: dict[str, Any], offset: int = 0) -> dict[str, Any]:
     if offset == 0 and "known_gaps" in answer:
         page["known_gaps"] = [{k: v for k, v in gap.items() if v not in (None, [])} for gap in answer["known_gaps"]]
     page |= {"entries": [], "next_offset": None,
-             "details": "get_capability(id) for one entry in full; offset=next_offset for the next page"}
+             "details": "get_capability(id) for one entry in full; offset=next_offset for the next page. your_own_tool "
+             "and control_operation: yours to call if your tool list has it; it only cannot be granted to an agent or "
+             "workflow you build. writable_by_architect false: you cannot put it into a definition."}
     room = MAX_RESULT_BYTES - _PAGE_MARGIN - len(json.dumps(page, default=str).encode())
     for position in range(offset, len(entries)):
         line = _summarised(entries[position])
@@ -1391,8 +1409,9 @@ async def _list_capabilities(
     offset: int = 0,
 ) -> dict[str, Any]:
     """What the platform can do right now, one line per capability: id, status (available, designed_not_built,
-    disabled), a summary, and requires_approval or writable_by_architect false where they apply; the first page also
-    has the known gaps (what is designed but not built, or cannot be written by you). A long listing comes in pages:
+    disabled), a summary, and where they apply requires_approval, writable_by_architect false (you cannot put it into
+    a definition), your_own_tool or control_operation (yours to call, never to grant). The first page also has the
+    known gaps (what is designed but not built, or cannot be written by you). A long listing comes in pages:
     while next_offset is not null, call again with offset=next_offset before you conclude something is not listed.
     get_capability(id) gives one entry's schemas and limits. Filter by kind (tool, step, trigger, feature, ...),
     status or a query word. This is the only source of availability: never claim a capability that is not listed
@@ -1417,7 +1436,38 @@ async def _save_agent(
     again with confirm: true. Grant a tool only when the description names a capability."""
     if is_read_only(ctx.deps):
         return refusal()
-    return await save_agent(_engine(), ctx.deps.tenant_id, spec, confirm, run_id=str(ctx.deps.run_id))
+    from eap_worker.runtime import get_runtime
+    from eap_worker.workflow_management import handoff_of
+
+    tenant_id, run_id = ctx.deps.tenant_id, str(ctx.deps.run_id)
+    handoff = await handoff_of(get_runtime(), tenant_id, run_id)
+    if handoff is None:
+        return await save_agent(_engine(), tenant_id, spec, confirm, run_id=run_id)
+    saved = await asyncio.to_thread(get_runtime().event_log.tool_results, tenant_id, run_id, "architect__save_agent")
+    mine = {r.get("id") for r in saved if isinstance(r, dict) and r.get("status") == "draft"}
+    # Nobody is there to confirm: an agent edited by hand is never overwritten.
+    result = await save_agent(
+        _engine(), tenant_id, spec, False, run_id=run_id, may_write=handoff_agent_guard(handoff, mine))
+    if result.get("status") == "needs_confirmation":
+        return error("handoff_scope", f"{result['id']!r} was edited by hand; leave it and draft a new agent instead.")
+    return result
+
+
+def handoff_agent_guard(handoff: dict[str, Any], mine: set[Any]) -> AgentGuard:
+    """What a hand-off's Architect may write: a new agent when `handoff["create"]`, an agent `handoff["edit"]` names or
+    one this run saved (`mine`). Rewriting a draft exactly as it is (a replayed save) is always fine. Raises
+    ValueError(`handoff_scope: ...`)."""
+
+    def check(row: Any, spec: dict[str, Any]) -> None:
+        if row is None:
+            if not handoff["create"]:
+                raise ValueError("handoff_scope: this run may not create agents; describe the agent for a person instead")
+        elif not ({row["slug"], str(row["id"])} & {*handoff["edit"], *mine}) and row["draft_spec"] != spec:
+            raise ValueError(
+                f"handoff_scope: this run may not change the agent {row['slug']!r} (the handed-over workflow does not run "
+                "it, or it holds someone's unpublished changes); save a new agent under another id")
+
+    return check
 
 
 async def _save_workflow(
@@ -1427,12 +1477,12 @@ async def _save_workflow(
     if is_read_only(ctx.deps):
         return refusal()
     from eap_worker.runtime import get_runtime
-    from eap_worker.workflow_management import handoff_workflow_of
+    from eap_worker.workflow_management import handoff_of
 
     tenant_id, run_id = ctx.deps.tenant_id, str(ctx.deps.run_id)
     resolution = await resolution_of(_engine(), tenant_id, run_id)
-    only = (resolution["workflow_slug"] if resolution is not None
-            else await handoff_workflow_of(get_runtime(), tenant_id, run_id))
+    handoff = None if resolution is not None else await handoff_of(get_runtime(), tenant_id, run_id)
+    only = resolution["workflow_slug"] if resolution is not None else handoff and handoff["workflow"]
     if only is not None:  # a Bot (eap_worker.workflow_management) or an import's open items: one workflow only
         parsed, problem = coerce_spec(ArchitectWorkflowSpec, spec)
         if problem is not None:

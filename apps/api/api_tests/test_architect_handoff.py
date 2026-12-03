@@ -5,10 +5,12 @@ what the Architect changed."""
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any
 
 from eap_api.services import architect as architect_service
-from eap_run_store import AgentSupervisionStore
+from eap_run_store import AgentSupervisionStore, EventLog, RunStore
+from eap_schemas.agent_tools import agent_tool_child_run_id
 
 from .mcp_control_helpers import secrets_key, world  # noqa: F401 - fixtures
 from .run_helpers import requires_pg
@@ -20,6 +22,8 @@ from .test_agent_workflows import (  # noqa: F401 - fixtures
     cleanup,
     make_bot,
     publish_by_person,
+    routine,
+    step,
     trusted,
     use_openfga,
 )
@@ -156,3 +160,142 @@ def test_the_report_says_what_changed_and_the_next_publish_asks(trusted, monkeyp
     assert managed.approved_version is None  # `first_publish` asks again after a hand-off
     assert trusted.world.sql("SELECT count(*) FROM workflow_versions WHERE workflow_id = :w", w=wid)[0][0] == 1
     assert trusted.needs("publish", {"workflow_id": wid})
+
+
+# ------------------------------------------------------------------------------------- agents drafted in a hand-off
+
+
+def agent_step(agent_id: str) -> dict[str, Any]:
+    return routine({"id": "write", "type": "agent", "agent_id": agent_id, "input": {"p": "write"}}, step("done"))
+
+
+def architects_agent(bot: Bot, slug: str, *, publish: bool = False, name: str | None = None) -> str:  # noqa: F811
+    """An agent as the Architect saves one (it has a slug), its id."""
+    spec = {"name": name or slug, "instructions": "Write.", "model": {"provider": "test", "name": "echo"},
+            "tools": ["clock.now"]}
+    with bot.world.rest() as c:
+        r = c.post("/agents", json={"spec": spec}, headers=bot.headers)
+        assert r.status_code == 201, r.text
+        agent_id = r.json()["id"]
+        if publish:
+            assert c.post(f"/agents/{agent_id}/versions", headers=bot.headers).status_code == 201
+    bot.world.sql("UPDATE agents SET slug = :s WHERE id = :a", s=slug, a=agent_id)
+    return agent_id
+
+
+def architect_saved(bot: Bot, call: str, *results: dict[str, Any]) -> None:  # noqa: F811
+    """The child run of hand-off `call` and what its `architect__save_agent` calls answered."""
+    engine = bot.world.app.state.database_engine
+    child = agent_tool_child_run_id(bot.run_id, call)
+    RunStore(engine).create_child_agent_run(bot.tenant, bot.agent_id, 1, "brief", uuid.UUID(child), bot.run_id, call)
+    for n, result in enumerate(results):
+        EventLog(engine).append(bot.tenant, uuid.UUID(child), f"tool:s{n}:result", "tool_result",
+                                {"tool_call_id": f"s{n}", "tool_name": "architect__save_agent", "status": "ok",
+                                 "content": result})
+
+
+def saved(slug: str, revision: int = 1) -> dict[str, Any]:
+    return {"id": slug, "version": None, "status": "draft", "revision": revision, "warnings": []}
+
+
+def handed(bot: Bot, workflow_id: str, call: str = "h1") -> tuple[dict[str, Any], dict[str, Any]]:  # noqa: F811
+    briefed = bot.ok("ask_architect", ask(workflow_id), call=call)
+    base = {"workflow_id": workflow_id, "revision": briefed["baseline"]["revision"],
+            "draft_hash": briefed["baseline"]["draft_hash"]}
+    return briefed, base
+
+
+def test_the_brief_says_which_agents_the_architect_may_draft(bot, monkeypatch):  # noqa: F811
+    seeded(bot, monkeypatch)
+    borrowed = architects_agent(bot, "persona", publish=True)
+    architects_agent(bot, "unrelated", publish=True)
+    wid = bot.create(agent_step(borrowed))
+    briefed, _ = handed(bot, wid)
+    assert briefed["agent_scope"] == {"create": True, "edit": ["persona", borrowed]}
+    brief = briefed["brief"]
+    assert "architect__save_agent" in brief and "never a reason to save nothing" in brief
+    assert "'persona'" in brief and "'unrelated'" not in brief
+
+
+def test_an_agent_with_someones_unpublished_changes_is_not_the_hand_offs_to_edit(bot, monkeypatch):  # noqa: F811
+    seeded(bot, monkeypatch)
+    borrowed = architects_agent(bot, "persona", publish=True)
+    with bot.world.rest() as c:
+        spec = {"name": "persona", "instructions": "Being rewritten.", "model": {"provider": "test", "name": "echo"}}
+        assert c.patch(f"/agents/{borrowed}", json={"spec": spec}, headers=bot.headers).status_code == 200
+    briefed, _ = handed(bot, bot.create(agent_step(borrowed)))
+    assert briefed["agent_scope"] == {"create": True, "edit": []}
+
+
+def test_the_report_lists_the_drafted_agents_and_what_a_person_does(trusted, monkeypatch):  # noqa: F811
+    seeded(trusted, monkeypatch)
+    monkeypatch.setenv("EAP_STUDIO_URL", "https://studio.example.test/")
+    borrowed = architects_agent(trusted, "persona", publish=True)
+    wid = trusted.create(agent_step(borrowed))
+    publish_by_person(trusted, wid)
+    _briefed, base = handed(trusted, wid)
+    writer = architects_agent(trusted, "writer", name="Reply writer")
+    redraft(trusted, wid, agent_step(writer))
+    architect_saved(trusted, "h1", {"error": {"code": "invalid_spec", "message": "no"}}, saved("writer"), saved("writer", 2))
+
+    report = trusted.ok("architect_report", base, call="h1")
+    assert report["changed"] is True
+    assert report["agents"] == [{
+        "id": writer, "slug": "writer", "name": "Reply writer", "change": "created", "published": False,
+        "published_version": None, "used_by_workflow": True, "tools": ["clock.now"],
+        "studio_url": f"https://studio.example.test/agents/{writer}/editor",
+    }]
+    assert report["unpublished_agents"] == [{"id": writer, "slug": "writer", "name": "Reply writer"}]
+    assert "publish_card" not in report  # workflows__publish would be refused: agent_not_published
+    todo = report["next_step"]
+    assert f"https://studio.example.test/workflows/{wid}" in todo and "Reply writer" in todo
+    assert "A person" in todo and "Publish these agents too" in todo and "workflows__publish" in todo
+
+    with trusted.world.rest() as c:  # what the person does: the publish_agents path
+        r = c.post(f"/workflows/{wid}/versions", json={"publish_agents": True}, headers=trusted.headers)
+    assert r.status_code == 201, r.text
+    assert [a["agent_id"] for a in r.json()["published_agents"]] == [writer]
+
+
+def test_a_changed_published_agent_is_published_on_its_own_page(trusted, monkeypatch):  # noqa: F811
+    seeded(trusted, monkeypatch)
+    monkeypatch.delenv("EAP_STUDIO_URL", raising=False)
+    borrowed = architects_agent(trusted, "persona", publish=True)
+    wid = trusted.create(agent_step(borrowed))
+    publish_by_person(trusted, wid)
+    _briefed, base = handed(trusted, wid)
+    with trusted.world.rest() as c:  # the Architect's save of the agent the workflow runs; the workflow stays
+        spec = {"name": "persona", "instructions": "Shorter.", "model": {"provider": "test", "name": "echo"}}
+        assert c.patch(f"/agents/{borrowed}", json={"spec": spec}, headers=trusted.headers).status_code == 200
+    architect_saved(trusted, "h1", saved("persona", 3))
+
+    report = trusted.ok("architect_report", base, call="h1")
+    assert report["changed"] is False and "publish_card" not in report
+    (agent,) = report["agents"]
+    # the saved draft is not published; version 1 is what runs
+    assert (agent["change"], agent["published"], agent["published_version"]) == ("changed", False, 1)
+    assert agent["studio_url"] == f"/agents/{borrowed}/editor"  # no EAP_STUDIO_URL: the path
+    assert "A person" in report["next_step"] and agent["studio_url"] in report["next_step"]
+
+
+def test_a_report_of_another_call_lists_no_agent(trusted, monkeypatch):  # noqa: F811
+    seeded(trusted, monkeypatch)
+    wid = trusted.create(BASE)
+    _briefed, base = handed(trusted, wid)
+    architects_agent(trusted, "writer")
+    architect_saved(trusted, "h1", saved("writer"))
+    assert trusted.ok("architect_report", base, call="other") == {"workflow_id": wid, "changed": False}
+
+
+def test_a_run_under_the_childs_id_that_is_not_the_calls_child_is_not_read(trusted, monkeypatch):  # noqa: F811
+    seeded(trusted, monkeypatch)
+    wid = trusted.create(BASE)
+    _briefed, base = handed(trusted, wid)
+    architects_agent(trusted, "writer")
+    engine = trusted.world.app.state.database_engine
+    impostor = uuid.UUID(agent_tool_child_run_id(trusted.run_id, "h1"))
+    RunStore(engine).create_run(trusted.tenant, trusted.agent_id, 1, "hi", impostor)  # nobody's child
+    EventLog(engine).append(trusted.tenant, impostor, "tool:s0:result", "tool_result",
+                            {"tool_call_id": "s0", "tool_name": "architect__save_agent", "status": "ok",
+                             "content": saved("writer")})
+    assert trusted.ok("architect_report", base, call="h1") == {"workflow_id": wid, "changed": False}

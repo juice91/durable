@@ -50,6 +50,16 @@ def test_a_valid_token_carries_sub_email_org_tenant_and_roles():
     assert principal.extra["sub"] == "user-1" and principal.extra["org_id"] == ORG
 
 
+def test_the_provider_declares_a_person_with_an_account_page_on_its_issuer():
+    p = provider()
+    declared = asyncio.run(IdentityChain([p]).authenticate(
+        RequestView(headers=bearer(mint()), peer_host="10.42.0.9", accepts=frozenset({"user"}))
+    )).sign_in
+    assert declared.personal_api_keys and declared.connected_accounts and declared.subject_prefix == "zitadel:"
+    assert (declared.display_name, declared.sign_in_label) == ("ZITADEL", "ZITADEL single sign-on")
+    assert declared.account_url == f"{ISSUER}/ui/console/users/me"
+
+
 def test_project_specific_roles_claim_is_read_too():
     token = mint(roles={}, **{f"urn:zitadel:iam:org:project:{PROJECT}:roles": {"editor": {ORG: "x"}}})
     assert authenticate(provider(), bearer(token)).roles == frozenset({"editor"})

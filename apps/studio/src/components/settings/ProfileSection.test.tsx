@@ -5,10 +5,11 @@ import { resetAuthForTests } from "@/lib/auth/controller";
 import { resetPictureForTests } from "@/lib/auth/avatar";
 import { setTokens } from "@/lib/auth/session";
 import { resetCapabilitiesForTests } from "@/lib/iam";
+import { SIGN_IN, ZITADEL_ISSUER } from "@/test/signInFixtures";
 import { ProfileSection } from "./ProfileSection";
 
 const fetchMock = vi.fn();
-const ISSUER = "https://auth.example.test";
+const ISSUER = ZITADEL_ISSUER;
 
 const OPEN = { name: "openaccess", transitional: true, features: [] };
 function respond(me: Record<string, unknown>, audit: () => Response | Promise<Response>, policy: Record<string, unknown> = OPEN) {
@@ -16,7 +17,7 @@ function respond(me: Record<string, unknown>, audit: () => Response | Promise<Re
     if (String(url).includes("/iam/capabilities")) {
       return Promise.resolve(new Response(JSON.stringify({
         mode: "dev", identity: [], policy, membership: null, actions: [],
-        me: { subject: "s", email: "joyce@example.com", tenant_id: "acme", kind: "user", roles: ["admin", "viewer"], provider: "cf-access", ...me },
+        me: { subject: "s", email: "joyce@example.com", tenant_id: "acme", kind: "user", roles: ["admin", "viewer"], provider: "cf-access", sign_in: SIGN_IN[String(me.provider ?? "cf-access")], ...me },
       }), { status: 200 }));
     }
     if (String(url).includes("/api/v1/audit")) return Promise.resolve(audit());
@@ -54,16 +55,17 @@ describe("ProfileSection", () => {
     expect(await screen.findByTestId("profile-activity-list")).toHaveTextContent("create_agent");
     const auditCall = fetchMock.mock.calls.map(([u]) => String(u)).find((u) => u.includes("/api/v1/audit"))!;
     expect(new URL(auditCall, "http://x").searchParams.get("actor")).toBe("me");
-    expect(await screen.findByTestId("personal-keys-empty")).toBeInTheDocument();
+    expect(screen.getByTestId("profile-api-keys-unavailable")).toBeInTheDocument();
   });
 
   test("ZITADEL: the session expiry and the account links", async () => {
-    window.__EAP_RUNTIME_CONFIG__ = { auth: { mode: "zitadel", issuer: ISSUER, clientId: "c", projectId: "p" } };
+    window.__EAP_RUNTIME_CONFIG__ = { auth: { mode: "oidc", issuer: ISSUER, clientId: "c", scopes: "openid", authorizeParams: {} } };
     setTokens({ accessToken: "access-secret", expiresAt: Date.now() + 600_000 });
     respond({ provider: "zitadel" }, rows);
     render(<ProfileSection />);
     expect(await screen.findByTestId("profile-expiry")).toHaveTextContent("Studio renews it");
     expect(screen.getByTestId("profile-link-password")).toHaveAttribute("href", `${ISSUER}/ui/console/users/me`);
+    expect(screen.getByTestId("profile-account")).toHaveTextContent("Opens your ZITADEL account page in a new tab.");
     expect(document.body.textContent).not.toContain("access-secret");
   });
 

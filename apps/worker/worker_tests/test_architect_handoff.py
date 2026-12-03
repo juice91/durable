@@ -43,15 +43,19 @@ class Architect:
         self.briefs: list[str] = []
         self.offered: set[str] = set()
         self.saved: list[Any] = []
+        self.agent: dict[str, Any] | None = None  # saved first, as a new or revised agent
 
     def plan(self, messages: list[Any], info: Any) -> tuple[str, Any]:
         returns = models._tool_returns(messages)
         if returns:
             self.saved.append(returns[-1].content)
+        if len(returns) >= (1 if self.agent is None else 2):
             return "text", "I replaced the returned value."
         brief = models._last_prompt(messages)
         self.briefs.append(brief)
         self.offered = {t.name for t in info.function_tools}
+        if self.agent is not None and not returns:
+            return "tool", ("architect__save_agent", {"spec": self.agent, "confirm": True})
         named = re.search(r"using id '([a-z0-9-]+)'", brief)
         assert named, brief
         spec = {**self.spec, "id": self.save_as or named.group(1)}
@@ -93,7 +97,7 @@ def test_the_architect_drafts_a_fix_and_publishes_nothing(seam, durable, worker,
     assert "<handoff_data>" in architect.briefs[0] and "It returns the wrong value." in architect.briefs[0]
     assert "architect__save_workflow" in architect.offered and "platform__get_workflow" in architect.offered
     writes = {n for n in architect.offered if n.startswith("architect__") and not n.startswith(("architect__list_", "architect__get_"))}
-    assert writes == {"architect__save_workflow"}, architect.offered
+    assert writes == {"architect__save_agent", "architect__save_workflow"}, architect.offered
     assert not [n for n in architect.offered if n.startswith("control__") or n == "platform__list_capabilities"]
     assert architect.saved[0]["status"] == "draft", architect.saved
 
@@ -128,3 +132,51 @@ def test_an_infrastructure_failure_starts_no_architect(seam, durable, worker, ar
     run_id, output = hand_over(seam, durable, worker, wid, run_id=str(failed))
     assert "infrastructure_failure" in output and "model_provider" in output
     assert children(seam, run_id) == [] and architect.briefs == []
+
+
+WRITER = {"id": "reply-writer", "name": "Reply writer", "instructions": "Write one short reply.", "model": "test:echo",
+          "output_schema": {"type": "object", "properties": {"post": {"type": "string"}, "refusal": {"type": "string"}},
+                            "required": ["post", "refusal"], "additionalProperties": False}}
+USES_WRITER = {"name": "Routine", "steps": [{"id": "write", "kind": "agent", "agent": "reply-writer", "prompt": "write"}]}
+
+
+def agent_rows(seam, slug: str) -> list[Any]:
+    return seam.world.sql(
+        "SELECT a.id, a.draft_spec, (SELECT count(*) FROM agent_versions v WHERE v.agent_id = a.id) AS versions "
+        "FROM agents a WHERE a.tenant_id = :t AND a.slug = :s", t=seam.tenant, s=slug)
+
+
+def test_the_hand_off_drafts_the_agent_a_fix_needs(seam, durable, worker, architect):  # noqa: F811
+    wid = drafted(seam)
+    published(seam, worker, wid)
+    architect.agent, architect.spec = WRITER, USES_WRITER
+    run_id, output = hand_over(seam, durable, worker, wid)
+
+    assert [s["status"] for s in architect.saved] == ["draft", "draft"], architect.saved
+    (agent,) = agent_rows(seam, "reply-writer")
+    assert agent.versions == 0 and versions(seam, wid) == 1  # drafts only: nothing was published
+    draft = seam.world.sql("SELECT draft_spec FROM workflows WHERE id = :w", w=wid)[0][0]
+    assert draft["steps"][0]["agent_id"] == str(agent.id)
+    for part in ("drafted", "Reply writer", f"/agents/{agent.id}/editor", f"/workflows/{wid}", "Publish these agents too"):
+        assert part in output, (part, output)
+    assert "publish_card" not in output
+    assert "tool_approval_waiting" not in [t for _s, _k, t, _d in event_rows(worker.engine, run_id)]
+    with seam.world.rest() as c:  # a person publishes both
+        r = c.post(f"/workflows/{wid}/versions", json={"publish_agents": True}, headers=seam.headers)
+    assert r.status_code == 201, r.text
+    assert agent_rows(seam, "reply-writer")[0].versions == 1
+
+
+def test_the_hand_off_does_not_overwrite_an_agent_the_workflow_does_not_run(seam, durable, worker, architect):  # noqa: F811
+    wid = drafted(seam)
+    published(seam, worker, wid)
+    with seam.world.rest() as c:
+        spec = {"name": "Reply writer", "instructions": "Mine.", "model": {"provider": "test", "name": "echo"}}
+        other = c.post("/agents", json={"spec": spec}, headers=seam.headers).json()["id"]
+    seam.world.sql("UPDATE agents SET slug = 'reply-writer' WHERE id = :a", a=other)
+    architect.agent = WRITER
+    _run_id, output = hand_over(seam, durable, worker, wid)
+
+    assert architect.saved[0]["error"]["code"] == "handoff_scope", architect.saved
+    assert agent_rows(seam, "reply-writer")[0].draft_spec["instructions"] == "Mine."
+    assert "'agents': []" not in output

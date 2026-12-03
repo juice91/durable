@@ -160,10 +160,15 @@ ARCHITECT_READ_TOOL_IDS: tuple[str, ...] = (
 # listed in the spec). The bridge belongs to the built-in Architect only.
 CONTROL_TOOL_PREFIX = "control__"
 CONTROL_LIST_TOOL_ID = "platform.list_capabilities"
-# What a run that another part of the platform starts to finish one workflow is offered (a Bot's hand-off, an import's
-# open items): the read tools without the control bridge, and the one draft save.
-ARCHITECT_FIX_TOOL_IDS: frozenset[str] = frozenset(  # such a run has no chat, so no suggested replies
+# What a run that another part of the platform starts to finish one workflow is offered: the read tools without the
+# control bridge (such a run has no chat, so no suggested replies either), and draft saves only. Nothing publishes.
+# An import's open items (eap_schemas.import_resolution): the one workflow draft. Third-party text travels in that run, so
+# it writes no agent.
+ARCHITECT_IMPORT_TOOL_IDS: frozenset[str] = frozenset(
     (set(ARCHITECT_READ_TOOL_IDS) - {CONTROL_LIST_TOOL_ID, SUGGEST_REPLIES_TOOL_ID}) | {"architect.save_workflow"})
+# A Bot's hand-off (eap_worker.workflow_management): also agent drafts, since a fix may need a new agent. Which agents it
+# may write is decided per hand-off (the worker's `handoff_scope`).
+ARCHITECT_HANDOFF_TOOL_IDS: frozenset[str] = ARCHITECT_IMPORT_TOOL_IDS | {"architect.save_agent"}
 
 
 def control_tool_name(control_name: str) -> str:
@@ -1288,7 +1293,8 @@ __all__ = [
     "ARCHITECT_GATED_TOOL_IDS",
     "ARCHITECT_STATED_SECTIONS",
     "ARCHITECT_WRITTEN_SECTIONS",
-    "ARCHITECT_FIX_TOOL_IDS",
+    "ARCHITECT_HANDOFF_TOOL_IDS",
+    "ARCHITECT_IMPORT_TOOL_IDS",
     "ARCHITECT_READ_TOOL_IDS",
     "ARCHITECT_TOOL_IDS",
     "GATED_TOOL_IDS",

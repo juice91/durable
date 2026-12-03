@@ -200,8 +200,13 @@ unchanged).
 
 - `status`: `available`, `designed_not_built` (designed, not in the code) or `disabled` (built, off now: a provider without
   credentials, a tool outside `EAP_ALLOWED_TOOLS`, a server that does not answer; `status_reason` says why).
-- `writable_by_architect: false` on an `available` entry (`step.evaluate`) means the Architect's authoring format cannot
-  write it: a person builds it in the editor.
+- `writable_by_architect` says what the Architect can put **into a definition it builds**. `false` on an `available`
+  step, tool, option or feature (`step.evaluate`) means a person builds it in the editor. On the Architect's own tools
+  (scope `architect_only`: `architect.*`, `platform.*`) and the control operations (scope `control`) it only means they
+  cannot be granted to a built agent or workflow, **not** that the Architect cannot call them. Those entries carry
+  `usage_note` saying so; `architect.list_capabilities` marks them `your_own_tool` / `control_operation` instead of the
+  flag, and the context block and `system.context` say the same. What a given run can do is its tool list (a
+  [hand-off](agents/supervision.md#handing-a-problem-to-the-architect), for example, saves drafts and publishes nothing).
 - `known_gaps` is generated from `eap_schemas/capability_gaps.py`, where the PR that ships a capability flips the
   declaration. `designed_in` is a docs path that exists on `main`, or `pr:<number>` while the design is only a pull request.
 - The declared inventory comes from the code (`eap_schemas.capabilities.collect_declared`); a probe can change a status

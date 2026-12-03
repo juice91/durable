@@ -21,6 +21,7 @@ from collections.abc import Callable, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from eap_schemas.architect import ARCHITECT_PLATFORM_TOOL_IDS, ARCHITECT_TOOL_IDS
 from eap_schemas.capability_gaps import GapLine
 
 # Tokens per layer of the block injected at run start (design section 2.3). `design` is 0: retrieved on demand.
@@ -39,6 +40,31 @@ NAMES_OPEN = "<tenant_names untrusted=\"true\">"
 NAMES_CLOSE = "</tenant_names>"
 
 MAX_NAME_CHARS = 80
+# The marks of a capability line the Architect cannot put into a definition. Its own tools are not a limit on what it can
+# do, so they must not read like one.
+CAPABILITY_LEGEND = (
+    "your_own_tool / control_operation: yours to call if your tool list has it; it only cannot be granted to what you "
+    "build. architect_cannot_write: you cannot put it into a definition."
+)
+_OWN_TOOL_IDS = frozenset((*ARCHITECT_TOOL_IDS, *ARCHITECT_PLATFORM_TOOL_IDS))
+# The same, said on the line itself for a reader of the JSON layers (`system.context`), which has no legend.
+_LINE_NOTES = {
+    "your_own_tool": "the Architect's own tool: it calls it itself; only not grantable to what it builds",
+    "control_operation": "a control operation the Architect may call; only not grantable to what it builds",
+}
+
+
+def _mark(capability_id: str, kind: str, writable: bool) -> str:
+    if writable:
+        return ""
+    if capability_id.removeprefix("tool.") in _OWN_TOOL_IDS:
+        return "your_own_tool"
+    return "control_operation" if kind == "control_tool" else "architect_cannot_write"
+
+
+def line_note(capability_id: str, kind: str, writable: bool) -> str | None:
+    """The `CapabilityLine.note` of an available entry whose `writable_by_architect: false` needs saying in words."""
+    return _LINE_NOTES.get(_mark(capability_id, kind, writable))
 MAX_NOTE_CHARS = 120
 MAX_FAILURE_CHARS = 120
 LIST_CAP = 10  # most recently changed agents, workflows, knowledge bases, connections, schedules in the block
@@ -182,10 +208,17 @@ def _capability_layer(lines_in: Sequence[CapabilityLine], budget: int) -> tuple[
         counts[line.kind] = counts.get(line.kind, 0) + 1
     head = ["kinds: " + ", ".join(f"{k} {counts[k]}" for k in sorted(counts))]
 
+    def what(c: CapabilityLine) -> str:
+        return _mark(c.id, c.kind, c.writable_by_architect)
+
+    if any(what(c) in _LINE_NOTES for c in lines_in):
+        head.append(CAPABILITY_LEGEND)
+
     def fmt(c: CapabilityLine) -> str:
-        flags = ("approval" if c.requires_approval else "", "architect_cannot_write" if not c.writable_by_architect else "")
+        flags = ("approval" if c.requires_approval else "", what(c))
         extra = ", ".join(f for f in flags if f)
-        note = f" - {safe_text(c.note, MAX_NOTE_CHARS)}" if c.note else ""
+        said = c.note and c.note != _LINE_NOTES.get(what(c))  # the legend says it once for the block
+        note = f" - {safe_text(c.note, MAX_NOTE_CHARS)}" if said else ""
         return f"- {safe_text(c.id, 120)} [{c.status}{', ' + extra if extra else ''}]{note}"
 
     def order(c: CapabilityLine) -> tuple[int, str, str]:

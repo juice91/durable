@@ -80,7 +80,12 @@ What an operator must or may set. Internal knobs are in [Tuning settings](config
 | `EAP_IAM_MEMBERSHIP` | API, worker | unset | The membership source, at most one. |
 | `EAP_IAM_ALLOW_TRANSITIONAL` | API, worker | unset | `1` accepts, in production, a policy under which every signed-in user is admin. |
 | `EAP_AGENT_GRANTS_ENFORCE` | API, worker | on under a policy that keeps grants (`openfga`), off under `openaccess` | Enforce the [agent and workflow grants](iam.md) at run time. `0` turns it off, with a warning at start in production under a policy that keeps grants. |
-| `EAP_STUDIO_AUTH` | Studio | unset | How Studio signs people in: `local`, `zitadel` or `access` ([admin account](admin-account.md)). |
+| `EAP_STUDIO_AUTH` | Studio | unset | How Studio signs people in: `local`, `oidc`, `zitadel` (a preset of `oidc`) or `access` ([admin account](admin-account.md)). |
+| `EAP_STUDIO_OIDC_ISSUER` | Studio | unset | `oidc`: the identity provider's issuer URL; its `/.well-known/openid-configuration` is read. |
+| `EAP_STUDIO_OIDC_CLIENT_ID` | Studio | unset | `oidc`: the client id of Studio's public client (code + PKCE, no secret). |
+| `EAP_STUDIO_OIDC_SCOPES` | Studio | `openid email profile offline_access` | `oidc`: the scopes asked for, space separated. |
+| `EAP_STUDIO_OIDC_AUTHORIZE_PARAMS` | Studio | unset | `oidc`: extra parameters of the authorize request, as a query string (`name=value&name=value`). One that the sign-in flow sets itself is refused. |
+| `EAP_STUDIO_OIDC_AUDIENCE` | Studio | unset | `oidc`: the `audience` of the authorize request, for a provider that needs one. |
 | `EAP_REQUIRE_IF_MATCH` | API | `off` | Refuse (428) a write of a definition that does not send `If-Match`. |
 | `EAP_CORS_LOOPBACK_ORIGINS` | API | unset | Loopback origins that may call the API from a browser without credentials. |
 | `EAP_AGUI_CORS_ORIGINS` | API | unset | Origins that may call the AG-UI routes from a browser. |

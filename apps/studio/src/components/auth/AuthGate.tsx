@@ -15,8 +15,8 @@ import { localAuth, SETUP_PATH } from "@/lib/auth/local";
 type Phase = "working" | "ready" | "error";
 
 /**
- * Holds the page back until the person is signed in. Under `EAP_STUDIO_AUTH=zitadel` (`enabled`) it runs the
- * authorization-code + PKCE flow: no token -> redirect to ZITADEL; /auth/callback -> exchange the code and go back to
+ * Holds the page back until the person is signed in. Under `EAP_STUDIO_AUTH=oidc` or `zitadel` (`enabled`) it runs the
+ * authorization-code + PKCE flow: no token -> redirect to the identity provider; /auth/callback -> exchange the code and go back to
  * the page the person wanted. Under `local` it shows the built-in admin's setup page or sign-in form. With neither (Cloudflare Access,
  * and the SSH-tunnel loopback page) it renders its children untouched and does nothing.
  */
@@ -25,7 +25,7 @@ export function AuthGate({
 }: { enabled: boolean; local?: boolean; localSetup?: boolean; children: React.ReactNode }) {
   if (local) return <LocalGate>{children}</LocalGate>;
   if (!enabled) return localSetup ? <SetupRoute>{children}</SetupRoute> : <>{children}</>;
-  return <ZitadelGate>{children}</ZitadelGate>;
+  return <OidcGate>{children}</OidcGate>;
 }
 
 /** The built-in admin: setup or the sign-in form until there is a session, and again as soon as there is none. */
@@ -93,7 +93,7 @@ function SetupRoute({ children }: { children: React.ReactNode }) {
   );
 }
 
-function ZitadelGate({ children }: { children: React.ReactNode }) {
+function OidcGate({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [phase, setPhase] = useState<Phase>(() => (getTokens() ? "ready" : "working"));

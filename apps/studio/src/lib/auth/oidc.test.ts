@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { startTestProvider, type TestProvider } from "@/test/oidcProvider";
 import { createOidcClient, safeReturnTo, AuthFlowError } from "./oidc";
 import { getTokens, setTokens } from "./session";
-import type { StudioAuthConfig } from "./config";
+import { scopesFor, type OidcAuthConfig } from "./config";
 
 let provider: TestProvider;
 const ORIGIN = "https://studio.example.test";
@@ -23,7 +23,7 @@ function memoryStorage() {
 function setup(now = () => Date.now()) {
   const storage = memoryStorage();
   const navigated: string[] = [];
-  const config: StudioAuthConfig = { mode: "zitadel", issuer: provider.issuer, clientId: "studio-client", projectId: "proj-1" };
+  const config: OidcAuthConfig = { mode: "oidc", issuer: provider.issuer, clientId: "studio-client", scopes: scopesFor("proj-1"), authorizeParams: {} };
   const client = createOidcClient({ config, fetch: globalThis.fetch, storage, origin: ORIGIN, navigate: (u) => navigated.push(u), now });
   return { client, storage, navigated };
 }
@@ -137,7 +137,7 @@ describe("silent renew and sign-out", () => {
     const s = setup();
     await signIn(s);
     const broken = createOidcClient({
-      config: { mode: "zitadel", issuer: provider.issuer, clientId: "studio-client", projectId: "p" },
+      config: { mode: "oidc", issuer: provider.issuer, clientId: "studio-client", scopes: "openid", authorizeParams: {} },
       fetch: () => Promise.reject(new TypeError("network")), storage: s.storage, origin: ORIGIN, navigate: () => undefined,
     });
     expect(await broken.renew()).toBe(false);

@@ -3,7 +3,16 @@
 // Studio renders from this answer once per session (a 401 or 403 refreshes it): the header user, and which pages to show.
 // The server remains the enforcer; a hidden page is a convenience, not a control. Names and flags only.
 import { ApiError, apiErrorFromResponse, apiHeaders, BASE_URL } from "./api";
-import { rememberSubject } from "./subjects";
+import { rememberSubject, rememberSubjectStyle } from "./subjects";
+
+/** What the identity plug-in declares about the sign-in of the caller (docs/iam.md, "What a plug-in declares"). */
+export interface IamSignIn {
+  display_name: string | null;
+  label: string | null;
+  account_url: string | null;
+  personal_api_keys: boolean;
+  connected_accounts: boolean;
+}
 
 export interface IamMe {
   subject: string;
@@ -12,13 +21,14 @@ export interface IamMe {
   kind: string;
   roles: string[];
   provider: string;
+  sign_in?: IamSignIn;
 }
 
 export interface IamCapabilities {
   mode: string;
-  identity: { name: string; kinds: string[] }[];
+  identity: { name: string; kinds: string[]; display_name?: string | null; subject_prefix?: string | null; subject_label?: string | null }[];
   policy: { name: string; transitional: boolean; features: string[] };
-  membership: { name: string; mutable: boolean } | null;
+  membership: { name: string; mutable: boolean; display_name?: string | null; subject_prefix?: string | null; about?: string | null; read_only_note?: string | null } | null;
   me: IamMe;
   actions: string[];
 }
@@ -39,6 +49,7 @@ export function loadCapabilities(refresh = false): Promise<IamCapabilities> {
       if (!response.ok) throw await apiErrorFromResponse(response);
       const body = (await response.json()) as IamCapabilities | null;
       if (!body || typeof body !== "object" || !body.me || typeof body.me.subject !== "string") throw new ApiError(0, "Unexpected capabilities answer");
+      for (const plugin of body.identity ?? []) rememberSubjectStyle(plugin.subject_prefix, plugin.subject_label);
       rememberSubject(body.me.subject, body.me.email);
       answered = { ...body, me: { ...body.me, roles: body.me.roles ?? [] }, actions: body.actions ?? [], policy: body.policy ?? { name: "", transitional: false, features: [] } };
       return answered;
@@ -60,14 +71,9 @@ export function displayName(me: IamMe): string {
   return me.email?.trim() || me.subject;
 }
 
-/** The short provider badge: Access, Loopback dev, API key; an unknown provider shows as it is named. */
-export function providerLabel(provider: string): string {
-  if (provider === "cf-access") return "Access";
-  if (provider === "zitadel") return "ZITADEL";
-  if (provider === "localadmin") return "Built-in admin";
-  if (provider === "loopback-dev") return "Loopback dev";
-  if (provider === "api-key" || provider === "apikey") return "API key";
-  return provider || "Unknown";
+/** The short badge of the sign-in, as the identity plug-in declares it; one that declares none shows its provider name. */
+export function providerLabel(me: IamMe): string {
+  return me.sign_in?.display_name || me.provider || "Unknown";
 }
 
 /** Members and Access are shown only when a plug-in offers them (design 7.2); with the transition plug-ins neither is. */
@@ -101,7 +107,8 @@ export function canSignOut(me: IamMe | null): boolean {
   return me?.provider === "cf-access";
 }
 
-/** A person Studio itself signed in (ZITADEL, or the built-in admin) signs out through Studio's session (lib/auth). */
+/** A page where Studio itself signs people in (an identity provider, or the built-in admin) signs out through Studio's
+ *  session (lib/auth). */
 export function canSignOutStudio(me: IamMe | null): boolean {
-  return me?.provider === "zitadel" || me?.provider === "localadmin";
+  return me !== null && typeof window !== "undefined" && window.__EAP_RUNTIME_CONFIG__?.auth !== undefined;
 }

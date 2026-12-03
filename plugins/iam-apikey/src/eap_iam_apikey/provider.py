@@ -21,6 +21,7 @@ from eap_iam import (
     AuthError,
     Principal,
     RequestView,
+    SignInDeclaration,
     has_required_scope,
     key_principal,
     scopes_for_roles,
@@ -67,6 +68,8 @@ def _origin_allowed(allowed: tuple[str, ...] | None, origin: str | None) -> bool
 class ApiKeyIdentityProvider:
     name = "apikey"
     kinds = frozenset({"api_key", "run"})
+    # Machines: a key or a run is never a person, whoever owns it.
+    sign_in_declaration = SignInDeclaration(display_name="API key", sign_in_label="API key")
 
     def __init__(
         self, store: Any, engine: Any, env: Mapping[str, str], membership: Any = None, clock: Any = time.monotonic

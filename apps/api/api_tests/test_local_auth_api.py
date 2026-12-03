@@ -101,8 +101,14 @@ def test_the_session_is_the_tenant_admin(admin):
     assert me.status_code == 200, me.text
     body = me.json()
     assert body["me"] == {"subject": "localadmin:admin", "email": None, "tenant_id": tenant, "kind": "user",
-                          "roles": ["admin"], "provider": "localadmin"}
-    assert body["membership"] == {"name": "localadmin", "mutable": False}
+                          "roles": ["admin"], "provider": "localadmin",
+                          "sign_in": {"display_name": "Built-in admin", "label": "Built-in admin account",
+                                      "account_url": None, "personal_api_keys": True, "connected_accounts": True}}
+    assert body["membership"] == {
+        "name": "localadmin", "mutable": False, "display_name": "Built-in admin", "subject_prefix": "localadmin:",
+        "about": "This deployment has one built-in admin account.",
+        "read_only_note": "Read only. For several users or roles, switch this deployment to ZITADEL.",
+    }
     members = client.get(f"{API}/iam/members", headers=bearer(session)).json()
     assert [(m["id"], m["roles"]) for m in members["items"]] == [("admin", ["admin"])]
     assert members["mutable"] is False and members["can_create_users"] is False

@@ -73,7 +73,7 @@ export async function listAudit(filters: AuditFilters, cursor: string | null = n
 /** Who a row names: the principal, and the person it acted for when that differs. */
 export function actorLabel(row: AuditRow): string {
   const detail = row.detail?.actor_email;
-  rememberSubject(row.actor_subject, typeof detail === "string" ? detail : null); // a `zitadel:<sub>` actor shows as its e-mail
+  rememberSubject(row.actor_subject, typeof detail === "string" ? detail : null); // an id actor (`<prefix><id>`) shows as its e-mail
   const actor = subjectLabel(row.actor_subject);
   return row.on_behalf_of && row.on_behalf_of !== row.actor_subject ? `${actor} (for ${subjectLabel(row.on_behalf_of)})` : actor;
 }

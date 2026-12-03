@@ -49,6 +49,9 @@ def test_zitadel_is_wired_and_the_configmap_selects_the_sign_in():
         assert ref["name"] == "pydanticos-secrets" and ref["key"] == name and ref["optional"] is True
     studio_env = {e["name"]: e for e in docs["studio"]["spec"]["template"]["spec"]["containers"][0]["env"]}
     assert studio_env["EAP_STUDIO_AUTH"]["valueFrom"]["configMapKeyRef"]["key"] == "EAP_STUDIO_AUTH"
+    for name in ("ISSUER", "CLIENT_ID", "SCOPES", "AUTHORIZE_PARAMS", "AUDIENCE"):  # the generic mode, all optional
+        ref = studio_env[f"EAP_STUDIO_OIDC_{name}"]["valueFrom"]["configMapKeyRef"]
+        assert ref["key"] == f"EAP_STUDIO_OIDC_{name}" and ref["optional"] is True and ref["key"] not in data
     assert studio_env["EAP_STUDIO_ZITADEL_ISSUER"]["valueFrom"]["configMapKeyRef"]["key"] == "EAP_ZITADEL_ISSUER"
     for env_name, key in (("EAP_STUDIO_ZITADEL_CLIENT_ID", "EAP_ZITADEL_STUDIO_CLIENT_ID"), ("EAP_STUDIO_ZITADEL_PROJECT_ID", "EAP_ZITADEL_PROJECT_ID")):
         ref = studio_env[env_name]["valueFrom"]["secretKeyRef"]

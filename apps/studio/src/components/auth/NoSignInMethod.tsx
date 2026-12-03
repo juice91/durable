@@ -10,7 +10,8 @@ export function NoSignInMethod() {
         <p className="text-label text-muted-foreground">
           Nobody can sign in to this Studio yet. If you run it, set <code className="font-mono">EAP_STUDIO_AUTH</code> to{" "}
           <code className="font-mono">local</code> (one built-in admin account),{" "}
-          <code className="font-mono">zitadel</code> (several users and roles) or{" "}
+          <code className="font-mono">oidc</code> (an OpenID Connect identity provider; <code className="font-mono">zitadel</code> is its
+          ZITADEL preset) or{" "}
           <code className="font-mono">access</code> (Cloudflare Access in front), add that mode&apos;s settings and restart Studio.
         </p>
         <p className="text-label text-muted-foreground">

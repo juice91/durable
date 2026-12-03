@@ -3,8 +3,10 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetCapabilitiesForTests } from "@/lib/iam";
 import { MembersSection } from "./MembersSection";
+import { subjectLabel } from "@/lib/subjects";
 import { TooltipProvider } from "@/components/ui/Tooltip";
 
+const ZITADEL_SOURCE = { name: "zitadel", mutable: true, display_name: "ZITADEL", subject_prefix: "zitadel:", about: null, read_only_note: null };
 const fetchMock = vi.fn();
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 const members = (mutable = true) => ({
@@ -15,7 +17,7 @@ const members = (mutable = true) => ({
   ],
 });
 const caps = (transitional: boolean) => ({
-  mode: "production", identity: [], policy: { name: "p", transitional, features: [] }, membership: { name: "zitadel", mutable: true },
+  mode: "production", identity: [], policy: { name: "p", transitional, features: [] }, membership: ZITADEL_SOURCE,
   me: { subject: "a@b.co", email: "a@b.co", tenant_id: "acme", kind: "user", roles: [], provider: "zitadel" }, actions: ["tenant.manage_members"],
 });
 
@@ -154,6 +156,24 @@ describe("MembersSection", () => {
     expect(screen.queryByTestId("members-invite")).toBeNull();
     expect(screen.queryByTestId("member-role")).toBeNull();
     expect(screen.getAllByTestId("member-role-text")[0]).toHaveTextContent("admin");
+  });
+
+  it("the texts come from what the source declares, not from its name", async () => {
+    const declared = { name: "acme", mutable: false, display_name: "Acme Directory", subject_prefix: "acme:", about: "Acme keeps the list.", read_only_note: "Ask the Acme owner." };
+    route({ "GET /api/v1/iam/members": () => json({ ...members(false), subject_prefix: "acme:" }), "GET /api/v1/iam/capabilities": () => json({ ...caps(false), membership: declared }) });
+    view();
+    await screen.findAllByTestId("member-row");
+    expect(screen.getByTestId("settings-members")).toHaveTextContent("Acme keeps the list.");
+    expect(screen.getByTestId("members-readonly")).toHaveTextContent("Ask the Acme owner.");
+    expect(subjectLabel("acme:u1")).toBe("ada@example.test");
+  });
+
+  it("with only a name declared it says where members are managed, as for ZITADEL", async () => {
+    route({ "GET /api/v1/iam/members": () => json(members(false)), "GET /api/v1/iam/capabilities": () => json(caps(false)) });
+    view();
+    await screen.findAllByTestId("member-row");
+    expect(screen.getByTestId("settings-members")).toHaveTextContent("Changes are made in ZITADEL, the single source of truth.");
+    expect(screen.getByTestId("members-readonly")).toHaveTextContent("Read only: members are managed in ZITADEL.");
   });
 
   it("under the transitional policy engine it says access is open", async () => {

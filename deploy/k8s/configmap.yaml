@@ -63,6 +63,9 @@ data:
   # set EAP_AUTH_MODE to `dev`, remove EAP_STUDIO_AUTH above, then uncomment the next line. Studio ignores it whenever
   # EAP_STUDIO_AUTH is set, and the API refuses the bearer outside dev mode (docs/iam.md, "The dev bearer").
   # EAP_STUDIO_LOOPBACK_DEV_BEARER: "Bearer dev:studio:operator"
+  # Where people reach Studio, for the links the API writes into answers (a Bot hand-off's next step, for example). Unset,
+  # they are bare paths such as /workflows/<id>. Set it to your published origin, without a trailing path.
+  # EAP_STUDIO_URL: https://studio.example.com
   # audit_log keeps 400 days (eap_worker.audit_retention prunes older rows daily); `off` keeps everything.
   EAP_AUDIT_RETENTION_DAYS: "400"
   # Studio over the SSH tunnel (http://127.0.0.1:13000) calls the API's own port-forward (http://127.0.0.1:18000)

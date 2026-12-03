@@ -61,6 +61,22 @@ spec:
             - name: EAP_STUDIO_AUTH
               valueFrom:
                 configMapKeyRef: {name: pydanticos-config, key: EAP_STUDIO_AUTH, optional: true}
+            # The generic `oidc` mode: any OpenID Connect identity provider. All optional ConfigMap keys; unused otherwise.
+            - name: EAP_STUDIO_OIDC_ISSUER
+              valueFrom:
+                configMapKeyRef: {name: pydanticos-config, key: EAP_STUDIO_OIDC_ISSUER, optional: true}
+            - name: EAP_STUDIO_OIDC_CLIENT_ID
+              valueFrom:
+                configMapKeyRef: {name: pydanticos-config, key: EAP_STUDIO_OIDC_CLIENT_ID, optional: true}
+            - name: EAP_STUDIO_OIDC_SCOPES
+              valueFrom:
+                configMapKeyRef: {name: pydanticos-config, key: EAP_STUDIO_OIDC_SCOPES, optional: true}
+            - name: EAP_STUDIO_OIDC_AUTHORIZE_PARAMS
+              valueFrom:
+                configMapKeyRef: {name: pydanticos-config, key: EAP_STUDIO_OIDC_AUTHORIZE_PARAMS, optional: true}
+            - name: EAP_STUDIO_OIDC_AUDIENCE
+              valueFrom:
+                configMapKeyRef: {name: pydanticos-config, key: EAP_STUDIO_OIDC_AUDIENCE, optional: true}
             - name: EAP_STUDIO_ZITADEL_ISSUER
               valueFrom:
                 configMapKeyRef: {name: pydanticos-config, key: EAP_ZITADEL_ISSUER, optional: true}

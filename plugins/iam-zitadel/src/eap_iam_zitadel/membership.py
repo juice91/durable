@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from eap_iam import MEMBER_ROLES, ROLE_ADMIN, Member, MembershipError
+from eap_iam import MEMBER_ROLES, ROLE_ADMIN, Member, MembershipDeclaration, MembershipError
 
 from eap_iam_zitadel.management import ManagementClient, ZitadelApiError
 from eap_iam_zitadel.settings import ZitadelSettings
@@ -88,6 +88,7 @@ def _member(grants: list[dict[str, Any]], user_state: str | None) -> Member:
 
 class ZitadelMembership:
     name = "zitadel"
+    membership_declaration = MembershipDeclaration(display_name="ZITADEL", subject_prefix="zitadel:")
 
     def __init__(
         self, settings: ZitadelSettings | None, client: ManagementClient | None, *,

@@ -33,6 +33,39 @@ ACTION_AGENT_WORKFLOWS = "agent.workflows"
 EXTRA_DEV_BEARER = "dev_bearer"
 
 
+class SignInDeclaration(BaseModel):
+    """What an identity plug-in says about the sign-ins it makes (docs/iam.md, "What a plug-in declares"). The default
+    declares nothing, so a plug-in that says nothing signs in no person. The platform asks these facts and never a
+    provider's name. The text fields are shown to people; nothing here is a secret."""
+
+    model_config = ConfigDict(frozen=True)
+
+    # The sign-in is a person who may make personal API keys.
+    personal_api_keys: bool = False
+    # The sign-in is a person who may connect accounts of their own. Say so only when the subject is a stable id that is
+    # never given to somebody else (an e-mail address is not one): the stored credentials follow the subject.
+    connected_accounts: bool = False
+    # What every subject of this plug-in starts with (`acme:`): how a bare member id is looked up.
+    subject_prefix: str | None = None
+    display_name: str | None = None  # the short name of the sign-in ("ZITADEL")
+    sign_in_label: str | None = None  # the sign-in method ("ZITADEL single sign-on")
+    account_url: str | None = None  # the person's self-service account page at the identity provider
+    # For a plug-in whose subjects are ids nobody can read: how to introduce one whose owner is not known ("ZITADEL
+    # user", followed by the start of the id). None: the subject is shown as it is.
+    subject_label: str | None = None
+
+
+class MembershipDeclaration(BaseModel):
+    """How a membership source reads to people (docs/iam.md, "What a plug-in declares"). All optional."""
+
+    model_config = ConfigDict(frozen=True)
+
+    display_name: str | None = None  # the name of the directory ("ZITADEL")
+    subject_prefix: str | None = None  # a member id plus this is the member's subject
+    about: str | None = None  # a sentence about where members are managed, instead of Studio's own
+    read_only_note: str | None = None  # why a read-only source's members cannot be changed here
+
+
 class Principal(BaseModel):
     """Who a request acts as. Immutable; built once per request by the identity chain.
 
@@ -51,6 +84,9 @@ class Principal(BaseModel):
     agent_ids: tuple[str, ...] | None = None
     workflow_ids: tuple[str, ...] | None = None
     allowed_origins: tuple[str, ...] | None = None
+    # What the identity provider that made it declares. The identity chain sets it; a principal built anywhere else
+    # declares nothing.
+    sign_in: SignInDeclaration = SignInDeclaration()
     # Provider-specific extras a compatibility adapter may need; never logged, never in API answers.
     extra: Mapping[str, Any] = Field(default_factory=dict)
 

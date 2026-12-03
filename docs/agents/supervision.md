@@ -39,7 +39,7 @@ workflow may use and brings these tools:
 | --- | --- | --- |
 | `workflows__list`, `workflows__get` | The workflows the run may read; `mine` marks the ones the agent created | no |
 | `workflows__runs`, `workflows__run_detail` | [Why runs failed](#why-a-run-failed): recent runs, the failing step, its error code and class | no |
-| `workflows__ask_architect` | [Hand a problem in a workflow's definition to the Architect](#handing-a-problem-to-the-architect), which saves a fixed draft | no |
+| `workflows__ask_architect` | [Hand a problem in a workflow's definition to the Architect](#handing-a-problem-to-the-architect), which saves a fixed draft, with any agent the fix needs | no |
 | `workflows__save_draft` | Create a draft, or replace one | no |
 | `workflows__validate` | The checks and warnings of a publish, publishing nothing, and whether it would ask | no |
 | `workflows__publish` | Publish the draft | yes |
@@ -133,17 +133,39 @@ A draft with unpublished changes the Bot did not make answers `needs_confirmatio
 Otherwise the Architect's latest version runs as a **child run** of the call, the way an
 [agent as a tool](agent-tools.md) does (at most 10 minutes, at most 3 hand-offs per run), so it acts for the same person
 or key. The platform writes its task: the workflow's draft, the failing run's class, step and error, the recent failure
-counts and the Bot's `problem`, marked as data. In this run the Architect has its read tools and
-`architect__save_workflow` for **that workflow only** (`handoff_scope` for any other id); it has no tool that publishes,
-schedules, restores or archives, and no [control plane](../architect.md#what-the-architect-can-operate). A workflow that
-has no Architect id gets one, so the Architect's tools can name it. The Architect writes the whole draft in its
-[workflow format](../architect-format.md), so review the changed steps before publishing.
+counts and the Bot's `problem`, marked as data. In this run the Architect has its read tools and two draft saves:
 
-The result is `status` (`drafted` or `unchanged`), `architect_run_id`, `architect_said`, `changed`, and for a change
-`draft` (the revision and the step ids added, removed and changed against the published version) and `publish_card`: the
-`workflows__publish` call that opens the ordinary [approval card](#when-a-person-is-asked), with its reasons. The next
-publish after a hand-off **always asks a person**, under `first_publish` too. A child that failed answers
-`architect_failed` with what the draft is now.
+- `architect__save_workflow` for **that workflow only** (`handoff_scope` for any other id).
+- `architect__save_agent`, so a fix that needs a new agent (a step that borrows another persona's agent, say) is drafted
+  in the same hand-off and the workflow draft names it. A workflow draft may run a draft agent. The platform decides
+  what may be written when it hands over (`agent_scope`): new agents, when the person or key may create one; and the
+  agents the workflow runs that they may edit and that hold nobody's unpublished changes (a never-published draft may be
+  revised). Everything else is `handoff_scope`, and an agent edited by hand is never overwritten.
+
+It has no tool that publishes, schedules, restores or archives, and no
+[control plane](../architect.md#what-the-architect-can-operate). A workflow that has no Architect id gets one, so the
+Architect's tools can name it. The Architect writes the whole draft in its [workflow format](../architect-format.md), so
+review the changed steps before publishing.
+
+The result is `status` (`drafted` when the workflow or an agent was saved, else `unchanged`), `architect_run_id`,
+`architect_said`, `changed` (the workflow's draft) and, for a change, `draft` (the revision and the step ids added,
+removed and changed against the published version). When agents are involved:
+
+| Field | What it says |
+| --- | --- |
+| `agents` | Each agent the hand-off saved: `id`, `slug`, `name`, `change` (`created` or `changed`), `published` (is that saved draft live: false after a hand-off, which publishes nothing), `published_version` (what runs now, if any), `used_by_workflow`, `tools` and `studio_url` |
+| `unpublished_agents` | The agents the workflow draft runs that have no published version |
+| `next_step` | What a person has to do, in words the Bot passes on, with Studio links (absolute when `EAP_STUDIO_URL` is set) |
+
+`publish_card` is the `workflows__publish` call that opens the ordinary [approval card](#when-a-person-is-asked), with
+its reasons. The next publish after a hand-off **always asks a person**, under `first_publish` too. There is **no card**
+when the draft runs an agent that is not published, or one whose new draft the hand-off saved: `workflows__publish`
+would be refused (`agent_not_published`) or would run the old agent. A person then publishes in Studio: the workflow
+with **Publish these agents too** (it publishes the never-published agents with it), and a published agent's new draft
+on that agent's page. A child that failed answers `architect_failed` with what the drafts are now.
+
+An [import's open items](../workflows/import.md) are resolved by a narrower run: it saves the one workflow and no agent,
+since it reads text from a third-party file.
 
 ## When a person is asked
 

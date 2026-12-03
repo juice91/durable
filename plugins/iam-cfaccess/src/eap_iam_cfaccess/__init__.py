@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 import jwt
-from eap_iam import AuthError, IamConfigError, PluginContext, Principal, RequestView
+from eap_iam import AuthError, IamConfigError, PluginContext, Principal, RequestView, SignInDeclaration
 
 from eap_iam_cfaccess.jwks import JwksCache, JwksUnavailable, fetch_jwks
 
@@ -38,6 +38,9 @@ MAX_EMAIL = 254
 class CfAccessProvider:
     name = "cfaccess"
     kinds = frozenset({"user"})
+    # Neither personal API keys nor connected accounts. The subject is an e-mail address, which rules out accounts; keys
+    # were never offered to its principals either (docs/iam.md, "What a plug-in declares").
+    sign_in_declaration = SignInDeclaration(display_name="Access", sign_in_label="Cloudflare Access")
 
     def __init__(
         self,

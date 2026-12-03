@@ -25,7 +25,7 @@ export function CurrentUser({ rail }: { rail: boolean }) {
   const loopback = me.provider === "loopback-dev";
   const shown = loopback ? `${me.subject} (loopback dev)` : name;
   const roles = me.roles.length > 0 ? ` · ${me.roles.join(", ")}` : "";
-  const tip = `${providerLabel(me.provider)} · tenant ${me.tenant_id}${roles}`;
+  const tip = `${providerLabel(me)} · tenant ${me.tenant_id}${roles}`;
 
   if (rail) {
     return (
@@ -48,7 +48,7 @@ export function CurrentUser({ rail }: { rail: boolean }) {
               <span data-testid="current-user-name" className="truncate text-foreground">{shown}</span>
             </Tooltip>
             {loopback ? null : (
-              <span data-testid="current-user-provider" className="w-fit rounded-sm border border-border px-1 text-caption">{providerLabel(me.provider)}</span>
+              <span data-testid="current-user-provider" className="w-fit rounded-sm border border-border px-1 text-caption">{providerLabel(me)}</span>
             )}
           </span>
         </button>

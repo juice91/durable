@@ -83,6 +83,8 @@ def test_context_has_names_counts_gaps_and_is_the_same_over_rest_and_mcp(world):
     assert known_gaps() and {g["id"] for g in data["known_gaps"]} == {g.id for g in known_gaps()}  # whatever the registry lists
     assert any(c["id"] == "trigger.schedule" and c["status"] == "available" for c in data["capabilities"])
     assert "architect.publish_agent" in data["policies"]["approvals"]
+    own = next(c for c in data["capabilities"] if c["id"] == "tool.architect.save_agent")
+    assert own["writable_by_architect"] is False and "calls it itself" in own["note"]
     with world.rest() as c:
         rest = c.get("/system-context", headers=h)
     assert rest.status_code == 200

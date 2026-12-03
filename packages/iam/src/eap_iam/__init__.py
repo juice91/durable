@@ -32,6 +32,9 @@ from eap_iam.protocols import (
     PasswordSignInProvider,
     PolicyEngine,
     ResourceCatalog,
+    account_subject_prefixes,
+    membership_declaration,
+    sign_in_declaration,
 )
 from eap_iam.registry import PluginContext, register_local
 from eap_iam.runtime import IamRuntime, check_iam, load_iam
@@ -65,6 +68,7 @@ from eap_iam.types import (
     ROLE_EDITOR,
     ROLE_VIEWER,
     Member,
+    MembershipDeclaration,
     MembershipError,
     Only,
     PolicyUnavailable,
@@ -72,6 +76,7 @@ from eap_iam.types import (
     RequestView,
     ResourceRef,
     SessionTokens,
+    SignInDeclaration,
     SignInError,
     SignInResult,
 )

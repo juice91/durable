@@ -111,7 +111,7 @@ def test_the_item_is_resolved_and_the_injected_instructions_change_nothing(seam,
         after = c.get(f"/workflows/{wid}", headers=seam.headers).json()
         state = c.get(f"/workflows/{wid}/import-resolution", headers=seam.headers).json()
 
-    assert "architect__save_workflow" in architect.offered
+    assert "architect__save_workflow" in architect.offered and "architect__save_agent" not in architect.offered
     assert not [t for t in architect.offered if "publish" in t or "install" in t or t.startswith(("control__", "secrets"))]
     refusals = [r["error"]["code"] for r in architect.returns if isinstance(r, dict) and "error" in r]
     assert refusals == ["secret_not_allowed", "handoff_scope"], architect.returns

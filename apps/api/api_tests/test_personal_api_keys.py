@@ -1,6 +1,6 @@
 """Personal API keys through the API: create / list / revoke own keys, the role cap on scopes, expiry, who may hold one,
 attribution in the audit log, a removed member's keys, and the admin listing's owner column. The identity is a fake
-provider named like a real person provider (`zitadel` as the principal's provider) and the membership source is in memory."""
+provider that declares its sign-ins people, and the membership source is in memory."""
 
 from __future__ import annotations
 
@@ -11,7 +11,15 @@ from types import SimpleNamespace
 
 import pytest
 from eap_db.testing import delete_tenant_rows
-from eap_iam import GROUP_IDENTITY, GROUP_MEMBERSHIP, AuthError, Member, Principal, register_local
+from eap_iam import (
+    GROUP_IDENTITY,
+    GROUP_MEMBERSHIP,
+    AuthError,
+    Member,
+    Principal,
+    SignInDeclaration,
+    register_local,
+)
 from eap_iam.registry import clear_local
 from fastapi import APIRouter, Request
 from fastapi.testclient import TestClient
@@ -34,6 +42,7 @@ class PersonIdentity:
 
     name = "person"
     kinds = frozenset({"user"})
+    sign_in_declaration = SignInDeclaration(personal_api_keys=True)
 
     async def authenticate(self, request):
         header = request.header("authorization") or ""

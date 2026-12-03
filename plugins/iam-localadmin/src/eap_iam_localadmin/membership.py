@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 
-from eap_iam import ROLE_ADMIN, Member, MembershipError
+from eap_iam import ROLE_ADMIN, Member, MembershipDeclaration, MembershipError
 
 from eap_iam_localadmin.settings import PROVIDER, SUBJECT_PREFIX, AccountSettings
 from eap_iam_localadmin.store import AdminStore
@@ -17,6 +17,11 @@ class LocalAdminMembership:
     name = PROVIDER
     mutable = False
     configured = True
+    membership_declaration = MembershipDeclaration(
+        display_name="Built-in admin", subject_prefix=SUBJECT_PREFIX,
+        about="This deployment has one built-in admin account.",
+        read_only_note="Read only. For several users or roles, switch this deployment to ZITADEL.",
+    )
 
     def __init__(self, settings: AccountSettings, store: AdminStore | None = None) -> None:
         self._settings = settings

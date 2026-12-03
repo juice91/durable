@@ -111,6 +111,10 @@ def test_a_valid_access_jwt_authenticates_with_the_email_as_the_subject(cf):
     assert [p["name"] for p in body["identity"]] == ["apikey", "cfaccess", "devloopback", "webhook"]
     assert body["me"] == {
         "subject": EMAIL, "email": EMAIL, "tenant_id": cf.tenant, "kind": "user", "roles": [], "provider": "cf-access",
+        "sign_in": {
+            "display_name": "Access", "label": "Cloudflare Access", "account_url": None,
+            "personal_api_keys": False, "connected_accounts": False,
+        },
     }
     assert body["membership"] is None  # Members and Access stay hidden: no membership source, no grants feature
     assert "grants" not in body["policy"]["features"]

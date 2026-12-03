@@ -4,11 +4,12 @@ import userEvent from "@testing-library/user-event";
 import React from "react";
 import type { IamMe } from "@/lib/iam";
 import { PersonalApiKeys } from "./PersonalApiKeys";
+import { SIGN_IN } from "@/test/signInFixtures";
 
 const fetchMock = vi.fn();
 const SECRET = "pos_abc123_THE-ONE-TIME-SECRET";
 
-const me = (over: Partial<IamMe> = {}): IamMe => ({ subject: "s", email: "j@example.com", tenant_id: "acme", kind: "user", roles: ["admin"], provider: "zitadel", ...over });
+const me = (over: Partial<IamMe> = {}): IamMe => ({ subject: "s", email: "j@example.com", tenant_id: "acme", kind: "user", roles: ["admin"], provider: "zitadel", sign_in: SIGN_IN[over.provider ?? "zitadel"], ...over });
 const key = (over: Record<string, unknown> = {}) => ({
   id: "k1", name: "Laptop", prefix: "pos_k1_", status: "active", scopes: ["mcp"], created_at: "2026-11-01T10:00:00Z",
   expires_at: "2027-02-01T10:00:00Z", revoked_at: null, last_used_at: null, ...over,

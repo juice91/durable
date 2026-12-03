@@ -1,5 +1,5 @@
 // The built-in admin account (EAP_STUDIO_AUTH=local): the username and password go to the API, which answers with the
-// same pair ZITADEL would (a short-lived access token and a rotating refresh token), kept in memory only (session.ts).
+// same pair an identity provider would (a short-lived access token and a rotating refresh token), kept in memory only (session.ts).
 // No password is stored or logged. No cookie is involved, so there is nothing for another site to ride on.
 import { BASE_URL } from "../base-url";
 import { getTokens, setTokens } from "./session";

@@ -17,6 +17,7 @@ from eap_api.auth import Principal as ApiPrincipal
 from eap_api.deps import (
     AuditStoreDep,
     EngineDep,
+    IamDep,
     ProviderHttpDep,
     audit_store_of,
     database_engine_of,
@@ -51,8 +52,12 @@ def _secret_names(engine: Engine):
     return names
 
 
-def get_app_service(engine: EngineDep, audit: AuditStoreDep, http: ProviderHttpDep, access: AccessDep) -> AppService:
-    return AppService(build_accounts(engine, audit, http), _secret_names(engine), access)
+def get_app_service(
+    engine: EngineDep, audit: AuditStoreDep, http: ProviderHttpDep, access: AccessDep, iam: IamDep
+) -> AppService:
+    return AppService(
+        build_accounts(engine, audit, http), _secret_names(engine), access, account_prefixes=iam.account_subject_prefixes
+    )
 
 
 def get_my_accounts_service(
@@ -78,7 +83,10 @@ def build_account_maintenance(
     app: Any, *, http: HttpFactory | None = None, membership: MembershipSource | None = _FROM_IAM, clock: Any = None
 ) -> AccountMaintenance:
     accounts = build_accounts(database_engine_of(app), audit_store_of(app), http, clock)
-    return AccountMaintenance(accounts, iam_of(app).membership if membership is _FROM_IAM else membership)
+    iam = iam_of(app)
+    return AccountMaintenance(
+        accounts, iam.membership if membership is _FROM_IAM else membership, iam.account_subject_prefixes
+    )
 
 
 AppServiceDep = Annotated[AppService, Depends(get_app_service)]
