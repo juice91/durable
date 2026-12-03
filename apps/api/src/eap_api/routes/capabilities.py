@@ -52,7 +52,8 @@ async def list_capabilities(
 ) -> Response:
     """`{registry_version, snapshot_hash, total, matched, entries, known_gaps, degraded}`; each entry is
     `{id, kind, title, description, status, status_reason, requires_approval, side_effect, limits, scope,
-    writable_by_architect, docs_ref, designed_in, needs, permission}` (+ `input_schema` / `result_schema` with
+    writable_by_architect, usage_note, docs_ref, designed_in, needs, permission}` (`usage_note`: what
+    `writable_by_architect: false` means on the Architect's own tools and the control operations) (+ `input_schema` / `result_schema` with
     `include_schemas`)."""
     body = await service.list(
         Viewer(principal.tenant_id, "user", principal.user_id),

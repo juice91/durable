@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from eap_iam.protocols import IdentityProvider
+from eap_iam.protocols import IdentityProvider, sign_in_declaration
 from eap_iam.types import AuthError, Principal, RequestView
 
 MISSING_AUTHORIZATION_DETAIL = "Missing Authorization header"
@@ -27,7 +27,7 @@ class IdentityChain:
             if principal is not None:
                 if principal.kind not in view.accepts:  # a provider must not hand a route a kind it refuses
                     raise AuthError(INVALID_AUTHORIZATION_DETAIL, www_authenticate=False)
-                return principal
+                return principal.model_copy(update={"sign_in": sign_in_declaration(provider)})
         bearer = "api_key" in view.accepts
         if view.header("authorization") is None:
             raise AuthError(MISSING_AUTHORIZATION_DETAIL, www_authenticate=bearer)

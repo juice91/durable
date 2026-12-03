@@ -10,7 +10,7 @@
  *   RUNTIME value (`window.__EAP_RUNTIME_CONFIG__.devBearer`, from EAP_STUDIO_LOOPBACK_DEV_BEARER, only for a request
  *   whose Host is a loopback name) and the API accepts it only from a loopback TCP peer. It is honoured here only
  *   on a loopback page, and never when a sign-in mode is configured (then none is published).
- * - With `EAP_STUDIO_AUTH=zitadel` the page signs in through ZITADEL (lib/auth) and sends `Bearer <access token>`, on a
+ * - With `EAP_STUDIO_AUTH=oidc` (or its `zitadel` preset) the page signs in through the identity provider (lib/auth) and sends `Bearer <access token>`, on a
  *   loopback page too.
  * - Development and tests (`NODE_ENV !== "production"`) may still set `NEXT_PUBLIC_EAP_DEV_TOKEN`; that branch is
  *   removed from a production build, so the variable can never reach the bundle.
@@ -40,7 +40,7 @@ export function authorizationValue(): string | undefined {
   if (typeof window === "undefined") return undefined;
   const loopback = runtimeDevBearer(window.location.hostname, window.__EAP_RUNTIME_CONFIG__);
   if (loopback) return loopback;
-  // EAP_STUDIO_AUTH=zitadel: the access token of the signed-in person (memory only; see lib/auth).
+  // EAP_STUDIO_AUTH=oidc or zitadel: the access token of the signed-in person (memory only; see lib/auth).
   const token = getAccessToken();
   return token ? `Bearer ${token}` : undefined;
 }

@@ -10,8 +10,11 @@ failure, not a silent absence.
 
 `status` has exactly three values: `available`, `designed_not_built` (a design exists, the code does not: see
 `eap_schemas.capability_gaps`) and `disabled` (built, but off right now: a setting, a provider that is down).
-`writable_by_architect` is separate: `step.evaluate` is `available` and not writable, so the Architect says "a
-person builds this in the editor", not "unsupported".
+`writable_by_architect` is separate and is about what the Architect puts **into a definition it builds**:
+`step.evaluate` is `available` and not writable, so the Architect says "a person builds this in the editor", not
+"unsupported". On the Architect's own tools (scope `architect_only`) and the control operations (scope `control`)
+it is false because they cannot be granted to a built agent or workflow; it says nothing about whether the Architect
+can call them. Those entries carry `usage_note`, which says so to a reader of the entry.
 
 Ids are `<kind prefix>.<name>`: `tool.http.request`, `step.foreach`, `trigger.schedule`, `feature.kb.retrieve`,
 `tool_option.text.check.verbatim_exempt`, `control.agent.list`, `mcp_tool.<server>/<tool>`, `model.<provider>`.
@@ -40,6 +43,15 @@ STATUSES: tuple[str, ...] = get_args(CapabilityStatus)
 # What a probe may add (the tenant's and the deployment's dynamic entries); never a built-in kind.
 DYNAMIC_KINDS: frozenset[str] = frozenset({"mcp_server", "mcp_tool", "model"})
 MAX_DESCRIPTION_CHARS = 300
+OWN_TOOL_NOTE = (
+    "The Architect's own tool: the Architect calls it itself when its run's tool list has it. writable_by_architect "
+    "false only means it cannot be granted to an agent or workflow the Architect builds."
+)
+CONTROL_NOTE = (
+    "A control-plane operation: people, MCP clients and the Architect's control__ tools (when its run's tool list has "
+    "them) call it. writable_by_architect false only means it cannot be granted to an agent or workflow the Architect "
+    "builds."
+)
 
 
 class CapabilityEntry(BaseModel):
@@ -59,7 +71,8 @@ class CapabilityEntry(BaseModel):
     side_effect: bool = False
     limits: dict[str, int | str] = Field(default_factory=dict)  # from code constants
     scope: CapabilityScope = "agent"
-    writable_by_architect: bool = True  # False: it exists, but the Architect's authoring format cannot express it
+    writable_by_architect: bool = True  # False: the Architect cannot put it into what it builds (see `usage_note`)
+    usage_note: str | None = None  # for `architect_only` and `control` entries: what that False does and does not mean
     docs_ref: str | None = None  # a path under docs/, never a URL
     designed_in: str | None = None  # for designed_not_built: a docs path or `pr:<number>` (see capability_gaps)
     needs: tuple[str, ...] = ()  # other capability ids it depends on
@@ -214,7 +227,7 @@ def _tool_entries() -> list[CapabilityEntry]:
             id=f"tool.{tool_id}", kind="tool", title=tool_id.split(".", 1)[1].replace("_", " ").capitalize(),
             description=_short(ARCHITECT_TOOL_DESCRIPTIONS.get(tool_id, tool_id)),
             requires_approval=tool_id in gated, side_effect=tool_id in gated,
-            scope="architect_only", writable_by_architect=False, docs_ref="docs/architect.md",
+            scope="architect_only", writable_by_architect=False, usage_note=OWN_TOOL_NOTE, docs_ref="docs/architect.md",
         ))
     return out
 
@@ -461,7 +474,7 @@ def control_entries(tools: Sequence[ControlToolDecl]) -> list[CapabilityEntry]:
         out.append(CapabilityEntry(
             id=f"control.{t.name}", kind="control_tool", title=t.name,
             description=_short(_first_sentence(t.description) or t.name), requires_approval=t.manage,
-            side_effect=t.manage, scope="control", writable_by_architect=False, docs_ref="docs/mcp-control.md",
+            side_effect=t.manage, scope="control", writable_by_architect=False, usage_note=CONTROL_NOTE, docs_ref="docs/mcp-control.md",
         ))
     return out
 

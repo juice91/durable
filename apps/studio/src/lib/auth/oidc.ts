@@ -1,8 +1,8 @@
-// The OIDC authorization-code + PKCE client for ZITADEL (design 1.6, option a). A factory with injectable browser
+// The OIDC authorization-code + PKCE client (design 1.6, option a). A factory with injectable browser
 // pieces, so the whole flow is testable against an in-process provider. No token is ever logged or put in storage;
 // only the one-time `state` / verifier / nonce of a login in flight live in sessionStorage across the redirect.
 import { codeChallenge, randomString } from "./pkce";
-import { scopesFor, type ZitadelAuthConfig } from "./config";
+import type { OidcAuthConfig } from "./config";
 import { setTokens, getTokens, type Tokens } from "./session";
 
 export const CALLBACK_PATH = "/auth/callback";
@@ -17,6 +17,7 @@ interface Discovery {
   authorization_endpoint: string;
   token_endpoint: string;
   end_session_endpoint?: string;
+  userinfo_endpoint?: string;
 }
 
 interface TokenResponse {
@@ -34,7 +35,7 @@ interface Pending {
 }
 
 export interface OidcDeps {
-  config: ZitadelAuthConfig;
+  config: OidcAuthConfig;
   fetch: typeof fetch;
   storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
   origin: string;
@@ -106,7 +107,7 @@ export function createOidcClient(deps: OidcDeps) {
   return {
     redirectUri,
 
-    /** Start a sign-in: remember the one-time values, then send the browser to ZITADEL. */
+    /** Start a sign-in: remember the one-time values, then send the browser to the identity provider. */
     async beginLogin(returnTo: string): Promise<void> {
       const { authorization_endpoint } = await discover();
       const pending: Pending = { state: randomString(16), verifier: randomString(32), nonce: randomString(16), returnTo: safeReturnTo(returnTo) };
@@ -117,13 +118,20 @@ export function createOidcClient(deps: OidcDeps) {
         response_type: "code",
         client_id: config.clientId,
         redirect_uri: redirectUri,
-        scope: scopesFor(config.projectId),
+        scope: config.scopes,
         state: pending.state,
         nonce: pending.nonce,
         code_challenge: await codeChallenge(pending.verifier),
         code_challenge_method: "S256",
+        ...(config.audience ? { audience: config.audience } : {}),
+        ...config.authorizeParams,
       }).toString();
       deps.navigate(url.toString());
+    },
+
+    /** The userinfo endpoint discovery names, if any. */
+    async userinfoEndpoint(): Promise<string | undefined> {
+      return (await discover()).userinfo_endpoint;
     },
 
     /** True when a login redirect just happened: a 401 right after it must not start another one. */
@@ -171,7 +179,7 @@ export function createOidcClient(deps: OidcDeps) {
       return renewing;
     },
 
-    /** Forget the tokens and end ZITADEL's session; it sends the browser back to Studio's own origin. */
+    /** Forget the tokens and end the identity provider's session; it sends the browser back to Studio's own origin. */
     async logout(): Promise<void> {
       const idToken = getTokens()?.idToken;
       setTokens(null);

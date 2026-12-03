@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "The hand-off Architect may also call architect.save_agent: no DBOS step is added, removed or reordered. save_agent reads the run's hand-off scope inside the same tool call; the caller's agent_tool_started event gains a field, and a replayed brief or report without the new keys is read as no agent scope and no drafted agents."
+}

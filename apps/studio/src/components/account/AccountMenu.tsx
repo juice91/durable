@@ -25,8 +25,8 @@ const THEMES: { value: ThemePreference; label: string; Icon: typeof Sun }[] = [
 ];
 
 /**
- * The account menu: who you are (avatar, name, e-mail, provider, roles, tenant, sign-in method, ZITADEL session expiry),
- * then Profile, the issuer's account pages (ZITADEL only), the theme and Sign out. The trigger is the caller's element
+ * The account menu: who you are (avatar, name, e-mail, provider, roles, tenant, sign-in method, session expiry),
+ * then Profile, the identity provider's account pages (when it declares one), the theme and Sign out. The trigger is the caller's element
  * (`children`, one button); Radix gives Enter/Space/arrow keys to open, Escape to close and returns focus to it.
  */
 export function AccountMenu({
@@ -45,7 +45,7 @@ export function AccountMenu({
           <div className="flex min-w-0 flex-col gap-0.5">
             <span data-testid="account-name" className="truncate text-body font-medium">{loopback ? me.subject : name}</span>
             {me.email && me.email !== name ? <span className="truncate text-caption text-muted-foreground">{me.email}</span> : null}
-            <Badge variant="outline" className="w-fit" data-testid="account-provider">{providerLabel(me.provider)}</Badge>
+            <Badge variant="outline" className="w-fit" data-testid="account-provider">{providerLabel(me)}</Badge>
           </div>
         </div>
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 px-2 pb-2 text-caption">
@@ -56,7 +56,7 @@ export function AccountMenu({
           <dt className="text-muted-foreground">Tenant</dt>
           <dd data-testid="account-tenant" className="min-w-0 truncate font-mono">{me.tenant_id}</dd>
           <dt className="text-muted-foreground">Sign-in</dt>
-          <dd data-testid="account-method" className="min-w-0 truncate">{signInMethod(me.provider)}</dd>
+          <dd data-testid="account-method" className="min-w-0 truncate">{signInMethod(me)}</dd>
           {expiresAt !== null ? (
             <>
               <dt className="text-muted-foreground">Session</dt>

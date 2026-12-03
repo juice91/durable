@@ -20,9 +20,6 @@ API_KEY_NOT_FOUND_DETAIL = "API key not found"
 DEFAULT_EXPIRY_DAYS = 90
 MAX_EXPIRY_DAYS = 365
 DEFAULT_SCOPES = ("mcp",)
-# The identity providers that authenticate a person. The loopback dev bearer is a user kind too, but it is a
-# developer's shell, not a person's identity: its keys would have no real owner.
-PERSON_PROVIDERS = frozenset({"zitadel", "cfaccess", "localadmin"})
 NOT_A_PERSON_DETAIL = (
     "Personal API keys belong to a signed-in person. Sign in to Studio (not an API key or the dev bearer) to manage yours."
 )
@@ -49,7 +46,9 @@ class PersonalApiKeyService:
 
     @staticmethod
     def _require_person(principal: Principal) -> None:
-        if principal.kind != "user" or principal.provider not in PERSON_PROVIDERS:
+        # What the identity plug-in declares, never its name. The loopback dev bearer is a user kind too, but it is a
+        # developer's shell, not a person's identity: its keys would have no real owner.
+        if principal.kind != "user" or not principal.sign_in.personal_api_keys:
             raise Forbidden(NOT_A_PERSON_DETAIL, code="not_a_person")
 
     async def _require_member(self, principal: Principal) -> None:

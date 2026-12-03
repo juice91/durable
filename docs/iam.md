@@ -15,6 +15,42 @@ an internal design note; this page is what runs today (phases P0a and P0b).
 nor per-resource grants are enforced. That suits a trial only. To enforce roles (admin, editor, viewer) and per-resource
 grants, run your own OpenFGA server and follow [Switching to OpenFGA](#switching-to-openfga).
 
+## What a plug-in declares
+
+The platform never asks which identity provider signed a person in. An identity plug-in says what its sign-ins are in a
+`sign_in_declaration` attribute of its provider (`eap_iam.SignInDeclaration`); the identity chain puts it on every
+principal that provider makes (`Principal.sign_in`). A provider that declares nothing gets the default, which signs in
+no person. A new identity provider therefore needs no change in the core or the API.
+
+| Field | Meaning | Default |
+|---|---|---|
+| `personal_api_keys` | the sign-in is a person who may make [personal API keys](#personal-api-keys) | `False` |
+| `connected_accounts` | the sign-in is a person who may connect accounts of their own ([connected accounts](design/connected-accounts.md)). Say so only when the subject is a stable id that is never given to somebody else (not an e-mail address): the stored credentials follow the subject | `False` |
+| `subject_prefix` | what every subject starts with (`zitadel:`). An admin's bare member id is looked up under the prefixes of the configured providers that declare `connected_accounts` | none |
+| `display_name`, `sign_in_label` | how the sign-in reads to people (`ZITADEL`, `ZITADEL single sign-on`) | none |
+| `account_url` | the person's self-service account page at the identity provider | none |
+| `subject_label` | for subjects nobody can read: how to introduce one whose owner is unknown (`ZITADEL user`, then the start of the id) | none (the subject is shown as it is) |
+
+Only a principal of kind `user` counts as a person, whatever is declared. The shipped plug-ins:
+
+| Provider | Personal API keys | Connected accounts |
+|---|---|---|
+| `zitadel` | yes | yes |
+| `localadmin` | yes | yes |
+| `cfaccess` | no | no (the subject is an e-mail address) |
+| `devloopback` | no | no; in dev mode only, through `EXTRA_DEV_BEARER` |
+| `apikey`, `webhook` | no | no |
+
+A membership source may add a `membership_declaration` (`eap_iam.MembershipDeclaration`): `display_name`,
+`subject_prefix` (a member id plus it is the member's subject), `about` (a sentence about where members are managed) and
+`read_only_note` (why a read-only source's members cannot be changed). Its subjects are `<source name>:<id>`: the
+membership sweep and a member's removal rely on that.
+
+`GET /api/v1/iam/capabilities` answers the declared texts, `me.sign_in` (with the two flags) and each provider's
+`display_name`, `subject_prefix` and `subject_label`; the Members list answers the source's `subject_prefix`. Studio
+shows these and knows no provider by name: the badge and sign-in method, the account links (where Studio signed the
+person in), the Members page's texts, the label of an unknown subject and the personal API keys section.
+
 ## Configuration
 
 - `EAP_AUTH_MODE` is the master switch: `dev`, `production` or the deprecated alias `api_key`. Unset or anything else
@@ -35,9 +71,9 @@ grants, run your own OpenFGA server and follow [Switching to OpenFGA](#switching
 For a deployment without an identity provider, `eap-iam-localadmin` gives exactly one admin account: first-run setup with
 a one-time code from the API log, password sign-in, throttling, sessions and a reset command. It is an identity provider
 and a membership source, and it implements `eap_iam.PasswordSignInProvider`, which the routes under
-`/api/v1/auth/local` (`routes/local_auth.py`, `services/local_auth.py`) call. Studio has three explicit sign-in modes,
-`EAP_STUDIO_AUTH=local`, `zitadel` or `access` (Cloudflare Access in front, with `cfaccess`); a mode that cannot work
-shows "No sign-in method is configured". All of it, side by side: [admin-account.md](admin-account.md).
+`/api/v1/auth/local` (`routes/local_auth.py`, `services/local_auth.py`) call. Studio has explicit sign-in modes,
+`EAP_STUDIO_AUTH=local`, `oidc` (any OpenID Connect provider), `zitadel` (a preset of `oidc`) or `access` (Cloudflare
+Access in front, with `cfaccess`); a mode that cannot work shows "No sign-in method is configured". All of it, side by side: [admin-account.md](admin-account.md).
 
 ## Production mode
 
@@ -99,7 +135,7 @@ The answer is 403 with `{"detail": [{"loc", "msg", "type": <code>}]}`.
 ## The Cloudflare Access JWT (`cfaccess`): single-tenant only
 
 A supported option for a single-tenant installation, with Studio in the `access` mode
-([the three Studio sign-in modes](admin-account.md#the-three-studio-sign-in-modes)); the default chain does not list it.
+([the Studio sign-in modes](admin-account.md#the-studio-sign-in-modes)); the default chain does not list it.
 Access has no tenant concept, so `eap-iam-cfaccess` makes every person Access lets
 through a user of one tenant (`EAP_CF_ACCESS_TENANT`), named by e-mail. With a second ZITADEL organisation that is a way
 into the first tenant, so the plug-in **refuses to start** when `EAP_ZITADEL_ORG_TENANT_MAP` names a tenant other than
@@ -146,7 +182,8 @@ user may grant roles but not create users (the operator organisation), the list 
 invitation of an address with no account is 409
 `no_user_creation`, and Studio says to create the person in the ZITADEL console first. The capabilities answer lists the
 membership source only when it is configured (the machine user's key), and Studio shows the Members tab only then.
-Studio signs in with OIDC code + PKCE when `EAP_STUDIO_AUTH=zitadel` (the three modes: [admin-account.md](admin-account.md); tokens in memory only, one silent
+Studio signs in with OIDC code + PKCE when `EAP_STUDIO_AUTH=zitadel` (the modes, and the generic `oidc` mode this
+presets: [admin-account.md](admin-account.md); tokens in memory only, one silent
 renew on a 401, then the login). Roles are recorded but not enforced until a policy engine replaces `openaccess`.
 Setup is in `plugins/iam-zitadel/README.md`.
 
@@ -863,7 +900,8 @@ A signed-in person can make API keys of their own (Studio's Profile page, `POST 
 
 - **Ownership.** `api_keys.owner_subject` (for example `zitadel:<sub>`) and `owner_email` (the e-mail at creation, for
   display) name the person; both are NULL on a tenant key and on every key that existed before migration 0039.
-- **Routes** (people only: `zitadel` or `cfaccess`; a call made with an API key or the loopback dev bearer is 403
+- **Routes** (people only: a sign-in whose plug-in declares `personal_api_keys`, see
+  [What a plug-in declares](#what-a-plug-in-declares); a call made with an API key or the loopback dev bearer is 403
   `not_a_person` with a message saying so): `POST /api/v1/iam/me/api-keys` (name, scopes, optional `expires_at`; 201 with
   the `key` once, `Cache-Control: no-store`), `GET` (own keys: prefix, scopes, status, created, last used, expiry; never
   the secret), `DELETE /{id}` (revoke, idempotent; another person's key, a tenant key and an unknown id are one 404).

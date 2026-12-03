@@ -19,7 +19,15 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
-from eap_iam import ROLE_ADMIN, Member, MembershipError, MembershipSource, Principal, ResourceRef
+from eap_iam import (
+    ROLE_ADMIN,
+    Member,
+    MembershipError,
+    MembershipSource,
+    Principal,
+    ResourceRef,
+    membership_declaration,
+)
 from eap_observability.redaction import log_failure
 
 from eap_api.services.authz import AuthzService
@@ -101,7 +109,10 @@ class MembersService:
             can_create = bool(await asks(principal.tenant_id)) if asks is not None and source.mutable else bool(source.mutable)
         except MembershipError as exc:
             raise self._refuse(exc) from None
-        return {"items": [_view(m) for m in members], "mutable": bool(source.mutable), "can_create_users": can_create}
+        return {
+            "items": [_view(m) for m in members], "mutable": bool(source.mutable), "can_create_users": can_create,
+            "subject_prefix": membership_declaration(source).subject_prefix,
+        }
 
     async def invite(self, principal: Principal, email: str, role: str) -> dict[str, Any]:
         source = await self._guard(principal)

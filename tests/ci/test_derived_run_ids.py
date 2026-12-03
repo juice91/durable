@@ -82,6 +82,9 @@ CALLERS: dict[tuple[str, str], Check | None] = {
     ("agent_tool_child_run_id", f"{WORKER}/agent_tools.py::child_run_id"): None,  # a wrapper, itself a producer
     # Names the child of a failed hand-off in the tool result; `call_agent` created (and checked) it.
     ("agent_tool_child_run_id", f"{WORKER}/workflow_management.py::hand_to_architect"): None,
+    # Reads what the hand-off's child run saved, after checking it is this call's child.
+    ("agent_tool_child_run_id", f"{API}/services/agent_workflows.py::AgentWorkflowService._drafted_agents"): (
+        f"{API}/services/agent_workflows.py::AgentWorkflowService._drafted_agents", 'run["parent_run_id"]'),
     ("child_run_id", f"{WORKER}/agent_tools.py::agent_tool_resolve_step"): (
         f"{WORKER}/agent_tools.py::agent_tool_resolve_step.work", "require_derived_run("),
     ("child_run_id", f"{WORKER}/workflow_run.py::resolve_agent_step"): (

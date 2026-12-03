@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from eap_inbound import PRESETS, REASON_STALE, CustomConfig, Verified, body_sha256, dedupe_key, verify
-from eap_iam import ACTION_INGEST_WEBHOOK, AuthError, Principal, RequestView
+from eap_iam import ACTION_INGEST_WEBHOOK, AuthError, Principal, RequestView, SignInDeclaration
 from eap_run_store import WebhookStore
 from eap_run_store.secrets import SecretStore
 from eap_schemas.secrets import is_secret_ref
@@ -47,6 +47,7 @@ def webhooks_enabled(env: Mapping[str, str]) -> bool:
 class WebhookSignatureProvider:
     name = "webhook"
     kinds = frozenset({"webhook"})
+    sign_in_declaration = SignInDeclaration()  # a verified delivery of a machine: never a person
 
     def __init__(self, store: WebhookStore, engine: Any, env: Mapping[str, str]) -> None:
         self._store = store

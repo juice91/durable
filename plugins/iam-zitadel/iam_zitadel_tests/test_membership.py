@@ -149,7 +149,11 @@ def test_an_unconfigured_membership_is_left_out_of_the_capabilities():
     from eap_iam.testing import FakePolicyEngine
 
     settings = IamSettings(mode="dev", identity=(), policy="fake", membership="zitadel", allow_transitional=True)
-    for membership, expected in ((create_membership(PluginContext(env=dict(ENV))), None), (source(seeded()), {"name": "zitadel", "mutable": True})):
+    offered = {
+        "name": "zitadel", "mutable": True, "display_name": "ZITADEL", "subject_prefix": "zitadel:", "about": None,
+        "read_only_note": None,
+    }
+    for membership, expected in ((create_membership(PluginContext(env=dict(ENV))), None), (source(seeded()), offered)):
         runtime = IamRuntime(settings=settings, providers=(), chain=IdentityChain(()), policy=FakePolicyEngine(), membership=membership)
         assert runtime.describe()["membership"] == expected
 

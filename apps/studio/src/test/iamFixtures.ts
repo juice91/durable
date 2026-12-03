@@ -2,6 +2,7 @@
 // (plugins/iam-openfga/model/durable.fga) for a person with no per-resource grant.
 import type { Decision, Explanation } from "@/lib/access";
 import type { IamCapabilities } from "@/lib/iam";
+import { SIGN_IN } from "./signInFixtures";
 
 export type TestRole = "viewer" | "editor" | "admin";
 
@@ -26,10 +27,10 @@ export function capabilitiesFor(role: TestRole): IamCapabilities {
   return {
     mode: "production",
     identity: [],
-    membership: { name: "zitadel", mutable: true },
+    membership: { name: "zitadel", mutable: true, display_name: "ZITADEL", subject_prefix: "zitadel:" },
     actions,
     policy: { name: "openfga", transitional: false, features: ["grants", "explain", "list_filter"] },
-    me: { subject: `zitadel:${role}`, email: null, tenant_id: "t", kind: "user", roles: [role], provider: "zitadel" },
+    me: { subject: `zitadel:${role}`, email: null, tenant_id: "t", kind: "user", roles: [role], provider: "zitadel", sign_in: SIGN_IN.zitadel },
   };
 }
 

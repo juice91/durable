@@ -3,7 +3,7 @@ entry-point group of its interface; core never imports a plug-in."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Protocol, runtime_checkable
 
 from eap_iam.types import (
@@ -14,10 +14,12 @@ from eap_iam.types import (
     GrantableRelation,
     IdFilter,
     Member,
+    MembershipDeclaration,
     Principal,
     RequestView,
     ResourceRef,
     SessionTokens,
+    SignInDeclaration,
     SignInResult,
 )
 
@@ -29,6 +31,9 @@ GROUP_MIGRATIONS = "eap.db.migrations"
 
 @runtime_checkable
 class IdentityProvider(Protocol):
+    """A provider may also have a `sign_in_declaration` (a `SignInDeclaration`) saying what its sign-ins are; the chain
+    puts it on every principal the provider makes. Optional: read it with `sign_in_declaration()`."""
+
     name: str
     kinds: frozenset[str]  # principal kinds it can produce
 
@@ -132,6 +137,9 @@ class ResourceCatalog(Protocol):
 
 @runtime_checkable
 class MembershipSource(Protocol):
+    """A source may also have a `membership_declaration` (a `MembershipDeclaration`): how it reads to people. Optional:
+    read it with `membership_declaration()`."""
+
     name: str
     mutable: bool
 
@@ -150,3 +158,21 @@ class MembershipSource(Protocol):
     async def set_role(self, tenant_id: str, member_id: str, role: str) -> Member: ...
 
     async def remove(self, tenant_id: str, member_id: str) -> None: ...
+
+
+def sign_in_declaration(provider: object) -> SignInDeclaration:
+    """What an identity provider declares; nothing (the safe default) when it declares nothing or something else."""
+    declared = getattr(provider, "sign_in_declaration", None)
+    return declared if isinstance(declared, SignInDeclaration) else SignInDeclaration()
+
+
+def membership_declaration(source: object) -> MembershipDeclaration:
+    """What a membership source declares, or the empty declaration (also for no source)."""
+    declared = getattr(source, "membership_declaration", None)
+    return declared if isinstance(declared, MembershipDeclaration) else MembershipDeclaration()
+
+
+def account_subject_prefixes(providers: Iterable[object]) -> tuple[str, ...]:
+    """The subject prefixes of the providers whose people may hold connected accounts."""
+    declared = (sign_in_declaration(p) for p in providers)
+    return tuple(sorted({d.subject_prefix for d in declared if d.connected_accounts and d.subject_prefix}))

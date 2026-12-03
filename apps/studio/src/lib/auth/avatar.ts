@@ -1,12 +1,13 @@
-// The signed-in person's picture (ZITADEL `picture` claim), for the account menu. Display only: nothing here is a
+// The signed-in person's picture (the OIDC `picture` claim), for the account menu. Display only: nothing here is a
 // credential check, and nothing is persisted. The result is cached in MEMORY for the session and dropped on sign-out.
 //
-// 1. The `picture` claim of the id token, when ZITADEL put it there (the application's "user info inside the id token" setting).
-// 2. Otherwise the OIDC userinfo endpoint with the access token (needs CORS for Studio's origin; a refusal means no picture).
-// ZITADEL serves avatars behind the same login, so an image on the issuer's own origin is fetched with the bearer and
+// 1. The `picture` claim of the id token, when the identity provider put it there.
+// 2. Otherwise the userinfo endpoint discovery names, with the access token (needs CORS for Studio's origin; a refusal
+//    means no picture).
+// An identity provider may serve avatars behind the same login, so an image on the issuer's own origin is fetched with the bearer and
 // shown from an in-memory blob; an image anywhere else is used as a plain URL. Any failure is "no picture": the caller
 // shows the initial.
-import { authConfig } from "./controller";
+import { authConfig, oidc } from "./controller";
 import { getTokens, subscribeTokens } from "./session";
 
 function claims(token: string | undefined): Record<string, unknown> {
@@ -62,7 +63,9 @@ async function lookup(): Promise<string | null> {
   if (!config || !tokens) return null;
   let picture = pictureFromIdToken(tokens.idToken);
   if (!picture) {
-    const response = await window.fetch(`${config.issuer}/oidc/v1/userinfo`, {
+    const userinfo = await oidc()?.userinfoEndpoint();
+    if (!userinfo) return null;
+    const response = await window.fetch(userinfo, {
       headers: { Authorization: `Bearer ${tokens.accessToken}`, Accept: "application/json" },
       cache: "no-store",
       credentials: "omit",

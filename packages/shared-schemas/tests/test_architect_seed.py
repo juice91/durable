@@ -361,13 +361,13 @@ def test_a_test_run_is_started_from_the_chat_behind_its_card_and_followed():
 
 
 def test_suggested_replies_are_a_plain_tool_any_agent_may_list_and_a_viewers_architect_keeps():
-    from eap_schemas.architect import ARCHITECT_FIX_TOOL_IDS, ARCHITECT_READ_TOOL_IDS
+    from eap_schemas.architect import ARCHITECT_HANDOFF_TOOL_IDS, ARCHITECT_READ_TOOL_IDS
     from eap_schemas.tools import ALWAYS_GATED_TOOL_IDS, TOOL_DECLARATIONS
 
     decl = TOOL_DECLARATIONS["ui.suggest_replies"]
     assert decl.side_effect is False and decl.usable_in == "agent" and "ui.suggest_replies" not in ALWAYS_GATED_TOOL_IDS
     assert offer_tool("ui.suggest_replies", decl.title, decl.description, side_effect=False) is not None
-    assert "ui.suggest_replies" in ARCHITECT_READ_TOOL_IDS and "ui.suggest_replies" not in ARCHITECT_FIX_TOOL_IDS
+    assert "ui.suggest_replies" in ARCHITECT_READ_TOOL_IDS and "ui.suggest_replies" not in ARCHITECT_HANDOFF_TOOL_IDS
 
 
 @pytest.mark.parametrize("replies", [[], ["a"] * 7, [""], ["x" * 121], [{"html": "<b>"}]])
@@ -378,3 +378,10 @@ def test_suggested_replies_are_a_short_list_of_short_strings(replies):
 
     with pytest.raises(ValidationError):
         TOOL_DECLARATIONS["ui.suggest_replies"].input_model.model_validate({"replies": replies})
+
+
+def test_the_architect_is_not_told_its_own_tools_are_beyond_it():
+    flat = _flat()
+    assert "your_own_tool" in flat and "control_operation" in flat
+    assert "never a reason to say you cannot do something" in flat
+    assert "a capability that is `available` with writable_by_architect false means a person builds it" not in flat

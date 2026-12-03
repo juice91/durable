@@ -4,9 +4,11 @@ A deployment without an identity provider signs people in with **one built-in ad
 from the identity plug-in `localadmin` (`plugins/iam-localadmin`). There is no user management and no other role: whoever
 holds this account is the administrator. For several users or roles, [switch to ZITADEL](#switching-to-zitadel).
 
-## The three Studio sign-in modes
+## The Studio sign-in modes
 
 `EAP_STUDIO_AUTH` says how Studio signs people in. Each mode goes with an API identity provider in `EAP_IAM_IDENTITY`.
+`local`, `zitadel` and `access` are below; `oidc` is the generic mode for [any other OpenID Connect provider](#any-openid-connect-provider-oidc),
+and `zitadel` is a preset of it.
 
 | | `local` | `zitadel` | `access` |
 |---|---|---|---|
@@ -21,6 +23,29 @@ Nothing falls back to another mode. When the setting is missing or unknown, `zit
 finds no `localadmin` provider in the API, Studio shows **"No sign-in method is configured"** (its server log, or the
 page, says where to look). A page reached over a port-forward on a loopback address signs in like any other: the development bearer applies only to
 a dev-mode deployment with no sign-in mode (`EAP_STUDIO_AUTH` unset), never when a mode is set.
+
+### Any OpenID Connect provider (`oidc`)
+
+Studio runs the authorization-code flow with PKCE as a public client (no secret), reads the provider's endpoints from
+`<issuer>/.well-known/openid-configuration`, keeps the tokens in memory and renews them with the refresh token. Register
+`<Studio's origin>/auth/callback` as the redirect URI and the origin itself as the post-logout address; the provider must
+allow Studio's origin (CORS) on discovery, the token endpoint and userinfo.
+
+| Setting | Meaning |
+|---|---|
+| `EAP_STUDIO_OIDC_ISSUER` | the issuer URL (required) |
+| `EAP_STUDIO_OIDC_CLIENT_ID` | the public client's id (required) |
+| `EAP_STUDIO_OIDC_SCOPES` | space separated; default `openid email profile offline_access` |
+| `EAP_STUDIO_OIDC_AUTHORIZE_PARAMS` | extra authorize parameters as a query string, for example `prompt=login`; one the flow sets itself is refused |
+| `EAP_STUDIO_OIDC_AUDIENCE` | the authorize request's `audience`, for a provider that needs one to issue the API's token |
+
+The API side is an identity plug-in in `EAP_IAM_IDENTITY` that accepts the provider's access tokens. What Studio shows
+about the sign-in (its name, the account page, the Members texts) is what that plug-in
+[declares](iam.md#what-a-plug-in-declares).
+
+`zitadel` is this flow with ZITADEL's scopes (the project's audience and the role and organisation scopes), configured by
+`EAP_STUDIO_ZITADEL_ISSUER`, `EAP_STUDIO_ZITADEL_CLIENT_ID` and `EAP_STUDIO_ZITADEL_PROJECT_ID`; the `EAP_STUDIO_OIDC_*`
+settings are not read in that mode.
 
 ## Quick start
 

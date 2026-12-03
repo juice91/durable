@@ -98,7 +98,7 @@ export function ProfileSection() {
               { term: "Name", value: name, testId: "profile-name" },
               { term: "E-mail", value: me.email ?? "Not set", testId: "profile-email" },
               { term: "Subject", value: <span key="s" className="font-mono">{me.subject}</span>, testId: "profile-subject" },
-              { term: "Provider", value: providerLabel(me.provider), testId: "profile-provider" },
+              { term: "Provider", value: providerLabel(me), testId: "profile-provider" },
               { term: "Tenant", value: <span key="t" className="font-mono">{me.tenant_id}</span>, testId: "profile-tenant" },
             ]}
           />
@@ -121,13 +121,13 @@ export function ProfileSection() {
       <Block id="session" testId="profile-session" title="Current session">
         <Facts
           rows={[
-            { term: "Sign-in method", value: signInMethod(me.provider), testId: "profile-method" },
+            { term: "Sign-in method", value: signInMethod(me), testId: "profile-method" },
             ...(expiresAt !== null ? [{ term: "Signed in until", value: `${formatUntil(expiresAt)} (Studio renews it while you work)`, testId: "profile-expiry" }] : []),
           ]}
         />
       </Block>
       {links.length > 0 ? (
-        <Block id="account" testId="profile-account" title="Account" description="Opens your ZITADEL account page in a new tab.">
+        <Block id="account" testId="profile-account" title="Account" description={`Opens your ${providerLabel(me)} account page in a new tab.`}>
           <ul className="flex flex-wrap gap-x-4 gap-y-1 text-label">
             {links.map((link) => (
               <li key={link.id}>

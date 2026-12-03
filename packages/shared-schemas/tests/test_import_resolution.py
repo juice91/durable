@@ -207,3 +207,14 @@ def test_a_chosen_input_default_is_left_out_of_copies_and_survives_a_rewrite():
     assert keep_input_defaults(bare, draft)["input_schema"]["properties"]["notify_to"] == kept
     dropped = {**bare, "input_schema": {"type": "object", "properties": {}}}
     assert keep_input_defaults(dropped, draft) == dropped  # an input the rewrite removed stays removed
+
+
+def test_a_hand_off_may_draft_agents_and_an_import_resolution_may_not():
+    from eap_schemas.architect import ARCHITECT_HANDOFF_TOOL_IDS, ARCHITECT_IMPORT_TOOL_IDS
+
+    assert ARCHITECT_HANDOFF_TOOL_IDS == ARCHITECT_IMPORT_TOOL_IDS | {"architect.save_agent"}
+    assert "architect.save_agent" not in ARCHITECT_IMPORT_TOOL_IDS and "architect.save_workflow" in ARCHITECT_IMPORT_TOOL_IDS
+    assert not ARCHITECT_HANDOFF_TOOL_IDS & (set(ARCHITECT_GATED_TOOL_IDS) | {"platform.list_capabilities"})
+    stored = architect_agent_spec("litellm:chat").model_dump(mode="json")
+    assert "architect.save_agent" in stored["tools"]
+    assert "architect.save_agent" not in resolve_spec(stored, complete=True)["tools"]

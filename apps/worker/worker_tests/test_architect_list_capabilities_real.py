@@ -67,13 +67,22 @@ def test_the_unfiltered_listing_arrives_whole_in_pages(tenant, architect_run):
     assert all(p["total"] == whole["total"] and p["matched"] == len(ids) for p in listed)
     assert [g["id"] for g in listed[0]["known_gaps"]] == [g["id"] for g in whole["known_gaps"]]
     assert all("known_gaps" not in p for p in listed[1:])  # said once
+    assert all("your_own_tool" in p["details"] and "cannot be granted" in p["details"] for p in listed)
+    own = asyncio.run(architect_tools.get_capability(tenant, architect_run, "tool.architect.save_agent"))["entry"]
+    assert "cannot be granted" in own["usage_note"]
     by_id = {e["id"]: e for e in whole["entries"]}
     for entry in (e for p in listed for e in p["entries"]):
         real = by_id[entry["id"]]
         assert entry["status"] == real["status"]
         assert 0 < len(entry["summary"]) <= architect_tools.SUMMARY_CHARS and "\n" not in entry["summary"]
         assert entry.get("requires_approval", False) == real["requires_approval"]
-        assert entry.get("writable_by_architect", True) == real["writable_by_architect"]
+        own = real["scope"] == "architect_only"
+        control = real["scope"] == "control"
+        assert entry.get("your_own_tool", False) is own and entry.get("control_operation", False) is control
+        if own or control:  # the flag would read as "the Architect cannot do this"
+            assert "writable_by_architect" not in entry
+        else:
+            assert entry.get("writable_by_architect", True) == real["writable_by_architect"]
         assert "description" not in entry and "limits" not in entry  # details are asked for by id
 
 

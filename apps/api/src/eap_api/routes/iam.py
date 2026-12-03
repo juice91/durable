@@ -17,6 +17,9 @@ router = APIRouter(prefix="/iam", tags=["iam"])
 class IdentityPluginView(BaseModel):
     name: str
     kinds: list[str]
+    display_name: str | None  # as the plug-in declares it
+    subject_prefix: str | None
+    subject_label: str | None
 
 
 class PolicyView(BaseModel):
@@ -28,6 +31,18 @@ class PolicyView(BaseModel):
 class MembershipView(BaseModel):
     name: str
     mutable: bool
+    display_name: str | None
+    subject_prefix: str | None
+    about: str | None
+    read_only_note: str | None
+
+
+class SignInView(BaseModel):
+    display_name: str | None
+    label: str | None
+    account_url: str | None
+    personal_api_keys: bool
+    connected_accounts: bool
 
 
 class MeView(BaseModel):
@@ -37,6 +52,7 @@ class MeView(BaseModel):
     kind: str
     roles: list[str]
     provider: str
+    sign_in: SignInView
 
 
 class IamCapabilities(BaseModel):
@@ -102,6 +118,7 @@ class MemberList(BaseModel):
     items: list[MemberView]
     mutable: bool
     can_create_users: bool  # False: an invitation only adds a user who already exists in the identity provider
+    subject_prefix: str | None  # a member id plus this is the member's subject, as the source declares it
 
 
 class InviteBody(BaseModel):

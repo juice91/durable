@@ -22,7 +22,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from eap_schemas.architect import (
-    ARCHITECT_FIX_TOOL_IDS,
+    ARCHITECT_IMPORT_TOOL_IDS,
     TODO_TOOL_ID,
     ArchitectAgentStep,
     ArchitectApprovalStep,
@@ -188,7 +188,7 @@ def resolve_spec(spec: Mapping[str, Any], *, complete: bool) -> dict[str, Any]:
     """The Architect's spec for one resolution run: its model and instructions, the read tools and `save_workflow`, and
     a structured answer. With `complete` also the gated catalog install, every call behind a person's approval. Nothing
     else of the stored spec travels: no memory, processor, fallback model, sub-agent or workflow tool. Pure."""
-    allowed = set(ARCHITECT_FIX_TOOL_IDS) | ({MCP_INSTALL_TOOL_ID} if complete else set())
+    allowed = set(ARCHITECT_IMPORT_TOOL_IDS) | ({MCP_INSTALL_TOOL_ID} if complete else set())
     settings = dict(spec.get("model_settings") or {})
     settings["max_steps"] = max(int(settings.get("max_steps") or 0), MAX_STEPS_FOR_RUN)
     made: dict[str, Any] = {

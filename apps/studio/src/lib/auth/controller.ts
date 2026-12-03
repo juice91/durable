@@ -1,6 +1,6 @@
 // Runs the sign-in for the page: the renew timer, the one-renew-then-login rule on a 401, and sign-out.
 // Everything here is inert unless the server published a sign-in config (`window.__EAP_RUNTIME_CONFIG__.auth`).
-import type { ZitadelAuthConfig } from "./config";
+import type { OidcAuthConfig } from "./config";
 import { localAuth, resetLocalAuthForTests } from "./local";
 import { createOidcClient, safeReturnTo, type OidcClient } from "./oidc";
 import { getTokens, setTokens } from "./session";
@@ -14,11 +14,11 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 let installed = false;
 let onGiveUp: ((message: string) => void) | null = null;
 
-/** The ZITADEL settings of this page, when it signs in through ZITADEL. */
-export function authConfig(): ZitadelAuthConfig | undefined {
+/** The OIDC settings of this page, when it signs in through an identity provider. */
+export function authConfig(): OidcAuthConfig | undefined {
   if (typeof window === "undefined") return undefined;
   const auth = window.__EAP_RUNTIME_CONFIG__?.auth;
-  return auth && auth.mode === "zitadel" ? auth : undefined;
+  return auth && auth.mode === "oidc" ? auth : undefined;
 }
 
 export function oidc(): OidcClient | null {

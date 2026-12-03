@@ -3,7 +3,7 @@
 import { webcrypto } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { startTestProvider, type TestProvider } from "@/test/oidcProvider";
-import { resolveSignIn } from "./config";
+import { resolveSignIn, scopesFor } from "./config";
 import { installAuthFetch, oidc, resetAuthForTests, setGiveUpHandler } from "./controller";
 import { getTokens, setTokens } from "./session";
 import { authorizationValue } from "../credentials";
@@ -23,7 +23,7 @@ afterAll(async () => {
 });
 beforeEach(() => {
   resetAuthForTests();
-  window.__EAP_RUNTIME_CONFIG__ = { auth: { mode: "zitadel", issuer: provider.issuer, clientId: "studio-client", projectId: "proj-1" } };
+  window.__EAP_RUNTIME_CONFIG__ = { auth: { mode: "oidc", issuer: provider.issuer, clientId: "studio-client", scopes: "openid offline_access", authorizeParams: {} } };
   window.fetch = realFetch;
   Object.defineProperty(window, "location", { configurable: true, value: { ...window.location, origin: "https://studio.example.test", pathname: "/agents", search: "", hostname: "studio.example.test", assign } });
   assign.mockReset();
@@ -140,7 +140,7 @@ describe("resolving the runtime settings", () => {
   it("publishes the OIDC settings under zitadel, with the default issuer", () => {
     const s = runtimeSettings("durable.example-org.ai", env);
     expect(s.signIn).toBe("oidc");
-    expect(s.config.auth).toEqual({ mode: "zitadel", issuer: "https://auth.example-org.ai", clientId: "cid", projectId: "pid" });
+    expect(s.config.auth).toEqual({ mode: "oidc", issuer: "https://auth.example-org.ai", clientId: "cid", scopes: scopesFor("pid"), authorizeParams: {} });
     expect(JSON.stringify(s.config)).not.toMatch(/secret/i);
   });
 
@@ -193,7 +193,7 @@ describe("resolving the runtime settings", () => {
     const s = runtimeSettings("127.0.0.1:13000", { ...env, EAP_STUDIO_AUTH: "zitadel", EAP_STUDIO_LOOPBACK_API_URL: "http://127.0.0.1:18000" });
     expect(s.signIn).toBe("oidc");
     expect(s.config.devBearer).toBeUndefined();
-    expect(s.config).toMatchObject({ loopbackApiUrl: "http://127.0.0.1:18000", auth: { mode: "zitadel" } });
+    expect(s.config).toMatchObject({ loopbackApiUrl: "http://127.0.0.1:18000", auth: { mode: "oidc" } });
   });
 
   it("through the public host the bearer is never published and the sign-in runs", () => {

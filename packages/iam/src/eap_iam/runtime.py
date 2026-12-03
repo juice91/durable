@@ -17,6 +17,9 @@ from eap_iam.protocols import (
     IdentityProvider,
     MembershipSource,
     PolicyEngine,
+    account_subject_prefixes,
+    membership_declaration,
+    sign_in_declaration,
 )
 from eap_iam.registry import PluginContext, installed
 from eap_iam.types import IamConfigError
@@ -36,17 +39,31 @@ class IamRuntime:
     def mode(self) -> str:
         return self.settings.mode
 
+    @property
+    def account_subject_prefixes(self) -> tuple[str, ...]:
+        return account_subject_prefixes(self.providers)
+
     def describe(self) -> dict[str, Any]:
-        """The plug-ins and features for `GET /api/v1/iam/capabilities`. Names and flags only, no configuration."""
+        """The plug-ins and features for `GET /api/v1/iam/capabilities`. Names, flags and declared display text only, no
+        configuration."""
         membership = (
-            {"name": self.settings.membership, "mutable": bool(getattr(self.membership, "mutable", False))}
+            {
+                "name": self.settings.membership, "mutable": bool(getattr(self.membership, "mutable", False)),
+                **membership_declaration(self.membership).model_dump(),
+            }
             if self.membership is not None and getattr(self.membership, "configured", True)
             else None
         )
         return {
             "mode": self.settings.mode,
             "identity": [
-                {"name": name, "kinds": sorted(p.kinds)} for name, p in zip(self.settings.identity, self.providers)
+                {
+                    "name": name, "kinds": sorted(p.kinds),
+                    "display_name": sign_in_declaration(p).display_name,
+                    "subject_prefix": sign_in_declaration(p).subject_prefix,
+                    "subject_label": sign_in_declaration(p).subject_label,
+                }
+                for name, p in zip(self.settings.identity, self.providers)
             ],
             "policy": {
                 "name": self.settings.policy,

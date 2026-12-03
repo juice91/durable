@@ -17,6 +17,8 @@ from sqlalchemy import text
 from eap_connected_accounts.testing import FakeProvider, ManualClock
 from eap_db.testing import delete_tenant_rows
 from eap_iam import Principal as IamPrincipal
+from eap_iam import SignInDeclaration
+from eap_iam_localadmin.provider import LocalAdminProvider
 from eap_run_store.connected_accounts import ConnectedAccountStore
 from eap_secrets import KEY_ENV, generate_key
 
@@ -511,12 +513,14 @@ def test_an_admin_sees_app_status_and_dates_only_and_may_disconnect(world):
 
 
 @pytest.mark.parametrize(("kind", "provider"), [
-    ("api_key", "apikey"), ("run", "apikey"), ("webhook", "webhook"), ("user", "cfaccess"), ("service", "zitadel"),
+    ("api_key", "apikey"), ("run", "apikey"), ("webhook", "webhook"), ("user", "cf-access"), ("service", "zitadel"),
 ])
 def test_only_a_persons_own_sign_in_may_connect(world, client, kind, provider):
     tenant = world.configured()
     service = build_my_accounts_service(client.app, IamPrincipal(
-        tenant_id=tenant, kind=kind, subject="x@example.test" if provider == "cfaccess" else "x", provider=provider,
+        tenant_id=tenant, kind=kind, subject="x@example.test" if provider == "cf-access" else "x", provider=provider,
+        # Even a principal that says it may: the kind must be a person too.
+        sign_in=SignInDeclaration(connected_accounts=provider == "zitadel"),
     ))
     with pytest.raises(Forbidden) as caught:
         service.connections()
@@ -710,8 +714,17 @@ def test_the_sweep_never_judges_a_person_of_another_sign_in(world, client, sourc
     assert [world.status(tenant, a) for a in accounts] == ["active", "active", "revoked"]
 
 
+@pytest.fixture
+def built_in_admin_configured(client):
+    """The running chain also has the built-in admin's sign-in: its declaration says where a bare member id is looked up."""
+    iam = iam_of(client.app)
+    client.app.state.iam = dataclasses.replace(iam, providers=(*iam.providers, LocalAdminProvider.__new__(LocalAdminProvider)))
+    yield
+    client.app.state.iam = iam
+
+
 @pytest.mark.parametrize("member", ["ops", "localadmin:ops"])
-def test_an_admin_disconnects_the_built_in_admin(world, member):
+def test_an_admin_disconnects_the_built_in_admin(world, built_in_admin_configured, member):
     tenant = world.configured()
     account = world.connect(tenant)["account"]["id"]
     world.become(tenant, "alice", "localadmin:ops")

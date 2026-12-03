@@ -438,7 +438,7 @@ def test_an_agui_resume_is_an_approval_and_needs_the_approve_right(world: World)
 
 def test_a_personal_key_needs_membership_in_the_tenant(world: World):
     """Person-only keys: the engine must let the caller read the tenant (a non-member holds no key in it)."""
-    from eap_iam import Principal
+    from eap_iam import Principal, SignInDeclaration
 
     from eap_api.services.authz import AuthzService
     from eap_api.services.errors import Forbidden
@@ -449,7 +449,10 @@ def test_a_personal_key_needs_membership_in_the_tenant(world: World):
             return []
 
     def person(subject: str) -> Principal:
-        return Principal(tenant_id=world.tenant, kind="user", subject=subject, provider="zitadel")
+        return Principal(
+            tenant_id=world.tenant, kind="user", subject=subject, provider="zitadel",
+            sign_in=SignInDeclaration(personal_api_keys=True),
+        )
 
     service = PersonalApiKeyService(Store(), None, AuthzService(world.engine))
     assert asyncio.run(service.list(person("vic"))) == []  # a viewer is a member

@@ -20,6 +20,7 @@ from eap_iam import (
     Principal,
     RequestView,
     SessionTokens,
+    SignInDeclaration,
     SignInError,
     SignInResult,
 )
@@ -46,6 +47,10 @@ UNKNOWN_SUBJECT = SUBJECT_PREFIX + "unknown"
 class LocalAdminProvider:
     name = PROVIDER
     kinds = frozenset({"user"})
+    sign_in_declaration = SignInDeclaration(
+        personal_api_keys=True, connected_accounts=True, subject_prefix=SUBJECT_PREFIX, display_name="Built-in admin",
+        sign_in_label="Built-in admin account",
+    )
 
     def __init__(self, settings: Settings, store: AdminStore | None, passwords: Passwords, clock: Callable[[], datetime]) -> None:
         self.settings = settings

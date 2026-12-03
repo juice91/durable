@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { ApiError } from "@/lib/api";
-import { loadCapabilities, membersAreOpen, providerLabel, type IamCapabilities } from "@/lib/iam";
+import { loadCapabilities, membersAreOpen, type IamCapabilities } from "@/lib/iam";
 import {
   changeMemberRole, inviteMember, listMembers, MEMBER_ROLES, primaryRole, removeMember, type Member, type MemberRole,
 } from "@/lib/members";
@@ -22,7 +22,8 @@ function message(reason: unknown): string {
 }
 
 /**
- * The Settings "Members" tab (design 7.3): the tenant's members and their roles, from the membership source (ZITADEL).
+ * The Settings "Members" tab (design 7.3): the tenant's members and their roles, from the membership source.
+ * The source's name and notes are what it declares.
  * Invite, change a role, remove; the last admin cannot be demoted or removed (the API refuses, the message is shown).
  * Read only ("managed in <IdP>") when the source is not mutable. Under the transitional policy engine every user is
  * an admin, so the page is open to everyone and says so.
@@ -76,15 +77,16 @@ export function MembersSection() {
     }
   };
 
-  const idp = caps?.membership?.name ? providerLabel(caps.membership.name) : "the identity provider";
-  const builtIn = caps?.membership?.name === "localadmin";
+  const idp = caps?.membership?.display_name || caps?.membership?.name || "the identity provider";
+  const about = caps?.membership?.about || `Changes are made in ${idp}, the single source of truth.`;
+  const readOnlyNote = caps?.membership?.read_only_note || `Read only: members are managed in ${idp}.`;
   return (
     <section aria-labelledby="settings-members" data-testid="settings-members" className="flex min-w-0 flex-col gap-3 rounded-lg border border-border p-4">
       <div className="flex min-w-0 flex-col gap-1">
         <h2 id="settings-members" className="text-title font-semibold text-foreground">Members</h2>
         <p className="text-label text-muted-foreground">
           Who can sign in to this tenant and what they may do: admin (everything), editor (build and run), viewer (read).{" "}
-          {builtIn ? "This deployment has one built-in admin account." : `Changes are made in ${idp}, the single source of truth.`}
+          {about}
         </p>
         {membersAreOpen(caps) ? (
           <p data-testid="members-open-notice" className="text-label text-muted-foreground">
@@ -92,7 +94,7 @@ export function MembersSection() {
           </p>
         ) : null}
         {!loading && !mutable && !error ? (
-          <p data-testid="members-readonly" className="text-label text-muted-foreground">{builtIn ? "Read only. For several users or roles, switch this deployment to ZITADEL." : `Read only: members are managed in ${idp}.`}</p>
+          <p data-testid="members-readonly" className="text-label text-muted-foreground">{readOnlyNote}</p>
         ) : null}
         {mutable && !canCreate ? (
           <p data-testid="members-no-create" className="text-label text-muted-foreground">

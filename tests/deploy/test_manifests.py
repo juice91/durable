@@ -150,6 +150,11 @@ def test_litellm_url_defaults_to_host_lima_internal_4001():
         assert data[key] == "http://host.lima.internal:4001", (key, data[key])
 
 
+def test_studio_url_is_left_to_the_installer():
+    cm = next(d for d in kustomize_docs() if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "pydanticos-config")
+    assert "EAP_STUDIO_URL" not in cm["data"]  # unset: the API writes paths, not another operator's host
+
+
 def test_external_otlp_forwarding_is_off_by_default_and_the_limit_is_set():
     cm = next(d for d in kustomize_docs() if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "pydanticos-config")
     data = cm["data"]

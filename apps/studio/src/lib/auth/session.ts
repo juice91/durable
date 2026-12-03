@@ -1,5 +1,5 @@
 // The tokens of the signed-in person. In MEMORY ONLY: never localStorage, sessionStorage, a cookie or a log line. A page
-// reload forgets them and the sign-in flow runs again (ZITADEL's own session makes that one redirect, no prompt).
+// reload forgets them and the sign-in flow runs again (the identity provider's own session makes that one redirect, no prompt).
 
 export interface Tokens {
   accessToken: string;

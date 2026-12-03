@@ -44,9 +44,9 @@ export const MAX_EXPIRY_DAYS = 365;
 export const EXPIRY_PRESET_DAYS = [30, 90, 365] as const;
 const DAY_MS = 86_400_000;
 
-/** Personal keys belong to a person: the zitadel, cf-access and built-in admin sessions. The loopback dev bearer and API keys are not. */
+/** Personal keys belong to a person: a sign-in whose identity plug-in declares so, which the API enforces. */
 export function isPersonSession(me: IamMe): boolean {
-  return me.provider === "zitadel" || me.provider === "cf-access" || me.provider === "localadmin";
+  return me.sign_in?.personal_api_keys === true;
 }
 
 /** The scopes the person's roles allow. No recorded role (no membership source): the owner counts as admin, as the server does. */

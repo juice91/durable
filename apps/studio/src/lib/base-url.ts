@@ -20,7 +20,7 @@ export interface RuntimeConfig {
   loopbackApiUrl?: string;
   /** The dev bearer for a loopback page, published at runtime by the Studio server (see credentials.ts). */
   devBearer?: string;
-  /** How Studio signs in under `EAP_STUDIO_AUTH=zitadel` or `local` (lib/auth/config.ts); absent otherwise. */
+  /** How Studio signs in under `EAP_STUDIO_AUTH=oidc`, `zitadel` or `local` (lib/auth/config.ts); absent otherwise. */
   auth?: StudioAuthConfig;
   /** `EAP_STUDIO_AUTH=local`: the /setup page works even where another credential wins (the loopback page). */
   localSetup?: boolean;

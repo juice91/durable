@@ -8,6 +8,7 @@ import { resetAuthForTests } from "@/lib/auth/controller";
 import { resetPictureForTests } from "@/lib/auth/avatar";
 import { setTokens } from "@/lib/auth/session";
 import { resetCapabilitiesForTests } from "@/lib/iam";
+import { SIGN_IN, ZITADEL_ISSUER } from "@/test/signInFixtures";
 
 const signOutMock = vi.fn();
 vi.mock("@/lib/auth/controller", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/auth/controller")>()), signOut: () => signOutMock() }));
@@ -15,12 +16,12 @@ vi.mock("@/lib/auth/controller", async (importOriginal) => ({ ...(await importOr
 import { CurrentUser } from "./CurrentUser";
 
 const fetchMock = vi.fn();
-const ISSUER = "https://auth.example.test";
+const ISSUER = ZITADEL_ISSUER;
 
 function answer(me: Record<string, unknown>): Response {
   const body = {
     mode: "dev", identity: [], policy: { name: "p", transitional: true, features: [] }, membership: null, actions: [],
-    me: { subject: "s", email: null, tenant_id: "acme", kind: "user", roles: [], provider: "cf-access", ...me },
+    me: { subject: "s", email: null, tenant_id: "acme", kind: "user", roles: [], provider: "cf-access", sign_in: SIGN_IN[String(me.provider ?? "cf-access")], ...me },
   };
   return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
 }
@@ -39,7 +40,7 @@ async function openMenu(rail = false) {
 }
 
 function zitadelSession() {
-  window.__EAP_RUNTIME_CONFIG__ = { auth: { mode: "zitadel", issuer: ISSUER, clientId: "c", projectId: "p" } };
+  window.__EAP_RUNTIME_CONFIG__ = { auth: { mode: "oidc", issuer: ISSUER, clientId: "c", scopes: "openid", authorizeParams: {} } };
   setTokens({ accessToken: "access-secret", expiresAt: Date.now() + 600_000 });
 }
 
@@ -84,7 +85,9 @@ describe("CurrentUser and the account menu", () => {
   test("ZITADEL: expiry, the three account links to the issuer console in a new tab, and Sign out ends the OIDC session", async () => {
     zitadelSession();
     fetchMock.mockImplementation((url: string) =>
-      String(url).includes("/oidc/v1/userinfo") ? Promise.resolve(new Response("{}", { status: 200 })) : Promise.resolve(answer({ provider: "zitadel", email: "zed@example.test", roles: ["viewer"] })),
+      String(url).includes("/.well-known/") || String(url).includes("/userinfo")
+        ? Promise.resolve(new Response("{}", { status: 200 }))
+        : Promise.resolve(answer({ provider: "zitadel", email: "zed@example.test", roles: ["viewer"] })),
     );
     renderUser();
     const { user } = await openMenu();
