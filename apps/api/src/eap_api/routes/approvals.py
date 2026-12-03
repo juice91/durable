@@ -71,6 +71,7 @@ def list_approvals(
     approval_status: Annotated[Literal["pending", "decided"], Query(alias="status")] = "pending",
     kind: Annotated[Literal["tool", "step"] | None, Query()] = None,
     agent_id: uuid.UUID | None = None,
+    run_id: uuid.UUID | None = None,
     cursor: Annotated[
         str | None,
         Query(max_length=MAX_APPROVAL_CURSOR_CHARS, description="Opaque: the previous page's next_cursor"),
@@ -80,13 +81,14 @@ def list_approvals(
     """The tenant's approvals: {items, next_cursor}. `status=pending` (default): open approvals of
     runs that have not ended, newest request first; `status=decided`: newest decision first
     (decision approved | denied | timed_out; a rejected workflow step is `denied`). `kind`
-    (tool | step) and `agent_id` filter. `next_cursor` is null on the last page; a cursor this API
+    (tool | step) and `agent_id` filter; `run_id` keeps one run's approvals and those of the runs under it. `next_cursor` is null on the last page; a cursor this API
     did not issue is a 422."""
     page = service.list(
         principal.tenant_id,
         status=approval_status,
         kind=kind,
         agent_id=str(agent_id) if agent_id is not None else None,
+        run_id=str(run_id) if run_id is not None else None,
         cursor=cursor,
         limit=limit,
     )

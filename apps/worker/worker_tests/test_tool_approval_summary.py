@@ -51,7 +51,7 @@ def test_allowed_tools_for_hides_architect_tools_from_non_builtin_agents(worker,
     monkeypatch.setitem(worker.__dict__, "allowed_tools", frozenset({"clock.now", "architect.save_agent"}))
     architect = {t for t in worker.registry.tool_ids() if t.startswith(("architect.", "platform."))} | {"secrets.request"}
     assert worker.allowed_tools_for(builtin=False) == frozenset({"clock.now"})
-    assert worker.allowed_tools_for(builtin=True) == frozenset({"clock.now", "architect.save_agent"}) | architect
+    assert worker.allowed_tools_for(builtin=True) == frozenset({"clock.now", "architect.save_agent", "ui.suggest_replies"}) | architect
 
 
 def test_builtin_agents_keep_architect_tools_under_a_deployment_allowlist(worker, monkeypatch):
@@ -62,6 +62,7 @@ def test_builtin_agents_keep_architect_tools_under_a_deployment_allowlist(worker
     architect = {t for t in worker.registry.tool_ids() if t.startswith(("architect.", "platform."))}
     assert architect, "the registry registers the Architect's tools"
     architect.add("secrets.request")  # always behind a person's approval: the Architect asks for credentials with it
+    architect.add("ui.suggest_replies")  # only shows buttons under the Architect's answer
     assert worker.allowed_tools_for(builtin=True) == frozenset({"ticket.create"}) | architect
     assert worker.allowed_tools_for(builtin=False) == frozenset({"ticket.create"})
 

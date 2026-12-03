@@ -79,6 +79,28 @@ while that run is a live run of the built-in Architect. The audit record of ever
 (`architect-run:<run id>`), and its scope is the tenant of the run; no API key is stored anywhere. See
 [Limits and audit](mcp-control.md#limits-and-audit).
 
+## Confirmations and choices
+
+The Architect never asks for a typed confirmation. Saving a draft needs no permission (a draft changes nothing that is
+running), so it saves and says what it saved; the one exception is a definition a person edited by hand, which a save
+would overwrite. An action that asks for approval is called directly when the person asked for it or the conversation's
+goal implies it: the approval card is the confirmation.
+
+When it does need a choice (options, or a yes or no about something without a card), it calls
+[`ui.suggest_replies`](tools/suggest-replies.md) and Studio shows the replies as buttons under its answer.
+
+## Running a workflow from the chat
+
+Ask the Architect to run or try a published workflow and it starts the run itself with the `workflow.run.start`
+control tool. The approval card is the confirmation and names the workflow, the version and the input. The Architect
+then follows the run and reports the status and the result; a run that waits for a person, or is still going, is
+reported as such.
+
+Under the call, Studio links to the workflow run. While the run has not ended, the approval and input cards it (or a
+run under it) waits for also appear in the same conversation, and can be decided there; the Approvals inbox keeps
+listing them. A conversation watches its five latest started runs. Only a published version runs, and a person with
+read access only cannot start one.
+
 ## What a save keeps
 
 The Architect, in chat and on its page, writes an agent in a small format. A save over an existing draft writes what that
@@ -93,8 +115,18 @@ format states and keeps the rest of the draft:
 | A tool the Architect may not grant, such as `workflows.manage`, that the draft already lists | Kept; the Architect can never add it |
 | `approvals` | Entries for tools that stay are kept, with the timeout; tools that always need a person are added |
 
-A workflow save is different: it replaces the whole draft with what [the workflow format](architect-format.md#the-workflow-format)
-states.
+A workflow save is different: it replaces the draft with what [the workflow format](architect-format.md#the-workflow-format)
+states. A save from the page also keeps the draft's `permissions` and its limits other than `max_run_duration`, which the
+format cannot state; a save from chat does not.
+
+### Editing a workflow on the page
+
+Choose a workflow in the page's list, or **Edit in Architect** on its workflow page (`/architect?workflow=<id>`). The
+Workflow tab then holds its current draft, and a save updates that draft. The id cannot be changed, and an archived
+workflow opens read-only. A draft the format cannot say in full (an `evaluate` step, a pinned agent version,
+`timeout_hours`, `remind_before`, a workflow made without an Architect id) is not opened: the page says why, so nothing is
+lost by saving. If the draft changed since it was read (another person, or the Architect in chat), the save is refused
+and the page offers to reload it or to save over it.
 
 When what is kept and what is written cannot stand together (the new model is also a fallback model, say), the save is
 refused with `agent_invalid` and nothing changes. An empty Bot mark (`"bot": {}`) marks the agent; removing the mark is

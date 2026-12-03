@@ -493,12 +493,14 @@ class ApprovalStore:
         limit: int = 50,
         visible_agent_ids: Sequence[str] | None = None,
         visible_workflow_ids: Sequence[str] | None = None,
+        run_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
         """One page of the tenant's inbox and the next page's cursor (None on the last page).
 
         `pending`: open rows of runs that are not terminal (a run that ended while waiting no longer
         waits), newest request first. `decided`: rows with a decision, newest decision first.
-        `kind` and `agent_id` filter. `cursor` is the previous page's token (or an ApprovalCursor);
+        `kind` and `agent_id` filter; `run_id` keeps one run's items and those of the runs under it (a row's
+        own run or its root_run_id). `cursor` is the previous page's token (or an ApprovalCursor);
         a malformed token raises InvalidRunCursor. `limit` is clamped to 1..200.
 
         `visible_agent_ids` / `visible_workflow_ids` (per-resource access): only items of a listed workflow, or of a
@@ -529,6 +531,8 @@ class ApprovalStore:
             query = query.where(pa.kind == kind)
         if agent_id is not None:
             query = query.where(pa.agent_id == str(agent_id))
+        if run_id is not None:
+            query = query.where(or_(pa.run_id == str(run_id), pa.root_run_id == str(run_id)))
         if visible_agent_ids is not None or visible_workflow_ids is not None:
             agent_ok = true() if visible_agent_ids is None else pa.agent_id.in_(list(visible_agent_ids))
             workflow_ok = true() if visible_workflow_ids is None else pa.workflow_id.in_(list(visible_workflow_ids))

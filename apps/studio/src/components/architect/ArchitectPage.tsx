@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { PageHeader } from "@/components/frame/PageHeader";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/Tabs";
 import { Skeleton } from "@/components/ui/Skeleton";
@@ -19,18 +20,33 @@ import {
 } from "@/lib/architect";
 import { navCrumb } from "@/lib/nav";
 import { routes } from "@/lib/routes";
+import { ARCHITECT_WORKFLOW_PARAM } from "@/lib/routes/architect";
+import { readWorkflowForm } from "@/lib/architect-workflow";
 import { ArchitectChat } from "./ArchitectChat";
 import { ArchitectModelProvider, ModelPicker } from "./ArchitectModel";
 import { ArchitectForm, type ArchitectFormSource } from "./ArchitectForm";
 import { CreatedList } from "./CreatedList";
+import type { WorkflowFormProps } from "./WorkflowForm";
 import { WorkflowTab } from "./WorkflowTab";
+
+/** The Workflow tab's form: `key` remounts it, `ref` is the existing workflow it was opened for (null: a new one). */
+interface OpenWorkflow {
+  key: number;
+  ref: string | null;
+  /** The slug marked in the created list. */
+  selected: string | null;
+  loading: boolean;
+  error: string | null;
+  initial?: WorkflowFormProps["initial"];
+}
 
 type Load = { kind: "loading" } | { kind: "choose_model" } | { kind: "error"; message: string } | { kind: "ready"; state: ArchitectState };
 
 /**
  * The Architect page: left, "New" (agent or workflow) and what was created (`id · vN`); right, tabs Form | Chat |
  * Workflow. The Chat tab (`ArchitectChat`) and the Workflow tab (`WorkflowTab`) are mounted here;
- * both call `refresh` when they create or change something.
+ * both call `refresh` when they create or change something. A created agent opens in the Form tab, a created
+ * workflow in the Workflow tab; `?workflow=<id>` opens one on arrival.
  */
 export function ArchitectPage() {
   const [load, setLoad] = useState<Load>({ kind: "loading" });
@@ -76,18 +92,52 @@ export function ArchitectPage() {
     };
   }, [refresh]);
 
-  const [workflowKey, setWorkflowKey] = useState(0);
+  const [workflow, setWorkflow] = useState<OpenWorkflow>({ key: 0, ref: null, selected: null, loading: false, error: null });
+  const workflowSeq = useRef(0);
   const startNew = useCallback((kind: "agent" | "workflow") => {
-    setSelected(null);
-    setOpenError(null);
     if (kind === "workflow") {
-      setWorkflowKey((current) => current + 1);  // a fresh workflow form
+      workflowSeq.current += 1;
+      setWorkflow((current) => ({ key: current.key + 1, ref: null, selected: null, loading: false, error: null })); // a fresh workflow form
       setTab("workflow");
       return;
     }
+    setSelected(null);
+    setOpenError(null);
     setSource((current) => ({ key: current.key + 1, value: { spec: null, version: null, agentRowId: null } }));
     setTab("form");
   }, []);
+
+  /** `ref`: the workflow's slug or row id. */
+  const openWorkflow = useCallback(async (ref: string, selected: string | null = null) => {
+    const ticket = ++workflowSeq.current;
+    setWorkflow((current) => ({ key: current.key + 1, ref, selected, loading: true, error: null }));
+    setTab("workflow");
+    try {
+      const found = await readWorkflowForm(ref);
+      if (ticket !== workflowSeq.current) return;
+      setWorkflow((current) => ({
+        ...current, selected: found.id, loading: false,
+        initial: { spec: found.spec, version: found.version, revision: found.revision, workflowId: found.workflow_id, archived: found.archived },
+      }));
+    } catch (reason: unknown) {
+      if (ticket !== workflowSeq.current) return;
+      setWorkflow((current) => ({ ...current, loading: false, error: reason instanceof Error ? reason.message : "Failed to open the workflow" }));
+    }
+  }, []);
+
+  const linked = useSearchParams()?.get(ARCHITECT_WORKFLOW_PARAM) ?? null;
+  useEffect(() => {
+    if (linked) void openWorkflow(linked);
+  }, [linked, openWorkflow]);
+
+  // What was saved is what the form holds: another tab unmounts it, and it starts from this again.
+  const workflowSaved = useCallback<NonNullable<WorkflowFormProps["onSaved"]>>((saved, spec) => {
+    setWorkflow((current) => ({
+      ...current, ref: saved.workflow_id, selected: saved.id,
+      initial: { spec, version: saved.version, revision: saved.revision, workflowId: saved.workflow_id },
+    }));
+    void refresh();
+  }, [refresh]);
 
   const openAgent = useCallback(async (item: CreatedItem) => {
     if (!item.agent_id) return;
@@ -143,7 +193,7 @@ export function ArchitectPage() {
           </div>
           <div className="grid min-w-0 gap-6 md:grid-cols-[16rem_minmax(0,1fr)]">
             <aside aria-label="Created by the Architect">
-              <CreatedList agents={state.agents} workflows={state.workflows} selectedAgentId={selected?.id ?? null} onNew={startNew} onSelectAgent={(item) => void openAgent(item)} />
+              <CreatedList agents={state.agents} workflows={state.workflows} selectedAgentId={selected?.id ?? null} selectedWorkflowId={workflow.selected} onNew={startNew} onSelectAgent={(item) => void openAgent(item)} onSelectWorkflow={(item) => void openWorkflow(item.workflow_id ?? item.id, item.id)} />
             </aside>
             <div className="min-w-0">
               <Tabs value={tab} onValueChange={setTab}>
@@ -166,7 +216,16 @@ export function ArchitectPage() {
                   <ArchitectChat architectAgentId={state.architect_agent_id} onChanged={() => void refresh()} />
                 </TabsContent>
                 <TabsContent value="workflow" className="pt-4">
-                  <WorkflowTab key={workflowKey} options={options} agents={state.agents} onSaved={() => void refresh()} />
+                  <WorkflowTab
+                    key={workflow.key}
+                    options={options}
+                    agents={state.agents}
+                    initial={workflow.initial}
+                    loading={workflow.loading}
+                    openError={workflow.error}
+                    onSaved={workflowSaved}
+                    onReload={() => workflow.ref && void openWorkflow(workflow.ref, workflow.selected)}
+                  />
                 </TabsContent>
               </Tabs>
             </div>

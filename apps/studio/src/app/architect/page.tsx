@@ -1,8 +1,12 @@
 "use client";
 
-import React from "react";
+import React, { Suspense } from "react";
 import { ArchitectPage } from "@/components/architect/ArchitectPage";
 
 export default function ArchitectRoute() {
-  return <ArchitectPage />;
+  return (
+    <Suspense>
+      <ArchitectPage />
+    </Suspense>
+  );
 }

@@ -432,6 +432,7 @@ ARCHITECT_ROUTES = {
     ("POST", "/api/v1/architect/draft-workflow"),  # tenant scoping of what it offers: test_architect_api drop tests
     ("PUT", "/api/v1/architect/model"),
     ("POST", "/api/v1/architect/agents"),
+    ("GET", "/api/v1/architect/workflows/{ref}"),
     ("POST", "/api/v1/architect/workflows"),
 }
 
@@ -449,7 +450,11 @@ def test_architect_routes_are_in_the_inventory_and_closed_to_another_tenant(api)
     spec = {"name": "Greeter", "id": "greeter", "instructions": "Greet people.", "model": "test:echo"}
     assert client.post(f"{API}/architect/agents", json={"spec": spec, "publish": True}, headers=h).status_code == 200
     wf = {"name": "Flow", "id": "flow", "steps": [{"kind": "agent", "id": "s", "agent": "greeter", "prompt": "{{input}}"}]}
-    assert client.post(f"{API}/architect/workflows", json={"spec": wf, "publish": True}, headers=h).status_code == 200
+    made = client.post(f"{API}/architect/workflows", json={"spec": wf, "publish": True}, headers=h)
+    assert made.status_code == 200
+    # A's draft is read by neither its slug nor its row id
+    for ref in ("flow", made.json()["workflow_id"]):
+        assert client.get(f"{API}/architect/workflows/{ref}", headers=other).status_code == 404
 
     state = client.get(f"{API}/architect", headers=other).json()
     assert state["seeded"] is False and state["agents"] == [] and state["workflows"] == []

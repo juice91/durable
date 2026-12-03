@@ -4,7 +4,9 @@ thread, real Postgres) is the other end of the seam: the worker calls its MCP en
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -19,8 +21,9 @@ from pydantic_ai.tools import ToolDefinition
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "api"))
 
-from api_tests.conftest import dev_auth_mode  # noqa: E402,F401 - autouse fixture
+from api_tests.conftest import dev_auth_mode, get_auth_header  # noqa: E402,F401 - autouse fixture
 from api_tests.mcp_control_helpers import secrets_key, world  # noqa: E402,F401 - fixtures
+from api_tests.run_helpers import cleanup_tenant  # noqa: E402
 from api_tests.test_architect_control_seam import cleanup_agents, seed_architect  # noqa: E402,F401
 from eap_runtime import InMemorySideEffectStore, ToolRegistry
 from eap_schemas.architect import CONTROL_LIST_TOOL_ID, CONTROL_TOOL_PREFIX, control_tool_name
@@ -255,3 +258,75 @@ async def test_the_card_summary_of_a_listed_control_tool_comes_from_its_descript
     assert summary.endswith("With name 'Xiaotian news', agent_id 'xiaotian'.")
     bridge.reset_cache()  # a cold process words it from the tool's name
     assert bridge.control_summary_for_call("control__eval_suite_create", {"name": "n"}) == "Eval suite create. With name 'n'."
+
+
+# ------------------------------------------------------------------------------- test runs from the chat
+
+
+RUN_START = control_tool_name("workflow.run.start")
+
+
+@pytest.fixture
+def publish(seam):
+    """Publishes the echo workflow for a user of a tenant (the seam's by default) and returns its id."""
+
+    def make(tenant: str | None = None, user: str = "alice") -> str:
+        headers = get_auth_header(tenant or seam.tenant, user)
+        return seam.world.publish_workflow(headers, seam.world.publish_agent(headers))
+
+    yield make
+    # `cleanup_agents` deletes bare agents only: published workflows and their agents go first.
+    for tenant in seam.world.tenants:
+        cleanup_tenant(seam.world.app.state.database_engine, tenant)
+
+
+def card_summary(seam, monkeypatch, args: dict[str, Any]) -> str | None:
+    """What the approval card of one gated run start says, as the begin step words it."""
+    from eap_worker import capabilities, runtime
+
+    engine = seam.world.app.state.database_engine
+    monkeypatch.setattr(runtime, "get_runtime", lambda: SimpleNamespace(engine=engine, registry=ToolRegistry()))
+    return capabilities._enriched_summary(seam.tenant, {"tool_name": RUN_START, "args": args}, seam.run_id)
+
+
+def test_the_run_start_card_names_the_workflow_its_version_and_the_input(seam, publish, monkeypatch):
+    wid = publish()
+    asked = card_summary(seam, monkeypatch, {"workflow_id": wid, "input": {"q": "棒球", "dry": True}, "version": 1})
+    assert asked == 'Start a run of workflow \'Echo flow\', version 1. Input: {"q": "棒球", "dry": true}.'
+    latest = card_summary(seam, monkeypatch, {"workflow_id": wid, "input": {}})
+    assert latest == "Start a run of workflow 'Echo flow', the latest published version (now 1). Input: none."
+    other = card_summary(seam, monkeypatch, {"workflow_id": wid, "input": {}, "version": 7})
+    assert other == "Start a run of workflow 'Echo flow', version 7 (the latest is 1). Input: none."
+
+
+def test_the_run_start_card_bounds_a_long_input(seam, publish, monkeypatch):
+    wid = publish()
+    summary = card_summary(seam, monkeypatch, {"workflow_id": wid, "input": {"q": "x" * 5000}})
+    assert summary is not None and len(summary) < 800 and summary.endswith("….")
+
+
+@pytest.mark.parametrize("args", [{}, {"workflow_id": "nope", "input": {}}, {"truncated": True}])
+def test_a_run_start_card_of_an_unknown_workflow_keeps_the_generic_summary(seam, monkeypatch, args):
+    assert card_summary(seam, monkeypatch, args) is None
+
+
+def test_a_run_start_card_never_names_another_tenants_workflow(seam, publish, monkeypatch):
+    other, _ = seam.world.tenant_of("bob")
+    wid = publish(other, "bob")
+    assert card_summary(seam, monkeypatch, {"workflow_id": wid, "input": {}}) is None
+
+
+@pytest.mark.asyncio
+async def test_a_started_run_answers_with_the_ids_the_chat_links_to(seam, publish):
+    """Studio reads `run_id` and `workflow_id` from the tool result to link the run and show its approvals."""
+    wid = await asyncio.to_thread(publish)
+    started = await bridge.call_control(seam.tenant, seam.run_id, "workflow.run.start", {"workflow_id": wid, "input": {"q": "hi"}})
+    assert started["workflow_id"] == wid and uuid.UUID(started["run_id"])
+
+
+@pytest.mark.asyncio
+async def test_every_control_tool_the_instructions_name_is_in_the_catalog(seam):
+    named = set(re.findall(r"control__[a-z]+(?:_[a-z]+)+", architect_agent_spec("test:echo").instructions))
+    offered = set(await tools_of(seam))
+    assert "control__workflow_run_start" in named
+    assert named - offered == set()

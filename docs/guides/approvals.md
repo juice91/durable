@@ -33,7 +33,7 @@ Some actions always need a person, for example publishing something the Architec
 ## Deciding
 
 - **Studio:** the **Approvals** inbox lists what is waiting, and the run page shows the same card.
-- **API:** `GET /api/v1/approvals`, then
+- **API:** `GET /api/v1/approvals` (`run_id` keeps one run's approvals and those of the runs under it), then
   `POST /api/v1/workflows/runs/{run_id}/steps/{step_id}/approve` or `/reject` for a workflow step, and
   `POST /api/v1/runs/{run_id}/tool-approvals/{tool_call_id}/approve` or `/deny` for a tool call.
 - **MCP:** a client of the [control endpoint](../mcp-control.md) can list and decide approvals with a key that allows

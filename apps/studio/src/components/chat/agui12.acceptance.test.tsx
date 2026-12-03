@@ -215,6 +215,28 @@ describe("a full chat turn on AG-UI (recorded tool chain)", () => {
   });
 });
 
+// ------------------------------------------------------------------ suggested replies
+describe("suggested replies on AG-UI", () => {
+  it("offers the finished turn's replies as buttons and sends the clicked one as the next message", async () => {
+    serve("plain");
+    const at = "2026-11-15T00:00:00Z";
+    vi.mocked(listEvents).mockResolvedValue([
+      ...nativeOf("plain"),
+      { seq: 900, type: "tool_call", ts: at, data: { tool_call_id: "s1", tool_name: "ui__suggest_replies", args: { replies: ["發布", "取消"] } } },
+      { seq: 901, type: "tool_result", ts: at, data: { tool_call_id: "s1", tool_name: "ui__suggest_replies", status: "ok" } },
+    ] as RunEvent[]);
+    render(<ChatTab agentId="a1" />);
+    await send("hi");
+    const group = await screen.findByRole("group", { name: "Suggested replies" });
+    const button = within(group).getByRole("button", { name: "發布" });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    await waitFor(() => expect(posts()).toHaveLength(2));
+    const sent = (posts()[1].body?.messages as { role: string; content: unknown }[]).filter((message) => message.role === "user");
+    expect(JSON.stringify(sent[sent.length - 1].content)).toContain("發布");
+  });
+});
+
 // ------------------------------------------------------------------ structured output
 describe("structured output on AG-UI", () => {
   it("renders RUN_FINISHED.result (recorded) as the AC.14 JSON tree, with the raw toggle", async () => {

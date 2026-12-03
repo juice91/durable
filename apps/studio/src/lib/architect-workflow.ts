@@ -3,7 +3,10 @@
 // the step row that owns the problem. The agent side lives in `architect.ts`.
 //
 // POST /api/v1/architect/draft-workflow {description, current?}  -> {spec, assumptions, dropped, run_id, model}
-// POST /api/v1/architect/workflows {spec, expected_version?, publish} -> {id, workflow_id, version, published, warnings}
+// GET /api/v1/architect/workflows/{id}  -> {id, workflow_id, version, revision, archived, spec} (the draft, for the form);
+//   404 for a workflow without an Architect id, 422 not_editable when the restricted format cannot say the draft.
+// POST /api/v1/architect/workflows {spec, expected_version?, expected_revision?, publish}
+//   -> {id, workflow_id, version, revision, published, warnings}; 409 revision_mismatch {current_revision, latest_version}
 // Errors are flat `{detail, code, ...}`: 409 version_mismatch {latest_version}; 422 agent_not_allowed,
 // tool_not_allowed, unknown_placeholder, placeholder_not_whole_value, parallel_needs_following_step,
 // workflow_invalid, reserved_id; draft: 422 draft_invalid {raw, problems}, 502 draft_failed, 504 draft_timeout.
@@ -163,6 +166,10 @@ export interface WfSpec {
   id?: string | null;
   description: string;
   input_description: string;
+  /** The workflow's own input schema; absent or null: one text, described by `input_description`. */
+  input_schema?: Record<string, unknown> | null;
+  /** The form has no field for it: carried, so a save keeps it. */
+  output_schema?: Record<string, unknown> | null;
   /** How long one run may live (seconds or ISO 8601), when a draft set it. */
   max_run_duration?: number | string | null;
   steps: WfStep[];
@@ -191,6 +198,8 @@ export interface WfSaved {
   id: string;
   workflow_id: string;
   version: number | null;
+  /** The draft's revision after the save. */
+  revision?: number;
   published: boolean;
   warnings: PublishWarning[];
   /** With `publishAgents`: the agents published with the workflow. */
@@ -203,6 +212,18 @@ export interface WfDraftResult {
   dropped: { kind: string; id: string }[];
   run_id: string;
   model: string | null;
+}
+
+/** An Architect-made workflow as the form edits it: its draft in the restricted format. */
+export interface WfLoaded {
+  /** The slug. */
+  id: string;
+  workflow_id: string;
+  /** The latest published version (null: never published). */
+  version: number | null;
+  revision: number;
+  archived: boolean;
+  spec: WfSpec;
 }
 
 export const PLACEHOLDER_INPUT = "{{input}}";
@@ -543,6 +564,10 @@ export class ArchitectApiError extends Error {
     return typeof this.body.latest_version === "number" ? this.body.latest_version : null;
   }
 
+  get currentRevision(): number | null {
+    return typeof this.body.current_revision === "number" ? this.body.current_revision : null;
+  }
+
   get problems(): string[] {
     return Array.isArray(this.body.problems) ? this.body.problems.map(String) : [];
   }
@@ -562,11 +587,11 @@ export class ArchitectApiError extends Error {
   }
 }
 
-async function call(path: string, body: unknown): Promise<unknown> {
+async function call(path: string, body?: unknown): Promise<unknown> {
   const response = await fetch(`${BASE_URL}${path}`, {
-    method: "POST",
+    method: body === undefined ? "GET" : "POST",
     headers: { "Content-Type": "application/json", ...apiHeaders() },
-    body: JSON.stringify(body),
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   let data: Record<string, unknown> = {};
   try {
@@ -590,12 +615,19 @@ export async function draftWorkflow(description: string, current?: WfSpec | null
   return (await call("/api/v1/architect/draft-workflow", body)) as WfDraftResult;
 }
 
-/** Save the draft, or save and publish. `expectedVersion` is the latest version the page last saw (null: none).
+/** The draft of an Architect-made workflow, by slug or row id. */
+export async function readWorkflowForm(ref: string): Promise<WfLoaded> {
+  return (await call(`/api/v1/architect/workflows/${encodeURIComponent(ref)}`)) as WfLoaded;
+}
+
+/** Save the draft, or save and publish. `expectedVersion` is the latest version the page last saw (null: none);
+ *  `expectedRevision` the revision of the draft it read or last wrote (absent or null: not compared).
  *  `publishAgents`: going live also publishes the step agents that have no published version. */
-export async function saveWorkflow(spec: WfSpec, opts: { publish: boolean; expectedVersion: number | null; publishAgents?: boolean }): Promise<WfSaved> {
+export async function saveWorkflow(spec: WfSpec, opts: { publish: boolean; expectedVersion: number | null; expectedRevision?: number | null; publishAgents?: boolean }): Promise<WfSaved> {
   const body: Record<string, unknown> = { spec: toApiSpec(spec), publish: opts.publish };
   if (opts.publish && opts.publishAgents) body.publish_agents = true;
   if (opts.expectedVersion !== null) body.expected_version = opts.expectedVersion;
+  if (opts.expectedRevision != null) body.expected_revision = opts.expectedRevision;
   const saved = (await call("/api/v1/architect/workflows", body)) as WfSaved;
   return { ...saved, warnings: Array.isArray(saved.warnings) ? saved.warnings : [] };
 }
@@ -607,8 +639,7 @@ export function toApiSpec(spec: WfSpec): Record<string, unknown> {
     description: spec.description,
     input_description: spec.input_description,
     steps: spec.steps.map((step) => {
-      if (step.kind === "tool" && Object.keys(step.params).length === 0) return { kind: "tool", id: step.id, tool: step.tool };
-      if (step.kind === "workflow" && Object.keys(step.params).length === 0) {
+      if ((step.kind === "tool" || step.kind === "workflow") && Object.keys(step.params).length === 0) {
         const { params: _none, ...rest } = step;
         return rest;
       }
@@ -616,6 +647,8 @@ export function toApiSpec(spec: WfSpec): Record<string, unknown> {
     }),
   };
   if (spec.id && spec.id.trim()) out.id = spec.id.trim();
+  if (spec.input_schema) out.input_schema = spec.input_schema;
+  if (spec.output_schema) out.output_schema = spec.output_schema;
   if (spec.max_run_duration != null && spec.max_run_duration !== "") out.max_run_duration = spec.max_run_duration;
   return out;
 }

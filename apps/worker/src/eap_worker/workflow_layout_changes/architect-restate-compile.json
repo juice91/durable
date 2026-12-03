@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "compile_workflow gains an optional stored draft and default_input_schema is the extracted default input; the worker passes no draft, and without one the compiled spec is byte for byte what it was (golden drafts test)"
+}

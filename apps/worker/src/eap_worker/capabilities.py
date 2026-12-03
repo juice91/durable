@@ -426,7 +426,7 @@ def _approval_summary(call: ToolCallPart) -> str | None:
 
 
 def _enriched_summary(tenant_id: str, data: dict[str, Any], run_id: str | None = None) -> str | None:
-    """The Architect's gated tools word their approval card with facts read from the database (publish
+    """The Architect's gated tools (and its control-plane run start) word their approval card with facts read from the database (publish
     warnings, versions, referencing workflows, schedules). The registry summariser is pure and has no
     tenant, so those facts are read here, inside the begin step: its recorded result keeps the wording
     stable across a replay. None for any other tool, or when the facts cannot be read (the registry's
@@ -438,6 +438,14 @@ def _enriched_summary(tenant_id: str, data: dict[str, Any], run_id: str | None =
         try:  # a workflow publish or activation: the words the API recorded when it decided approval was needed
             shown = AgentSupervisionStore(rt.engine).assessment(tenant_id, run_id, str(data.get("tool_call_id")))
             return None if shown is None else shown.summary
+        except Exception:  # noqa: BLE001 - a summary is a courtesy, never a reason to fail the run
+            return None
+    if data.get("tool_name") == CONTROL_TOOL_PREFIX + "workflow_run_start":  # the workflow's name, version and input
+        try:
+            from eap_worker.control_bridge import run_start_summary
+
+            args = data.get("args")
+            return run_start_summary(rt.engine, tenant_id, args if isinstance(args, dict) else {})
         except Exception:  # noqa: BLE001 - a summary is a courtesy, never a reason to fail the run
             return None
     tool_id = rt.registry.tool_id_for_name(str(data.get("tool_name", "")))

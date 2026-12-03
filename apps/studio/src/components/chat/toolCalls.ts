@@ -39,6 +39,32 @@ export interface WorkflowCallInfo {
   /** True while a `wait` call has no `workflow_tool_completed` (it may be waiting for a step, an approval or an input). */
   waiting: boolean;
   background: boolean;
+  /** A run the Architect started with `control__workflow_run_start`: not a child of the chat's run. */
+  started?: { version: number | null };
+}
+
+/** The control-plane tool the Architect starts a workflow run with, behind its approval card. */
+export const RUN_START_TOOL_NAME = "control__workflow_run_start";
+
+export interface StartedRun {
+  toolCallId: string;
+  runId: string;
+  workflowId: string;
+  version: number | null;
+}
+
+/** The workflow runs a turn started, from the successful results of its start calls (a refusal holds no run id). */
+export function startedRuns(events: readonly RunEvent[]): StartedRun[] {
+  const runs: StartedRun[] = [];
+  for (const event of events) {
+    const { tool_call_id: id, tool_name: name, status, content } = event.data;
+    if (event.type !== "tool_result" || name !== RUN_START_TOOL_NAME || status !== "ok") continue;
+    if (typeof id !== "string" || !isRecord(content)) continue;
+    const { run_id: runId, workflow_id: workflowId, version } = content;
+    if (typeof runId !== "string" || !runId || typeof workflowId !== "string" || !workflowId) continue;
+    runs.push({ toolCallId: id, runId, workflowId, version: typeof version === "number" ? version : null });
+  }
+  return runs;
 }
 
 function workflowCalls(events: readonly RunEvent[], turnRunning: boolean): Map<string, WorkflowCallInfo> {
@@ -60,6 +86,9 @@ function workflowCalls(events: readonly RunEvent[], turnRunning: boolean): Map<s
       const call = calls.get(id);
       if (call) calls.set(id, { ...call, waiting: false });
     }
+  }
+  for (const run of startedRuns(events)) {
+    calls.set(run.toolCallId, { workflowId: run.workflowId, name: "", childRunId: run.runId, waiting: false, background: false, started: { version: run.version } });
   }
   return calls;
 }

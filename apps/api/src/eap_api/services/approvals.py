@@ -346,11 +346,12 @@ class ApprovalService(AccessBound):
         agent_id: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         """The tenant's approvals: {items, next_cursor}; a cursor this API did not issue is refused (422)."""
         try:
             rows, next_cursor = self._store.list(
-                tenant_id, status=status, kind=kind, agent_id=agent_id, cursor=cursor, limit=limit,
+                tenant_id, status=status, kind=kind, agent_id=agent_id, run_id=run_id, cursor=cursor, limit=limit,
                 visible_agent_ids=acl.sql_ids(acl.visible(self._access, "agent")),
                 visible_workflow_ids=acl.sql_ids(acl.visible(self._access, "workflow")),
             )

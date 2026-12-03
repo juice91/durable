@@ -124,10 +124,10 @@ def test_list_approved_tools_excludes_architect_and_platform_tools(engine, tenan
         mcp_lister=lister,
     ))
     ids = [t.id for t in result.tools]
-    assert ids == ["atproto.richtext", "clock.now", "clock.sleep", "feed.parse", "html.extract", "http.request", "http.request_unsafe", "json.query", "secrets.request", "text.check", "tickets.create", "workflow.history", "workflow.return"]  # no architect.*, no knowledge.search
+    assert ids == ["atproto.richtext", "clock.now", "clock.sleep", "feed.parse", "html.extract", "http.request", "http.request_unsafe", "json.query", "secrets.request", "text.check", "tickets.create", "ui.suggest_replies", "workflow.history", "workflow.return"]  # no architect.*, no knowledge.search
     assert {t.id: t.requires_approval for t in result.tools} == {
         "atproto.richtext": False, "clock.now": False, "clock.sleep": False, "feed.parse": False, "html.extract": False, "http.request": True, "http.request_unsafe": True, "json.query": False, "secrets.request": True, "text.check": False, "tickets.create": True,
-        "workflow.history": False, "workflow.return": False}
+        "ui.suggest_replies": False, "workflow.history": False, "workflow.return": False}
     assert seen["call"] == (tenant, ["docs"])  # the disabled server is not offered
     assert [(s.id, s.tools) for s in result.mcp_servers] == [("docs", ("read", "search"))]
     assert "litellm:qwen" in {m.id for m in result.models} and "test:echo" in {m.id for m in result.models}

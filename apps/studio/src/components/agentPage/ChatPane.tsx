@@ -29,7 +29,10 @@ import type { ModelCapabilities } from "@/lib/attachments";
 import { FeedbackScopeContext, MessageFeedback, isRatableMessage, type FeedbackScope } from "@/components/chat/MessageFeedback";
 import { AgUiApprovals, type AgUiApprovalLookups } from "@/components/chat/AgUiApprovals";
 import { messageRunMap, type RunMaps, type StudioChatAgent } from "@/components/chat/agUiChat";
-import { messageRunId, type ToolCallInfo } from "@/components/chat/toolCalls";
+import { messageRunId, type StartedRun, type ToolCallInfo } from "@/components/chat/toolCalls";
+import { StartedRunApprovals } from "@/components/chat/StartedRunApprovals";
+import { SuggestedReplyButtons } from "@/components/chat/SuggestedReplyButtons";
+import type { QuickReplyOffer } from "@/components/chat/quickReplies";
 import {
   ChatRunActionsContext,
   OUTPUT_RETRY_PART,
@@ -181,6 +184,10 @@ export interface ChatPaneCommonProps {
   header?: React.ReactNode;
   /** The composer (rendered inside the thread runtime). */
   composer: React.ReactNode;
+  /** The latest turn's suggested replies, shown as buttons under the transcript (SuggestedReplyButtons). */
+  quickReplies?: QuickReplyOffer | null;
+  /** The workflow runs this conversation started: what they wait for shows as cards under the transcript. */
+  startedRuns?: readonly StartedRun[];
   /** Text to put back in the composer (a refused send); a new `key` puts it back again. */
   restoreDraft?: { text: string; key: number } | null;
   /** Called once `restoreDraft` is in the composer, so the caller drops it (a remount of the pane,
@@ -218,7 +225,7 @@ function useRestoreDraft(runtime: AssistantRuntime, restoreDraft: { text: string
   }, [restoreDraft, runtime]);
 }
 
-interface ChatPaneBodyProps extends Pick<ChatPaneCommonProps, "turnViews" | "toolInfos" | "landingTitle" | "landingDescription" | "header" | "composer"> {
+interface ChatPaneBodyProps extends Pick<ChatPaneCommonProps, "turnViews" | "toolInfos" | "landingTitle" | "landingDescription" | "header" | "composer" | "quickReplies" | "startedRuns" | "disabled"> {
   actions: ChatRunActions;
   /** Message id → native run id; null: parse the ids (`<runId>:...`, the native runtime). */
   messageRuns: ReadonlyMap<string, string> | null;
@@ -232,7 +239,7 @@ interface ChatPaneBodyProps extends Pick<ChatPaneCommonProps, "turnViews" | "too
  * grouped (space between turns, each turn's badge under its last message), and a "Scroll to bottom"
  * button appears once the transcript is scrolled up. Rendered inside either runtime's provider.
  */
-function ChatPaneBody({ turnViews, toolInfos, landingTitle, landingDescription, header, composer, actions, messageRuns, afterMessages }: ChatPaneBodyProps) {
+function ChatPaneBody({ turnViews, toolInfos, landingTitle, landingDescription, header, composer, actions, messageRuns, afterMessages, quickReplies = null, startedRuns = [], disabled }: ChatPaneBodyProps) {
   const messages = useAuiState((s) => s.thread.messages);
   const empty = messages.length === 0;
   const runOf = React.useCallback<RunOf>((message) => (messageRuns ? messageRuns.get(message.id) : messageRunId(message.id)), [messageRuns]);
@@ -264,6 +271,8 @@ function ChatPaneBody({ turnViews, toolInfos, landingTitle, landingDescription, 
                   <div data-testid="chat-transcript" className="mx-auto w-full min-w-0 max-w-3xl py-4">
                     <ThreadPrimitive.Messages components={{ Message: ChatMessage }} />
                     {afterMessages}
+                    <StartedRunApprovals runs={startedRuns} />
+                    <SuggestedReplyButtons offer={quickReplies} disabled={disabled} />
                   </div>
                 )}
                 <ThreadPrimitive.ViewportFooter
@@ -298,7 +307,7 @@ function ChatPaneBody({ turnViews, toolInfos, landingTitle, landingDescription, 
 }
 
 /** The chat column on the native runtime (`thread.ts` messages over `/runs/{id}/stream`). */
-export function ChatPane({ messages, disabled, running, onNew, turnViews, toolInfos, landingTitle, landingDescription, header, composer, restoreDraft = null, onDraftRestored, onRefreshRun }: ChatPaneProps) {
+export function ChatPane({ messages, disabled, running, onNew, turnViews, toolInfos, landingTitle, landingDescription, header, composer, quickReplies, startedRuns, restoreDraft = null, onDraftRestored, onRefreshRun }: ChatPaneProps) {
   const actions = useRunActions(onRefreshRun);
   const runtime = useExternalStoreRuntime({
     messages,
@@ -316,6 +325,9 @@ export function ChatPane({ messages, disabled, running, onNew, turnViews, toolIn
         landingDescription={landingDescription}
         header={header}
         composer={composer}
+        quickReplies={quickReplies}
+        startedRuns={startedRuns}
+        disabled={disabled}
         actions={actions}
         messageRuns={null}
       />
@@ -387,6 +399,8 @@ export function AgUiChatPane({
   landingDescription,
   header,
   composer,
+  quickReplies,
+  startedRuns,
   restoreDraft = null,
   onDraftRestored,
   onRefreshRun,
@@ -471,6 +485,9 @@ export function AgUiChatPane({
           landingDescription={landingDescription}
           header={header}
           composer={composer}
+          quickReplies={quickReplies}
+          startedRuns={startedRuns}
+          disabled={disabled}
           actions={actions}
           approvals={approvals}
           onInterrupts={setInterrupts}

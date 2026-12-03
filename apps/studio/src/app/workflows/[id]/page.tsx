@@ -18,6 +18,7 @@ import { cn } from "@/lib/cn";
 import { PanelCard, useWorkflowLayout, WorkflowFloatingPanel } from "@/components/workflows/WorkflowFloatingPanel";
 import { WorkflowArchivedBanner, WorkflowArchiveMenu } from "@/components/workflows/WorkflowArchiveMenu";
 import { WorkflowDraftBar } from "@/components/workflows/WorkflowDraftBar";
+import { EditInArchitectLink } from "@/components/workflows/EditInArchitectLink";
 import { ImportResolutionPanel } from "@/components/workflows/ImportResolutionPanel";
 import { WorkflowOpenItems } from "@/components/workflows/WorkflowOpenItems";
 import { latestVersionOf } from "@/lib/workflowDraft";
@@ -164,6 +165,7 @@ function WorkflowDetail() {
         <WorkflowHeader workflowId={id} name={workflow?.name ?? null} tab={tab} actions={
           <>
             {versionSelect}
+            {workflow && !workflow.archived ? <EditInArchitectLink workflowId={workflow.id} revision={workflow.revision} /> : null}
             {workflow && permissions.can("archive") ? <WorkflowArchiveMenu workflow={workflow} onChanged={setWorkflow} /> : null}
           </>
         } />

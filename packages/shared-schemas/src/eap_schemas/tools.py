@@ -166,6 +166,23 @@ class SecretsRequestInput(BaseModel):
     purpose: str
 
 
+SUGGEST_REPLIES_TOOL_ID = "ui.suggest_replies"
+MAX_SUGGESTED_REPLIES = 6
+MAX_SUGGESTED_REPLY_CHARS = 120
+SuggestedReplies = Annotated[
+    list[Annotated[str, Field(min_length=1, max_length=MAX_SUGGESTED_REPLY_CHARS)]],
+    Field(min_length=1, max_length=MAX_SUGGESTED_REPLIES),
+]
+
+
+class UiSuggestRepliesInput(BaseModel):
+    """Input for ``ui.suggest_replies``: the short replies Studio's chat shows as buttons. Plain text only."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    replies: SuggestedReplies
+
+
 HTTP_MAX_RESPONSE_BYTES_CAP = 262144
 HTTP_MAX_REDUCED_RESPONSE_BYTES_CAP = 1_048_576
 HTTP_BODY_SOURCE_DEFAULT_BYTES = 1_000_000
@@ -964,6 +981,25 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         external_idempotent=False,
         input_model=WorkflowsManageInput,
         result_example={"approved": {"tools": [], "agents": []}, "policy": {"change_approval": "every_change"}},
+    ),
+    SUGGEST_REPLIES_TOOL_ID: ToolDeclaration(
+        id=SUGGEST_REPLIES_TOOL_ID,
+        title="Suggest replies",
+        summary="Shows the person short replies as buttons under the answer in Studio's chat.",
+        category="people",
+        usable_in="agent",
+        description=(
+            "Show the person up to 6 buttons under your answer, in Studio's chat. Each reply is plain text of at most "
+            "120 characters, written as the person's own next message and in their language; clicking a button sends "
+            "exactly that text. Use it when you ask them to choose. It asks nothing and approves nothing: call it once, "
+            "put the question in your answer, and end your turn"
+        ),
+        side_effect=False,
+        external_idempotent=False,
+        input_model=UiSuggestRepliesInput,
+        example={"replies": ["Publish it", "Add an approval step first"]},
+        result_example={"shown": 2},
+        result_schema={"type": "object", "properties": {"shown": {"type": "integer"}}, "required": ["shown"]},
     ),
 }
 

@@ -289,6 +289,28 @@ def test_inbox_lists_both_kinds_with_filters_and_a_cursor(api, fake):
     assert all(i["decided_at"] for i in decided)
 
 
+def test_inbox_filters_by_a_run_and_the_runs_under_it(api, fake):
+    client, app, tenant_of = api
+    tenant, headers = tenant_of()
+    flow = waiting_step(client, app, tenant, headers)
+    child, _ = waiting_tool_call(client, app, tenant, headers)
+    waiting_tool_call(client, app, tenant, headers)  # another run: never listed below
+    with app.state.database_engine.begin() as conn:  # the tool call waits in a run under the workflow run
+        conn.execute(text("UPDATE pending_approvals SET root_run_id = :root WHERE run_id = :r"),
+                     {"root": str(flow), "r": str(child)})
+
+    def listed(run_id, who=headers) -> list[str]:
+        r = client.get(f"/api/v1/approvals?run_id={run_id}", headers=who)
+        assert r.status_code == 200, r.text
+        return [i["run_id"] for i in r.json()["items"]]
+
+    assert listed(flow) == [str(child), str(flow)]
+    assert listed(child) == [str(child)]
+    assert listed(uuid.uuid4()) == []
+    assert listed(flow, tenant_of("mallory")[1]) == []
+    assert client.get("/api/v1/approvals?run_id=nope", headers=headers).status_code == 422
+
+
 def test_inbox_hides_approvals_of_runs_that_ended(api, fake):
     client, app, tenant_of = api
     tenant, headers = tenant_of()

@@ -26,9 +26,12 @@ export interface CreatedListProps {
   workflows: readonly CreatedItem[];
   /** The agent slug open in the form, if any. */
   selectedAgentId: string | null;
+  /** The workflow slug open in the workflow form, if any. */
+  selectedWorkflowId?: string | null;
   /** "New" was chosen: start a fresh agent form or a fresh workflow form. */
   onNew: (kind: "agent" | "workflow") => void;
   onSelectAgent: (item: CreatedItem) => void;
+  onSelectWorkflow: (item: CreatedItem) => void;
 }
 
 function Row({ item, kind, selected, onSelect }: { item: CreatedItem; kind: "agent" | "workflow"; selected: boolean; onSelect?: () => void }) {
@@ -91,7 +94,7 @@ function Group({ heading, headingId, kind, items, showArchived, onToggle, select
 }
 
 /** The left column: "+ New" (an agent or a workflow), then what the Architect page created, each by name with `id · vN` beneath; archived ones are behind a toggle. */
-export function CreatedList({ agents, workflows, selectedAgentId, onNew, onSelectAgent }: CreatedListProps) {
+export function CreatedList({ agents, workflows, selectedAgentId, selectedWorkflowId = null, onNew, onSelectAgent, onSelectWorkflow }: CreatedListProps) {
   const [showArchived, setShowArchived] = useState(false);
   useEffect(() => setShowArchived(readShowArchived()), []);
   const mayCreate = useCan("agent", null, "create");
@@ -121,7 +124,7 @@ export function CreatedList({ agents, workflows, selectedAgentId, onNew, onSelec
         </DropdownMenu>
       ) : null}
       <Group heading="Agents" headingId="architect-created-agents" kind="agent" items={agents} showArchived={showArchived} onToggle={toggle} selectedId={selectedAgentId} onSelect={onSelectAgent} />
-      <Group heading="Workflows" headingId="architect-created-workflows" kind="workflow" items={workflows} showArchived={showArchived} onToggle={toggle} selectedId={null} />
+      <Group heading="Workflows" headingId="architect-created-workflows" kind="workflow" items={workflows} showArchived={showArchived} onToggle={toggle} selectedId={selectedWorkflowId} onSelect={onSelectWorkflow} />
     </div>
   );
 }
