@@ -260,9 +260,8 @@ The current approach is not yet written as an explicit strategy in the repo. It 
 
 | Risk | Impact | Current state and recommendation |
 | --- | --- | --- |
-| Single-node deployment | One host and one VM run everything. A wedged VM, or another process starving the host, stops every tenant until someone restarts it | Add a watchdog that restarts the VM, keep unrelated workloads off the host, and rehearse the documented restore. A second node is the real fix |
 | Authorization engine availability and drift | OpenFGA down means every check is denied. A missing tuple makes a resource invisible to everyone | Fail closed by design. Links are guaranteed by the transactional outbox plus the hourly reconcile; monitor the outbox backlog and what the reconcile adds. A model change needs a bootstrap and a new pinned model id in the deployment |
-| LiteLLM gateway single point | Models reached only through the gateway stop | Fallback models per agent, preferably on another provider. Patches must go into the image build, not into a running container |
+| LiteLLM gateway single point | Models reached only through the gateway stop | Fallback models per agent, preferably on another provider |
 | Workflow history growth and retained text | The DBOS system database grows without bound. A run that only read a shared record keeps that text after the record is deleted. Backups keep text until they expire | Retention is off by default: set a period no longer than memory retention. Scrub on forget is on |
 | Coupling to DBOS internals | A DBOS upgrade can change the tables the scrub writes or what recovery replays | Pinned schema test, layout record and declared changes. A change the layout calls breaking is released beside the old workers |
 | Shared memory poisoning | Text planted in a shared store steers every agent that reads it | Write grants stay narrow and need admin approval at publish. External agents may only read. Recall output is marked as data, which only mitigates. Scanning before a write and promotion with approval are planned |
@@ -277,6 +276,6 @@ Resolved since the previous version: the DBOS app-version strategy (the layout r
 
 To do (2026-12-05):
 - **Shared memory**: Studio pages and read-only access for external agents over MCP are in progress; then consolidation, promotion from private to shared memory through an approval step, and a memory evaluation suite.
-- **Operations**: choose a workflow-history retention period; a VM watchdog; an alert when a workflow keeps failing; a pgvector benchmark.
+- **Operations**: choose a workflow-history retention period; an alert when a workflow keeps failing; a pgvector benchmark.
 - **Connect**: OAuth for the MCP endpoints (designed, on hold), so clients that accept only OAuth can connect; agents acting with a person's connected account (designed).
 - **Content**: Office document ingest.
