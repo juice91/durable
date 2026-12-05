@@ -201,7 +201,7 @@
 <tr><td>Vector</td><td>pgvector HNSW</td><td>專用 vector DB</td><td>tenant 過濾在同一處完成；資料量大幅成長時再評估</td></tr>
 <tr><td>Workflow</td><td>宣告式 interpreter</td><td>讓 tenant 撰寫 Python</td><td>較容易做到 tenant isolation、版本管理與視覺化；代價是彈性較低</td></tr>
 <tr><td>Identity 與授權</td><td>規劃中：OpenFGA（Fine-Grained Authorization）+ ZITADEL（External IdP）</td><td>OPA、自建登入、自建授權表</td><td>登入與細部授權都交給成熟的開源服務，不自建；代價是要多維運外部服務</td></tr>
-<tr><td>Console</td><td>自行開發 Studio</td><td>現成 console</td><td>自家 runtime 可提供調整彈性，各家 console 設計目的不同，不完全符合實際需求；代價是維運責任自己扛</td></tr>
+<tr><td>Console</td><td>自行開發 Studio</td><td>現成 console</td><td>自家 runtime 可提供調整彈性，各家 console 設計目的不同，不完全符合實際需求；代價是承擔維運責任</td></tr>
 </table>
 <p class="note">核心維持一個 database、兩個 process，在這個基礎上可延伸擴充。完整文件：<a href="https://github.com/juice91/durable/blob/main/docs/design/architecture.zh-TW.md">Architecture</a></p>
 <div class="footer"><p class="ft">Durable · 總覽 · Architecture</p><p class="ft pg"></p></div>
