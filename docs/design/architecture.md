@@ -245,7 +245,7 @@ The current approach is not yet written as an explicit strategy in the repo. It 
 | Vectors | pgvector HNSW, with an exact-search fallback when the index returns fewer rows than asked and the scope holds at most 20,000 rows | A dedicated vector store | Same database, same tenant filter, same transaction | Approximate search can miss rows that sit behind duplicate or deleted vectors; the fallback costs one count and, rarely, an exact scan. Re-evaluate at tens of millions of vectors |
 | Agent framework | Pydantic AI | LangGraph, hand-written | Type safety, DBOS integration, model abstraction | Follows its version changes. Its version is part of the layout record, so an upgrade is a declared change |
 | Workflow | Declarative interpreter | Let tenants write Python | Multi-tenant isolation, versioning, visualization | Two execution models; lower expressiveness. Every new node kind (loops and waits were added) needs its own crash points |
-| Model access | Self-hosted LiteLLM gateway, plus direct providers, with up to three fallback models per agent | Direct connection to each vendor only | One allow list, one price table, models can be swapped | The gateway is a single point for the models reached only through it; behavior that needs patches (streaming usage) must be built into the image |
+| Model access | Self-hosted LiteLLM gateway, plus direct providers, with up to three fallback models per agent | Direct connection to each vendor only | One allow list, one price table, models can be swapped | The gateway is a single point for the models reached only through it |
 | Front-end streaming | Native durable-event SSE | Use AG-UI directly as the core | The durable event log is the source of truth. AG-UI is an output adapter for external front ends | One more adapter layer |
 | Studio | Written in-house, aligned with the layout and UX of Mastra Studio | Adopt an existing console | An existing console is built for its own runtime and purpose and does not fit ours. Its code, name and logo are not used | The largest in-house code base. Kept in check by tests, a test-id contract and an accessibility check of every page |
 | Memory of one agent | Working memory, observational memory and semantic recall | Build one first | Pydantic AI has no built-in memory. Align with competitor capability | Deeper than the defaults of most frameworks, and a large configuration surface |
@@ -260,22 +260,21 @@ The current approach is not yet written as an explicit strategy in the repo. It 
 
 | Risk | Impact | Current state and recommendation |
 | --- | --- | --- |
-| Authorization engine availability and drift | OpenFGA down means every check is denied. A missing tuple makes a resource invisible to everyone | Fail closed by design. Links are guaranteed by the transactional outbox plus the hourly reconcile; monitor the outbox backlog and what the reconcile adds. A model change needs a bootstrap and a new pinned model id in the deployment |
+| Authorization engine availability and drift | OpenFGA down means every check is denied. A missing tuple makes a resource invisible to everyone | Fail closed by design. Links are guaranteed by the transactional outbox plus the hourly reconcile |
 | LiteLLM gateway single point | Models reached only through the gateway stop | Fallback models per agent, preferably on another provider |
 | Workflow history growth and retained text | The DBOS system database grows without bound. A run that only read a shared record keeps that text after the record is deleted. Backups keep text until they expire | Retention is off by default: set a period no longer than memory retention. Scrub on forget is on |
 | Coupling to DBOS internals | A DBOS upgrade can change the tables the scrub writes or what recovery replays | Pinned schema test, layout record and declared changes. A change the layout calls breaking is released beside the old workers |
 | Shared memory poisoning | Text planted in a shared store steers every agent that reads it | Write grants stay narrow and need admin approval at publish. External agents may only read. Recall output is marked as data, which only mitigates. Scanning before a write and promotion with approval are planned |
 | An interpreter bug affects all tenants | All flows fail | The crash matrix covers every node kind, loops included. Each new node kind needs its own crash points |
 | Knowledge base formats | Many enterprise documents are Office files | Markdown, HTML, text and PDF (text and pages read by a vision model) are supported. Office formats are to do |
-| pgvector performance at tens of millions of vectors | Retrieval slows down | Not measured. The exact fallback is bounded to scopes of 20,000 rows. Benchmark before a large tenant arrives |
-| Flaky tests and the deploy gate | The gate trusts only fully green runs, so one order-dependent test blocks a deploy | Fix the cause; never add a retry or widen a timeout |
+| pgvector performance at tens of millions of vectors | Retrieval slows down | Not measured. The exact fallback is bounded to scopes of 20,000 rows. Needs a benchmark at that scale |
 | The in-house amount of Studio | Highest maintenance cost | Test count must not fall; test-id contract; accessibility check of every route |
 | Memory configuration surface | Many knobs; hard for users to choose. Shared stores add more | Observational memory needs a specified model, so the cost is visible. Consider simpler defaults |
 
-Resolved since the previous version: the DBOS app-version strategy (the layout record decides between resuming in-flight runs on the new workers and a release beside the old ones), production sign-in (ZITADEL with roles, resource authorization in OpenFGA) and run cancellation (an endpoint exists).
+Resolved since the previous version: the DBOS app-version strategy (the layout record decides between resuming in-flight runs on the new workers and a release beside the old ones), sign-in (ZITADEL with roles, resource authorization in OpenFGA) and run cancellation (an endpoint exists).
 
 To do (2026-12-05):
 - **Shared memory**: Studio pages and read-only access for external agents over MCP are in progress; then consolidation, promotion from private to shared memory through an approval step, and a memory evaluation suite.
-- **Operations**: choose a workflow-history retention period; an alert when a workflow keeps failing; a pgvector benchmark.
+- **Observability and scale**: an alert when a workflow keeps failing; a pgvector benchmark.
 - **Connect**: OAuth for the MCP endpoints (designed, on hold), so clients that accept only OAuth can connect; agents acting with a person's connected account (designed).
 - **Content**: Office document ingest.
