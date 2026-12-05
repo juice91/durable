@@ -197,7 +197,7 @@
 <table class="tbl rise" style="--i:0">
 <tr><th style="width:18%">項目</th><th style="width:26%">採用</th><th style="width:22%">未採用</th><th style="width:34%">理由與代價</th></tr>
 <tr><td>Durable execution</td><td>DBOS，直接使用 Postgres</td><td>Temporal、自行開發</td><td>不必另外維運一套服務；代價是恢復範圍受 app version 限制</td></tr>
-<tr><td>Queue 與通知</td><td>DBOS queue + Postgres NOTIFY</td><td>Redis、Kafka</td><td>只用一個 database；NOTIFY 不保證送達，因此 event 一律先寫入</td></tr>
+<tr><td>Queue 與通知</td><td>DBOS queue + Postgres NOTIFY</td><td>Redis、Kafka</td><td>只用一個 database，event 先寫入再靠 NOTIFY 觸發；代價是吞吐量上限低於 Redis / Kafka</td></tr>
 <tr><td>Vector</td><td>pgvector HNSW</td><td>專用 vector DB</td><td>tenant 過濾在同一處完成；資料量大幅成長時再評估</td></tr>
 <tr><td>Workflow</td><td>宣告式 interpreter</td><td>讓 tenant 撰寫 Python</td><td>較容易做到 tenant isolation、版本管理與視覺化；代價是彈性較低</td></tr>
 <tr><td>Identity 與授權</td><td>規劃中：OpenFGA（Fine-Grained Authorization）+ ZITADEL（External IdP）</td><td>OPA、自建登入、自建授權表</td><td>登入與細部授權都交給成熟的開源服務，不自建；代價是要多維運外部服務</td></tr>
