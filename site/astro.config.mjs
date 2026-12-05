@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import sitemap from "@astrojs/sitemap";
 import starlight from "@astrojs/starlight";
 import { defineConfig } from "astro/config";
 import { BASE, REPO_URL, SITE_URL } from "./scripts/config.mjs";
@@ -27,5 +28,6 @@ export default defineConfig({
       lastUpdated: false,
       tableOfContents: { minHeadingLevel: 2, maxHeadingLevel: 3 },
     }),
+    sitemap(),
   ],
 });

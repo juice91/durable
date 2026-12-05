@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://juice91.github.io/durable/sitemap-index.xml
