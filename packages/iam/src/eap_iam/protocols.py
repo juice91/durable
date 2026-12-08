@@ -3,7 +3,7 @@ entry-point group of its interface; core never imports a plug-in."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Protocol, runtime_checkable
 
 from eap_iam.types import (
@@ -133,6 +133,17 @@ class ResourceCatalog(Protocol):
     `eap_run_store`, never in a plug-in). A policy plug-in's reconcile job diffs it against its own tuples."""
 
     def entries(self, tenant_id: str | None = None) -> list[CatalogEntry]: ...
+
+
+@runtime_checkable
+class LinkReconcilingPolicyEngine(PolicyEngine, Protocol):
+    """A policy engine that keeps a link per resource, without which the resource is invisible. The worker runs this on a
+    schedule so a registration that failed (or a creator that never registered) heals by itself."""
+
+    async def reconcile_links(self, catalog: ResourceCatalog) -> Mapping[str, Mapping[str, int]]:
+        """Add the links the catalog implies and the engine lacks. Additive: never removes anything and never adds an
+        owner or a grant. Answers what was added, as `{tenant id: {resource kind: count}}`."""
+        ...
 
 
 @runtime_checkable

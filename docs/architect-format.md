@@ -23,7 +23,7 @@ A definition never holds a database id. It names things by what the **allowlist*
 | agent (in a workflow step) | the slug of an agent the Architect made |
 | workflow (a `workflow` step, an agent's `workflow_tools`) | the id of a published, not archived workflow the caller may run |
 | tool | a tool id |
-| MCP tool | `{server, tool}`, the server by name |
+| MCP tool | `{server, tool}` in an agent's `mcp_tools`, `server` and `tool` of an `mcp_tool` step; the server by name |
 | knowledge base | its id |
 | model | `provider:name` |
 
@@ -34,7 +34,7 @@ A definition never holds a database id. It names things by what the **allowlist*
 - Anything outside the allowlist is refused. Whatever the tool registry holds, a created agent or workflow is never
   offered a tool whose id starts with `architect.`, `platform.`, `knowledge.`, `kb.`, `settings.`, `workflow.`,
   `workflows.`, `webhook.`, `knowledge_search`, `retrieve`, `update_working_memory`, `final_result`, `file.`, `files.`,
-  `fs.`, `shell.`, `bash.`, `exec.`, `process.`, `host.`, `sandbox.`, `admin.` or `import.`. The exceptions are the
+  `fs.`, `shell.`, `bash.`, `exec.`, `process.`, `host.`, `sandbox.`, `admin.`, `import.` or `memory.`. The exceptions are the
   workflow step tools `workflow.return` and `workflow.history`; `workflow.history` is for workflow steps only.
 
 ## The agent format
@@ -121,7 +121,7 @@ An Architect placeholder is translated only in these places: an agent step's `pr
 placeholder. Deeper strings are passed on as written; use `$ref` or `$template` there. `{{input}}` is `input.input`, so
 it is for a workflow without its own `input_schema`.
 
-`{{previous}}` is the output of the step before: an agent, tool, workflow, foreach, loop, input or todo step. A sleep
+`{{previous}}` is the output of the step before: an agent, tool, mcp_tool, workflow, foreach, loop, input or todo step. A sleep
 or approval step leaves it where it was. There is none after a branch or parallel step, or at the first step of a body
 (in `carry` it is the body's last such step).
 
@@ -140,6 +140,7 @@ A **condition** is `{"op": "eq|ne|gt|lt|contains|exists", "left": ..., "right": 
 |---|---|---|---|
 | `agent` | `agent` | yes | yes |
 | `tool` | `tool` | yes | yes |
+| `mcp_tool` | `mcp_tool` | yes | yes |
 | `workflow` | `workflow` | yes | yes |
 | `branch` | `branch` | yes | no |
 | `sleep` | `sleep` | yes | yes |
@@ -174,6 +175,22 @@ Exactly one of `prompt` and `input`. A draft may name a draft agent; publishing 
 | `on_error` | `fail` (default) or `continue`: keep the error result as the output |
 
 A workflow tool step runs as published, with no approval on each run.
+
+### `mcp_tool`
+
+One tool of an MCP server, called with fixed arguments; no model decides anything.
+
+| Field | Rules |
+|---|---|
+| `id`, `kind`, `next` | as above |
+| `server` | an offered MCP server, by name; left out only in an imported draft nobody has bound, which saves and never publishes |
+| `tool` | one of that server's tools |
+| `params` | the tool's arguments; compiles to `input` |
+| `on_error` | `fail` (default) or `continue`: keep the error as the output |
+
+It runs as published, with no approval of each call; put an `approval` step before it when a person should decide.
+Publishing needs the workflow granted the server, and records the tool's schema: see
+[MCP tool steps](workflows/authoring.md#mcp-tool-steps).
 
 ### `workflow`
 
@@ -290,10 +307,11 @@ new one (`todo_not_writable` from `architect.save_workflow` and `workflows__save
 it). Reasons: `app_event_trigger`,
 `binary_files`, `branch_value_merge`, `chat_trigger`, `code_node`, `condition_operator`, `css_selector_extraction`,
 `data_transform_missing`, `error_trigger`, `host_access`, `http_binary_or_multipart`, `http_credential_type`,
-`interactive_form`, `jinja_logic`, `js_expression`, `mcp_tool_as_a_step`, `media_generation`,
+`interactive_form`, `jinja_logic`, `js_expression`, `mcp_server_unbound`, `mcp_tool_as_a_step`, `media_generation`,
 `merge_by_key_or_position`, `mutable_variables`, `retrieval_as_a_step`, `runtime_variable`, `secret_in_url_path`,
 `service_adapter`, `unmapped_node`, `unreadable_reference`, `vector_store_write`, `wait_for_callback`,
-`webhook_response`.
+`webhook_response`. (`mcp_server_unbound` is a code of an import report's open items, for an [`mcp_tool`](#mcp_tool)
+step that names no server yet; the converters write no todo step for it.)
 
 ## Limits
 
@@ -318,7 +336,8 @@ answer 422 with `code` unless noted.
 | `invalid_spec` | the tools: the definition does not fit the format (field names and rules are listed). The page's routes answer an ordinary 422 for the same |
 | `agent_invalid` | the compiled agent, with what a draft keeps, is not a valid agent spec |
 | `workflow_invalid` | the compiled workflow breaks a platform rule (a `$ref` to a step that has not run on every path, a cycle, an unreachable step, a loop's condition, a wait's fields) |
-| `tool_not_allowed` | a tool or MCP tool (`server/tool`) that is not offered |
+| `tool_not_allowed` | a tool or an agent's MCP tool (`server/tool`) that is not offered |
+| `mcp_tool_not_allowed` | an `mcp_tool` step whose server or tool is not offered |
 | `agent_not_allowed` | an agent that is not offered |
 | `workflow_not_allowed` | a workflow that is not offered |
 | `knowledge_base_not_allowed` | a knowledge base that is not offered |
@@ -342,7 +361,7 @@ items).
 ## Workflow examples
 
 The examples assume the allowlist offers the agent `writer`, the tools `http.request`, `feed.parse` and
-`workflow.return`, and a published workflow `notify`.
+`workflow.return`, the MCP server `tracker` with its tool `create_issue`, and a published workflow `notify`.
 
 A feed digest that a person approves before it is posted:
 
@@ -399,7 +418,9 @@ A batch that drafts a reply per ticket, refines a summary, then asks a person wh
     {"kind": "parallel", "id": "deliver", "branches": [
       {"kind": "workflow", "id": "notify_team", "workflow": "notify",
        "params": {"team": {"$ref": "steps.recipient.output.data.team"}}},
-      {"id": "headline", "agent": "writer", "prompt": "One headline for:\n{{steps.refine}}"}
+      {"id": "headline", "agent": "writer", "prompt": "One headline for:\n{{steps.refine}}"},
+      {"kind": "mcp_tool", "id": "file_issue", "server": "tracker", "tool": "create_issue",
+       "params": {"title": {"$ref": "steps.recipient.output.data.team"}}}
     ]},
     {"kind": "tool", "id": "ret_sent", "tool": "workflow.return", "params": {"value": {
       "$template": {"headline": "{{ steps.headline.output }}", "rounds": "{{ steps.refine.output.iterations }}"}}}}

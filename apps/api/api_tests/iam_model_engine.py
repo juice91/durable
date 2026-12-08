@@ -183,8 +183,11 @@ class RolesFromTable:
     async def revoke_use(self, grant: Any) -> None:
         await self.engine.revoke_use(grant)
 
-    async def used_by(self, subject: ResourceRef, kind: str) -> list[str]:
-        return await self.engine.used_by(subject, kind)
+    async def may_use(self, grant: Any) -> bool:
+        return await self.engine.may_use(grant)
+
+    async def used_by(self, subject: ResourceRef, kind: str, access: str | None = None) -> list[str]:
+        return await self.engine.used_by(subject, kind, access)
 
     async def grantees(self, resource: ResourceRef) -> list[ResourceRef]:
         return await self.engine.grantees(resource)

@@ -167,6 +167,11 @@ def test_a_stranger_is_refused(pk):
     assert r.status_code == 403 and "not a member" in r.text
 
 
+def test_the_architect_scope_cannot_be_minted_as_a_personal_key(pk):
+    r = pk.client.post(ME, json={"name": "laptop", "scopes": ["architect"]}, headers=person(pk))
+    assert r.status_code == 422, r.text
+
+
 def test_expiry_default_maximum_and_past(pk):
     soon = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
     assert make(pk, expires_at=soon)["expires_at"].startswith(soon[:10])

@@ -76,6 +76,7 @@ class _Graph:
         self.required: list[str] = []
         self.produced: dict[str, str] = {}  # node -> its step id
         self.refused: set[str] = set()
+        self.mcp_nodes: set[str] = set()  # tool nodes that became `mcp_tool` steps
         self.folding: set[str] = set()
         self.folded: dict[tuple[str, frozenset[str]], list[Part] | str] = {}  # each template is folded once
         self.knowledge: dict[str, bool] = {}  # retrieval node -> whether a step reads it
@@ -185,6 +186,8 @@ class _Graph:
             if data.get("provider_type") == "workflow":
                 context.warn("child_workflow_must_be_imported", None, unit.source_type)
                 raise Unsupported("unmapped_node")
+            if data.get("provider_type") == "mcp" and (tool := context.tool_name(data.get("tool_name"))):
+                return self._mcp(node, unit, inside, tool)
             step_id = self._new(node, "todo")
             service = self.clean.identifier(data.get("provider_id") or data.get("provider_name"))
             context.connect("mcp_server", service, step_id)
@@ -233,6 +236,11 @@ class _Graph:
             if first in ("text", "structured_output"):
                 return [_ref(*base, *rest)]
             raise Unsupported("unreadable_reference")
+        if node in self.mcp_nodes:
+            # `text` and `json` are the two ways Dify reads what the tool answered; the step has one output.
+            if first == "files":
+                raise Unsupported("binary_files")
+            return [_ref(*base, *(rest if first in ("text", "json") else path))]
         if kind == "question-classifier":
             return [_ref(*base, "category" if first == "class_name" else first, *rest)]
         if kind == "http-request":
@@ -527,6 +535,33 @@ class _Graph:
             else:
                 found[key] = self.text(value, inside)
         return found
+
+    def _mcp(self, node: str, unit: Unit, inside: frozenset[str], tool: str) -> None:
+        """A tool node of an MCP provider: the tool with its parameters and configurations as arguments."""
+        context, data, node_type = self.context, self.data(node), unit.source_type
+        service = self.clean.identifier(data.get("provider_id") or data.get("provider_name"), "mcp")
+        step_id = self._new(node, "step")
+        arguments: dict[str, Any] = {}
+        for group in ("tool_configurations", "tool_parameters"):
+            for name, given in list(mapping(data.get(group)).items())[:100]:
+                kind, value = (given.get("type"), given.get("value")) if isinstance(given, dict) else (None, given)
+                if value is None or value == "":
+                    continue
+                key = self.clean.key(name)
+                if kind == "variable":
+                    arguments[key] = join(self.clean, self.resolve(value, inside))
+                elif isinstance(value, str) and REFERENCE.search(value):
+                    arguments[key] = self.text(value, inside)
+                elif isinstance(value, str) and (sensitive_name(key) or SECRET_PATTERN.search(value)):
+                    context.warn("literal_secret", step_id, node_type)
+                    arguments[key] = context.secret(step_id, f"mcp {service}", value, f"mcp {key}")
+                else:
+                    arguments[key] = self.clean.value(value, mark=True)
+        extra = {"on_error": "continue"} if data.get("error_strategy") in ("default-value", "fail-branch") else {}
+        if mapping(data.get("retry_config")).get("retry_enabled"):
+            context.warn("retry_dropped", step_id, node_type)
+        self.mcp_nodes.add(node)
+        unit.kind, unit.step = "step", context.mcp_tool(step_id, tool, arguments, node_type, service, **extra)
 
     def _http(self, node: str, unit: Unit, inside: frozenset[str]) -> None:
         context, data, node_type = self.context, self.data(node), unit.source_type

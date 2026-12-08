@@ -95,7 +95,7 @@ def start_tool_run(
     agent or workflow that names a disallowed tool or model); 422 body or input rejected (FastAPI-
     style error list of loc/msg/type, never the rejected values); 409 `run_id` already used by a
     different request. A retry with the same `run_id` and input returns 202 again and re-enqueues
-    (DBOS attaches it to the existing workflow).
+    (DBOS attaches it to the existing workflow); a finished run is only answered.
 
     A failed hand-off answers 503. The run this request created (or re-queued) is then marked
     failed with ENQUEUE_FAILED_ERROR, if it is still queued, so it is not left queued with no

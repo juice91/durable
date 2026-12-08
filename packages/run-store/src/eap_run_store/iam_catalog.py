@@ -2,9 +2,9 @@
 
 Read only: one SELECT per resource kind, no write. It implements `eap_iam.ResourceCatalog` structurally (this package does
 not import the IAM interfaces). The creator of an agent or workflow is the `created_by` of its first version (a draft that
-was never published has none); of a secret or an API key, the column on its row; the other kinds record none.
+was never published has none); of a secret, a memory store or an API key, the column on its row; the other kinds record none.
 
-Object ids: agents, workflows, knowledge bases, schedules, MCP servers and API keys by their id; a secret by its name
+Object ids: agents, workflows, knowledge bases, memory stores, schedules, MCP servers and API keys by their id; a secret by its name
 (that is how every route and spec names it)."""
 
 from __future__ import annotations
@@ -47,11 +47,18 @@ _QUERIES: tuple[tuple[str, Select], ...] = (
     ("agent", _resource("agents", versions=("agent_versions", "agent_id"))),
     ("workflow", _resource("workflows", versions=("workflow_versions", "workflow_id"))),
     ("knowledge_base", _resource("knowledge_bases")),
+    ("memory_store", _resource("memory_stores", creator_column="created_by")),
     ("secret", _resource("tenant_secrets", id_column="name", creator_column="created_by")),
     ("schedule", _resource("workflow_schedules")),
     ("mcp_server", _resource("mcp_servers")),
     ("api_key", _resource("api_keys", creator_column="created_by")),
 )
+
+
+def linked_tables() -> dict[str, str]:
+    """`{kind: table}` of every kind. The database records the rows of these tables in the link outbox
+    (`eap_run_store.link_outbox`), by triggers a migration makes: a new kind needs them too."""
+    return {kind: query.get_final_froms()[0].name for kind, query in _QUERIES}
 
 
 @dataclass(frozen=True)

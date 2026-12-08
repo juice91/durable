@@ -47,6 +47,17 @@ export interface WfToolStep {
   on_error?: "fail" | "continue";
 }
 
+/** One tool of a registered MCP server (`server` is its name in the options; absent until somebody chooses it). */
+export interface WfMcpToolStep {
+  kind: "mcp_tool";
+  id: string;
+  server?: string | null;
+  tool: string;
+  params: Record<string, unknown>;
+  next?: string | null;
+  on_error?: "fail" | "continue";
+}
+
 /** Exactly one of `duration` (seconds or ISO 8601) and `until` (a time with an offset). */
 export interface WfSleepStep {
   kind: "sleep";
@@ -143,12 +154,13 @@ export interface WfTodoStep {
 }
 
 /** One step a parallel step runs. */
-export type WfBranch = WfAgentStep | WfToolStep | WfSleepStep | WfCallStep | WfTodoStep;
+export type WfBranch = WfAgentStep | WfToolStep | WfMcpToolStep | WfSleepStep | WfCallStep | WfTodoStep;
 
 export type WfStep =
   | WfAgentStep
   | WfParallelStep
   | WfToolStep
+  | WfMcpToolStep
   | WfSleepStep
   | WfCallStep
   | WfBranchStep
@@ -179,6 +191,8 @@ export interface WfSpec {
 export interface WfOptions {
   tools: { id: string; title: string; description?: string; requires_approval?: boolean }[];
   agents: { id: string; name: string }[];
+  /** The registered MCP servers and their tools, for an MCP tool step (a server's `id` is its name). */
+  mcp_servers?: { id: string; name: string; tools: string[] }[];
   /** The published workflows a workflow step may run. */
   workflows?: { id: string; name: string; published_version: number }[];
 }
@@ -260,6 +274,7 @@ export function referencedAgents(steps: readonly WfStep[]): string[] {
 
 export function newStep(kind: WfStep["kind"], steps: readonly WfStep[], defaultAgent = ""): WfStep {
   if (kind === "tool") return { kind, id: nextStepId(steps, "tool"), tool: "", params: {} };
+  if (kind === "mcp_tool") return { kind, id: nextStepId(steps, "mcp"), tool: "", params: {} };
   if (kind === "workflow") return { kind, id: nextStepId(steps, "call"), workflow: "", params: {} };
   if (kind === "sleep") return { kind, id: nextStepId(steps, "wait"), duration: "PT1H" };
   if (kind === "approval") return { kind, id: nextStepId(steps, "approve"), prompt: "", timeout: "P1D" };
@@ -304,6 +319,7 @@ export type WfRow =
   | { key: string; kind: "agent"; id: string; agent: string; prompt: string; next?: string | null }
   | { key: string; kind: "parallel"; id: string; branches: WfBranchRow[] }
   | { key: string; kind: "tool"; id: string; tool: string; paramsText: string; rest?: Pick<WfToolStep, "next" | "on_error"> }
+  | { key: string; kind: "mcp_tool"; id: string; server: string; tool: string; paramsText: string; rest: Pick<WfMcpToolStep, "next" | "on_error"> }
   | { key: string; kind: "workflow"; id: string; workflow: string; paramsText: string; rest: Pick<WfCallStep, "version" | "on_error" | "next" | "timeout" | "deadline" | "on_timeout" | "timeout_next"> }
   /** `value` is the duration or the time as typed; a $ref or $template stays JSON text. */
   | { key: string; kind: "sleep"; id: string; mode: "duration" | "until"; value: string; next?: string | null }
@@ -350,6 +366,10 @@ export function rowsFromSteps(steps: readonly WfStep[]): WfRow[] {
       case "tool": {
         const { kind, id, tool, params, ...rest } = step;
         return { key, kind, id, tool, paramsText: paramsText(params), rest };
+      }
+      case "mcp_tool": {
+        const { kind, id, server, tool, params, ...rest } = step;
+        return { key, kind, id, server: server ?? "", tool, paramsText: paramsText(params), rest };
       }
       case "workflow": {
         const { kind, id, workflow, params, ...rest } = step;
@@ -427,6 +447,8 @@ export function stepsFromRows(rows: readonly WfRow[]): RowsResult {
         };
       case "tool":
         return { kind: "tool", id: row.id, tool: row.tool, params: params(row.paramsText, row.key), ...row.rest };
+      case "mcp_tool":
+        return { kind: "mcp_tool", id: row.id, ...(row.server ? { server: row.server } : {}), tool: row.tool, params: params(row.paramsText, row.key), ...row.rest };
       case "workflow":
         return { kind: "workflow", id: row.id, workflow: row.workflow, params: params(row.paramsText, row.key), ...row.rest };
       case "foreach":
@@ -510,6 +532,8 @@ export function compilePreview(spec: Pick<WfSpec, "name" | "description" | "step
     switch (step.kind) {
       case "tool":
         return { id: step.id, type: "tool", tool_id: step.tool || "(choose a tool)", input: {}, next: branchNext };
+      case "mcp_tool":
+        return { id: step.id, type: "mcp_tool", ...(step.server ? { server: step.server } : {}), tool: step.tool || "(choose a tool)", input: {}, next: branchNext };
       case "workflow":
         return { id: step.id, type: "workflow", workflow_id: step.workflow || "(choose a workflow)", version: step.version ?? null, input: {}, next: branchNext, ...timed };
       case "sleep": {
@@ -639,7 +663,7 @@ export function toApiSpec(spec: WfSpec): Record<string, unknown> {
     description: spec.description,
     input_description: spec.input_description,
     steps: spec.steps.map((step) => {
-      if ((step.kind === "tool" || step.kind === "workflow") && Object.keys(step.params).length === 0) {
+      if ((step.kind === "tool" || step.kind === "mcp_tool" || step.kind === "workflow") && Object.keys(step.params ?? {}).length === 0) {
         const { params: _none, ...rest } = step;
         return rest;
       }
@@ -662,7 +686,7 @@ export interface StepProblems {
   general: string[];
 }
 
-type WfLeaf = WfAgentStep | WfToolStep | WfSleepStep | WfCallStep;
+type WfLeaf = WfAgentStep | WfToolStep | WfMcpToolStep | WfSleepStep | WfCallStep;
 
 /** The rows that own a matching step: the step itself, a parallel branch, or the loop whose body holds it. */
 function findStepIds(steps: readonly WfStep[], match: (s: WfLeaf) => boolean): string[] {
@@ -731,6 +755,11 @@ export function problemsFor(error: ArchitectApiError, spec: WfSpec): StepProblem
       add(findStepIds(steps, (s) => s.kind === "tool" && s.tool === id), `The tool "${id}" is not offered here.`);
       break;
     }
+    case "mcp_tool_not_allowed": {
+      const ref = detail.trim();
+      add(findStepIds(steps, (s) => s.kind === "mcp_tool" && `${s.server}/${s.tool}` === ref), `The MCP tool "${ref}" is not offered here: the server must be enabled and list the tool.`);
+      break;
+    }
     case "unknown_placeholder": {
       const token = /\{\{[^{}]*\}\}/.exec(detail)?.[0];
       add(
@@ -741,7 +770,7 @@ export function problemsFor(error: ArchitectApiError, spec: WfSpec): StepProblem
     }
     case "placeholder_not_whole_value": {
       const param = /param '([^']+)'/.exec(detail)?.[1];
-      add(param ? findStepIds(steps, (s) => (s.kind === "tool" || s.kind === "workflow") && param in (s.params ?? {})) : [], "A parameter that uses a placeholder must be exactly that one placeholder, nothing else.");
+      add(param ? findStepIds(steps, (s) => (s.kind === "tool" || s.kind === "mcp_tool" || s.kind === "workflow") && param in (s.params ?? {})) : [], "A parameter that uses a placeholder must be exactly that one placeholder, nothing else.");
       break;
     }
     case "parallel_needs_following_step": {

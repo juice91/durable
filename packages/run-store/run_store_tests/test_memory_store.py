@@ -77,6 +77,8 @@ def _cleanup(engine, tenant):
 def cleanup_tenant(engine, tenant: str) -> None:
     with engine.begin() as conn:
         for sql in (
+            "DELETE FROM memory_records WHERE tenant_id = :t",
+            "DELETE FROM memory_stores WHERE tenant_id = :t",
             "DELETE FROM side_effects WHERE tenant_id = :t",
             "DELETE FROM working_memories WHERE tenant_id = :t",
             "DELETE FROM memory_observations WHERE tenant_id = :t",

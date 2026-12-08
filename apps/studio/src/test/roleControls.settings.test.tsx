@@ -94,14 +94,14 @@ describe("Settings tabs", () => {
     nav.search = "tab=audit";
     renderAs(role, page());
     await settle();
-    expect(screen.queryByRole("tab", { name: "Audit" })).toBeNull();
-    expect(screen.queryByRole("tab", { name: "Members" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Audit" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Members" })).toBeNull();
     expect(screen.queryByText("The audit log is not available to you.")).toBeNull();
     expect(screen.getByTestId("settings-appearance")).toBeTruthy();
   });
   it("shows an admin both", async () => {
     renderAs("admin", page());
-    expect(await screen.findByRole("tab", { name: "Audit" })).toBeTruthy();
-    expect(await screen.findByRole("tab", { name: "Members" })).toBeTruthy();
+    expect(await screen.findByRole("link", { name: "Audit" })).toBeTruthy();
+    expect(await screen.findByRole("link", { name: "Members" })).toBeTruthy();
   });
 });

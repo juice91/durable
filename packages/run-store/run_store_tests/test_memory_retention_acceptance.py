@@ -133,9 +133,9 @@ def test_the_cutoff_is_strict_and_per_row(store, runs, engine, tenant, agent):
 # ------------------------------------------------------------------------- batching
 
 
-def old_conversation(store, runs, engine, tenant, agent, resource="ana") -> str:
+def old_conversation(store, runs, engine, tenant, agent, resource="ana", **kw) -> str:
     """One conversation with one completed turn and an old observation and conversation note."""
-    conv = conversation(runs, tenant, agent, resource=resource, turns=1)
+    conv = conversation(runs, tenant, agent, resource=resource, turns=1, **kw)
     o = obs(store, tenant, agent, conv, 1, 1)
     store.update_working_memory(tenant, agent, scope="conversation", scope_key=conv, content="# c")
     age(engine, tenant, "memory_observations", where="id = CAST(:i AS uuid)", i=o.id)
@@ -144,13 +144,13 @@ def old_conversation(store, runs, engine, tenant, agent, resource="ana") -> str:
 
 
 def conversation_beyond(store, runs, engine, tenant, agent, cursor, *, above: bool) -> str:
-    """An old conversation whose id sorts after (or before) the sweep's cursor."""
-    for _ in range(200):
-        conv = old_conversation(store, runs, engine, tenant, agent, resource=f"x{uuid.uuid4().hex[:6]}")
-        if (conv > cursor) is above:
-            return conv
-        store.delete_conversation(tenant, conv)  # the wrong side: not part of the scenario
-    raise AssertionError("no conversation id on that side of the cursor")
+    """An old conversation whose id sorts right after (or before) the sweep's cursor."""
+    # The cursor's numeric neighbour: canonical uuid strings are lowercase hex of one length with
+    # the hyphens in fixed places, so Python and Postgres (ORDER BY conversation_id) order them alike.
+    chosen = str(uuid.UUID(int=uuid.UUID(cursor).int + (1 if above else -1)))
+    assert (chosen > cursor) is above
+    return old_conversation(
+        store, runs, engine, tenant, agent, resource="ahead" if above else "behind", conversation_id=chosen)
 
 
 @pytest.mark.parametrize("kind", ["observations", "conversation_working_memory"])

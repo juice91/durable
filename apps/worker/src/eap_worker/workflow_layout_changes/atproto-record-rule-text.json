@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Only the http.request tool description changed (the AT Protocol read-modify-write rule): text sent with a model request, no recorded operation, order or value differs, so older runs replay as before."
+}

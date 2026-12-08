@@ -6,6 +6,66 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-08
+
+### Features
+
+- **studio:** The Architect form groups its tools, shows generic ones first and offers only what an agent can use
+- **studio:** Publishing a workflow can publish its unpublished agents; agent Publish on every tab
+- **worker:** http.request_unsafe, an HTTP tool for operator-listed internal hosts
+- **architect:** No typed confirmations; gated actions go straight to their card; choices are buttons
+- **studio:** Open an Architect-made workflow in the Workflow form to edit its draft
+- **architect:** Run a workflow from the chat, with its approval cards there
+- **studio:** Generic OIDC sign-in mode; zitadel stays as a preset
+- **studio:** Explain approvals that would fail and turns waiting on a person
+- **iam:** Transactional outbox guarantees resource links
+- **memory:** Shared memory stores for agents
+- **worker:** Workflow history retention and scrub on forget
+- **studio:** Shared memory stores pages and agent attachment
+- **memory:** read-only shared memory for external agents over MCP
+- **studio:** Search tester for shared memory stores
+- **workflows:** Deterministic MCP tool step
+- **worker:** json.query root() reaches the whole data from inside a filter
+- **worker:** Supervision facts block for every agent with workflows.manage
+- **studio:** Test suites live at /test-suites; /datasets redirects
+- **architect:** Resolve Studio links, look up test suites, never conclude from a failed search
+- **api:** OAuth for the MCP control endpoint with the architect scope
+- **studio:** MCP OAuth connections and client admin screens
+- **architect:** read-modify-write for atproto records; warn on a bare putRecord
+- **studio:** Grouped Settings navigation instead of an overflowing tab row
+- **mcp:** An OAuth connection with the `architect` scope can read the workspace
+- **mcp:** run.list and run.events to diagnose runs over MCP
+- **mcp-oauth:** Edit or delete a registered OAuth client: name, redirect URIs and scopes
+
+### Fixes
+
+- **deps:** cross-spawn and ws advisories in the pnpm lockfiles
+- **images:** No bundled npm in the Studio runtime image
+- A Linux FIFO test and CodeQL findings
+- **runs:** A recorded run whose hand-off to DBOS was lost is started, not closed
+- **iam:** Agent and workflow grants are enforced by default under the openfga policy
+- **worker:** A run that fails with a side effect still reserved needs attention
+- **studio:** A loopback page never uses the dev bearer when a sign-in mode is configured
+- **architect:** A hand-off to the Architect drafts the agents a fix needs
+- **architect:** No approval card for a call that would be refused; save warns about model settings
+- **iam:** Link resources the worker creates in OpenFGA; run the link reconcile hourly
+- **studio:** Keep the app frame from scrolling with the document
+- **run-store:** Fill semantic recall exactly when the shared HNSW index under-fills
+- **pricing:** A paid model behind the LiteLLM gateway can have its own price: an exact `litellm:<alias>` entry in the price file overrides the free `litellm:*` default
+- **ag-ui:** Refuse new input while an agent turn waits for an approval
+- **mcp-oauth:** "Approve in this browser" returns to the app
+- **mcp:** Mask secrets in workflow.run.result and the run report
+- **mcp:** Mask secrets in every answer an OAuth client can read
+
+### Documentation
+
+- Connect ChatGPT and Claude to the MCP endpoint over OAuth
+
+### Infrastructure
+
+- The platform's namespace is a parameter, so a second instance can run in the same cluster
+- Pin the OpenFGA model with the memory_store type
+
 ## [0.6.0] - 2026-12-02
 
 ### Features
@@ -304,7 +364,8 @@ All notable changes to this project are documented here. The format follows
 - Fix k3s-secrets-encryption.sh: server port and status wait
 - Stop Studio vitest shard timeouts: cap workers per CI shard
 
-[Unreleased]: https://github.com/juice91/durable/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/juice91/durable/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/juice91/durable/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/juice91/durable/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/juice91/durable/compare/v0.3.0...v0.5.0
 [0.3.0]: https://github.com/juice91/durable/releases/tag/v0.3.0

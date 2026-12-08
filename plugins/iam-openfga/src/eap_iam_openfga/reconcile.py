@@ -3,7 +3,8 @@
 What is computed, from the resource catalog (`eap_run_store`, never ad-hoc SQL here):
 
   * a **link** `tenant:<T> tenant <kind>:<T>/<id>` for every resource, so it exists for the model at all. A missing
-    link makes a resource invisible (fail closed), which is what the hourly reconcile repairs;
+    link makes a resource invisible (fail closed), which is what the worker's hourly
+    reconcile (`eap_worker.link_reconcile`) repairs;
   * with `owners`, an **owner** tuple for each owner subject on every resource (the backfill of tenant `studio`: the
     owner's account holds `owner` on everything), plus the creator recorded on the row when it is a real principal
     (`zitadel:<sub>`); a legacy creator (`operator`, `dev:<user>`, ...) never becomes a principal. An e-mail address is
@@ -123,7 +124,7 @@ async def build_plan(
     client: OpenFgaClient, catalog: ResourceCatalog, *, tenant_id: str | None = None, owners: Sequence[str] = (),
     creators: bool = False, email_subjects: bool = False,
 ) -> Plan:
-    entries = list(catalog.entries(tenant_id))
+    entries = list(await asyncio.to_thread(catalog.entries, tenant_id))
     plan = Plan()
     plan.desired, plan.skipped_creators, plan.skipped_entries = desired_tuples(
         entries, owners, creators=creators, email_subjects=email_subjects
@@ -148,6 +149,19 @@ async def build_plan(
 
 async def apply_plan(client: OpenFgaClient, plan: Plan, *, prune: bool) -> None:
     await client.write(plan.to_add, plan.orphans if prune else ())
+
+
+async def add_missing_links(client: OpenFgaClient, catalog: ResourceCatalog) -> dict[str, dict[str, int]]:
+    """What the scheduled reconcile does (`--apply` without `--prune` or owners): write the missing links of every tenant
+    and answer `{tenant id: {kind: how many}}`."""
+    plan = await build_plan(client, catalog)
+    await apply_plan(client, plan, prune=False)
+    added: dict[str, Counter[str]] = {}
+    for t in plan.to_add:
+        parts = split_object(t.object)
+        assert parts is not None  # built by object_ref
+        added.setdefault(parts[1], Counter())[parts[0]] += 1
+    return {tenant: dict(kinds) for tenant, kinds in added.items()}
 
 
 def render(plan: Plan, *, applied: bool, prune: bool, tenants: int) -> str:

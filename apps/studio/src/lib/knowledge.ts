@@ -536,7 +536,7 @@ function searchOutcome(view: SearchView): SearchOutcome | null {
 }
 
 /** Resolves after `ms`, or rejects with an AbortError as soon as `signal` aborts. */
-function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new DOMException("Aborted", "AbortError"));

@@ -28,6 +28,7 @@ export const NAV = [
     items: [
       page("guides/agents.md", "guides/agents", "Agents"),
       page("agents/agent-tools.md", "guides/agents-as-tools", "Agents as tools"),
+      page("memory/shared-memory.md", "guides/shared-memory", "Shared memory"),
       page("agents/run-subscriptions.md", "guides/run-subscriptions", "Run subscriptions"),
       page("agents/supervision.md", "guides/supervision", "Supervision (Bots)"),
       page("architect.md", "guides/architect", "Architect"),
@@ -60,6 +61,7 @@ export const NAV = [
       page("providers/github.md", "guides/github-source", "GitHub source"),
       page("mcp-servers.md", "guides/mcp-servers", "MCP servers"),
       page("mcp-control.md", "guides/mcp-control", "Operate over MCP"),
+      page("guides/connect-mcp-clients.md", "guides/connect-mcp-clients", "Connect ChatGPT and Claude"),
       page("external-access.md", "guides/external-agents", "External agents"),
       page("connected-accounts.md", "guides/connected-accounts", "Connected accounts"),
       page("ag-ui.md", "guides/ag-ui", "AG-UI frontends"),

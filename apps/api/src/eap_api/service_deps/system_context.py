@@ -19,6 +19,7 @@ from eap_api.service_deps.connections import PolicyDep, RuntimeDep, build_connec
 from eap_api.service_deps.iam import AuthzServiceDep
 from eap_api.services.authz import AuthzService
 from eap_api.services.capabilities import CapabilityRegistryService
+from eap_api.services.masking import mask_value
 from eap_api.services.provenance import ProvenanceService
 from eap_api.services.system_context import SystemContextService, TenantReads
 
@@ -34,7 +35,8 @@ def tenant_reads(engine: Engine) -> TenantReads:
         schedules=lambda t: platform_reads.list_schedules(engine, t, limit=50),
         connections=lambda t: connections.list(t),
         secret_names=lambda t: [r["name"] for r in secrets.names(t)],
-        failures=lambda t: platform_reads.list_recent_runs(engine, t, limit=5, status="failed"),
+        failures=lambda t: platform_reads.list_recent_runs(
+            engine, t, limit=5, status="failed", shown_error=mask_value),
     )
 
 

@@ -1,4 +1,4 @@
-export const SETTINGS_TABS = ["profile", "appearance", "chat", "shortcuts", "providers", "secrets", "connections", "connected-accounts", "apps", "api-keys", "members", "audit", "browser-data", "about"] as const;
+export const SETTINGS_TABS = ["profile", "appearance", "chat", "shortcuts", "providers", "secrets", "connections", "connected-accounts", "apps", "api-keys", "oauth-clients", "members", "audit", "browser-data", "about"] as const;
 export type SettingsTab = (typeof SETTINGS_TABS)[number];
 
 export const settingsRoutes = {
@@ -10,6 +10,10 @@ export const settingsRoutes = {
   settingsProviders: (): string => "/settings?tab=providers",
   /** `/settings?tab=api-keys`: the API keys tab (AGUI.13). */
   settingsApiKeys: (): string => "/settings?tab=api-keys",
+  /** `/settings?tab=oauth-clients`: the platform's OAuth clients (only for a platform client admin). */
+  settingsOAuthClients: (): string => "/settings?tab=oauth-clients",
+  /** `/connect/approve`: where a person approves a chat product's connection with the short code it shows. */
+  connectApprove: (): string => "/connect/approve",
   /** `/settings?tab=connected-accounts`: the person's own connections; where a provider sign-in lands. */
   settingsConnectedAccounts: (): string => "/settings?tab=connected-accounts",
   /** `/settings?tab=apps`: the organisation's apps and provider setup. */

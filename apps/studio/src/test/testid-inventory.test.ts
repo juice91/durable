@@ -35,12 +35,15 @@ const tests = files.filter((f) => isTest(f) && !self(f)).map(read);
  * prefix only. Each entry says where the id is rendered and why it cannot be a literal.
  */
 export const DYNAMIC_PREFIXES: Record<string, string> = {
+  "settings-tab-": "SettingsNav data-testid={`settings-tab-${id}`} (Settings section list): one link per section the person may see",
   "kpi-": "KpiCard testId={`kpi-${id}`} (MetricsKpis, the Metrics Overview KPI row), plus its -value and -delta children: one card per KPI id",
   "chart-": "TimeSeriesChart data-testid={`chart-${title}`}: one per chart title",
   "breakdown-row-": "BreakdownTable rows: breakdown-row-<agent|model|provider>",
   "breakdown-change-": "BreakdownTable p99/change cell per breakdown and key: breakdown-change-<agent|model|provider>-<key> (Task 18)",
   "access-person-": "ResourceAccessPanel row per grant: access-person-<relation>-<user|role>-<subject> (the Access tabs)",
-  "access-grant-": "AccessSection row per granted MCP server or secret: access-grant-<kind>-<name> (agent and workflow Access)",
+  "access-grant-": "AccessSection row per granted MCP server, secret or memory store: access-grant-<kind>-<name> (agent and workflow Access)",
+  "memory-agent-grant-": "AgentGrants row per agent granted a memory store: memory-agent-grant-<agent id> (a store's Access tab)",
+  "shared-memory-ref-": "SharedMemoryField row per attached store: shared-memory-ref-<index> (the Memory step)",
   "personal-key-row-": "PersonalApiKeys table row per key id (Profile → API keys)",
   "personal-key-revoke-": "PersonalApiKeys Revoke button per key id",
   "personal-key-scope-reason-": "PersonalApiKeys create dialog: why a scope is disabled, per scope",

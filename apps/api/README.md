@@ -25,4 +25,5 @@ instead of failing a request.
 | `EAP_AUDIT_HASH_SALT` | unset (plain SHA-256) | Key of the HMAC that the forget-resource audit log uses for the resource id; set it per deployment so the hash cannot be looked up offline |
 
 Retention (`EAP_MEMORY_RETENTION_*`) and the embedding gateway settings are worker-only: see
-`apps/worker/README.md`.
+`apps/worker/README.md`. Forget and conversation deletion also queue the scrub of the runs' durable history, which the
+worker performs: [Workflow history](../../docs/configuration.md#workflow-history).

@@ -16,7 +16,9 @@ from eap_api.deps import (
     SessionDep,
     StoresDep,
 )
+from eap_api.service_deps.connections import PolicyDep, RuntimeDep
 from eap_api.service_deps.iam import AuthzServiceDep
+from eap_api.service_deps.workflows import build_mcp_publish_listing
 from eap_api.services.agent_workflows import AgentWorkflowService
 from eap_run_store import AgentSupervisionStore
 
@@ -33,11 +35,12 @@ AgentRunDep = Annotated[Principal, Depends(agent_run_principal)]
 
 def get_agent_workflow_service(
     session: SessionDep, engine: EngineDep, authz: AuthzServiceDep, stores: StoresDep, launcher: RunLauncherDep,
-    schedules: ScheduleStoreDep, audit: AuditStoreDep,
+    schedules: ScheduleStoreDep, audit: AuditStoreDep, policy: PolicyDep, runtime: RuntimeDep,
 ) -> AgentWorkflowService:
     run_store, event_log = stores
     return AgentWorkflowService(
-        session, authz, run_store, event_log, launcher, schedules, AgentSupervisionStore(engine), audit)
+        session, authz, run_store, event_log, launcher, schedules, AgentSupervisionStore(engine), audit,
+        build_mcp_publish_listing(engine, policy, runtime))
 
 
 AgentWorkflowServiceDep = Annotated[AgentWorkflowService, Depends(get_agent_workflow_service)]

@@ -255,6 +255,9 @@ value stops the worker instead of failing each run.
 | `EAP_MCP_CATALOG_URL` | `https://registry.modelcontextprotocol.io/v0/servers` | Registry list endpoint (fetched through the outbound guard) |
 | `EAP_MCP_CATALOG_PAGE_SIZE` | `100` | `limit` per registry page (1 to 100) |
 | `EAP_MCP_CATALOG_MAX_PAGES` | `200` | Pages per run; a run that stops here marks nothing removed |
+| `EAP_DBOS_HISTORY_RETENTION_DAYS` | unset (kept) | Delete DBOS history of finished workflows older than this, hourly (`eap.history_retention`); `off` removes the schedule. [Workflow history](../../docs/configuration.md#workflow-history) |
+| `EAP_FORGET_SCRUBS_WORKFLOW_HISTORY` | on | Forgetting memory and deleting a conversation also scrub the runs' DBOS history; `0` turns it off |
+| `EAP_WORKFLOW_HISTORY_SCRUB_TICK` | `*/30 * * * * *` | Cron (UTC, with seconds) of `eap.history_scrub`; `off` removes the schedule and pending scrubs wait. A new `@DBOS.step` is classified in `eap_worker.history_steps` |
 | `EAP_MEMORY_RETENTION_BATCH_SIZE` | 500 (max 10000) | Rows or conversations per batch (one transaction, one step) |
 | `EAP_MEMORY_RETENTION_MAX_STEPS` | 2000 | Steps per run, shared round-robin by the kinds |
 | `EAP_ATTACHMENT_ORPHAN_HOURS` | 24 (1 to 8760) | Age in hours after which an unsent chat upload (no message references it) is deleted, row and blob, by `eap.attachment_retention`; linked attachments are never touched |

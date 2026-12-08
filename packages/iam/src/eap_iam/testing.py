@@ -21,7 +21,7 @@ from eap_iam.types import (
     RequestView,
     ResourceRef,
 )
-from eap_iam.use_grants import UseGrant
+from eap_iam.use_grants import ACCESS_WRITE, UseGrant
 
 _SAFE = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -92,20 +92,35 @@ class FakeGrantEngine(FakePolicyEngine):
     def __init__(self, allow: bool = True) -> None:
         super().__init__(allow)
         self.grants: set[tuple[str, str, str, str]] = set()  # (subject kind, subject id, resource kind, resource id)
+        self.writers: set[tuple[str, str, str, str]] = set()  # the memory store grants that include writing
         self.unavailable = False
         self.asked = 0
 
+    @staticmethod
+    def _tuple(grant: UseGrant) -> tuple[str, str, str, str]:
+        return (grant.subject.kind, str(grant.subject.id), grant.resource.kind, str(grant.resource.id))
+
     async def grant_use(self, grant: UseGrant) -> None:
-        self.grants.add((grant.subject.kind, str(grant.subject.id), grant.resource.kind, str(grant.resource.id)))
+        self.grants.add(self._tuple(grant))
+        self.writers.discard(self._tuple(grant))
+        if grant.access == ACCESS_WRITE:
+            self.writers.add(self._tuple(grant))
 
     async def revoke_use(self, grant: UseGrant) -> None:
-        self.grants.discard((grant.subject.kind, str(grant.subject.id), grant.resource.kind, str(grant.resource.id)))
+        self.grants.discard(self._tuple(grant))
+        self.writers.discard(self._tuple(grant))
 
-    async def used_by(self, subject: ResourceRef, kind: str) -> list[str]:
+    async def may_use(self, grant: UseGrant) -> bool:
+        if self.unavailable:
+            raise PolicyUnavailable("fake engine unavailable")
+        return self._tuple(grant) in (self.writers if grant.access == ACCESS_WRITE else self.grants)
+
+    async def used_by(self, subject: ResourceRef, kind: str, access: str | None = None) -> list[str]:
         self.asked += 1
         if self.unavailable:
             raise PolicyUnavailable("fake engine unavailable")
-        return sorted(r for sk, si, rk, r in self.grants if (sk, si, rk) == (subject.kind, str(subject.id), kind))
+        held = self.writers if access == ACCESS_WRITE else self.grants
+        return sorted(r for sk, si, rk, r in held if (sk, si, rk) == (subject.kind, str(subject.id), kind))
 
     async def grantees(self, resource: ResourceRef) -> list[ResourceRef]:
         found = [(sk, si) for sk, si, rk, r in self.grants if (rk, r) == (resource.kind, str(resource.id))]

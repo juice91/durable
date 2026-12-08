@@ -45,6 +45,9 @@ class ProbeResult:
     tools: list[dict[str, Any]] = field(default_factory=list)
     error_code: str | None = None
     error: BaseException | None = None
+    # Per tool name, (input schema as sent, readOnlyHint is true): what a published `mcp_tool` step pins. Not redacted:
+    # for the platform's own checks and hashing, never part of an answer.
+    schemas: dict[str, tuple[dict[str, Any], bool]] = field(default_factory=dict)
 
 
 def error_code(exc: BaseException, http_status: int | None = None) -> str:
@@ -118,7 +121,16 @@ async def list_server_tools(
         code = error_code(exc, statuses[0] if statuses else None)
         return ProbeResult(status="error", error_code=code, error=exc)
     variants = secret_variants([*headers.values(), *secret_values])
-    return ProbeResult(status="ok", tools=[_tool_json(t, variants) for t in tools[:MAX_TOOLS]])
+    listed = tools[:MAX_TOOLS]
+    return ProbeResult(
+        status="ok", tools=[_tool_json(t, variants) for t in listed],
+        schemas={t.name: _pinnable(t) for t in listed},
+    )
+
+
+def _pinnable(tool: Any) -> tuple[dict[str, Any], bool]:
+    schema = tool.input_schema if isinstance(tool.input_schema, dict) else {}
+    return schema, getattr(tool.annotations, "read_only_hint", None) is True
 
 
 @dataclass

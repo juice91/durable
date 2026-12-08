@@ -134,3 +134,21 @@ def test_api_key_mode_is_a_deprecated_alias_for_apikey_with_the_transitional_eng
 def test_dev_bearer_refuses_wildcard_forwarded_allow_ips():
     with pytest.raises(IamConfigError, match="FORWARDED_ALLOW_IPS"):
         configure(EAP_AUTH_MODE="dev", FORWARDED_ALLOW_IPS="*")
+
+
+def test_the_oauth_grant_plugin_joins_the_chain_first_only_when_installed_and_switched_on():
+    installed = {**INSTALLED_IDENTITY, "oauthgrant": object()}
+    base = {"EAP_AUTH_MODE": "production", "EAP_IAM_IDENTITY": "apikey", "EAP_IAM_POLICY": "openaccess"}
+    on = require_iam_configured({**base, "EAP_MCP_OAUTH_ENABLED": "true"}, identity=installed, policy=INSTALLED_POLICY, membership={})
+    assert on.identity == ("oauthgrant", "apikey")
+    off = require_iam_configured(base, identity=installed, policy=INSTALLED_POLICY, membership={})
+    assert off.identity == ("apikey",)
+    absent = require_iam_configured(
+        {**base, "EAP_MCP_OAUTH_ENABLED": "true"}, identity=INSTALLED_IDENTITY, policy=INSTALLED_POLICY, membership={}
+    )
+    assert absent.identity == ("apikey",)
+    listed = require_iam_configured(
+        {**base, "EAP_IAM_IDENTITY": "oauthgrant,apikey", "EAP_MCP_OAUTH_ENABLED": "true"},
+        identity=installed, policy=INSTALLED_POLICY, membership={},
+    )
+    assert listed.identity == ("oauthgrant", "apikey")

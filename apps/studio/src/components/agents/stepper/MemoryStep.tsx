@@ -37,6 +37,7 @@ import {
   type WorkingSpec,
 } from "../knowledgeMemory";
 import { ModelPicker } from "@/components/shared/ModelPicker";
+import { SharedMemoryField } from "./SharedMemoryField";
 import { fieldClass, labelClass } from "./fieldStyles";
 import {
   AllowlistSelect,
@@ -399,6 +400,14 @@ export function MemoryStep({ spec, draft, onSpecChange }: StepProps) {
               </>
             ) : null}
           </fieldset>
+
+          <SharedMemoryField
+            id={fieldId("shared")}
+            shown={shown}
+            attached={memory.shared ?? []}
+            onChange={(next) => patch({ shared: next })}
+            problem={problemFor("shared")}
+          />
 
           <fieldset className={groupClass}>
             <legend className={legendClass}>Redaction</legend>

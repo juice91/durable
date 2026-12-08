@@ -1,4 +1,4 @@
-// The tenant-wide eval lists behind the Datasets, Scorers and Experiments pages (W1.5):
+// The tenant-wide eval lists behind the Test suites, Scorers and Test runs pages (W1.5):
 // `GET /eval-suites`, `GET /evals/scorers` and `GET /evals/runs`, each paginated by an opaque cursor.
 import { apiErrorFromResponse, apiHeaders, BASE_URL } from "./api";
 import type { EvalAggregates, EvalRun, EvalSuite, EvalTargetKind } from "./evals";

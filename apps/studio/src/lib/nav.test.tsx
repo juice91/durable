@@ -60,7 +60,7 @@ describe("Navigation", () => {
       expect(navSections.map((section) => section.group.title)).toEqual([null, "Primitives", "Evaluation", "Observability", null]);
       const permanent = (groupId: string) =>
         navSections.find((section) => section.group.id === groupId)!.items.filter((item) => !item.transitional).map((item) => item.label);
-      expect(permanent("primitives")).toEqual(["Agents", "Architect", "Workflows", "Tools", "MCP Servers", "Processors", "Knowledge", "Webhooks", "External access"]);
+      expect(permanent("primitives")).toEqual(["Agents", "Architect", "Workflows", "Tools", "MCP Servers", "Processors", "Knowledge", "Memory stores", "Webhooks", "External access"]);
       expect(permanent("evaluation")).toEqual(["Test suites", "Scorers", "Test runs"]);
       expect(permanent("observability")).toEqual(["Metrics", "Threads", "Traces", "Logs"]);
       expect(permanent("settings")).toEqual(["Settings"]);
@@ -86,7 +86,7 @@ describe("Navigation", () => {
 
     test("g-keys follow the plan", () => {
       const keys = Object.fromEntries(navItems.filter((item) => item.gKey).map((item) => [item.gKey, item.id]));
-      expect(keys).toEqual({ i: "approvals", a: "agents", r: "architect", w: "workflows", o: "tools", m: "mcp", p: "processors", b: "webhooks", y: "external-access", k: "knowledge", d: "datasets", s: "scorers", e: "experiments", n: "metrics", h: "threads", t: "traces", l: "logs", ",": "settings" });
+      expect(keys).toEqual({ i: "approvals", a: "agents", r: "architect", w: "workflows", o: "tools", m: "mcp", p: "processors", b: "webhooks", y: "external-access", k: "knowledge", v: "memory", d: "test-suites", s: "scorers", e: "experiments", n: "metrics", h: "threads", t: "traces", l: "logs", ",": "settings" });
       expect(navItemForGKey("t")?.href).toBe(routes.traces());
       expect(navItemForGKey("z")).toBeNull();
     });
@@ -136,7 +136,7 @@ describe("Navigation", () => {
     test("run pages activate Traces; workflow runs activate Workflows", () => {
       expect(activeNavItem(routes.run("r1"))?.id).toBe("traces");
       expect(activeNavItem(routes.trace("r1"))?.id).toBe("traces");
-      expect(activeNavItem("/datasets/x")?.id).toBe("datasets");
+      expect(activeNavItem("/test-suites/x")?.id).toBe("test-suites");
       expect(activeNavItem(routes.workflowRun("w1", "r1"))?.id).toBe("workflows");
     });
 

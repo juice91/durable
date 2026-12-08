@@ -319,3 +319,28 @@ def test_step_id_convention_warning_in_the_publish_response(client):
     assert [w["path"] for w in bad] == ["steps[0]", "steps[1]"]
     assert "suggested name 'check_gate'" in bad[0]["message"] and "suggested name 'ret_posted'" in bad[1]["message"]
     assert publish(spec("check_gate", "ret_posted")) == []
+
+
+@requires_pg
+def test_atproto_put_without_read_warning_in_the_publish_response(client):
+    """A bare putRecord publishes (201) with the warning; read first and sent with swapRecord it publishes without."""
+    pds = "https://pds.example.com/xrpc/com.atproto.repo."
+    record = {"$type": "app.bsky.actor.profile", "description": "fake"}
+    read = {"id": "read", "type": "tool", "tool_id": "http.request",
+            "input": {"method": "GET", "url": pds + "getRecord"}, "next": "put"}
+
+    def publish(*steps: dict) -> list[dict]:
+        body = {"name": "Profile edit test", "input_schema": {"type": "object"}, "start": steps[0]["id"], "steps": list(steps)}
+        created = client.post(BASE, json={"spec": body}, headers=_auth())
+        assert created.status_code == 201, created.text
+        pub = client.post(f"{BASE}/{created.json()['id']}/versions", headers=_auth())
+        assert pub.status_code == 201, pub.text
+        return [w for w in pub.json().get("warnings", []) if w["code"] == "atproto_put_without_read"]
+
+    def put(body: dict) -> dict:
+        return {"id": "put", "type": "tool", "tool_id": "http.request",
+                "input": {"method": "POST", "url": pds + "putRecord", "json": body}}
+
+    [bare] = publish(put({"record": record}))
+    assert bare["path"] == "steps[0]" and "replaces the whole record" in bare["message"]
+    assert publish(read, put({"record": record, "swapRecord": {"$ref": "steps.read.output.json.cid"}})) == []

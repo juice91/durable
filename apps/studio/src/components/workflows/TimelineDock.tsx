@@ -77,7 +77,7 @@ export function TimelineDock({ runId, rows, open, height, onOpenChange, onHeight
         </span>
       </div>
       {open ? (
-        <div id={listId} className="min-h-0 flex-1 overflow-y-auto border-t border-border">
+        <div id={listId} className="relative min-h-0 flex-1 overflow-y-auto border-t border-border">
           {rows.length === 0 ? (
             <p className="p-3 text-label text-muted-foreground">No steps yet.</p>
           ) : (

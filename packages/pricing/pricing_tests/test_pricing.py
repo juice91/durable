@@ -226,3 +226,20 @@ def test_repo_prices_cloudflare_deepseek_with_cached_input(monkeypatch):
     usage = Usage(input_tokens=2_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
     assert override_cost(period, usage) == Decimal("0.30") + Decimal("0.006") + Decimal("1.20")
     assert eap_pricing.price_known(model, datetime(2026, 11, 20, tzinfo=timezone.utc), repo) == "priced"
+
+
+def test_repo_prices_cloudflare_deepseek_behind_litellm_like_the_direct_provider(monkeypatch):
+    """The gateway alias of a billed upstream model must not fall to the `litellm:*` zero price."""
+    from datetime import datetime, timezone
+
+    monkeypatch.delenv(eap_pricing.PRICES_FILE_ENV, raising=False)
+    repo = load_overrides()
+    at = datetime(2026, 11, 20, tzinfo=timezone.utc)
+    usage = Usage(input_tokens=2_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    direct, _ = eap_pricing.price_request("cloudflare:@cf/deepseek-ai/deepseek-v4.1-flash-1017", usage, at, repo)
+    proxied, source = eap_pricing.price_request("litellm:cf-deepseek-v4.1-flash", usage, at, repo)
+    assert proxied == direct == Decimal("1.506")
+    assert source == eap_pricing.SOURCE_OVERRIDE
+    # Every other gateway alias is a self-hosted model: still free.
+    free, source = eap_pricing.price_request("litellm:anything", usage, at, repo)
+    assert (free, source) == (Decimal("0"), eap_pricing.SOURCE_OVERRIDE)

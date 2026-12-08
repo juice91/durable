@@ -20,6 +20,7 @@ from eap_api.service_deps.iam import AccessDep
 from eap_api.services.access import Access
 from eap_api.services.logs import LogService
 from eap_api.services.metrics import MetricsService
+from eap_api.services.run_diagnostics import RunDiagnosticsService
 from eap_api.services.runs import RunService
 from eap_api.services.spans import SpanService
 from eap_api.services.traces import TraceService
@@ -31,6 +32,13 @@ def build_run_service(
 ) -> RunService:
     """A RunService without a Request (MCP control builds its collaborators from the app)."""
     return RunService(db, run_store, event_log, launcher, access)
+
+
+def build_run_diagnostics_service(
+    db: Session, run_store: RunStore, event_log: EventLog, launcher: RunLauncher, access: Access | None = None
+) -> RunDiagnosticsService:
+    """The bounded, masked run views of the MCP control tools."""
+    return RunDiagnosticsService(db, run_store, event_log, launcher, access)
 
 
 def get_run_service(db: SessionDep, stores: StoresDep, launcher: RunLauncherDep, access: AccessDep) -> RunService:

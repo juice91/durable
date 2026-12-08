@@ -98,7 +98,7 @@ class PersonalApiKeyService:
         elif expires_at > now + timedelta(days=MAX_EXPIRY_DAYS):
             raise InvalidInput(f"expires_at is at most {MAX_EXPIRY_DAYS} days from now")
         try:
-            return await asyncio.to_thread(
+            created = await asyncio.to_thread(
                 lambda: self._store.create(
                     principal.tenant_id, name=name, created_by=principal.subject, scopes=scopes,
                     expires_at=expires_at, owner_subject=principal.subject, owner_email=owner_email(principal),
@@ -108,6 +108,14 @@ class PersonalApiKeyService:
             raise Conflict(str(exc), code="key_limit") from None
         except ValueError as exc:
             raise InvalidInput(str(exc)) from None
+        await self._link(principal, created.record.id)
+        return created
+
+    async def _link(self, principal: Principal, key_id: str) -> None:
+        """Register the new key with its owner. A failure never fails the create (the plaintext key is shown once, here):
+        the scheduled link reconcile adds the link."""
+        if self._authz is not None:
+            await self._authz.register_or_log(ResourceRef("api_key", key_id, principal.tenant_id), principal.subject)
 
     async def list(self, principal: Principal) -> list[ApiKeyRecord]:
         self._require_person(principal)

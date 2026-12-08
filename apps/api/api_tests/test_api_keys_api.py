@@ -80,6 +80,7 @@ def test_management_routes_refuse_a_key(client, tenant):
     [
         {"name": ""},
         {"scopes": ["admin"]},
+        {"scopes": ["architect"]},  # only an OAuth grant's consent mints this scope
         {"allowed_origins": ["https://a.example/x"]},
         {"expires_at": "2000-01-01T00:00:00Z"},
         {"agent_ids": ["no-such-agent"]},
@@ -169,3 +170,26 @@ def test_principal_allowlists_fail_closed(agent_ids, workflow_ids, agent_ok, wor
     assert p.allows_agent("ag") is agent_ok and p.allows_workflow("wf") is workflow_ok
     assert not p.allows_agent("other") or p.is_unrestricted
     assert not p.allows_workflow("other") or p.is_unrestricted
+
+
+def test_the_scope_lists_of_the_key_routes_follow_the_known_scopes():
+    """A new scope in `API_KEY_SCOPES` must be a deliberate decision for each route: `run` and `architect` are minted
+    by other paths (a workflow's run key, an OAuth consent), every other scope is offered here and on personal keys."""
+    from typing import get_args
+
+    from eap_api.routes.api_keys import ApiKeyCreate
+    from eap_api.routes.personal_api_keys import PersonalApiKeyCreate
+    from eap_run_store.api_keys import API_KEY_SCOPES
+
+    expected = set(API_KEY_SCOPES) - {"run", "architect"}
+    for model in (ApiKeyCreate, PersonalApiKeyCreate):
+        (literal,) = get_args(model.model_fields["scopes"].annotation)  # list[Literal[...]]
+        assert set(get_args(literal)) == expected, model.__name__
+
+
+def test_the_architect_scope_name_is_the_one_the_run_store_validates():
+    """`eap_iam` (the rules) and `eap_run_store` (the validation) each hold the name; neither imports the other."""
+    from eap_iam.keys import ARCHITECT_SCOPE
+    from eap_run_store import ARCHITECT_SCOPE as stored
+
+    assert ARCHITECT_SCOPE == stored == "architect"

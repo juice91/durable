@@ -27,6 +27,7 @@ export const revisionKey = {
   source: (id: string) => `source:${id}`,
   scorer: (id: string) => `scorer:${id}`,
   mcpServer: (id: string) => `mcp:${id}`,
+  memoryStore: (id: string) => `memory-store:${id}`,
   app: (slug: string) => `app:${slug}`,
   oauthClient: (provider: string) => `oauth-client:${provider}`,
 };

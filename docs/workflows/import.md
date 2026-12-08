@@ -98,9 +98,16 @@ file used), plain HTTP requests become `http.request` steps, branches, loops, wa
 steps. Credential blocks, pinned and execution data, webhook addresses and notes are dropped; a literal key becomes a
 [secret](#secrets) and an e-mail address a [workflow input](#e-mail-addresses).
 
+**MCP tools.** An n8n MCP client node in the main flow, and a Dify tool node of an MCP provider, become an
+[`mcp_tool` step](authoring.md#mcp-tool-steps) when the file names the tool. The step has no server: the report lists
+the connection to make (`mcp_server`) and an open item `mcp_server_unbound`, and publishing refuses until you choose
+one of your servers. An MCP tool that an agent node offers to its model stays a connection of the agent; a node whose
+tool name is an expression, or no plain name of at most 64 characters, stays an open item (`mcp_tool_as_a_step`). App
+nodes (mail, spreadsheets and so on) are not mapped to MCP tools.
+
 Nothing is evaluated: only plain references to an earlier step's output are kept. Code, scripts, most expressions and
 service nodes become **open items**: a step that does nothing, shown on the draft, which publishing refuses until you
-replace it. Many real files come out partly converted.
+replace it. (An `mcp_tool` step without a server is an open item too, finished by choosing the server.) Many real files come out partly converted.
 
 | Report outcome | Means |
 |---|---|
@@ -149,12 +156,12 @@ still there is not):
 
 | Outcome | Means |
 |---|---|
-| Resolved | replaced in the draft: an `http.request` step, an agent step with an existing agent, a built-in tool, a sub-workflow or a fixed reference |
+| Resolved | replaced in the draft: an `http.request` step, an agent step with an existing agent, a built-in tool, an `mcp_tool` step on a server of the tenant, a sub-workflow or a fixed reference |
 | Needs a person | a secret, a connected account, a grant or a decision, with the route: an MCP server of the tenant or the catalog, an account to connect, a request step |
 | Not possible yet | no route inside the tenant's reach: the platform gap, and a tool proposal |
 
-A workflow has no step that calls an MCP tool directly: the route through an MCP server is an agent that a person
-grants its tool to.
+A step or an agent that uses an MCP server the workflow was not granted waits for a person: the publish card names the
+server and an admin approves it.
 
 **Tool proposals.** For something that does not exist, the Architect describes the tool: name, purpose, input and
 output schema, authentication, side effects, the nodes it replaces, the declared gap and the alternatives it rejected.
@@ -172,6 +179,7 @@ was when the Architect was first asked, and the open nodes' parameters are not a
 ## After importing
 
 1. Open the draft: replace every open item, yourself or [with the Architect](#ask-the-architect).
-2. Read the agents' instructions: they came from the file.
-3. Store the secrets you did not save, and set up the connections the report names.
-4. Publish each agent, then the workflow, and add the schedule or [webhook trigger](../webhooks.md) it suggests.
+2. Choose the server of each `mcp_tool` step, and check its arguments.
+3. Read the agents' instructions: they came from the file.
+4. Store the secrets you did not save, and set up the connections the report names.
+5. Publish each agent, then the workflow, and add the schedule or [webhook trigger](../webhooks.md) it suggests.

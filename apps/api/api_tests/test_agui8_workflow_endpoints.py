@@ -613,8 +613,9 @@ def test_agent_tool_interrupt_resume_and_open_interrupt_rule(ag, tenant, script)
     assert interrupt["reason"] == "tool_call" and interrupt["toolCallId"] == "call-1"
     waiting = int(first[-1].id.rsplit(":", 1)[1])
 
-    # Q5: a plain client's next message re-sends the interrupt; nothing recorded.
-    status, _, again = post(client, url, {**body("chat", "a2"), "messages": [{"id": "u2", "role": "user", "content": "?"}]}, h)
+    # Q5: a plain client's input-less re-POST (a new runId, the history it already sent) re-sends
+    # the interrupt; nothing recorded.
+    status, _, again = post(client, url, {**body("chat", "a2"), "messages": [{"id": "u1", "role": "user", "content": "send it"}]}, h)
     assert status == 200
     check(again)
     assert types(again)[:3] == ["RUN_STARTED", "CUSTOM:pydanticos.run", "MESSAGES_SNAPSHOT"]
@@ -652,6 +653,110 @@ def test_agent_tool_interrupt_resume_and_open_interrupt_rule(ag, tenant, script)
     # The thread GET lists one turn, prefixed by its first AG-UI run.
     thread = client.get(f"{url}/threads/chat", headers=h).json()
     assert [r["runId"] for r in thread["runs"]] == ["a1"]
+
+
+def _open_agent_approval(client, h, script, thread="chat"):
+    publish(client, h, script)
+    url = f"/api/v1/ag-ui/agents/{script.agent_id}"
+    msg = {"id": "u1", "role": "user", "content": "send it"}
+    status, _, first = post(client, url, {**body(thread, "a1"), "messages": [msg]}, h)
+    assert status == 200
+    (interrupt,) = finished(first)["outcome"]["interrupts"]
+    return url, msg, interrupt
+
+
+def _open_approvals(app, tenant) -> list[Any]:
+    with app.state.database_engine.begin() as conn:
+        return list(conn.execute(
+            text("SELECT run_id, kind, approval_key FROM pending_approvals WHERE tenant_id = :t AND decided_at IS NULL"),
+            {"t": tenant},
+        ))
+
+
+def test_a_new_message_while_an_approval_is_open_is_refused_not_swallowed(ag, tenant, script):
+    client, app = ag
+    h = get_auth_header(tenant, "alice")
+    url, msg, interrupt = _open_agent_approval(client, h, script)
+    before = (agui_rows(app, tenant), len(script.enqueues))
+    waiting_before = _open_approvals(app, tenant)
+    assert waiting_before
+
+    # The history it already sent plus a new message: the message would be lost, so 422.
+    new = {"id": "u2", "role": "user", "content": "actually, cancel that"}
+    status, detail, _ = post(client, url, {**body("chat", "a2"), "messages": [msg, new]}, h)
+    assert status == 422
+    (err,) = detail["detail"]
+    assert err["type"] == "interrupts_open" and err["loc"][-1] == "messages"
+    assert err["msg"] == (
+        "this thread's latest turn is waiting for an approval; answer it first (resume), then send the message"
+    )
+    # The same with only the new message.
+    status, detail, _ = post(client, url, {**body("chat", "a2"), "messages": [new]}, h)
+    assert (status, detail["detail"][0]["type"]) == (422, "interrupts_open")
+    # Nothing recorded, nothing decided, the approval is still open and can be answered.
+    assert (agui_rows(app, tenant), len(script.enqueues)) == before
+    assert _open_approvals(app, tenant) == waiting_before and decisions(app, tenant) == []
+    ok = [{"interruptId": interrupt["id"], "status": "resolved", "payload": {"approved": True}}]
+    status, _, frames = post(client, url, body("chat", "a3", resume=ok), h)
+    assert status == 200
+    assert finished(frames)["outcome"]["type"] == "success"
+
+
+def test_tool_results_while_an_approval_is_open_are_refused(ag, tenant, script):
+    client, app = ag
+    h = get_auth_header(tenant, "alice")
+    url, msg, interrupt = _open_agent_approval(client, h, script)
+    before = (agui_rows(app, tenant), len(script.enqueues))
+    result = {"id": "t1", "role": "tool", "toolCallId": "client-call-9", "content": "{}"}
+    status, detail, _ = post(client, url, {**body("chat", "a2"), "messages": [msg, result]}, h)
+    assert status == 422
+    assert detail["detail"][0]["type"] == "interrupts_open" and detail["detail"][0]["loc"][-1] == "messages"
+    assert (agui_rows(app, tenant), len(script.enqueues)) == before
+    assert decisions(app, tenant) == [] and _open_approvals(app, tenant)
+
+
+class _RunningScript(Script):
+    """An agent turn that stays running (no approval yet) until `gate()` plays its gated call."""
+
+    def _agent_turn(self, run_id: str, tenant: str) -> None:
+        self.store.mark_running(tenant, uuid.UUID(run_id))
+
+    def gate(self, tenant: str, run_id: str) -> None:
+        self._gated_turn(tenant, uuid.UUID(run_id))
+
+
+def test_a_turn_waiting_for_the_previous_one_is_not_recorded_over_the_approval_it_opens(ag, tenant, script):
+    """The previous-turn wait: turn 2 (with a new message) arrives while turn 1 runs and has no
+    interrupt, so it waits. Turn 1 then stops on an approval, which is not a terminal status: turn 2
+    is still refused by `record_turn` (TurnInProgress), never recorded over the open approval and
+    never answered by the Q5 re-send; the wait ends with RUN_ERROR and the approval stays open."""
+    client, app = ag
+    script.__class__ = _RunningScript
+    h = get_auth_header(tenant, "alice")
+    publish(client, h, script)
+    url = f"/api/v1/ag-ui/agents/{script.agent_id}"
+    msg = {"id": "u1", "role": "user", "content": "send it"}
+    with client.stream("POST", url, json={**body("chat", "a1"), "messages": [msg]}, headers=h) as r:
+        assert r.status_code == 200
+    (first_run,) = [r[0] for r in _agent_runs(app, tenant)]
+    timer = threading.Timer(0.4, script.gate, args=(tenant, first_run))
+    timer.start()
+    try:
+        new = {"id": "u2", "role": "user", "content": "and then?"}
+        status, _, frames = post(client, url, {**body("chat", "a2"), "messages": [msg, new]}, h)
+    finally:
+        timer.join(10)
+    assert status == 200
+    assert types(frames)[:2] == ["RUN_STARTED", "CUSTOM:pydanticos.waiting"]
+    assert frames[-1].event["code"] == "previous_turn_running"
+    assert "CUSTOM:pydanticos.approval_required" not in types(frames) and "RUN_FINISHED" not in types(frames)
+    assert [r[0] for r in agui_rows(app, tenant)] == ["a1"]  # turn 2 was never recorded
+    assert len(_open_approvals(app, tenant)) == 1 and decisions(app, tenant) == []
+
+
+def _agent_runs(app, tenant) -> list[Any]:
+    with app.state.database_engine.begin() as conn:
+        return list(conn.execute(text("SELECT id FROM runs WHERE tenant_id = :t"), {"t": tenant}))
 
 
 OPENING = {"RUN_STARTED", "CUSTOM:pydanticos.run", "STATE_SNAPSHOT", "MESSAGES_SNAPSHOT"}

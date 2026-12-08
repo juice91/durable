@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from eap_run_store.iam_catalog import RunStoreCatalog
+from eap_run_store.link_outbox import LinkOutboxStore
 from fastapi import Depends, Request
 from sqlalchemy.orm import Session
 
@@ -24,6 +25,7 @@ from eap_api.deps import (
     MemberAdminRemovalsDep,
     MemberWriteLockDep,
     SessionDep,
+    database_engine_of,
     iam_of,
 )
 from eap_api.services.access import Access
@@ -45,9 +47,11 @@ def get_authz_service(iam: IamDep) -> AuthzService:
 AuthzServiceDep = Annotated[AuthzService, Depends(get_authz_service)]
 
 
-def get_access(principal: Annotated[Principal, Depends(current_principal)], authz: AuthzServiceDep) -> Access:
+def get_access(
+    principal: Annotated[Principal, Depends(current_principal)], authz: AuthzServiceDep, engine: EngineDep,
+) -> Access:
     """The caller's access to the policy engine for the resource services (one per request)."""
-    return Access(authz, core_principal(principal))
+    return Access(authz, core_principal(principal), LinkOutboxStore(engine))
 
 
 AccessDep = Annotated[Access, Depends(get_access)]
@@ -69,9 +73,14 @@ def get_agui_access(request: Request, principal: Annotated[AgUiPrincipal, Depend
 AgUiAccessDep = Annotated[Access, Depends(get_agui_access)]
 
 
+def authz_of(app: Any) -> AuthzService:
+    """The authorisation service for work of the app itself (no request, no caller)."""
+    return AuthzService(iam_of(app).policy)
+
+
 def build_access(app: Any, principal: Any) -> Access:
     """An Access for an entry point that has an app and a compatibility principal but no Request (MCP control, AG-UI)."""
-    return Access(AuthzService(iam_of(app).policy), core_principal(principal))
+    return Access(AuthzService(iam_of(app).policy), core_principal(principal), LinkOutboxStore(database_engine_of(app)))
 
 
 async def require_access(request: Any, principal: Any, action: str, kind: str, resource_id: str | None) -> None:

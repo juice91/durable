@@ -72,6 +72,16 @@ const CASES: Array<[string, Record<string, string | string[] | undefined>, strin
   ["/runs/r1", {}, "/traces?trace=r1&tab=events"],
   ["/runs/a%20b", {}, "/traces?trace=a+b&tab=events"],
   ["/traces/..", {}, null],
+  // TS.1: the Datasets pages are the Test suites pages; the query string is kept.
+  ["/datasets", {}, "/test-suites"],
+  ["/datasets", { q: "refund" }, "/test-suites?q=refund"],
+  ["/datasets/s1", {}, "/test-suites/s1"],
+  ["/datasets/s1/", {}, "/test-suites/s1"],
+  ["/datasets/s1", { suite: "x", tab: ["a", "b"] }, "/test-suites/s1?suite=x&tab=a&tab=b"],
+  ["/datasets/a%20b%2Fc", {}, "/test-suites/a%20b%2Fc"],
+  ["/datasets/..", {}, null],
+  ["/test-suites", {}, null],
+  ["/test-suites/s1", {}, null],
 ];
 
 describe("legacyTarget: the table", () => {
@@ -79,7 +89,7 @@ describe("legacyTarget: the table", () => {
     expect(legacyTarget(pathname, search)).toBe(expected);
   });
 
-  it("rows are grouped per task in plan order (SL.6, SL.7, SL.10, ST.1, SL.12)", () => {
+  it("rows are grouped per task in plan order (SL.6, SL.7, SL.10, ST.1, SL.12, TS.1)", () => {
     expect(LEGACY_RULES.map((rule) => [rule.task, rule.pattern])).toEqual([
       ["SL.6", "/agents/:id"],
       ["SL.6", "/playground"],
@@ -88,6 +98,8 @@ describe("legacyTarget: the table", () => {
       ["ST.1", "/settings/providers"],
       ["SL.12", "/traces/:runId"],
       ["SL.12", "/runs/:id"],
+      ["TS.1", "/datasets"],
+      ["TS.1", "/datasets/:id"],
     ]);
   });
 });
@@ -165,7 +177,7 @@ describe("legacyTarget: the table is complete", () => {
     }
   };
   walk(APP);
-  const redirectPages = pages.filter((file) => /\bredirect\(/.test(fs.readFileSync(file, "utf8"))).map(patternOf).sort();
+  const redirectPages = pages.filter((file) => /\b(?:permanentR|r)edirect\(/.test(fs.readFileSync(file, "utf8"))).map(patternOf).sort();
   const livePages = pages.map(patternOf).filter((p) => !redirectPages.includes(p));
   const patterns = LEGACY_RULES.map((rule) => rule.pattern);
 
@@ -204,6 +216,8 @@ describe("legacyTarget: the table is complete", () => {
     ["/agents/a1", {}, "/agents/a1/chat"],
     ["/traces/r1", {}, "/traces?trace=r1"],
     ["/runs/r1", {}, "/traces?trace=r1&tab=events"],
+    ["/datasets", {}, "/test-suites"],
+    ["/datasets/s1", { x: "1" }, "/test-suites/s1?x=1"],
   ] as const)("acceptance: %s %o → %s", (pathname, search, expected) => {
     expect(legacyTarget(pathname, search)).toBe(expected);
   });

@@ -100,6 +100,7 @@ from eap_schemas.tools import (
     KNOWLEDGE_SEARCH_DECLARATION,
     MAX_SEARCH_QUERY_CHARS,
     RETRIEVE_TOOL_NAME,
+    SHARED_MEMORY_SEARCH_DECLARATION,
     TOOL_DECLARATIONS,
     VIEW_KNOWLEDGE_IMAGE_TOOL_NAME,
 )
@@ -219,6 +220,9 @@ def platform_toolset_for_run(
     every step that evaluates the toolset factory. `knowledge` / `memory` return the stores (called
     only inside a step).
 
+    The shared memory tools (eap_worker.shared_memory) are added for a spec with `memory.shared`, in
+    any run of it, a standalone one too.
+
     `update_working_memory` (RM.12, eap_worker.memory) is added only when the deps carry a memory
     turn's context (`MemoryWorkerDeps.memory`, from the recorded `eap.load_memory` output) with
     writable working memory and a scope key: never for a spec without memory, a standalone run, a
@@ -229,6 +233,7 @@ def platform_toolset_for_run(
         SendToChildTool,
     )
     from eap_worker.memory import working_memory_tool  # eap_worker.memory imports this module
+    from eap_worker.shared_memory import shared_memory_tools  # eap_worker.shared_memory imports this module
 
     spec: AgentSpec = deps.spec
     tools: list[PlatformTool] = []
@@ -239,6 +244,7 @@ def platform_toolset_for_run(
     wm_tool = None if getattr(deps, "read_only", False) else working_memory_tool(deps, memory)
     if wm_tool is not None:
         tools.append(wm_tool)
+    tools.extend(shared_memory_tools(deps))
     if spec.has_background_agents() and not getattr(deps, "read_only", False):
         tools.append(SendToChildTool())
         tools.append(ReplyToChildTool())
@@ -1012,6 +1018,9 @@ async def secrets_request(ctx: RunContext[RunDeps], name: str, purpose: str) -> 
 def register_platform_tools(registry: ToolRegistry) -> None:
     """Register the hidden platform tools (tool runs only) in the worker's registry."""
     registry.register(KNOWLEDGE_SEARCH_DECLARATION, knowledge_search)
+    from eap_worker.shared_memory import shared_memory_search
+
+    registry.register(SHARED_MEMORY_SEARCH_DECLARATION, shared_memory_search)
     registry.register(TOOL_DECLARATIONS["secrets.request"], secrets_request, approval_summary=secrets_request_summary)
     from eap_worker.workflow_management import register_workflow_management_tools
 

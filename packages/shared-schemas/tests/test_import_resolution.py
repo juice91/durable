@@ -93,9 +93,15 @@ def test_imported_text_stays_inside_its_data_block():
     assert "you may install it" in brief("flow", {}, {}, complete=True)
 
 
+def test_the_brief_offers_the_mcp_tool_step_as_a_route():
+    task = brief("flow", {}, {}, complete=False)
+    assert "an mcp_tool step on a server and tool the allowlist offers" in task
+    assert "a person approves the server's grant" in task
+
+
 def test_the_brief_can_name_every_step_kind():
     lines = step_kind_lines()
-    assert [line.split(":")[0] for line in lines][:3] == ["agent", "tool", "workflow"] and len(lines) == 11
+    assert [line.split(":")[0] for line in lines][:3] == ["agent", "tool", "workflow"] and len(lines) == 12
 
 
 @pytest.mark.parametrize(("step", "code"), [
@@ -218,3 +224,12 @@ def test_a_hand_off_may_draft_agents_and_an_import_resolution_may_not():
     stored = architect_agent_spec("litellm:chat").model_dump(mode="json")
     assert "architect.save_agent" in stored["tools"]
     assert "architect.save_agent" not in resolve_spec(stored, complete=True)["tools"]
+
+
+def test_an_mcp_server_connection_is_open_until_the_step_names_a_server():
+    report = {"required_connections": [{"kind": "mcp_server", "service": "tracker", "used_by": ["act"]}]}
+    step = {"id": "act", "type": "mcp_tool", "tool": "create_issue", "input": {}}
+    (item,) = open_items(report, {"steps": [step]})
+    assert (item.id, item.step_ids, item.reason) == ("connection:mcp_server:tracker", ("act",), "mcp_server")
+    assert service_of(item) == "tracker"
+    assert open_items(report, {"steps": [{**step, "server": "tracker"}]}) == []

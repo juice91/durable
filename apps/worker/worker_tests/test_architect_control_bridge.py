@@ -22,7 +22,7 @@ from pydantic_ai.tools import ToolDefinition
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "api"))
 
 from api_tests.conftest import dev_auth_mode, get_auth_header  # noqa: E402,F401 - autouse fixture
-from api_tests.mcp_control_helpers import secrets_key, world  # noqa: E402,F401 - fixtures
+from api_tests.mcp_control_helpers import AGENT_SPEC, secrets_key, world  # noqa: E402,F401 - fixtures
 from api_tests.run_helpers import cleanup_tenant  # noqa: E402
 from api_tests.test_architect_control_seam import cleanup_agents, seed_architect  # noqa: E402,F401
 from eap_runtime import InMemorySideEffectStore, ToolRegistry
@@ -126,6 +126,29 @@ async def test_a_read_bridge_call_returns_the_control_tools_result(seam):
     tool = tools["control__scorer_list"]
     result = await toolset.call_tool(tool.tool_def.name, {}, ctx_for(seam), tool)
     assert "error" not in result and any(s["name"] == "Polite" for s in result["items"]), result
+
+
+@pytest.mark.asyncio
+async def test_the_architect_resolves_a_studio_link_and_finds_datasets_by_that_word(seam):
+    """`control__link_resolve` is a plain read tool of the Architect's own toolset, and a search for "dataset" is no
+    longer empty (the 2026-12-06 failure: a /datasets/<id> link, a search for "dataset", and "the platform has no datasets")."""
+    toolset = bridge.ControlToolset()
+    tools = await toolset.get_tools(ctx_for(seam))
+    tool = tools["control__link_resolve"]
+    assert control_tool_name("link.resolve") == "control__link_resolve" and tool.tool_def.kind == "function"
+    assert "A person approves" not in tool.tool_def.description and tool.tool_def.parameters_json_schema["required"] == ["url"]
+    with seam.world.rest() as c:  # a draft agent: no version rows to outlive this fixture's clean-up
+        made = c.post("/agents", json={"spec": AGENT_SPEC}, headers=get_auth_header(seam.tenant, "alice"))
+    assert made.status_code == 201, made.text
+    agent_id = made.json()["id"]
+    found = await toolset.call_tool(tool.tool_def.name, {"url": f"/agents/{agent_id}/editor"}, ctx_for(seam), tool)
+    assert (found["kind"], found["id"], found["name"]) == ("agent", agent_id, "Helper"), found
+    gone = await toolset.call_tool(tool.tool_def.name, {"url": f"https://studio.example.test/datasets/{uuid.uuid4()}"}, ctx_for(seam), tool)
+    assert gone["error"]["code"] == "not_found" and "test suite" in gone["error"]["message"], gone
+    other = await toolset.call_tool(tool.tool_def.name, {"url": "https://example.test/about"}, ctx_for(seam), tool)
+    assert other["error"]["code"] == "not_a_studio_link", other
+    by_word = await bridge.list_capabilities(ctx_for(seam), "dataset")
+    assert {"eval.suite.list", "eval.suite.get", "link.resolve"} <= {c["name"] for c in by_word["capabilities"]}
 
 
 @pytest.mark.asyncio

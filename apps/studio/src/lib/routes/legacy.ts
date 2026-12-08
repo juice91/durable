@@ -6,11 +6,12 @@
  *
  * Rows are added per the plan's route map, one row group per task in this order: SL.6
  * (`/agents/:id`, `/playground`), SL.7 (`/`), SL.10 (`/request-context`), SL.12 (`/traces/:runId`,
- * `/runs/:id`).
+ * `/runs/:id`), then TS.1 (`/datasets`, `/datasets/:id`).
  */
 
 import { agentRoutes, type RouteVersion } from "./agents";
-import { RouteIdError } from "./query";
+import { evaluationRoutes } from "./evaluation";
+import { RouteIdError, withQuery } from "./query";
 import { observabilityRoutes, TRACE_LEGACY_RULES } from "./observability";
 import { settingsRoutes } from "./settings";
 
@@ -94,6 +95,10 @@ export const LEGACY_RULES: readonly LegacyRule[] = [
   { task: "ST.1", pattern: "/settings/providers", to: () => settingsRoutes.settingsProviders() },
   // SL.12: the run and trace pages became the trace Sheet on Traces (rules defined with the routes).
   ...TRACE_LEGACY_RULES,
+  // TS.1: the Datasets pages are the Test suites pages (same page, the name people see). Permanent;
+  // the query string is kept.
+  { task: "TS.1", pattern: "/datasets", to: (_params, search) => withQuery(evaluationRoutes.testSuites(), search) },
+  { task: "TS.1", pattern: "/datasets/:id", to: ({ id }, search) => withQuery(evaluationRoutes.testSuite(id), search) },
 ];
 
 /** Next 15 `searchParams` (a record, values possibly arrays) or URLSearchParams, as URLSearchParams. */

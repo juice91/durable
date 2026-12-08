@@ -31,6 +31,7 @@ import { AgUiApprovals, type AgUiApprovalLookups } from "@/components/chat/AgUiA
 import { messageRunMap, type RunMaps, type StudioChatAgent } from "@/components/chat/agUiChat";
 import { messageRunId, type StartedRun, type ToolCallInfo } from "@/components/chat/toolCalls";
 import { StartedRunApprovals } from "@/components/chat/StartedRunApprovals";
+import { WaitingBanner, WaitingCardsProvider } from "@/components/chat/waitingCards";
 import { SuggestedReplyButtons } from "@/components/chat/SuggestedReplyButtons";
 import type { QuickReplyOffer } from "@/components/chat/quickReplies";
 import {
@@ -259,9 +260,10 @@ function ChatPaneBody({ turnViews, toolInfos, landingTitle, landingDescription, 
         <TurnStartsContext.Provider value={turnStarts}>
           <ToolCallInfoContext.Provider value={toolInfos}>
           <ChatRunActionsContext.Provider value={actions}>
+          <WaitingCardsProvider>
             <ThreadPrimitive.Root data-testid="chat-pane" data-empty={empty || undefined} className="flex min-h-0 min-w-0 flex-1 flex-col">
               {header ? <div className="mx-auto w-full min-w-0 max-w-3xl shrink-0 px-4 pt-3">{header}</div> : null}
-              <ThreadPrimitive.Viewport className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-4">
+              <ThreadPrimitive.Viewport className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-4">
                 {empty ? (
                   <div data-testid="chat-landing" className="mx-auto mt-auto w-full min-w-0 max-w-3xl pb-4 text-center">
                     <h2 className="text-display font-semibold text-foreground">{landingTitle}</h2>
@@ -294,10 +296,12 @@ function ChatPaneBody({ turnViews, toolInfos, landingTitle, landingDescription, 
                       </ThreadPrimitive.ScrollToBottom>
                     </div>
                   )}
+                  <WaitingBanner />
                   {composer}
                 </ThreadPrimitive.ViewportFooter>
               </ThreadPrimitive.Viewport>
             </ThreadPrimitive.Root>
+          </WaitingCardsProvider>
           </ChatRunActionsContext.Provider>
           </ToolCallInfoContext.Provider>
         </TurnStartsContext.Provider>

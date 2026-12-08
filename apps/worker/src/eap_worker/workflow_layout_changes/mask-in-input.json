@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "The Architect's schedule and test-case tools return one more refusal (mask_in_input) from inside their existing steps and preflight. No operation is added, removed or reordered, and a step already recorded replays its recorded result."
+}

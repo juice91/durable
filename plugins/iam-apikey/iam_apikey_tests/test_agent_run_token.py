@@ -85,8 +85,8 @@ class Keys:
 
 
 def key_record(**kw):
-    fields = {"id": "k1", "scopes": ("manage",), "agent_ids": None, "workflow_ids": ("w1",), "owner_subject": None,
-              "created_by": "ann", "revoked_at": None, "expires_at": None}
+    fields = {"id": "k1", "scopes": ("manage",), "agent_ids": None, "workflow_ids": ("w1",), "memory_store_ids": ("m1",),
+              "owner_subject": None, "created_by": "ann", "revoked_at": None, "expires_at": None}
     return SimpleNamespace(**{**fields, **kw})
 
 
@@ -96,6 +96,7 @@ def test_a_key_started_run_acts_with_the_keys_rights_never_its_creators(ask):
     assert (principal.kind, principal.subject) == ("run", f"agent-run:{RUN}")
     assert principal.on_behalf_of is None and principal.roles == frozenset()  # ann made the key and lends it nothing
     assert principal.scopes == {"manage"} and principal.workflow_ids == ("w1",)
+    assert principal.memory_store_ids == ("m1",)
     assert principal.extra == {"key_id": "k1", "run_id": RUN}
 
 

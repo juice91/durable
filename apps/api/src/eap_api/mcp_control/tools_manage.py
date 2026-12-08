@@ -13,12 +13,14 @@ import uuid
 from typing import Any, Literal
 
 from eap_api.mcp_control.helpers import (
-    MAX_WAIT_SECONDS, approvals, clip, guard_json, require_agent, require_unrestricted, require_workflow, run_service,
-    schedules, tenant_run, uid, wait_for_run, workflow_runs,
+    MAX_WAIT_SECONDS, approvals, clip, guard_json, not_found, refuse_masked, require_agent, require_unrestricted, require_workflow,
+    run_service, schedules, tenant_run, uid, wait_for_run, workflow_runs,
 )
+from eap_api.mcp_control.auth import is_architect_only, oauth_ids
 from eap_api.mcp_control.routing import McpToolError, call_service, call_with_revision, revision_reader, translate
 from eap_api.mcp_control.server import current_ctx
 from eap_api.ports import TERMINAL_RUN_STATUSES
+from eap_api.services.masking import mask_value
 
 CHAT_DEFAULT_WAIT_SECONDS = 120
 REEXTRACT_DOCUMENT_LIMIT = 100  # documents named in a kb.reextract result (the counts cover all of them)
@@ -30,6 +32,14 @@ def _model(cls: Any, **fields: Any) -> Any:
         return cls(**fields)
     except Exception as exc:  # noqa: BLE001 - pydantic ValidationError; translate() re-raises anything else
         raise translate(exc) from None
+
+
+async def _with_publish_refusals(ctx: Any, agent: dict[str, Any]) -> dict[str, Any]:
+    """The saved agent, with `warnings` when publishing its draft would be refused."""
+    from eap_api.services.agents import AgentService
+
+    warnings = await call_service(ctx, AgentService, lambda s: s.draft_refusals(ctx.tenant_id, agent["id"]))
+    return {**agent, "warnings": warnings} if warnings else agent
 
 
 def register_tools(tool: Any) -> None:
@@ -94,8 +104,9 @@ def register_tools(tool: Any) -> None:
 
     @tool("agent.save_draft", manage=True)
     async def agent_save_draft(spec: dict[str, Any], agent_id: str | None = None) -> dict[str, Any]:
-        """Create an agent from `spec` (an AgentSpec), or replace the draft of `agent_id`. Returns the agent.
-        Publishing is a separate step (agent.publish)."""
+        """Create an agent from `spec` (an AgentSpec), or replace the draft of `agent_id`. Returns the agent, with
+        `warnings` when publishing the draft would be refused: fix those before you publish. Publishing is a separate
+        step (agent.publish)."""
         from eap_api.schemas import AgentCreate, AgentUpdate
         from eap_api.services.agents import AgentService
 
@@ -105,7 +116,7 @@ def register_tools(tool: Any) -> None:
             require_unrestricted(ctx, "create agents")
             body = _model(AgentCreate, spec=spec)
             agent, _revision = await call_service(ctx, AgentService, lambda s: s.create(ctx.tenant_id, body.spec))
-            return agent
+            return await _with_publish_refusals(ctx, agent)
         require_agent(ctx, agent_id)
         body = _model(AgentUpdate, spec=spec)
         aid = uid(agent_id, "agent_id")
@@ -114,8 +125,9 @@ def register_tools(tool: Any) -> None:
                 ctx, AgentService, lambda s: s.patch(ctx.tenant_id, aid, body.spec, pre.expected))
             return agent
 
-        return await call_with_revision(
+        saved = await call_with_revision(
             ctx, revision_reader(ctx, "agents", str(aid)), patch, "agent")
+        return await _with_publish_refusals(ctx, saved)
 
     @tool("agent.publish", manage=True)
     async def agent_publish(agent_id: str) -> dict[str, Any]:
@@ -143,7 +155,7 @@ def register_tools(tool: Any) -> None:
             ctx, AgentService, lambda s: s.set_archived(ctx.tenant_id, aid, archived, force if archived else False))
         return agent
 
-    @tool("agent.chat", manage=True, human_only=True)
+    @tool("agent.chat", manage=True, human_only=True, architect=True)
     async def agent_chat(agent_id: str, message: str, conversation_id: str | None = None,
                          wait_seconds: float = CHAT_DEFAULT_WAIT_SECONDS) -> dict[str, Any]:
         """One turn with an agent (its latest published version, for example the built-in Architect). Starts a
@@ -151,17 +163,34 @@ def register_tools(tool: Any) -> None:
         `wait_seconds` (<= 300) and returns {text, run_id, conversation_id, status, display_status, done,
         pending_approvals}. A run that waits for approval is not done: decide each pending approval with
         approvals.decide, then read the finished run at pydanticos://runs/{run_id}/report (or send the next
-        message on the same conversation once it is done). `done` false otherwise means the run goes on."""
+        message on the same conversation once it is done). `done` false otherwise means the run goes on.
+        Secrets in what comes back are masked."""
         from eap_api.schemas import ConversationCreate, TurnCreate
         from eap_api.service_deps.agents import build_conversation_service
+        from eap_api.services.agents import AgentService
 
         ctx = current_ctx()
         require_agent(ctx, agent_id)
         if len(message.encode("utf-8")) > MAX_CHAT_MESSAGE_BYTES:
             raise McpToolError("payload_too_large", "message must be at most 32 KiB")
         aid = uid(agent_id, "agent_id")
+        grant_id = oauth_ids(ctx.principal)[0]
+
         def conversations(db: Any) -> Any:
             return build_conversation_service(db, ctx.stores[0], ctx.launcher)
+
+        if is_architect_only(ctx.principal):
+            # A chat product connected by OAuth talks to the built-in Architect and to nothing else.
+            agent, _revision = await call_service(ctx, AgentService, lambda s: s.get(ctx.tenant_id, aid))
+            if agent.get("builtin_role") != "architect":
+                raise McpToolError("scope_required", "a connected chat product may only talk to the built-in Architect")
+        if (grant_id is not None or is_architect_only(ctx.principal)) and conversation_id is not None:
+            # A conversation of a grant is continued by that grant only (another grant's is as good as unknown); a key
+            # of the architect scope that came through no grant continues none.
+            cid = uid(conversation_id, "conversation_id")
+            owner_agent, owner_grant = await call_service(ctx, conversations, lambda s: s.owner_of(ctx.tenant_id, cid))
+            if grant_id is None or owner_grant != grant_id or owner_agent != str(aid):
+                raise not_found("Conversation")
 
         if conversation_id is None:
             new = _model(ConversationCreate)
@@ -170,6 +199,7 @@ def register_tools(tool: Any) -> None:
                 lambda s: s.create(
                     ctx.tenant_id, ctx.actor.user_id, aid,
                     title=new.title, conversation_id=new.conversation_id, resource_id=new.resource_id,
+                    oauth_grant_id=grant_id,
                 ),
             )
             conversation_id = created["id"]
@@ -184,13 +214,14 @@ def register_tools(tool: Any) -> None:
         )
         run_id = str(started_run["id"])
         run, _settled = await wait_for_run(ctx, run_id, min(wait_seconds, MAX_WAIT_SECONDS))
-        text, truncated = clip(run.get("output"))
+        text, truncated = clip(mask_value(run.get("output")))  # the answer only: the run keeps what it wrote
         terminal = run["status"] in TERMINAL_RUN_STATUSES
         pending: list[dict[str, Any]] = []
         if run.get("display_status") == "waiting_approval":
             listed = await call_service(
                 ctx, approvals(ctx),
-                lambda s: s.list(ctx.tenant_id, status="pending", kind=None, agent_id=str(aid), cursor=None, limit=100))
+                lambda s: s.list(ctx.tenant_id, status="pending", kind=None, agent_id=str(aid), cursor=None, limit=100,
+                                 masked=True))
             for item in listed["items"]:
                 if str(item["run_id"]) == str(run_id):
                     fields = ("kind", "approval_key", "tool_name", "prompt", "args", "deadline", "on_timeout",
@@ -199,7 +230,7 @@ def register_tools(tool: Any) -> None:
         return {
             "text": text, "text_truncated": truncated, "run_id": run_id, "conversation_id": conversation_id,
             "status": run["status"], "display_status": run["display_status"], "done": terminal,
-            "error": run.get("error"), "pending_approvals": pending,
+            "error": mask_value(run.get("error")), "pending_approvals": pending,
         }
 
     # ------------------------------------------------------------------------------- workflows
@@ -231,13 +262,17 @@ def register_tools(tool: Any) -> None:
     @tool("workflow.publish", manage=True)
     async def workflow_publish(workflow_id: str) -> dict[str, Any]:
         """Publish the workflow's draft as the next immutable version (409 when it equals the latest)."""
-        from eap_api.services.workflows import WorkflowService
+        from eap_api.mcp_servers.managed import get_mcp_runtime
+        from eap_api.service_deps.connections import get_outbound_policy
+        from eap_api.service_deps.workflows import build_workflow_service
 
         ctx = current_ctx()
         require_workflow(ctx, workflow_id)
         wid = str(uid(workflow_id, "workflow_id"))
+        # Publishing may list MCP servers, so this service is told how to reach them.
         version, _revision = await call_service(
-            ctx, WorkflowService, lambda s: s.publish(ctx.tenant_id, ctx.actor.user_id, wid))
+            ctx, lambda db: build_workflow_service(db, ctx.engine, get_outbound_policy(), get_mcp_runtime()),
+            lambda s: s.publish(ctx.tenant_id, ctx.actor.user_id, wid))
         return version
 
     @tool("workflow.archive", manage=True)
@@ -259,12 +294,14 @@ def register_tools(tool: Any) -> None:
     async def workflow_run_start(workflow_id: str, input: dict[str, Any], version: int | None = None,
                                  run_id: str | None = None) -> dict[str, Any]:
         """Start a run of a published workflow version (the latest unless `version`). `run_id` makes a retry
-        idempotent. Returns {run_id, status, ...}; follow it with workflow.run.wait and workflow.run.result."""
+        idempotent. Returns {run_id, status, ...}; follow it with workflow.run.wait and workflow.run.result. An `input`
+        copied from a masked read is refused (`mask_in_input`): give the real values."""
         from eap_api.bodies import WorkflowRunCreate
 
         ctx = current_ctx()
         require_workflow(ctx, workflow_id)
         guard_json(input, "input", max_bytes=32 * 1024)
+        refuse_masked(input=input)
         body = _model(WorkflowRunCreate, input=input, version=version, run_id=uid(run_id, "run_id") if run_id else None)
         wid = uid(workflow_id, "workflow_id")
         return await call_service(
@@ -289,13 +326,15 @@ def register_tools(tool: Any) -> None:
                                     timezone: str = "UTC", input: dict[str, Any] | None = None,
                                     schedule_id: str | None = None, active: bool | None = None) -> dict[str, Any]:
         """Create a schedule (name and cron required; it runs the latest version with `input`), or with
-        `schedule_id` change that schedule's fields or pause/resume it with `active`."""
+        `schedule_id` change that schedule's fields or pause/resume it with `active`. Reads mask secrets, and an `input`
+        that holds the mask is refused (`mask_in_input`): leave `input` out to keep the stored one."""
         from eap_schemas.workflows import WorkflowScheduleSpec, WorkflowScheduleUpdate
 
         ctx = current_ctx()
         require_workflow(ctx, workflow_id)
         if input is not None:
             guard_json(input, "input", max_bytes=32 * 1024)
+            refuse_masked(input=input)
         if schedule_id is None:
             if name is None or cron is None:
                 raise McpToolError("invalid", "name and cron are required to create a schedule")
@@ -506,6 +545,7 @@ def register_tools(tool: Any) -> None:
         from eap_api.service_deps.connections import build_mcp_server_service, get_outbound_policy
 
         ctx = _architect_ctx("mcp.server.connect")
+        refuse_masked(url=url)  # mcp.server.list masks a URL's credential
         payload: dict[str, Any] = {"name": name, "url": url}
         if headers:
             payload["headers"] = headers
@@ -530,7 +570,7 @@ def register_tools(tool: Any) -> None:
 
     # ------------------------------------------------------------------------------- approvals
 
-    @tool("approvals.decide", manage=True, human_only=True)
+    @tool("approvals.decide", manage=True, human_only=True, architect=True)
     async def approvals_decide(run_id: str, kind: Literal["tool", "step"], key: str,
                                decision: Literal["approve", "deny"], comment: str | None = None,
                                resume_data: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -550,6 +590,7 @@ def register_tools(tool: Any) -> None:
                     body.comment))
         if resume_data is not None:
             guard_json(resume_data, "resume_data", max_bytes=32 * 1024)
+            refuse_masked(resume_data=resume_data)
             answer = _model(ResumeSubmission, data=resume_data, comment=comment)
             return await call_service(
                 ctx, approvals(ctx),

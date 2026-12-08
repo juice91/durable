@@ -16,7 +16,7 @@ from eap_run_store.api_keys import ApiKeyStore
 from eap_run_store.iam_catalog import RunStoreCatalog
 
 T0 = datetime(1970, 1, 1, tzinfo=timezone.utc)
-TABLES = ("workflow_schedules", "mcp_servers", "knowledge_bases", "agent_versions", "workflow_versions", "agents", "workflows", "tenant_secrets", "api_keys")
+TABLES = ("workflow_schedules", "mcp_servers", "knowledge_bases", "agent_versions", "workflow_versions", "agents", "workflows", "tenant_secrets", "api_keys", "memory_stores")
 
 
 @pytest.fixture
@@ -29,7 +29,7 @@ def tenants(engine):
 
 
 def _seed(engine, tenant: str, creator: str) -> dict[str, str]:
-    ids = {k: str(uuid4()) for k in ("agent", "agent_draft", "agent_archived", "workflow", "kb", "mcp")}
+    ids = {k: str(uuid4()) for k in ("agent", "agent_draft", "agent_archived", "workflow", "kb", "mcp", "memory")}
     with engine.begin() as conn:
         for key, archived in (("agent", False), ("agent_draft", False), ("agent_archived", True)):
             conn.execute(
@@ -55,6 +55,12 @@ def _seed(engine, tenant: str, creator: str) -> dict[str, str]:
                  " VALUES (:i, :t, 'kb', 'm', 1024, CAST('{}' AS jsonb), now(), now())"),
             {"i": ids["kb"], "t": tenant},
         )
+    with engine.begin() as conn:
+        conn.execute(
+            text("INSERT INTO memory_stores (id, tenant_id, name, embedding_model, dimensions, created_by)"
+                 " VALUES (:i, :t, 'facts', 'm', 1024, :by)"),
+            {"i": ids["memory"], "t": tenant, "by": creator},
+        )
     ids["schedule"] = ScheduleStore(engine).create(tenant, ids["workflow"], name="n", cron="* * * * *", timezone="UTC", input={}, next_fire_at=T0)["id"]
     with engine.begin() as conn:
         conn.execute(
@@ -75,6 +81,7 @@ def test_every_kind_is_listed_with_its_tenant_and_creator(engine, tenants):
         ("agent", ids["agent_archived"]): None,  # archived rows stay in the catalog: their tuples stay
         ("workflow", ids["workflow"]): None,
         ("knowledge_base", ids["kb"]): None,
+        ("memory_store", ids["memory"]): "boss@example.com",
         ("mcp_server", ids["mcp"]): None,
         ("schedule", ids["schedule"]): None,
         ("secret", "crm_token"): "boss@example.com",
@@ -89,7 +96,7 @@ def test_the_tenant_filter_and_the_unfiltered_read(engine, tenants):
     _seed(engine, a, "a@example.com")
     _seed(engine, b, "b@example.com")
     catalog = RunStoreCatalog(engine)
-    assert {r.tenant_id for r in catalog.entries(a)} == {a} and len(catalog.entries(a)) == 9
+    assert {r.tenant_id for r in catalog.entries(a)} == {a} and len(catalog.entries(a)) == 10
     assert {a, b} <= {r.tenant_id for r in catalog.entries()}
     assert catalog.entries(f"no_such_{uuid4().hex}") == []
 

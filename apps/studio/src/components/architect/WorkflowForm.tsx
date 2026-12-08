@@ -69,11 +69,11 @@ const alertClass = "rounded-md border border-destructive/30 bg-destructive/10 p-
 const NO_PROBLEMS: StepProblems = { byStep: {}, general: [] };
 
 const KIND_LABELS = {
-  agent: "Agent", parallel: "Parallel", tool: "Tool", workflow: "Workflow", sleep: "Sleep", foreach: "For each", loop: "Loop",
+  agent: "Agent", parallel: "Parallel", tool: "Tool", mcp_tool: "MCP tool", workflow: "Workflow", sleep: "Sleep", foreach: "For each", loop: "Loop",
   approval: "Approval", input: "Input", todo: "Open item", branch: "Branch",
 } as const;
 /** The kinds a person may add (a todo only comes from an import; a branch only from a draft). */
-const ADDABLE = ["agent", "parallel", "tool", "workflow", "sleep", "foreach", "loop", "approval", "input"] as const;
+const ADDABLE = ["agent", "parallel", "tool", "mcp_tool", "workflow", "sleep", "foreach", "loop", "approval", "input"] as const;
 
 function browserTimezone(): string {
   try {
@@ -169,6 +169,48 @@ function Problems({ messages }: { messages: readonly string[] | undefined }) {
 
 const CREATE_ACTION = ["create"] as const;
 const EDIT_ACTIONS = ["edit", "publish"] as const;
+
+/** An MCP tool step's fields: the server, one of its tools, and the arguments. A server or tool that is not in the
+ *  options stays selected, marked as not available; a step may be saved without a server (it cannot go live so). */
+function McpToolFields({ row, servers, placeholders, error, onChange }: {
+  row: Extract<WfRow, { kind: "mcp_tool" }>;
+  servers: NonNullable<WfOptions["mcp_servers"]>;
+  placeholders: readonly string[];
+  error: string | undefined;
+  onChange: (patch: { server?: string; tool?: string; paramsText?: string }) => void;
+}) {
+  const known = servers.find((s) => s.id === row.server);
+  const tools = known?.tools ?? [];
+  return (
+    <>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="space-y-1">
+          <label htmlFor={`${row.key}-server`} className={labelClass}>MCP server</label>
+          <Select id={`${row.key}-server`} value={row.server} onValueChange={(server) => onChange({ server, tool: servers.find((s) => s.id === server)?.tools.includes(row.tool) ? row.tool : "" })} className={field}>
+            <option value="">Choose a server</option>
+            {servers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            {row.server && !known ? <option value={row.server}>{row.server} (not available)</option> : null}
+          </Select>
+        </div>
+        <div className="space-y-1">
+          <label htmlFor={`${row.key}-tool`} className={labelClass}>Tool</label>
+          <Select id={`${row.key}-tool`} value={row.tool} onValueChange={(tool) => onChange({ tool })} className={field}>
+            <option value="">Choose a tool</option>
+            {tools.map((t) => <option key={t} value={t}>{t}</option>)}
+            {row.tool && !tools.includes(row.tool) ? <option value={row.tool}>{row.server ? `${row.tool} (not available)` : row.tool}</option> : null}
+          </Select>
+        </div>
+      </div>
+      <div className="space-y-1">
+        <label htmlFor={`${row.key}-params`} className={labelClass}>Parameters</label>
+        <textarea id={`${row.key}-params`} value={row.paramsText} onChange={(e) => onChange({ paramsText: e.target.value })} rows={3} spellCheck={false} placeholder='{"title": "{{previous}}"}' className={`${field} font-mono`} />
+        <p className="text-caption text-muted-foreground">The tool&apos;s arguments as a JSON object. A value that uses a placeholder is exactly that placeholder: {placeholders.join(", ")}.</p>
+        <Problems messages={error ? [error] : undefined} />
+      </div>
+      <p className="text-caption text-muted-foreground">The step runs as published, without asking each time. Put an approval step before it when a person should decide.</p>
+    </>
+  );
+}
 
 /** The `agents` of an `agent_not_published` refusal (`slug`, or `id`, is what a step names). */
 function refusedAgents(list: unknown): { slug: string; name: string; agentId?: string }[] {
@@ -455,6 +497,10 @@ export function WorkflowForm({ options, agents, initial, onSaved, onReload }: Wo
                       <Problems messages={paramErrors[row.key] ? [paramErrors[row.key]] : undefined} />
                     </div>
                   </>
+                ) : null}
+
+                {row.kind === "mcp_tool" ? (
+                  <McpToolFields row={row} servers={options.mcp_servers ?? []} placeholders={placeholdersFor(rowSteps, index)} error={paramErrors[row.key]} onChange={(patch) => patchRow(row.key, patch as Partial<WfRow>)} />
                 ) : null}
 
                 {row.kind === "workflow" ? (

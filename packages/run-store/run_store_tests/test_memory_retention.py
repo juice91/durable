@@ -23,7 +23,16 @@ import pytest
 from sqlalchemy import text
 
 from eap_db.testing import SCHEMA_ENV
-from eap_run_store import RETENTION_KINDS, Base, MemoryStore, RetentionBatch, RunStore, TurnText
+from eap_run_store import (
+    RETENTION_KINDS,
+    Base,
+    MemoryStore,
+    RecordWriter,
+    RetentionBatch,
+    RunStore,
+    SharedMemoryStore,
+    TurnText,
+)
 
 from .test_knowledge_store import vec
 from .test_knowledge_store_concurrency import interleave
@@ -525,12 +534,18 @@ FORGET_COVERAGE = {
     "memory_observations": "conversation_id = ANY(CAST(:convs AS text[]))",
     "message_embeddings": "resource_id = :rid OR conversation_id = ANY(CAST(:convs AS text[]))",
     "memory_forget_watermarks": "conversation_id = ANY(CAST(:convs AS text[]))",
+    # Shared memory (0064): records written from the resource's conversations, or about it.
+    "memory_records": "resource_id = :rid OR subject = :rid OR conversation_id = ANY(CAST(:convs AS text[]))",
 }
 # Kept by design as the audit and cost record, with their text removed (checked separately).
 AUDIT_KEPT = {"runs", "audit_log",  # audit_log: the platform audit trail (IAM P0b): ids and outcomes, no text; it names a resource_id of any kind
               # Run subscriptions (0049): which conversation a workflow wakes, and the ledger of what was delivered.
               # Ids, statuses and reason codes only; a subscription of a deleted conversation disables itself.
-              "run_subscriptions", "run_subscription_deliveries"}
+              "run_subscriptions", "run_subscription_deliveries",
+              # The resource link outbox (0063): platform resource ids, delivered and removed within seconds; no text.
+              "authz_link_outbox",
+              # Shared memory stores (0064): the resource itself (name, description, model); its records are covered.
+              "memory_stores"}
 
 _MEMORY_TABLES_SQL = """
 SELECT t.table_name FROM information_schema.tables t
@@ -602,6 +617,14 @@ def test_forget_resource_covers_every_memory_table(store, runs, engine, tenant, 
             "INSERT INTO memory_forget_watermarks (tenant_id, conversation_id, forgotten_through_turn)"
             " VALUES (:t, :c, 1), (:t, :k, 1)"), {"t": tenant, "c": c2, "k": keep})
     run_ids = [run_of(engine, tenant, c1, 1), run_of(engine, tenant, c1, 2), run_of(engine, tenant, c2, 1)]
+    shared = SharedMemoryStore(engine)
+    facts = shared.create(tenant, name="facts", embedding_model="test:hash768", dimensions=768)
+    # (c2's earlier watermark makes a write from its first turn a no-op, so that one is about ana instead)
+    for writer, conv, subject in ((agent, c1, None), (other, None, "ana"), (agent, None, "bob")):
+        shared.remember(
+            tenant, facts["id"], content="a fact", embedding=[1.0] * 768, embedding_model="test:hash768",
+            writer=RecordWriter("agent", writer), idempotency_key=uuid.uuid4().hex, subject=subject,
+            run_id=None if conv is None else run_of(engine, tenant, conv, 1))
     params = {"rid": "ana", "convs": [c1, c2]}
     for table, where in FORGET_COVERAGE.items():
         assert rows(engine, table, tenant, where, **params) > 0, f"nothing planted in {table}"

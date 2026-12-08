@@ -172,6 +172,18 @@ def test_a_failing_registry_degrades_its_layers_and_the_rest_still_builds():
     assert "do not claim any capability is present" in block
 
 
+def test_the_context_carries_studios_address_when_the_deployment_sets_it(monkeypatch):
+    service = SystemContextService(registry(), reads())
+    monkeypatch.setenv("EAP_STUDIO_URL", "https://studio.example.test/")
+    layers = asyncio.run(service.build(VIEWER))
+    assert layers.studio_url == "https://studio.example.test/"
+    assert "Studio for this platform is at https://studio.example.test." in render_block("p", "v", layers).text
+    assert asyncio.run(service.context(VIEWER))["studio_url"] == "https://studio.example.test/"  # what system.context answers
+    monkeypatch.delenv("EAP_STUDIO_URL")
+    unset = asyncio.run(service.build(VIEWER))
+    assert unset.studio_url is None and "Studio for this platform" not in render_block("p", "v", unset).text
+
+
 def test_a_failing_tenant_read_degrades_only_the_tenant_layer():
     def boom(t):
         raise RuntimeError("db down")

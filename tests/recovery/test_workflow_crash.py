@@ -1025,3 +1025,80 @@ def test_w7_kill_during_mcp_tool_call_inside_a_workflow(
         "W7 after_tool_call inside a workflow agent step's MCP call: needs_attention once, "
         "child needs_attention once, server called once, no request after recovery"
     )
+
+
+# --------------------------------------------------------------------------- W8: the mcp_tool step
+
+
+def mcp_step_spec(agent_id: str, tool: str) -> dict[str, Any]:
+    """act (mcp_tool on the server `orders`) -> done (agent, reading what the tool answered)."""
+    return {
+        "name": "MCP tool step",
+        "input_schema": Q_SCHEMA,
+        "start": "act",
+        "steps": [
+            {"id": "act", "type": "mcp_tool", "server": "orders", "tool": tool,
+             "input": {"order_id": {"$ref": "input.q"}}, "next": "done"},
+            {"id": "done", "type": "agent", "agent_id": agent_id, "input": {"prompt": "done"}},
+        ],
+    }
+
+
+_W8_DONE = ["start", "step:act:started", "step:act:completed", "step:done:started", "step:done:completed", "end"]
+_W8_UNKNOWN = ["start", "step:act:started", "step:act:failed", "end"]
+
+
+@pytest.mark.parametrize(
+    ("crash_at", "event_key", "read_only", "calls_at_kill", "status", "calls"),
+    [
+        ("workflow_mid_step", "step:act:started", False, 0, "completed", 1),
+        ("before_mcp_tool_call", "step:act:call", False, 0, "needs_attention", 0),
+        ("after_mcp_tool_call", "step:act:call", False, 1, "needs_attention", 1),
+        ("workflow_mid_step", "step:done:started", False, 1, "completed", 1),
+        ("after_mcp_tool_call", "step:act:call", True, 1, "completed", 2),
+    ],
+    ids=["before-the-step", "reserved-not-sent", "answered-not-recorded", "after-the-step", "read-only-called-again"],
+)
+def test_w8_kill_around_a_workflow_mcp_tool_step(
+    harness: Harness, report: Callable[[str], None], crash_at: str, event_key: str, read_only: bool,
+    calls_at_kill: int, status: str, calls: int,
+) -> None:
+    """kill -9 around an `mcp_tool` step. A tool that does not declare itself read-only is on the side-effect
+    ledger: once reserved it is never sent again (needs_attention), even if nothing had left yet. A read-only
+    tool is called again."""
+    from test_mcp_safety import LocalMcpServer, secrets_env
+
+    h = harness
+    env = {**WF_ENV, **secrets_env()}
+    tool = "lookup_order" if read_only else "cancel_order"
+    with LocalMcpServer(read_only={"lookup_order"}) as server:
+        h.start_api(extra_env=env)
+        created = h.client.post("/api/v1/mcp-servers", json={"name": "orders", "url": server.url}, headers=h.headers)
+        assert created.status_code == 201, created.text
+        agent_id = h.create_published_agent(ECHO_SPEC)
+        workflow_id = h.create_published_workflow(mcp_step_spec(agent_id, tool))
+        first = h.start_worker("worker1-crashing", crash_at=crash_at, event_key=event_key, extra_env=env)
+        run_id = start_run(h, workflow_id)
+        assert first.wait_exit() == 137, first.log()[-4000:]
+        assert h.crash_marker.exists() and f"EAP_CRASH_AT={crash_at} reached" in first.log()
+        assert server.call_count(tool) == calls_at_kill
+        before = h.events(run_id)
+        assert "end" not in _keys(before) and h.run_row(run_id)["status"] == "running"
+
+        h.start_worker("worker2-recovering", extra_env=env)
+        done = status == "completed"
+        facts = assert_exactly_once(
+            h, run_id, status=status, agent_steps=["done"] if done else [], tickets=0, calls=0,
+            keys=_W8_DONE if done else _W8_UNKNOWN, reconnect_from=before[-1].seq,
+        )
+        time.sleep(0.5)  # a re-send would POST tools/call again within ~250 ms
+        assert server.call_count(tool) == calls and server.tool_call_posts.count(tool) == calls
+        assert h.side_effect_states() == ([] if read_only else ["completed" if done else "reserved"])
+
+    if not done:
+        failed = next(e for e in facts["events"] if e.event_key == "step:act:failed").data
+        assert failed["error_code"] == "side_effect_outcome_unknown" and failed["status"] == "needs_attention"
+    report(
+        f"W8 {crash_at} at {event_key}{' (read-only)' if read_only else ''}: {status} once, "
+        f"server calls={calls}, side_effects={h.side_effect_states()}"
+    )

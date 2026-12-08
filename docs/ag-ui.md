@@ -432,7 +432,8 @@ message, responseSchema, expiresAt}`. Before a tool-call interrupt you always ge
   for someone who may decide it; once decided, any caller that may run the thread can resume it to read the
   continuation.
 - Every open interrupt of the thread must be answered (`resume_missing_interrupt`), and a run that
-  carries `resume` may not carry a new user message or tool results (`resume_with_input`).
+  carries `resume` may not carry a new user message or tool results (`resume_with_input`); the other
+  way round, new input without `resume` while an approval is open is `interrupts_open`.
 - The decision is recorded once; the run streams `CUSTOM pydanticos.approval_decided`, then the
   same durable run continues (an approved tool runs once, on the server). A decision made
   meanwhile in Studio's Approvals inbox or by REST wins, and a late resume is still accepted.
@@ -441,8 +442,14 @@ message, responseSchema, expiresAt}`. Before a tool-call interrupt you always ge
   The server drops a tool message whose `toolCallId` is the call of a tool-call interrupt answered
   in the same request; the resume entry alone decides, and the body's fingerprint is the same with
   or without it. A `tool` message for any other call is read as usual.
-- A client without interrupt support that just sends a new message while an approval is open gets
-  the interrupt again, and nothing is recorded. It can be approved in Studio or by REST
+- **A new message while an approval is open is refused.** An agent thread whose latest turn waits for an
+  approval does not take new input: a request without `resume` that carries a new user message or tool
+  results is 422 `interrupts_open` (loc `messages`), and nothing is recorded or decided. Answer the
+  approval first (a `resume`, Studio or REST), then send the message. A turn that is waiting for the
+  previous turn is never recorded over an approval that turn opens: it ends with
+  `RUN_ERROR previous_turn_running`, and the message is sent again after the answer.
+- A client without interrupt support that re-POSTs only what it already sent (no new message) while an
+  approval is open gets the interrupt again, and nothing is recorded. It can be approved in Studio or by REST
   (`POST /api/v1/runs/{id}/tool-approvals/{toolCallId}/approve|deny`,
   `POST /api/v1/runs/{id}/steps/{stepId}/approve|reject`); the attach route then shows the
   continuation. `CUSTOM pydanticos.approval_required` announces each interrupt for such clients.

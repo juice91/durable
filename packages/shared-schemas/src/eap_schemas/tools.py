@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal, get_args
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from eap_schemas import settings as platform_settings
+from eap_schemas.memory import DEFAULT_SHARED_RECALL_K, MAX_SHARED_RECALL_K
 from eap_schemas.http_request import HTTP_REQUEST_SECRET_ARGS, HTTP_REQUEST_TOOL_ID, HTTP_REQUEST_UNSAFE_TOOL_ID
 from eap_schemas.secrets import SecretArguments
 
@@ -535,7 +536,10 @@ _HTTP_OPTIONS_TEXT = (
     'max_age_hours, include_terms, exclude_terms, exclude_urls, label} runs feed.parse over the text, e.g. '
     '{max_items: 10, exclude_urls: ["https://example.com/already-posted"]}. The result keeps status, ok, headers '
     "and elapsed_ms and adds reduced {kind, input_bytes}. A failed reduction is that tool's own {error: {code}} "
-    'with request {status} alongside; two reducers are {error: {code: reducer_conflict}}'
+    'with request {status} alongside; two reducers are {error: {code: reducer_conflict}}. AT PROTOCOL: '
+    'com.atproto.repo.putRecord replaces the whole record, so to change an existing one read it with '
+    'com.atproto.repo.getRecord, keep every field of its value, change only what was asked and send swapRecord '
+    'with the cid just read'
 )
 
 
@@ -778,7 +782,8 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         description=(
             "Run a JMESPath expression (at most 500 characters) over any JSON data (at most 1 MiB) and return "
             "{result}; a missing path is a null result. Projections, filters, pipes and multiselect hashes work: "
-            "items[?id=='c3'] | [0], {links: feed[].uri}. Pure. Errors: expression_invalid, result_too_large "
+            "items[?id=='c3'] | [0], {links: feed[].uri}. Inside a filter or projection a name is the element's, not the "
+            "data's: root() is the whole data, e.g. p[?!contains(root().seen, uri)]. Pure. Errors: expression_invalid, result_too_large "
             "(over 256 KiB)"
         ),
         side_effect=False,
@@ -1016,9 +1021,17 @@ RETRIEVE_TOOL_NAME = "retrieve"
 UPDATE_WORKING_MEMORY_TOOL_NAME = "update_working_memory"
 OUTPUT_TOOL_NAME = "final_result"
 VIEW_KNOWLEDGE_IMAGE_TOOL_NAME = "view_knowledge_image"
+# Shared memory stores (docs/memory/shared-memory.md): offered to an agent that attaches stores (`memory.shared`); the
+# two writing tools only when one of them is `read_write`.
+RECALL_SHARED_MEMORY_TOOL_NAME = "recall_shared_memory"
+REMEMBER_SHARED_MEMORY_TOOL_NAME = "remember_shared_memory"
+FORGET_SHARED_MEMORY_TOOL_NAME = "forget_shared_memory"
+SHARED_MEMORY_TOOL_NAMES: frozenset[str] = frozenset(
+    {RECALL_SHARED_MEMORY_TOOL_NAME, REMEMBER_SHARED_MEMORY_TOOL_NAME, FORGET_SHARED_MEMORY_TOOL_NAME}
+)
 RESERVED_TOOL_NAMES: frozenset[str] = frozenset(
     {RETRIEVE_TOOL_NAME, UPDATE_WORKING_MEMORY_TOOL_NAME, OUTPUT_TOOL_NAME, VIEW_KNOWLEDGE_IMAGE_TOOL_NAME}
-)
+) | SHARED_MEMORY_TOOL_NAMES
 KNOWLEDGE_SEARCH_TOOL_ID = "knowledge.search"
 MAX_SEARCH_QUERY_CHARS = 2000
 
@@ -1063,6 +1076,39 @@ class KnowledgeSearchInput(BaseModel):
         return None if checked is None else {k: list(v) if isinstance(v, tuple) else v for k, v in checked.items()}
 
 
+# The hidden tool behind recall from outside an agent run (the recall API and `memory.recall` over MCP; tool runs only).
+SHARED_MEMORY_SEARCH_TOOL_ID = "memory.search"
+
+
+class SharedMemorySearchInput(BaseModel):
+    """Input of the hidden ``memory.search`` tool. The tenant always comes from the run, never from this input; the
+    store has checked the form of `subject`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    store_id: str
+    query: str = Field(min_length=1, max_length=MAX_SEARCH_QUERY_CHARS)
+    k: int = Field(default=DEFAULT_SHARED_RECALL_K, ge=1, le=MAX_SHARED_RECALL_K)
+    subject: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("store_id")
+    @classmethod
+    def _uuid(cls, value: str) -> str:
+        import uuid
+
+        try:
+            return str(uuid.UUID(value))
+        except ValueError:
+            raise ValueError("store_id must be a UUID") from None
+
+    @field_validator("query")
+    @classmethod
+    def _query(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("query must not be blank")
+        return value
+
+
 # Hidden platform tools: registered in the worker for tool runs only, never in TOOL_DECLARATIONS
 # (so never in the tool catalog, the agent tool picker or a workflow tool step), and refused in an
 # agent spec's `tools` at publish and at run time.
@@ -1077,7 +1123,21 @@ KNOWLEDGE_SEARCH_DECLARATION = ToolDeclaration(
     external_idempotent=False,
     input_model=KnowledgeSearchInput,
 )
-HIDDEN_TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {KNOWLEDGE_SEARCH_TOOL_ID: KNOWLEDGE_SEARCH_DECLARATION}
+SHARED_MEMORY_SEARCH_DECLARATION = ToolDeclaration(
+    id=SHARED_MEMORY_SEARCH_TOOL_ID,
+    title="Shared memory recall",
+    summary="Recalls records of one shared memory store, for the recall API.",
+    category="knowledge",
+    usable_in="both",
+    description="Recall records of one shared memory store of the tenant (the recall API and memory.recall over MCP)",
+    side_effect=False,
+    external_idempotent=False,
+    input_model=SharedMemorySearchInput,
+)
+HIDDEN_TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
+    KNOWLEDGE_SEARCH_TOOL_ID: KNOWLEDGE_SEARCH_DECLARATION,
+    SHARED_MEMORY_SEARCH_TOOL_ID: SHARED_MEMORY_SEARCH_DECLARATION,
+}
 
 
 # `http.request_unsafe` exists only while the operator lists hosts for it. Every list, picker and publish check asks

@@ -155,6 +155,7 @@ class ExternalRunService:
             raise Forbidden("this external client is disabled", code="client_disabled")
         current = principal.model_copy(update={
             "scopes": frozenset(record.scopes), "agent_ids": record.agent_ids, "workflow_ids": record.workflow_ids,
+            "memory_store_ids": record.memory_store_ids,
         })
         return Caller(current, client)
 

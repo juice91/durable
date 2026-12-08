@@ -43,6 +43,12 @@ export function SkipLink() {
  * raised main card with an 8 px gap around it (none below 768 px). Below 1024 px the sidebar becomes
  * a top bar plus a drawer. The route side panel, when a page opens one, sits right of the card.
  * Mounts the app-wide TooltipProvider and Toaster once.
+ *
+ * The document never scrolls. Each scroll container of the frame (main card, side panel body,
+ * sidebar nav) is `relative`: otherwise `sr-only` and other absolute elements escape its overflow
+ * and, below the fold, make the document scrollable, so the whole frame moves. The shell is a
+ * second guard for anything outside those containers: `overflow-clip` (not `hidden`, which
+ * `scrollIntoView` and focus can still scroll).
  */
 export function AppShell({ children }: { children: React.ReactNode }) {
   useCopyShortcut();
@@ -51,7 +57,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <FrameProvider>
         <SidePanelProvider>
           <SkipLink />
-          <div data-testid="app-shell" className="flex h-dvh min-h-0 flex-col bg-canvas text-foreground lg:flex-row">
+          <div data-testid="app-shell" className="relative flex h-dvh min-h-0 flex-col overflow-clip bg-canvas text-foreground lg:flex-row">
             <MobileTopBar />
             <Sidebar />
             <div className="flex min-h-0 min-w-0 flex-1 gap-2 md:p-2 lg:pl-0">
@@ -59,7 +65,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 id={MAIN_ID}
                 tabIndex={-1}
                 data-testid="main-card"
-                className="min-h-0 min-w-0 flex-1 overflow-auto bg-surface outline-none md:rounded-lg md:border md:border-border md:shadow-raised"
+                className="relative min-h-0 min-w-0 flex-1 overflow-auto bg-surface outline-none md:rounded-lg md:border md:border-border md:shadow-raised"
               >
                 {children}
               </main>

@@ -132,6 +132,7 @@ class ConversationService(AccessBound):
         title: str | None,
         conversation_id: uuid.UUID | None,
         resource_id: str | None,
+        oauth_grant_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """`(conversation as the API shows it, created)`: created is False when the tenant already has this
         client-supplied conversation_id (with the same resource_id; 409 for a different one).
@@ -156,7 +157,9 @@ class ConversationService(AccessBound):
         resource = resource_id if resource_id is not None else default_resource_id(user_id)
         try:
             conv, created = self.run_store.create_conversation(
-                tenant_id, agent_id, title, conversation_id, resource_id=resource
+                tenant_id, agent_id, title, conversation_id, resource_id=resource,
+                # Only a conversation of an MCP OAuth grant names it (a store without the column never sees the argument).
+                **({} if oauth_grant_id is None else {"oauth_grant_id": oauth_grant_id}),
             )
         except ConversationResourceConflict:  # a subclass of ConversationIdConflict: caught first
             raise Conflict(
@@ -195,6 +198,14 @@ class ConversationService(AccessBound):
         runs = self.run_store.list_turns(tenant_id, conversation_id)
         chat = self.run_store.chat_usage(tenant_id, [r["id"] for r in runs])
         return {**conversation_json(conv), "runs": [run_json(r, chat.get(str(r["id"]))) for r in runs]}
+
+    def owner_of(self, tenant_id: str, conversation_id: uuid.UUID | str) -> tuple[str, str | None]:
+        """`(agent id, OAuth grant id or None)` of a conversation the caller may read: whom a chat product connected by
+        OAuth may continue it as (the MCP `agent.chat` of the `architect` scope)."""
+        conv = self.require_conversation(tenant_id, conversation_id)
+        self._agent("read", conv["agent_id"])
+        grant = conv.get("oauth_grant_id")
+        return str(conv["agent_id"]), None if grant is None else str(grant)
 
     def rename(self, tenant_id: str, conversation_id: uuid.UUID, title: str) -> dict[str, Any]:
         if self._access is not None:

@@ -54,6 +54,7 @@ MAX_PER_ITEM = 100
 MAX_NESTING = 4  # loops inside loops
 MAX_AGENTS = 20
 MAX_NOTES = 200
+UNBOUND = "mcp_server_unbound"  # an `mcp_tool` step whose server a person has to choose
 COSMETIC = frozenset({"noOp", "stickyNote"})
 _ANY_MODEL = AllowlistModel(id="import:none", provider="import")
 PLACEHOLDER = re.compile(r"\{\{ ((?:input|steps|loop)[A-Za-z0-9_.-]*) \}\}")
@@ -167,6 +168,21 @@ class Context:
             self.warn("tool_not_offered", step_id, node_type, tool)
             return self.todo(node_type, "unmapped_node", step_id)
         return {"kind": "tool", "id": step_id, "tool": tool, "params": params, **extra}
+
+    def mcp_tool(
+        self, step_id: str, tool: str, params: dict[str, Any], node_type: str, service: str, **extra: Any
+    ) -> dict[str, Any]:
+        """An `mcp_tool` step for a node that names its tool. No server of the file travels: a person chooses one,
+        and until then the open item stands and publishing is refused."""
+        self.open_items.append(OpenItem(code=UNBOUND, step_id=step_id, source_node_type=node_type))
+        self.connect("mcp_server", service, step_id)
+        return {"kind": "mcp_tool", "id": step_id, "tool": tool, "params": params, **extra}
+
+    def tool_name(self, value: Any) -> str | None:
+        """A tool name the file writes out, as a step may hold it; None for an expression or anything unusual."""
+        if not isinstance(value, str) or len(value) > 128:
+            return None
+        return value if self.clean.identifier(value, "") == value and value else None
 
     def agent(self, instructions: str, *, tools: Iterable[str] = (), schema: dict[str, Any] | None = None,
               memory: bool = False, node_type: str, step_id: str) -> str:
@@ -606,7 +622,7 @@ def bundle(context: Context, workflows: list[ArchitectWorkflowSpec]) -> ImportBu
         StepSource(source_node_type=s.source_node_type, step_id=s.step_id if s.step_id in present or not workflows else None)
         for s in context.sources
     )
-    gaps = {i.step_id for i in open_items}
+    gaps = {i.step_id for i in open_items if i.code != UNBOUND}  # a step that only lacks its server is mapped
     # a source node maps when it left no open item: a step, an agent, or a trigger or pass-through that needs none
     mapped = any(s.source_node_type.rsplit(".", 1)[-1] not in COSMETIC and s.step_id not in gaps for s in sources)
     if open_items and not mapped:

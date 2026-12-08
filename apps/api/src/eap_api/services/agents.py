@@ -37,6 +37,7 @@ from eap_run_store.agent_checks import (  # noqa: F401 - re-exported: the API's 
     cost_cap_warnings as _cost_cap_warnings,
     cost_cap_zero_reason,
     draft_hash,
+    publish_problems,
     publish_warnings,
     validate_stored_draft,
 )
@@ -343,6 +344,22 @@ class AgentService(AccessBound):
         )
         agent = self.tenant_agent(tenant_id, agent_id)
         return self._shape(agent), agent.revision
+
+    def draft_refusals(self, tenant_id: str, agent_id: uuid.UUID | str) -> list[str]:
+        """What publishing the draft would be refused for, as warnings that say how to fix it (a draft is saved
+        anyway). Empty for a draft that would publish."""
+        draft = self.tenant_agent(tenant_id, agent_id).draft_spec
+        if draft is None:
+            return []
+        spec = AgentSpec.model_validate(draft)
+        found = publish_problems(self.db.connection(), tenant_id, spec, agent_id=str(agent_id))
+        return [
+            p.warning(
+                f"remove model_settings.{p.setting} from the draft or choose a model that accepts it, and save again."
+                if p.setting else "change the draft so that this no longer holds and save it again."
+            )
+            for p in found
+        ]
 
     # -- versions ----------------------------------------------------------------------------------
 

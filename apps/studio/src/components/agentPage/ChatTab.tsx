@@ -67,6 +67,7 @@ import {
 } from "@/components/chat/agUiChat";
 import type { AgUiApprovalLookups } from "@/components/chat/AgUiApprovals";
 import { ApprovalCard } from "@/components/approvals/ApprovalCard";
+import { WaitingCard } from "@/components/chat/waitingCards";
 import type { ToolDecisionEntry } from "@/components/chat/messageParts";
 import { toolCallInfoKey as decisionKey } from "@/components/chat/toolCalls";
 import type { ToolDecision } from "@/components/chat/turnCapabilities";
@@ -1408,7 +1409,7 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
       details: (runId, toolCallId) => {
         const turn = byRun.get(runId);
         const approval = turn ? toolApprovals(turn.events).find((item) => item.toolCallId === toolCallId) : undefined;
-        return approval ? { toolName: approval.toolName, args: approval.args, deadline: approval.deadline, summary: approval.summary ?? null } : null;
+        return approval ? { toolName: approval.toolName, args: approval.args, deadline: approval.deadline, summary: approval.summary ?? null, refusal: approval.refusal ?? null } : null;
       },
       decision: (runId, toolCallId) => {
         const turn = byRun.get(runId);
@@ -1544,6 +1545,11 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
 
   const latest = turns.length > 0 ? turns[turns.length - 1] : null;
   const status = latest ? effectiveTurnStatus(latest.displayStatus, latest.events) : undefined;
+  // A turn that starts to wait for a person: the conversation list is read again, so that it says so too.
+  const waitingForPerson = status === "waiting_approval";
+  useEffect(() => {
+    if (waitingForPerson) refreshRail();
+  }, [refreshRail, waitingForPerson]);
   // The suggested replies of the latest turn, once it has completed: any newer turn replaces them.
   const quickReplies = useMemo<QuickReplyOffer | null>(() => {
     if (!latest || status !== "completed") return null;
@@ -1782,12 +1788,13 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
               This turn was started with the native chat protocol. Its answer shows here when it ends.
             </p>
             {nativeWaiting.map((approval) => (
-              <ApprovalCard
-                subject={{ kind: "agent", id: agentId }}
-                key={approval.toolCallId}
-                approval={{ kind: "tool", runId: nativeFollow, toolCallId: approval.toolCallId, toolName: approval.toolName, args: approval.args, deadline: approval.deadline, summary: approval.summary ?? null }}
-                onRefresh={() => refreshTurn(nativeFollow, true)}
-              />
+              <WaitingCard key={approval.toolCallId}>
+                <ApprovalCard
+                  subject={{ kind: "agent", id: agentId }}
+                  approval={{ kind: "tool", runId: nativeFollow, toolCallId: approval.toolCallId, toolName: approval.toolName, args: approval.args, deadline: approval.deadline, summary: approval.summary ?? null, refusal: approval.refusal ?? null }}
+                  onRefresh={() => refreshTurn(nativeFollow, true)}
+                />
+              </WaitingCard>
             ))}
           </div>
         ) : null}

@@ -29,10 +29,13 @@ DETAIL_FIELDS = frozenset({
     "method", "route", "status", "name", "from", "to", "version", "decision", "scope", "role", "step_id", "tool", "count", "actor_email", "via_api_key", "reason",
     "client", "protocol", "export", "agent", "app", "provider", "capabilities",
     "format", "sha256", "workflows", "agents", "added", "removed",
+    "grant", "within_grace", "same_browser",
+    "changed", "redirect_uris", "previous_redirect_uris",
 })
 MAX_DETAIL_VALUE = 200
-# Fields that hold a list of names: a secret's full set of tags (16 of 64 characters) fits.
-LONG_DETAIL_VALUES = {"added": 1100, "removed": 1100}
+# Fields that hold a list of names: a secret's full set of tags (16 of 64 characters) fits. An OAuth client's redirect
+# URIs (at most 10, not secret) are kept whole up to a few hundred characters each.
+LONG_DETAIL_VALUES = {"added": 1100, "removed": 1100, "redirect_uris": 4000, "previous_redirect_uris": 4000}
 _CREDENTIAL = re.compile(r"(pos_[A-Za-z0-9_-]{8,}|Bearer\s+\S+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]{16,})")
 
 

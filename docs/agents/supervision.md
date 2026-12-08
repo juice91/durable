@@ -55,6 +55,34 @@ that someone else changed is not replaced until the person says so.
 The Architect cannot grant `workflows.manage` to an agent it creates, and it is not a workflow step. A person adds it,
 in the editor or through the API.
 
+## What a Bot is told
+
+An operator writes the job in the agent's instructions; the platform writes the facts. Every agent that lists
+`workflows.manage` gets one fixed block appended to its instructions at run time, so what it believes about the platform
+stays true as features land. The block is plain English, delimited by `<supervision_facts>` tags and carries a short
+version id (the first 12 characters of the SHA-256 of its text), and it says:
+
+- **What the Bot can do:** read (`workflows__list`, `get`, `runs`, `run_detail`, `schedule_list`) and change
+  (`save_draft`, `validate`, `run_now`, `ask_architect`, `schedule_pause`, `schedule_delete`); publishing and activating
+  a schedule wait for a person when the platform asks.
+- **What it cannot do:** create or change agents, decide an approval, see a running step's output before the step ends,
+  cancel a run.
+- **What the Architect can do:** draft and publish workflows and agents (a publish waits for a person) and test
+  expressions in the platform's JMESPath dialect; a workflow definition problem, a new agent or an unproven expression
+  goes to it with `workflows__ask_architect`, which saves drafts only.
+- **Where facts about runs come from:** only `workflows__runs` and `workflows__run_detail`. A failure, a timeout or a
+  provider outage is never asserted without a run record; a `model_provider`, `external_service` or `platform` failure is
+  [reported plainly and nothing is changed](#why-a-run-failed).
+- **Approvals belong to the person:** after a call that opens a card the Bot waits and never routes around it.
+- **The JMESPath filter-scope rule and `root()`:** a name inside `[?...]` or on the right of a projection is read from the
+  element, so a sibling key needs `root()` ([`json.query`](../tools/json-query.md#scope-inside-filters)).
+
+The text is a pure function of the installed release: no call to the control plane, no step or event, the same bytes for
+every worker of one image and on every replay. It is appended after the instructions (and after the Architect's own
+[platform facts](../architect.md#the-system-context-and-provenance) for an agent that has both), is never stored in
+`runs.messages`, and does not depend on the tenant. It cannot be switched off or edited per agent: put the Bot's job,
+tone and limits in its instructions, and leave the platform's facts to the platform.
+
 ## Who the tools act as
 
 The tools run in the worker and every call goes to the API, which decides it as the **starter of the run**. A run an

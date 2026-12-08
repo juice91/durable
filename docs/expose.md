@@ -124,14 +124,22 @@ spec:
 
 ## Paths that outside systems call
 
-Three paths authenticate by themselves and are off by default. If you put a sign-in gate in front of the whole host
+These paths authenticate by themselves and are off by default. If you put a sign-in gate in front of the whole host
 (an authenticating proxy, for example), let only these through it, and add a rate limit for them at the proxy.
 
 | Prefix | What authenticates it | Switch |
 |---|---|---|
 | `/api/v1/hooks/` | the HMAC signature of an [inbound webhook](webhooks.md) | `EAP_WEBHOOKS_ENABLED` |
 | `/api/v1/external/` | a `run` API key ([external access](external-access.md)) | `EAP_EXTERNAL_ACCESS_ENABLED` |
+| `/api/v1/mcp` | an API key, or an OAuth access token when MCP OAuth is on ([MCP control](mcp-control.md)) | `mcp` scope on the key; `EAP_MCP_OAUTH_ENABLED` for tokens |
+| `/api/v1/mcp-oauth/`, `/.well-known/oauth-protected-resource/`, `/.well-known/oauth-authorization-server/` | the OAuth protocol itself: a registered client with PKCE, or a short-code request (only a signed-in person approves) | `EAP_MCP_OAUTH_ENABLED` |
 | `/api/v1/oauth/callback` | a single-use state of a connect attempt a signed-in person started ([connected accounts](connected-accounts.md)); only browsers call it | `EAP_ACCOUNT_RETURN_URLS` |
+
+`/api/v1/mcp` and the OAuth paths are **operator-only** edge advice: a chat product reaches them from the internet, so
+open them at the proxy only when you turned MCP OAuth on, and rate-limit them there as well (the API also limits the
+OAuth routes per address, `EAP_MCP_OAUTH_REQUESTS_PER_IP_PER_MINUTE`). The two `/.well-known/` paths sit at the root of the
+origin and must reach the API: Studio's own rewrite forwards them when `EAP_API_INTERNAL_URL` is set at build time, and a
+proxy in front of Studio should route them to the `api` Service as it does `/api`.
 
 For webhooks set, in `deploy/k8s/configmap.yaml` or on the `api` Deployment:
 

@@ -5,6 +5,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useAgUiInterrupts, useAgUiSubmitInterruptResponses, type AgUiInterrupt, type AgUiResumeEntry } from "@assistant-ui/react-ag-ui";
 import { ApprovalCard } from "@/components/approvals/ApprovalCard";
 import { Button } from "@/components/ui/Button";
+import type { ApprovalRefusal } from "@/lib/approvalRefusal";
+import { WaitingCard } from "./waitingCards";
 import { toolInterruptTarget } from "./agUiChat";
 import type { ToolDecision } from "./turnCapabilities";
 
@@ -21,7 +23,7 @@ export const APPROVAL_POLL_MS = 5000;
 
 /** What the native data knows about a gated call (its card's arguments and deadline, a decision). */
 export interface AgUiApprovalLookups {
-  details: (runId: string, toolCallId: string) => { toolName: string; args: unknown; deadline: string | null; summary?: string | null } | null;
+  details: (runId: string, toolCallId: string) => { toolName: string; args: unknown; deadline: string | null; summary?: string | null; refusal?: ApprovalRefusal | null } | null;
   decision: (runId: string, toolCallId: string) => ToolDecision | null;
 }
 
@@ -164,7 +166,7 @@ export function AgUiApprovals({ lookups, onCount, onRefreshRun }: { lookups: AgU
         }
         const details = lookups.details(target.runId, target.toolCallId);
         return (
-          <div key={interrupt.id} className="my-2" data-testid="tool-approval-waiting" data-tool-call-id={target.toolCallId} data-interrupt-id={interrupt.id}>
+          <WaitingCard key={interrupt.id} className="my-2" data-testid="tool-approval-waiting" data-tool-call-id={target.toolCallId} data-interrupt-id={interrupt.id}>
             <ApprovalCard
               subject={agentId ? { kind: "agent", id: agentId } : null}
               approval={{
@@ -175,11 +177,12 @@ export function AgUiApprovals({ lookups, onCount, onRefreshRun }: { lookups: AgU
                 args: details?.args ?? {},
                 deadline: details?.deadline ?? interrupt.expiresAt ?? null,
                 summary: details?.summary ?? null,
+                refusal: details?.refusal ?? null,
               }}
               submit={async (decision, comment) => decide(interrupt.id, decision === "approve", comment)}
               onRefresh={() => onRefreshRun?.(target.runId)}
             />
-          </div>
+          </WaitingCard>
         );
       })}
       {error ? (

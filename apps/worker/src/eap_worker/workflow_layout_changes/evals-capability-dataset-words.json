@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "feature.evals' description gains the words dataset and test suite. A capability description is read live by the registry; an Architect run replays its recorded tool results and its recorded system-context step, so no recorded operation or value changes. The optional Studio line of the platform-facts block and the new instruction rules are built fresh by runs that start after the deploy."
+}

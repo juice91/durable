@@ -250,7 +250,7 @@ TEXT_CHECK_RULE_DESCRIPTIONS: dict[str, str] = {
     "verbatim_exempt": "What max_verbatim_run does not count as copying: quoted text, numbers, listed terms.",
 }
 HTTP_REDUCERS: dict[str, str] = {
-    "response_query": "Reduce a JSON response to the result of a JMESPath expression (as json.query).",
+    "response_query": "Reduce a JSON response to the result of a JMESPath expression (as json.query; root() is the whole body).",
     "extract_html": "Reduce an HTML response to its article text or its links (as html.extract).",
     "parse_feed": "Reduce an RSS or Atom response to normalised feed items (as feed.parse).",
 }
@@ -459,7 +459,7 @@ def _trigger_and_feature_entries() -> list[CapabilityEntry]:
         ),
         CapabilityEntry(
             id="feature.evals", kind="feature", title="Evals",
-            description="Test suites, cases and scorers for agents and workflows, run against a published version.",
+            description="Test suites (also called datasets), cases and scorers for agents and workflows, run against a published version.",
             docs_ref="docs/evals.md",
         ),
     ]

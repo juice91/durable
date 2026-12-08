@@ -23,6 +23,7 @@ from eap_run_store import (
     AuditStore,
     ApprovalStore,
     EventLog,
+    McpOAuthStore,
     MetricsStore,
     RestoreQuiesceStore,
     RunStore,
@@ -423,6 +424,37 @@ def get_audit_store(request: Request) -> AuditStore:
 
 
 AuditStoreDep = Annotated[AuditStore, Depends(get_audit_store)]
+
+
+def mcp_oauth_store_of(app: Any) -> McpOAuthStore:
+    """The MCP OAuth store on the app's database engine, made once per app."""
+    return _lazy(app, "mcp_oauth_store", lambda: McpOAuthStore(database_engine_of(app)))
+
+
+def get_mcp_oauth_store(request: Request) -> McpOAuthStore:
+    return mcp_oauth_store_of(request.app)
+
+
+McpOAuthStoreDep = Annotated[McpOAuthStore, Depends(get_mcp_oauth_store)]
+
+
+def mcp_oauth_guard_of(app: Any, ip_per_minute: int) -> InboundGuard:
+    """The per-address limiter of the OAuth endpoints (authorize, token, revoke, consent lookups), made once per app."""
+    return _lazy(app, "mcp_oauth_guard", lambda: InboundGuard(ip_per_minute, shared=_rates(app, "mcp_oauth")))
+
+
+def get_mcp_oauth_guard(request: Request) -> InboundGuard:
+    from eap_api.mcp_oauth_settings import McpOAuthSettings
+
+    return mcp_oauth_guard_of(request.app, McpOAuthSettings.from_env().requests_per_ip_per_minute)
+
+
+McpOAuthGuardDep = Annotated[InboundGuard, Depends(get_mcp_oauth_guard)]
+
+
+def mcp_oauth_service_of(app: Any, factory: Callable[[], T]) -> T:
+    """The OAuth service, made once per app: it keeps the code-entry failure counters of this process."""
+    return _lazy(app, "mcp_oauth_service", factory)
 
 
 def get_member_write_lock(request: Request) -> MemberWriteLock:

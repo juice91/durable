@@ -193,7 +193,8 @@ def _plugins() -> list[Setting]:
         _deploy(s, "EAP_LOCAL_ADMIN_INITIAL_PASSWORD", "str", None, API,
                 "`localadmin`: the account's first password.", secret=True),
         _deploy(s, "EAP_LOCAL_ADMIN_TENANT", "str", "studio", API, "`localadmin`: the account's tenant."),
-        _deploy(s, "EAP_STUDIO_URL", "str", None, ("api", "studio"), "Where people reach Studio."),
+        _deploy(s, "EAP_STUDIO_URL", "str", None, ("api", "studio"),
+                "Where people reach Studio. The Architect is told this address, and `link.resolve` checks a pasted link's host against it."),
         _deploy(s, "EAP_ZITADEL_ISSUER", "str", None, BOTH, "`zitadel`: the public issuer, the exact `iss`."),
         _deploy(s, "EAP_ZITADEL_API_URL", "str", None, BOTH, "`zitadel`: where the API calls ZITADEL.",
                 default_note="the issuer"),
@@ -295,8 +296,9 @@ def _inbound() -> list[Setting]:
         _deploy(s, "EAP_EXTERNAL_ACCESS_ENABLED", "bool", False, API,
                 "[External agents](external-access.md) over MCP and A2A."),
         _deploy(s, "EAP_EXTERNAL_BASE_URL", "str", None, API,
-                "The public address external agents use, and where a provider sends a person back after "
-                "[connecting an account](design/connected-accounts.md)."),
+                "The public address external agents use, where a provider sends a person back after "
+                "[connecting an account](design/connected-accounts.md), and the public address of the MCP OAuth "
+                "authorization server."),
         _deploy(s, "EAP_ACCOUNT_RETURN_URLS", "str", None, API,
                 "Pages a connected-account sign-in may end on, `name=https://…` pairs, comma separated (for example "
                 "`studio=https://studio.example.com/settings/connected-accounts`). Unset: nobody can connect."),
@@ -390,6 +392,14 @@ def _workflows() -> list[Setting]:
                 maximum=MAX_RETENTION_DAYS, words=("keep", "off"), default_note="unset keeps it"),
         _deploy(s, "EAP_AUDIT_RETENTION_DAYS", "int", 400, BOTH, "Days of audit log kept.", minimum=1,
                 maximum=MAX_RETENTION_DAYS, words=("off",)),
+        _deploy(s, "EAP_DBOS_HISTORY_RETENTION_DAYS", "int", None, WORKER,
+                "Delete the durable [workflow history](configuration.md#workflow-history) of workflows that finished "
+                "more than this many days ago (`off` and `keep` delete nothing). Keep it no longer than your memory "
+                "retention.", minimum=1, maximum=MAX_RETENTION_DAYS, words=("keep", "off"),
+                default_note="unset keeps it"),
+        _deploy(s, "EAP_FORGET_SCRUBS_WORKFLOW_HISTORY", "bool", True, WORKER,
+                "Forgetting a person's memory, and deleting a conversation, also remove that text from the durable "
+                "[workflow history](configuration.md#workflow-history); `0` turns it off."),
         _deploy(s, "EAP_SCORING_JUDGE_DAILY_CALLS", "int", 500, BOTH,
                 "Daily cap per tenant on [LLM-judge scorers](evals.md#llm-judge-scorers-on-live-runs): calls (`0` is "
                 "off).", minimum=0),
@@ -418,6 +428,34 @@ def _mcp() -> list[Setting]:
                 default_note="the platform's own"),
         _deploy(s, "EAP_MCP_RUNNER_PYTHON_IMAGE", "str", None, BOTH, "Image that runs `pypi` packages.",
                 default_note="the platform's own"),
+    ]
+
+
+def _mcp_oauth() -> list[Setting]:
+    s = "MCP OAuth"
+
+    def count(name: str, default: int, description: str, minimum: int, maximum: int) -> Setting:
+        return _deploy(s, name, "int", default, API, description, minimum=minimum, maximum=maximum)
+
+    return [
+        _deploy(s, "EAP_MCP_OAUTH_ENABLED", "bool", False, API,
+                "Serve the OAuth authorization server for the MCP control endpoint ([MCP control](mcp-control.md)). "
+                "Needs `EAP_AUTH_MODE=production` and `EAP_EXTERNAL_BASE_URL`."),
+        _deploy(s, "EAP_MCP_OAUTH_MAX_SCOPES", "str", "mcp architect", API,
+                "The most a connection may be granted, a space-separated list of `mcp`, `architect` and `manage`. "
+                "A grant above it is narrowed on every request, and a client cannot be allowed to ask for more.",
+                members=("mcp", "architect", "manage")),
+        _deploy(s, "EAP_MCP_OAUTH_CLIENT_ADMINS", "str", None, API,
+                "Subjects (space separated) of the signed-in people who may register, list, edit, disable and delete OAuth clients, "
+                "which belong to the platform and not to a tenant. They must also be admins of their tenant. Unset: "
+                "nobody can, through the API.", default_note="nobody"),
+        count("EAP_MCP_OAUTH_ACCESS_TOKEN_SECONDS", 900, "Lifetime of an access token, in seconds.", 60, 3600),
+        count("EAP_MCP_OAUTH_REFRESH_IDLE_DAYS", 30, "A refresh token unused this many days stops working.", 1, 365),
+        count("EAP_MCP_OAUTH_GRANT_MAX_DAYS", 90, "A connection ends this many days after it was approved.", 1, 365),
+        count("EAP_MCP_OAUTH_MAX_GRANTS_PER_TENANT", 200, "Active connections one tenant may hold.", 1, 100_000),
+        count("EAP_MCP_OAUTH_USER_CODE_SECONDS", 600, "How long the short code of a connection request is valid.", 60, 3600),
+        count("EAP_MCP_OAUTH_REQUESTS_PER_IP_PER_MINUTE", 60,
+              "OAuth requests per client address a minute, before any credential is read (0: no limit).", 0, 100_000),
     ]
 
 
@@ -467,6 +505,16 @@ def _knobs() -> list[Setting]:
         _tuning("MCP servers", "EAP_MCP_RUNTIME_SWEEP_SCHEDULE", "str", "0 * * * * *", BOTH,
                 "How often idle managed servers are stopped (a cron, seconds first); `off` turns idle stop off. Set it "
                 "for both processes: the API tells Studio whether idle stop is on."),
+        _tuning("Agent runs", "EAP_WORKFLOW_HISTORY_SCRUB_TICK", "str", "*/30 * * * * *", WORKER,
+                "How often the recorded scrubs of forgotten text in the workflow history are carried out (a cron, "
+                "seconds first); `off` stops them, and the rows wait."),
+        _tuning("Identity and access", "EAP_IAM_LINK_OUTBOX_TICK", "str", "*/5 * * * * *", WORKER,
+                "How often the links and unlinks the database recorded for created and deleted resources are delivered "
+                "to the policy engine (a cron, seconds first); `off` turns delivery off, and the rows wait. Under a "
+                "policy that keeps no links (`openaccess`) they are only removed."),
+        _tuning("Identity and access", "EAP_IAM_LINK_RECONCILE_SCHEDULE", "str", "0 40 * * * *", WORKER,
+                "How often the links missing in the policy engine are added (a cron, seconds first; also once at "
+                "worker start); `off` turns it off. No effect under a policy that keeps no links (`openaccess`)."),
         _dev("Workflow timing", "EAP_WORKFLOW_HOUR_SECONDS", "float", 3600.0, WORKER,
              "Seconds per `timeout_hours` hour; tests shorten it (at least 0.1 is used).", above=0),
         _dev("Workflow timing", "EAP_APPROVAL_POLL_SECONDS", "float", 3600.0, WORKER,
@@ -477,7 +525,7 @@ def _knobs() -> list[Setting]:
 SETTINGS: tuple[Setting, ...] = tuple(
     setting
     for group in (
-        _core, _api_processes, _database, _access, _plugins, _models, _blobs, _inbound, _workflows, _mcp,
+        _core, _api_processes, _database, _access, _plugins, _models, _blobs, _inbound, _workflows, _mcp, _mcp_oauth,
         _observability, _compose, _knobs,
     )
     for setting in group()

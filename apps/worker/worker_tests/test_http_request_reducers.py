@@ -42,6 +42,17 @@ async def test_response_query_replaces_json_and_the_raw_body_is_not_recorded(wir
 
 
 @sync
+async def test_response_query_root_is_the_whole_body_after_drop_response_paths(wire):
+    answer(wire, json={"seen": ["u1", "u3"], "secret": "x", "items": [{"uri": "u1"}, {"uri": "u2"}, {"uri": "u3"}]})
+    out = await call(response_query={"expression": "items[?!contains(root().seen, uri)].uri"}, drop_response_paths=["/secret"])
+    assert out["json"] == ["u2"]
+    out = await call(response_query={"expression": "root()"}, drop_response_paths=["/secret"])
+    assert out["json"] == {"seen": ["u1", "u3"], "items": [{"uri": "u1"}, {"uri": "u2"}, {"uri": "u3"}]}
+    out = await call(response_query={"expression": "root(`1`)"})
+    assert out["error"]["code"] == "expression_invalid" and out["request"] == {"status": 200}
+
+
+@sync
 async def test_drop_response_paths_applies_before_the_query(wire):
     answer(wire, json={"a": {"secret": 1, "keep": 2}})
     out = await call(response_query={"expression": "a"}, drop_response_paths=["/a/secret"])

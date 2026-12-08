@@ -9,7 +9,7 @@ platform's stable error object `{error: {code, message}}`.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from fastapi import HTTPException
@@ -114,6 +114,8 @@ class Ctx:
 
     app: Any
     principal: AgUiPrincipal
+    # Ids and counts this call's audit record carries (mcp_control.audit). Never text.
+    audit: dict[str, str | int | list[str]] = field(default_factory=dict)
 
     @property
     def tenant_id(self) -> str:

@@ -44,6 +44,8 @@ from eap_schemas.architect import as_uuid
 from eap_schemas.evals import DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY, EvaluatorSpec
 from eap_schemas.models_policy import ModelPolicy
 from eap_schemas.run_queue import run_queue_target
+from eap_secrets.redaction import MASK_IN_INPUT, mask_in_input
+from eap_worker.preflight import Preflight, refused
 
 log = logging.getLogger("eap_worker.architect_evals")
 
@@ -281,6 +283,9 @@ def normalise_cases(
             return [], err
         if not isinstance(item.get("name"), str) or not item["name"].strip():
             return [], _error("invalid_case", "every case needs a name.")
+        for field in ("inputs", "expected", "metadata"):  # copied from a run the Architect read masked
+            if message := mask_in_input(item.get(field), field):
+                return [], _error(MASK_IN_INPUT, message, case=item["name"].strip())
         out.append(item)
     return out, None
 
@@ -460,24 +465,35 @@ def _scorer_detail(scorer: dict[str, Any]) -> str:
     return ""
 
 
-def approval_summary(engine: Engine, tenant_id: str, tool_id: str, args: dict[str, Any]) -> str:
-    """The pure summary with facts read now: the target's name, the suite's name and case count."""
+def approval_preflight(engine: Engine, tenant_id: str, tool_id: str, args: dict[str, Any]) -> Preflight:
+    """The pure summary with facts read now (the target's name, the suite's name and case count), and the refusal
+    when the target or the suite the call names is not there."""
     base = pure_summary(tool_id, args)
+
+    def no(err: dict[str, Any]) -> Preflight:
+        code, message = err["error"]["code"], err["error"]["message"]
+        return refused(f"{base} It would be refused: {message}", code, message)
+
     try:
         if tool_id == "architect.create_eval_suite":
             row, err = _resolve_target(engine, tenant_id, args.get("target"), args.get("id"))
             if err is not None:
-                return f"{base} It would be refused: {err['error']['message']}"
+                return no(err)
             kind = args["target"]
-            return f"Create test suite {args.get('name')!r} for {kind} {row['name']!r}." + (
-                f" ({args.get('description')})" if args.get("description") else "")
+            return Preflight(f"Create test suite {args.get('name')!r} for {kind} {row['name']!r}." + (
+                f" ({args.get('description')})" if args.get("description") else ""))
         suite, err = _suite(engine, tenant_id, args.get("suite_id"))
         if err is not None:
-            return f"{base} It would be refused: {err['error']['message']}"
+            return no(err)
+        if tool_id == "architect.add_eval_case":
+            _, err = normalise_cases(*(args.get(k) for k in ("name", "inputs", "expected", "metadata", "cases")))
+            if err is not None and err["error"]["code"] == MASK_IN_INPUT:
+                return no(err)
         label = f"suite {suite.name!r} ({suite.target_kind} {_target_name(engine, tenant_id, suite.target_kind, suite.target_id)!r})"
         base = base.replace(f"suite {args.get('suite_id')!r}", label)
         if tool_id == "architect.start_eval_run":
-            return f"{base[:-1]} ({suite.case_count} case{'s' if suite.case_count != 1 else ''}, {len(suite.evaluators)} scorers)."
+            return Preflight(
+                f"{base[:-1]} ({suite.case_count} case{'s' if suite.case_count != 1 else ''}, {len(suite.evaluators)} scorers).")
     except Exception:  # noqa: BLE001 - a summary is a courtesy; the pure one stands
         log.warning("architect eval approval summary failed tool=%s", tool_id, exc_info=True)
-    return base
+    return Preflight(base)

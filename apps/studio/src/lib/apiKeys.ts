@@ -25,6 +25,10 @@ export interface ApiKey {
   expires_at: string | null;
   revoked_at: string | null;
   last_used_at: string | null;
+  /** Set on the key behind a chat product's sign-in (MCP OAuth): not a key a person made, and it has no `pos_` secret. */
+  oauth_grant_id?: string | null;
+  /** How many live connections revoking this key ends (0 or 1: a connection has its own key). */
+  oauth_active_grants?: number;
 }
 
 /** POST /api-keys: the key plus `key`, its plaintext, returned this once. */

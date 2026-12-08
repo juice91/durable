@@ -4,7 +4,7 @@ import { apiErrorFromResponse, apiHeaders, BASE_URL } from "./api";
 import { peekCapabilities } from "./iam";
 import { refusedOf } from "./refusals";
 
-export const ACCESS_KINDS = ["agent", "workflow", "knowledge_base", "secret", "mcp_server"] as const;
+export const ACCESS_KINDS = ["agent", "workflow", "knowledge_base", "memory_store", "secret", "mcp_server"] as const;
 export type AccessKind = (typeof ACCESS_KINDS)[number];
 
 export interface AccessGrant {
@@ -75,7 +75,7 @@ export async function explainAccess(kind: string, id: string | null, actions: re
 }
 
 const KIND_WORDS: Record<string, string> = {
-  agent: "agent", workflow: "workflow", knowledge_base: "knowledge base", secret: "secret", mcp_server: "MCP server",
+  agent: "agent", workflow: "workflow", knowledge_base: "knowledge base", memory_store: "memory store", secret: "secret", mcp_server: "MCP server",
   schedule: "schedule", api_key: "API key", tenant: "tenant",
 };
 

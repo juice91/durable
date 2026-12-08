@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -1036,8 +1036,11 @@ class AgentMessageStore:
             }
         return None
 
-    def question_context(self, tenant_id: str, run_id: str, tool_call_id: str) -> dict[str, Any] | None:
-        """Who asks the question of an `ask_parent` card and why a person got it, or None for any other tool call."""
+    def question_context(
+        self, tenant_id: str, run_id: str, tool_call_id: str, *, shown_task: Callable[[str], str] | None = None
+    ) -> dict[str, Any] | None:
+        """Who asks the question of an `ask_parent` card and why a person got it, or None for any other tool call.
+        `shown_task` rewrites the child's whole task before it is cut (a caller that gets it masked)."""
         mid = message_id(run_id, tool_call_id)
         with self.Session() as session:
             row = session.get(AgentMessageModel, (tenant_id, mid))
@@ -1053,8 +1056,11 @@ class AgentMessageStore:
             reason = session.execute(
                 _ESCALATION_REASON, {"t": tenant_id, "r": row.sender_run_id, "k": event_key(mid, "escalated")}
             ).scalar_one_or_none()
+        task = None if child is None else child.input
+        if task is not None and shown_task is not None:
+            task = shown_task(task)
         return {
-            "message_id": mid, "reason": reason, "task": _clip_task(None if child is None else child.input),
+            "message_id": mid, "reason": reason, "task": _clip_task(task),
             "child_run_id": row.sender_run_id, "child_agent_id": link.child_agent_id,
             "child_agent_name": names.get(link.child_agent_id), "parent_run_id": link.parent_run_id,
             "parent_agent_id": parent_agent, "parent_agent_name": names.get(parent_agent),

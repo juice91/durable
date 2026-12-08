@@ -8,6 +8,12 @@ list shows the state as a pill: **Running**, **Stopped (idle)**, **Starting** or
 `EAP_MCP_RUNTIME_SWEEP_SCHEDULE=off` turns idle stop off. Set both variables for the API as well as the worker: a
 managed server's `idle_stop_minutes` in the API (`null` with idle stop off) is what Studio's server form states.
 
+## Using a server's tools
+
+An agent is offered the tools its definition names in `mcp_tools`, and a model decides when to call them. A workflow
+calls one tool with fixed arguments in an [`mcp_tool` step](workflows/authoring.md#mcp-tool-steps). Both need the
+server's [grant](iam.md#agent-and-workflow-grants).
+
 ## Secrets in headers
 
 A header value may be `secret:<name>` or contain one (`Bearer secret:<name>`); the connection test, a direct tool run
@@ -52,3 +58,5 @@ editor's Tools step (after **Load tools**) reads them:
 
 A tool with annotations that do not say it is read-only, or that say it is destructive, also carries a suggestion to
 require approval. Hints are the server's own claims: they never change what an agent may call or what needs approval.
+In a workflow's [`mcp_tool` step](workflows/authoring.md#mcp-tool-steps), `readOnlyHint: true` decides one thing: the
+call is not recorded on the side-effect ledger, so a recovered run may repeat it.

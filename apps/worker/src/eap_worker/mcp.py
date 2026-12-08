@@ -211,6 +211,12 @@ _RUNTIMES = text(
 ).bindparams(bindparam("ids", expanding=True))
 
 
+def server_name(engine: Engine, tenant_id: str, server_id: str) -> str | None:
+    """The name of the tenant's server row `server_id` (blocking), or None."""
+    with engine.connect() as conn:
+        return conn.execute(_SERVER_NAME, {"s": server_id, "t": tenant_id}).scalar_one_or_none()
+
+
 def load_servers(
     engine: Engine, tenant_id: str, refs: Sequence[McpToolRef], runtime: McpRuntime | None = None
 ) -> dict[str, McpServerConn]:
@@ -495,15 +501,13 @@ def _describe(error: Any) -> str:
     return f"argument '{path}' is invalid: {str(error.validator)[:40]}"
 
 
-def _schema_check(schema: dict[str, Any]) -> Callable[..., None]:
-    """An args_validator_func: the model's arguments against the tool's JSON schema, as a bounded
-    ModelRetry (a retry prompt) before anything is sent.
+def argument_check(schema: dict[str, Any]) -> Callable[[dict[str, Any]], list[str]]:
+    """args -> why they do not fit the tool's JSON schema (at most 5 lines, argument paths and keywords only).
 
     The schema is the server's: it is used only with an empty `referencing.Registry` (nothing is
     ever retrieved: jsonschema would otherwise GET a remote $ref with `requests`, outside the
     outbound policy), and a schema with any non-local reference, an invalid schema, or one that
-    fails while validating checks nothing. Retry text names only the argument path and the failing
-    JSON-schema keyword, never jsonschema's message (it quotes schema values), and is redacted."""
+    fails while validating checks nothing."""
     import jsonschema
     from referencing import Registry
 
@@ -516,15 +520,27 @@ def _schema_check(schema: dict[str, Any]) -> Callable[..., None]:
         except Exception:  # noqa: BLE001 - the server's schema is not ours to enforce if it is invalid
             validator = None
 
-    def check(ctx: RunContext[Any], **args: Any) -> None:
+    def problems(args: dict[str, Any]) -> list[str]:
         if validator is None:
-            return
+            return []
         try:
             errors = sorted(validator.iter_errors(args), key=lambda e: [str(p) for p in e.path])
         except Exception:  # noqa: BLE001 - e.g. an unresolvable reference: treat as an invalid schema
-            return
-        if errors:
-            raise ModelRetry(redact_text("Invalid arguments for this tool: " + "; ".join(map(_describe, errors[:5]))))
+            return []
+        return [redact_text(_describe(e)) for e in errors[:5]]
+
+    return problems
+
+
+def _schema_check(schema: dict[str, Any]) -> Callable[..., None]:
+    """An args_validator_func: the model's arguments against the tool's JSON schema (`argument_check`), as a
+    bounded ModelRetry (a retry prompt) before anything is sent. Retry text names only the argument path and the
+    failing JSON-schema keyword, never jsonschema's message (it quotes schema values), and is redacted."""
+    problems = argument_check(schema)
+
+    def check(ctx: RunContext[Any], **args: Any) -> None:
+        if found := problems(args):
+            raise ModelRetry("Invalid arguments for this tool: " + "; ".join(found))
 
     return check
 

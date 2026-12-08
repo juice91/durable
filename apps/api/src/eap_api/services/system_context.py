@@ -27,6 +27,7 @@ from typing import Any
 from eap_iam import All, Except, IdFilter, Only
 from eap_iam import Principal as IamPrincipal
 from eap_observability.redaction import log_failure
+from eap_schemas import settings as platform_settings
 from eap_schemas.capabilities import CapabilityEntry, canonical_json
 from eap_schemas.system_context import (
     FAILURES_CAP,
@@ -226,7 +227,7 @@ class SystemContextService:
             registry_version=registry_version, snapshot_hash=snapshot_hash, capabilities=capabilities,
             known_gaps=gaps, tenant=tenant, policies=policies,
             principal=PrincipalSummary(tenant_id=viewer.tenant_id, subject=viewer.subject, kind=viewer.kind),
-            degraded=tuple(degraded),
+            degraded=tuple(degraded), studio_url=(platform_settings.get("EAP_STUDIO_URL") or None),
         )
 
     async def context(self, viewer: Viewer) -> dict[str, Any]:

@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "adds the eap.history_retention and eap.history_scrub workflows; no existing workflow changes its operations or recorded values"
+}

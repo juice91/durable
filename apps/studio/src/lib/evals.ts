@@ -415,7 +415,7 @@ export function suiteTarget(suite: Pick<EvalSuite, "agent_id" | "workflow_id" | 
   return { kind, id: suite.target_id ?? (kind === "workflow" ? suite.workflow_id ?? "" : suite.agent_id ?? ""), name: suite.target_name ?? "" };
 }
 
-/** "agent · name" or "workflow · name" (Datasets, Experiments). */
+/** "agent · name" or "workflow · name" (Test suites, Test runs). */
 export function targetText(target: { kind?: EvalTargetKind | string | null; name?: string | null }): string {
   const kind = target.kind === "workflow" ? "workflow" : "agent";
   return `${kind} · ${target.name || (kind === "workflow" ? "Unknown workflow" : "Unknown agent")}`;

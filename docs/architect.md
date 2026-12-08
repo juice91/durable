@@ -31,6 +31,20 @@ covers a request does it say that it needs an engineer, and it names the missing
 A new control tool therefore reaches the Architect with no change to it: the list is read from the control plane's own
 registry each time.
 
+### Links, and a search that finds nothing
+
+When a person pastes a Studio link (`/test-suites/<id>`, `/agents/<id>/chat/<id>`, `/workflows/<id>`, a run or a
+knowledge base) the Architect resolves it first with `control__link_resolve` ([Studio links](mcp-control.md#studio-links)),
+then reads the resource with the tool for its kind: it does not search for an unknown id. Test suites are what Studio also
+calls datasets (its list is "Test suites", one is at `/test-suites/<id>`, older links say `/datasets/<id>`); `control__eval_suite_get` reads one and
+`control__eval_suite_list` without a target lists them all. A search for "dataset" or "test suite" finds the Evals
+capability.
+
+A search that finds nothing is not proof that something does not exist. The Architect says what it checked and that it was
+not found there, and looks in the other places an id can live; it never writes "the platform has no X" or "this is not
+yours" unless a tool said exactly that about that exact id. When `EAP_STUDIO_URL` is set, the platform-facts block it
+receives says "Studio for this platform is at <url>", so it can tell a link of this platform from any other.
+
 ### Actions that change something ask for approval
 
 A `manage` tool is shown to the person as an approval card before it runs, exactly like publishing a workflow. The card
@@ -89,6 +103,24 @@ goal implies it: the approval card is the confirmation.
 When it does need a choice (options, or a yes or no about something without a card), it calls
 [`ui.suggest_replies`](tools/suggest-replies.md) and Studio shows the replies as buttons under its answer.
 
+### No card for a call that cannot succeed
+
+A person is never asked to approve something that would be refused:
+
+- **A save warns.** `architect.save_agent` saves the draft (drafts are free) and lists in `warnings`, each starting
+  "Publishing would be refused:", what a publish would refuse it for, with the fix: for example a `temperature` on a
+  model that does not accept one. `agent.save_draft` of the control plane does the same.
+- **The Architect does not ask to publish** such a draft: its instructions tell it to fix the draft and save it first.
+- **A call that would be refused raises no card.** Before a gated `architect.*` call is put to a person, the worker runs
+  the same check that words the card (a rolled-back dry run of the real operation, or the lookup of what the call
+  names). If it finds a refusal, there is no card and no inbox row: the call's result is the tool error
+  `would_be_refused`, with the reason and the fix, and the Architect fixes it and calls again. Calls of the same model
+  response that can succeed raise their cards as usual. The check runs after the response's ungated calls (a save
+  made in the same response counts), but before any of its gated calls run.
+
+Operations that cannot be checked beforehand (schedule changes, and any check that could not run) raise their card as
+before. If the draft changes while a card waits, approving it can still be refused.
+
 ## Running a workflow from the chat
 
 Ask the Architect to run or try a published workflow and it starts the run itself with the `workflow.run.start`
@@ -137,7 +169,9 @@ it read. A publish publishes the whole draft, so it includes what was kept, edit
 
 The Architect's workflow authoring (its step kinds, format and allowlist) is also what any agent with the
 `workflows.manage` tool writes with; see [Supervision](agents/supervision.md). The Architect cannot grant that tool to
-an agent it creates. Such an agent can also
+an agent it creates. Such an agent is also told, in a fixed platform-written block appended to its instructions, what the
+Architect can do and when to hand it a problem ([What a Bot is told](agents/supervision.md#what-a-bot-is-told)). Such an
+agent can also
 [hand a workflow's problem to the Architect](agents/supervision.md#handing-a-problem-to-the-architect): the Architect then
 runs as its child run with read tools and a save of that one workflow, and publishes nothing.
 

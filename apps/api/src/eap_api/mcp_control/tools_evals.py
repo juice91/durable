@@ -1,6 +1,6 @@
 """Scorers, test suites and eval runs over MCP, and the rule suggester.
 
-Reads (`scorer.list`, `eval.suite.list`, `eval.run.get`) need any key of the tenant; mutations
+Reads (`scorer.list`, `eval.suite.list`, `eval.suite.get`, `eval.run.get`) need any key of the tenant; mutations
 (`scorer.create`, `scorer.attach`, `eval.suite.create`, `eval.case.add`, `eval.run.start`,
 `scorer.suggest`) need the `manage` scope. Each body validates its arguments with the platform's own
 request models and calls the service the HTTP routes call, so a refusal is Studio's refusal.
@@ -14,9 +14,10 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+from eap_api import eval_overview
 from eap_api.deps import eval_store_of, scorer_store_of
 from eap_api.mcp_control.helpers import (
-    DEFAULT_PAGE, guard_json, not_found, page, require_agent, require_unrestricted, require_workflow, uid,
+    DEFAULT_PAGE, guard_json, not_found, page, refuse_masked, require_agent, require_unrestricted, require_workflow, uid,
 )
 from eap_api.mcp_control.routing import McpToolError, call_service, call_service_async, translate
 from eap_api.mcp_control.server import current_ctx
@@ -26,6 +27,7 @@ from eap_api.views import (
     workflow_run_started_json,
 )
 from eap_api.services.evals import EvalService
+from eap_api.services.masking import mask_eval_result, mask_run_values
 from eap_api.service_deps.architect import build_architect_service
 from eap_api.service_deps.runs import build_run_service
 from eap_api.services.scorer_suggestions import ScorerSuggestionService
@@ -72,7 +74,55 @@ async def _suite_target(ctx: Any, suite_id: str) -> tuple[str | None, str | None
     return agent_id, workflow_id
 
 
+MAX_TENANT_SUITES = 500  # rows read to answer one page of the tenant-wide list
+
+
+async def _tenant_suites(ctx: Any, include_archived: bool, limit: int, offset: int) -> dict[str, Any]:
+    """The tenant's suites as Studio's Test suites page lists them (`EvalService.list_tenant_suites`), cut to what a
+    key may use, as a page. `total` is None when more suites exist than were read."""
+    from eap_api.services.evals import OVERVIEW_MAX_LIMIT
+
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    want = min(offset + limit + 1, MAX_TENANT_SUITES)
+    kept: list[dict[str, Any]] = []
+    cursor: str | None = None
+    while True:
+        rows, cursor = await call_service(
+            ctx, _evals(ctx),
+            lambda s, after=cursor: s.list_tenant_suites(
+                ctx.tenant_id, agent_id=None, include_archived=include_archived, limit=OVERVIEW_MAX_LIMIT, after=after
+            ),
+        )
+        for row in rows:
+            suite = row["suite"]
+            if (suite.agent_id is not None and not ctx.agent_allowed(suite.agent_id)) or (
+                suite.workflow_id is not None and not ctx.workflow_allowed(suite.workflow_id)
+            ):
+                continue
+            item = suite_json(suite, row["target_name"])
+            last = row["last_run"]
+            item["last_run"] = None if last is None else {
+                **{k: v for k, v in eval_run_json(last["run"]).items()
+                   if k in ("run_id", "version", "status", "display_status", "created_at", "updated_at")},
+                "aggregates": eval_overview.brief_aggregates(last["aggregates"]),
+            }
+            kept.append(item)
+        if cursor is None or len(kept) >= want:
+            break
+    chunk = kept[offset : offset + limit]
+    more = len(kept) > offset + len(chunk) or cursor is not None
+    return {
+        "items": chunk, "total": None if cursor is not None else len(kept),
+        "next_offset": offset + len(chunk) if more and chunk else None,
+    }
+
+
 def register_tools(tool: Any) -> None:
+    from eap_api.mcp_control import tools_links
+
+    tools_links.register_tools(tool)  # `link.resolve`: registered here so the module list in server.py stays as it is
+
     # ------------------------------------------------------------------------------ scorers
 
     @tool("scorer.list")
@@ -157,9 +207,13 @@ def register_tools(tool: Any) -> None:
     @tool("eval.suite.list")
     async def eval_suite_list(agent_id: str | None = None, workflow_id: str | None = None, include_archived: bool = False,
                               limit: int = DEFAULT_PAGE, offset: int = 0) -> dict[str, Any]:
-        """The test suites of one agent or one workflow (give one): id, name, description, evaluators,
-        case_count. Paged: limit <= 100."""
+        """The test suites of one agent or one workflow (give one), or, with neither, every test suite of the
+        tenant (what Studio's Test suites page lists, once called datasets): id, name, description, target_kind,
+        target_id, target_name, evaluators, case_count, and with neither target also last_run. Giving both is an
+        error. Paged: limit <= 100."""
         ctx = current_ctx()
+        if agent_id is None and workflow_id is None:
+            return await _tenant_suites(ctx, include_archived, limit, offset)
         _one_target(agent_id, workflow_id)
         if agent_id is not None:
             require_agent(ctx, agent_id)
@@ -176,6 +230,17 @@ def register_tools(tool: Any) -> None:
             )
             items = [suite_json(x, name) for x in suites]
         return page(items, limit, offset)
+
+    @tool("eval.suite.get")
+    async def eval_suite_get(suite_id: str) -> dict[str, Any]:
+        """One test suite (a Studio link /test-suites/<id>, or the older /datasets/<id>, is one): id, name, description, its
+        target (target_kind agent or workflow, target_id, target_name), evaluators and case_count. not_found
+        for an id that is no suite of this tenant."""
+        ctx = current_ctx()
+        await _suite_target(ctx, suite_id)  # not_found for another tenant's suite, or one of an agent or workflow the key may not use
+        sid = uid(suite_id, "suite_id")
+        suite, _cases, target_name = await call_service(ctx, _evals(ctx), lambda s: s.get_suite(ctx.tenant_id, sid))
+        return suite_json(suite, target_name)
 
     @tool("eval.suite.create", manage=True)
     async def eval_suite_create(name: str, agent_id: str | None = None, workflow_id: str | None = None,
@@ -211,13 +276,15 @@ def register_tools(tool: Any) -> None:
                             metadata: dict[str, Any] | None = None, evaluators: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """Add a case to a suite: `input` is the text sent to the agent (for a workflow suite, JSON text of an
         object valid for the workflow's input schema), `expected_output` what equals_expected compares with,
-        `evaluators` up to 5 extra evaluators for this case. 409 for a name already in the suite."""
+        `evaluators` up to 5 extra evaluators for this case. 409 for a name already in the suite. A value copied from a
+        masked read is refused (`mask_in_input`): give the real one."""
         from eap_api.schemas import EvalCaseCreate
 
         ctx = current_ctx()
         await _suite_target(ctx, suite_id)
         guard_json({"input": input, "expected_output": expected_output, "metadata": metadata, "evaluators": evaluators},
                    "case", max_bytes=96 * 1024)
+        refuse_masked(input=input, expected_output=expected_output, metadata=metadata)
         body = _model(EvalCaseCreate, name=name, input=input, expected_output=expected_output,
                       metadata=metadata or {}, evaluators=evaluators or [])
         sid = uid(suite_id, "suite_id")
@@ -260,7 +327,7 @@ def register_tools(tool: Any) -> None:
     @tool("eval.run.get")
     async def eval_run_get(run_id: str, results_limit: int = 0) -> dict[str, Any]:
         """An eval run: status and aggregates (cases, passed, failed, errors, pass_rate, scores_avg, cost_usd).
-        With `results_limit` > 0 (<= 100) also the first per-case results as `results`."""
+        With `results_limit` > 0 (<= 100) also the first per-case results as `results`. Secrets are masked."""
         ctx = current_ctx()
         rid = uid(run_id, "run_id")
         run = await call_service(ctx, _evals(ctx), lambda s: s.get_run(ctx.tenant_id, rid))
@@ -275,10 +342,10 @@ def register_tools(tool: Any) -> None:
 
         def read(s: EvalService) -> dict[str, Any]:
             found, aggregates = s.get_eval_run(ctx.tenant_id, target, rid, workflow=workflow)
-            out = eval_run_json(found, aggregates)
+            out = mask_run_values(eval_run_json(found, aggregates))
             if limit:
                 results, _ = s.list_eval_results(ctx.tenant_id, target, rid, workflow=workflow, limit=limit, after=None)
-                out["results"] = [result_json(r) for r in results]
+                out["results"] = [mask_eval_result(result_json(r)) for r in results]
             return out
 
         return await call_service(ctx, _evals(ctx), read)

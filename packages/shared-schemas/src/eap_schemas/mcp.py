@@ -15,8 +15,9 @@ A longer name is cut to 55 characters and suffixed with `_` + 8 hex chars of a h
 from __future__ import annotations
 
 import hashlib
+import json
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -65,4 +66,12 @@ def mcp_tool_name(server: str, tool: str) -> str:
     return f"{name[: MAX_TOOL_NAME - 9]}_{digest}"
 
 
-__all__ = ["MCP_TOOL_PREFIX", "MAX_TOOL_NAME", "McpRuntimeKind", "McpServerSpec", "McpToolRef", "mcp_tool_name"]
+def mcp_tool_schema_hash(input_schema: dict[str, Any], read_only: bool) -> str:
+    """SHA-256 of a tool as a published `mcp_tool` step pins it: its input schema and its read-only hint."""
+    payload = json.dumps(
+        {"input_schema": input_schema, "read_only": bool(read_only)}, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+__all__ = ["MCP_TOOL_PREFIX", "MAX_TOOL_NAME", "McpRuntimeKind", "McpServerSpec", "McpToolRef", "mcp_tool_name", "mcp_tool_schema_hash"]

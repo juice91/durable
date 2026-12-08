@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "json.query gains a root() function: an expression that used root() was expression_invalid before and no published workflow can contain a working one; the tool is pure and a tool step's recorded result is replayed, never recomputed, so no recorded operation or value changes"
+}

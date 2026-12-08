@@ -9,6 +9,8 @@ class ServiceError(Exception):
     """A refused operation: a stable machine `code`, a human `message`, optional structured `details`."""
 
     code: str = "service_error"
+    # A refusal that is not one of the kinds below says its own HTTP status (the OAuth consent steps do).
+    http_status: int | None = None
 
     def __init__(
         self, message: str, *, code: str | None = None, details: list[Any] | None = None, detail_object: Any = None

@@ -92,6 +92,10 @@ const PAGES: PageCase[] = [
   { name: "mcp", path: "/mcp", load: () => import("@/app/mcp/page"), h1: "MCP Servers", shows: "Docs" },
   { name: "mcp catalog", path: "/mcp/browse", load: () => import("@/app/mcp/browse/page"), h1: "Catalog", shows: "Files" },
   { name: "mcp detail", path: "/mcp/m1", params: { id: "m1" }, load: () => import("@/app/mcp/[id]/page"), h1: "Docs", shows: "https://docs.example.test/mcp" },
+  { name: "memory stores", path: "/memory", load: () => import("@/app/memory/page"), h1: "Memory stores", shows: "Customer facts" },
+  { name: "memory store", path: "/memory/ms1", params: { id: "ms1" }, load: () => import("@/app/memory/[id]/page"), h1: "Customer facts", shows: "#memory-record-row" },
+  { name: "memory store search", path: "/memory/ms1", params: { id: "ms1" }, search: "tab=search", load: () => import("@/app/memory/[id]/page"), h1: "Customer facts", shows: "#memory-search-query" },
+  { name: "memory store access", path: "/memory/ms1", params: { id: "ms1" }, search: "tab=access", load: () => import("@/app/memory/[id]/page"), h1: "Customer facts", shows: "Fine-grained access is off" },
   { name: "knowledge", path: "/knowledge", load: () => import("@/app/knowledge/page"), h1: "Knowledge", shows: "Product docs" },
   { name: "knowledge base", path: "/knowledge/kb1", params: { id: "kb1" }, load: () => import("@/app/knowledge/[id]/page"), h1: "Product docs", shows: "#knowledge-document-row" },
   { name: "knowledge base sources", path: "/knowledge/kb1", params: { id: "kb1" }, search: "tab=sources", load: () => import("@/app/knowledge/[id]/page"), h1: "Product docs", shows: "Acme parts" },
@@ -104,12 +108,13 @@ const PAGES: PageCase[] = [
   { name: "spans", path: "/traces/spans", load: () => import("@/app/traces/spans/page"), h1: "Traces", shows: "#span-row" },
   { name: "logs", path: "/logs", load: () => import("@/app/logs/page"), h1: "Logs", shows: "tool failed" },
   { name: "approvals", path: "/approvals", load: () => import("@/app/approvals/page"), h1: "Approvals", shows: "send_email" },
-  { name: "datasets", path: "/datasets", load: () => import("@/app/datasets/page"), h1: "Test suites", shows: "Refund suite" },
-  { name: "dataset detail", path: "/datasets/s1", params: { id: "s1" }, load: () => import("@/app/datasets/[id]/page"), h1: "Refund suite", shows: "#eval-case-row" },
+  { name: "test suites", path: "/test-suites", load: () => import("@/app/test-suites/page"), h1: "Test suites", shows: "Refund suite" },
+  { name: "test suite", path: "/test-suites/s1", params: { id: "s1" }, load: () => import("@/app/test-suites/[id]/page"), h1: "Refund suite", shows: "#eval-case-row" },
   { name: "scorers", path: "/scorers", load: () => import("@/app/scorers/page"), h1: "Scorers", shows: "#scorer-row" },
   { name: "experiments", path: "/experiments", load: () => import("@/app/experiments/page"), h1: "Test runs", shows: "#experiment-row" },
   { name: "webhooks", path: "/webhooks", load: () => import("@/app/webhooks/page"), h1: "Webhooks", shows: "#webhook-row" },
   { name: "external access", path: "/external-access", load: () => import("@/app/external-access/page"), h1: "External access", shows: "#external-export-row" },
+  { name: "connect approve", path: "/connect/approve", load: () => import("@/app/connect/approve/page"), h1: "Approve a connection", shows: "Enter the code" },
   { name: "settings", path: "/settings", load: () => import("@/app/settings/page"), h1: "Settings", shows: "Appearance" },
   { name: "settings profile", path: "/settings", search: "tab=profile", load: () => import("@/app/settings/page"), h1: "Settings", shows: "My recent activity" },
   { name: "settings providers", path: "/settings", search: "tab=providers", load: () => import("@/app/settings/page"), h1: "Settings", shows: "LiteLLM gateway" },
@@ -126,6 +131,8 @@ describe("PAGES covers every page route in app/", () => {
     const dir = path.dirname(path.relative(APP, file)).split(path.sep).join("/");
     return dir === "." ? "/" : `/${dir.replace(/\[(\w+)\]/g, ":$1")}`;
   };
+  // Redirect pages (`redirect(` / `permanentRedirect(`) render nothing and are left out: each has a row in the
+  // legacy table (`lib/routes/legacy.test.ts`) and, for /datasets, a page test (`app/datasets/redirect.test.tsx`).
   // /auth/callback renders nothing: the AuthGate in the root layout completes the OIDC sign-in there.
   // /setup renders nothing either: the AuthGate shows the setup page there (components/auth/LocalSignIn.test.tsx).
   const live: string[] = [];
@@ -133,7 +140,7 @@ describe("PAGES covers every page route in app/", () => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
-      else if (entry.name === "page.tsx" && !/\bredirect\(/.test(fs.readFileSync(full, "utf8")) && patternOf(full) !== "/auth/callback" && patternOf(full) !== "/setup") live.push(patternOf(full));
+      else if (entry.name === "page.tsx" && !/\b(?:permanentR|r)edirect\(/.test(fs.readFileSync(full, "utf8")) && patternOf(full) !== "/auth/callback" && patternOf(full) !== "/setup") live.push(patternOf(full));
     }
   };
   walk(APP);

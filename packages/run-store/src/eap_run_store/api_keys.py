@@ -12,9 +12,9 @@ key, compares the hash with `hmac.compare_digest` (also against a dummy hash whe
 unknown or the token malformed, so every path does the same work), and writes `last_used_at` at
 most once a minute per key. Nothing here logs a key or a hash.
 
-Allowlists: a key with neither `agent_ids` nor `workflow_ids` (both NULL) reaches every agent and
-workflow of its tenant. Once either is set the key is restricted on both: `create` stores the other
-as `[]`, and `eap_api.auth.AgUiPrincipal` also treats a NULL list as "nothing" unless both are NULL.
+Allowlists (`agent_ids`, `workflow_ids`, `memory_store_ids`): a key with none (all NULL) reaches every agent,
+workflow and memory store of its tenant. Once any is set the key is restricted on all of them: `create` stores the
+others as `[]`, and `eap_iam.permits` also treats a NULL list as "nothing" unless all are NULL.
 
 Every read and write except `authenticate` (which learns the tenant from the row) is tenant-scoped.
 """
@@ -25,6 +25,7 @@ import hashlib
 import hmac
 import re
 import secrets
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
@@ -53,7 +54,10 @@ API_KEY_PREFIX = "pos_"
 # endpoint (/api/v1/mcp); `manage` implies `mcp` and also changes it. A key without either is refused there.
 # `run` is an external agent's key (docs/external-access.md): it belongs to an external client and carries nothing else.
 RUN_SCOPE = "run"
-API_KEY_SCOPES = ("agui:run", "mcp", "manage", "otlp", RUN_SCOPE, "publish", "approvals:own")
+# `architect` is the scope of an MCP OAuth grant's backing key (docs/mcp-control.md): only the platform mints such a key,
+# at consent. The routes that mint `pos_` keys do not list it (a test derives their lists from this one).
+ARCHITECT_SCOPE = "architect"
+API_KEY_SCOPES = ("agui:run", "mcp", "manage", "otlp", RUN_SCOPE, "publish", "approvals:own", ARCHITECT_SCOPE)
 RUN_KEY_DEFAULT_EXPIRY_DAYS = 90
 RUN_KEY_MAX_EXPIRY_DAYS = 365
 DEFAULT_API_KEY_SCOPES = ("agui:run",)
@@ -91,6 +95,12 @@ API_KEY_RUN_KEY_CHECK = (
     " AND expires_at IS NOT NULL AND owner_subject IS NULL)"
 )
 API_KEY_EXTERNAL_CLIENT_CHECK = "external_client_id IS NULL OR scopes @> '[\"run\"]'::jsonb"
+# Same text as migration 0067_mcp_oauth: what a key that backs an OAuth grant may carry.
+OAUTH_FORBIDDEN_SCOPES = frozenset({"approvals:own", "publish", RUN_SCOPE, "agui:run", "otlp"})
+API_KEY_OAUTH_GRANT_CHECK = (
+    "oauth_grant_id IS NULL OR (expires_at IS NOT NULL AND NOT "
+    "(scopes ?| ARRAY['approvals:own', 'publish', 'run', 'agui:run', 'otlp']))"
+)
 
 _TOKEN_RE = re.compile(r"pos_([0-9a-f]{24})_([A-Za-z0-9_-]{43})")
 _KEY_ID_RE = re.compile(r"[0-9a-f]{24}")
@@ -113,6 +123,7 @@ class ApiKeyModel(Base):
     agent_ids: Mapped[list | None] = mapped_column("agent_ids", JSONB(none_as_null=True), nullable=True)
     workflow_ids: Mapped[list | None] = mapped_column("workflow_ids", JSONB(none_as_null=True), nullable=True)
     allowed_origins: Mapped[list | None] = mapped_column("allowed_origins", JSONB(none_as_null=True), nullable=True)
+    memory_store_ids: Mapped[list | None] = mapped_column("memory_store_ids", JSONB(none_as_null=True), nullable=True)
     created_by: Mapped[str] = mapped_column("created_by", String, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         "created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")
@@ -123,6 +134,8 @@ class ApiKeyModel(Base):
     owner_subject: Mapped[str | None] = mapped_column("owner_subject", Text, nullable=True)
     owner_email: Mapped[str | None] = mapped_column("owner_email", Text, nullable=True)
     external_client_id: Mapped[str | None] = mapped_column("external_client_id", PG_UUID(as_uuid=False), nullable=True)
+    # The MCP OAuth grant this key backs (0067_mcp_oauth); NULL for every key a person or an external client made.
+    oauth_grant_id: Mapped[str | None] = mapped_column("oauth_grant_id", String, nullable=True)
 
     __table_args__ = (
         PrimaryKeyConstraint("id", name="api_keys_pkey"),
@@ -142,6 +155,10 @@ class ApiKeyModel(Base):
         ),
         CheckConstraint(API_KEY_RUN_KEY_CHECK, name="ck_api_keys_run_key"),
         CheckConstraint(API_KEY_EXTERNAL_CLIENT_CHECK, name="ck_api_keys_external_client"),
+        CheckConstraint(API_KEY_OAUTH_GRANT_CHECK, name="ck_api_keys_oauth_grant"),
+        Index(
+            "ix_api_keys_oauth_grant", "tenant_id", "oauth_grant_id", postgresql_where=text("oauth_grant_id IS NOT NULL")
+        ),
         Index(
             "ix_api_keys_external_client", "tenant_id", "external_client_id",
             postgresql_where=text("external_client_id IS NOT NULL"),
@@ -170,6 +187,9 @@ class ApiKeyRecord:
     owner_email: str | None = None
     # A `run` key: the external client it belongs to.
     external_client_id: str | None = None
+    memory_store_ids: tuple[str, ...] | None = None
+    # The MCP OAuth grant this key backs; None for every other key. A backing key has no `pos_` credential.
+    oauth_grant_id: str | None = None
 
     @property
     def prefix(self) -> str:
@@ -320,12 +340,14 @@ def _record(row: ApiKeyModel) -> ApiKeyRecord:
         owner_subject=row.owner_subject,
         owner_email=row.owner_email,
         external_client_id=None if row.external_client_id is None else str(row.external_client_id),
+        memory_store_ids=_tuple(row.memory_store_ids),
+        oauth_grant_id=row.oauth_grant_id,
     )
 
 
 def _run_key_expiry(
     scopes: list[str], external_client_id: str | None, agent_ids: list[str] | None, workflow_ids: list[str] | None,
-    expires_at: datetime | None, owner_subject: str | None,
+    expires_at: datetime | None, owner_subject: str | None, memory_store_ids: list[str] | None = None,
 ) -> datetime | None:
     """The rules of an external client's `run` key (ValueError names the broken one); its expiry, defaulted. A key
     without that scope keeps `expires_at` and may name no client."""
@@ -341,6 +363,8 @@ def _run_key_expiry(
         raise ValueError("a personal key cannot carry the run scope")
     if agent_ids is not None:
         raise ValueError("a run key reaches no agent")
+    if memory_store_ids is not None:
+        raise ValueError("a run key reaches no memory store")
     if not workflow_ids:
         raise ValueError("a run key needs a workflow allowlist")
     if expires_at is None:
@@ -370,6 +394,16 @@ def _touch(session: Session, key_id: str) -> datetime | None:
     ).scalar_one_or_none()
 
 
+@contextmanager
+def _transaction(factory, session: Session | None):
+    """The caller's open transaction when it passes one, else a new one that commits at the end."""
+    if session is not None:
+        yield session
+        return
+    with factory() as own, own.begin():
+        yield own
+
+
 class ApiKeyStore:
     """Tenant API keys: create (the plaintext once), list, get, revoke, authenticate."""
 
@@ -391,11 +425,14 @@ class ApiKeyStore:
         owner_subject: str | None = None,
         owner_email: str | None = None,
         external_client_id: str | None = None,
+        memory_store_ids: Iterable[str] | None = None,
+        oauth_grant_id: str | None = None,
+        session: Session | None = None,
     ) -> CreatedApiKey:
         """A new key (ValueError on invalid input; ApiKeyLimitExceeded past the tenant's cap).
 
-        Allowlists are deduplicated in order. Both `agent_ids` and `workflow_ids` None is a
-        tenant-wide key; when only one is given, the other is stored as [] (nothing). `allowed_origins`
+        Allowlists are deduplicated in order. `agent_ids`, `workflow_ids` and `memory_store_ids` all None is a
+        tenant-wide key; when some are given, the others are stored as [] (nothing). `allowed_origins`
         None means any origin. Origins
         are normalized (normalize_origin). `expires_at` must be timezone-aware and in the future.
 
@@ -404,7 +441,17 @@ class ApiKeyStore:
 
         A `run` key (an external agent's) names `external_client_id` (a client of this tenant), carries no other scope,
         has a non-empty workflow allowlist and no agent one, and expires: `expires_at` None means
-        RUN_KEY_DEFAULT_EXPIRY_DAYS, at most RUN_KEY_MAX_EXPIRY_DAYS."""
+        RUN_KEY_DEFAULT_EXPIRY_DAYS, at most RUN_KEY_MAX_EXPIRY_DAYS.
+
+        `oauth_grant_id` makes the key the backing key of an MCP OAuth grant (eap_run_store.mcp_oauth): it must expire,
+        it carries none of `approvals:own`, `publish`, `run`, `agui:run`, `otlp` (the database holds both), and it does
+        not count against the tenant's cap (the grants have their own). `session` joins the caller's open transaction
+        (the grant row and its key commit together); the plaintext of such a key is never used."""
+        if oauth_grant_id is not None:
+            if not isinstance(oauth_grant_id, str) or not oauth_grant_id:
+                raise ValueError("oauth_grant_id is a non-empty string")
+            if owner_subject is not None or external_client_id is not None:
+                raise ValueError("a backing key is neither personal nor an external client's")
         if owner_subject is not None and (
             not isinstance(owner_subject, str) or not owner_subject or len(owner_subject) > API_KEY_OWNER_MAX_CHARS
         ):
@@ -430,15 +477,24 @@ class ApiKeyStore:
             raise ValueError("a key needs at least one scope")
         clean_agents = _validated_ids(agent_ids, "agent_ids")
         clean_workflows = _validated_ids(workflow_ids, "workflow_ids")
+        clean_stores = _validated_ids(memory_store_ids, "memory_store_ids")
+        if oauth_grant_id is not None:
+            if expires_at is None:
+                raise ValueError("a backing key expires with its grant")
+            forbidden = set(clean_scopes) & OAUTH_FORBIDDEN_SCOPES
+            if forbidden:
+                raise ValueError(f"a backing key never carries {', '.join(sorted(forbidden))}")
         expires_at = _run_key_expiry(
-            clean_scopes, external_client_id, clean_agents, clean_workflows, expires_at, owner_subject
+            clean_scopes, external_client_id, clean_agents, clean_workflows, expires_at, owner_subject, clean_stores
         )
-        # A key restricted on one dimension is restricted on both: the omitted allowlist is stored
-        # as [] (nothing), so the row says what the key can do. Only both omitted is tenant-wide.
-        if clean_agents is not None and clean_workflows is None:
-            clean_workflows = []
-        elif clean_workflows is not None and clean_agents is None and RUN_SCOPE not in clean_scopes:
-            clean_agents = []
+        # A key restricted on one dimension is restricted on all of them: an omitted allowlist is stored
+        # as [] (nothing), so the row says what the key can do. Only all omitted is tenant-wide. A run key has a
+        # workflow list only (the database holds that rule).
+        restricted = any(found is not None for found in (clean_agents, clean_workflows, clean_stores))
+        if restricted and RUN_SCOPE not in clean_scopes:
+            clean_agents, clean_workflows, clean_stores = (
+                [] if found is None else found for found in (clean_agents, clean_workflows, clean_stores)
+            )
         clean_origins = _validated_origins(allowed_origins)
         if expires_at is not None:
             if expires_at.tzinfo is None:
@@ -448,7 +504,7 @@ class ApiKeyStore:
 
         key_id = secrets.token_hex(12)
         secret = secrets.token_urlsafe(32)
-        with self.Session() as session, session.begin():
+        with _transaction(self.Session, session) as session:
             # Serialize creates per tenant so the active-key cap holds under concurrency.
             session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": f"api_keys:{tenant_id}"}
@@ -456,9 +512,13 @@ class ApiKeyStore:
             active = session.execute(
                 select(func.count())
                 .select_from(ApiKeyModel)
-                .where(ApiKeyModel.tenant_id == tenant_id, _active_clause(func.now()))
+                .where(
+                    ApiKeyModel.tenant_id == tenant_id,
+                    ApiKeyModel.oauth_grant_id.is_(None),  # backing keys are capped as grants
+                    _active_clause(func.now()),
+                )
             ).scalar_one()
-            if active >= MAX_ACTIVE_API_KEYS_PER_TENANT:
+            if oauth_grant_id is None and active >= MAX_ACTIVE_API_KEYS_PER_TENANT:
                 raise ApiKeyLimitExceeded(tenant_id, MAX_ACTIVE_API_KEYS_PER_TENANT)
             if owner_subject is not None:
                 owned = session.execute(
@@ -491,6 +551,8 @@ class ApiKeyStore:
                 owner_subject=owner_subject,
                 owner_email=owner_email[:320] if owner_email else None,
                 external_client_id=external_client_id,
+                memory_store_ids=clean_stores,
+                oauth_grant_id=oauth_grant_id,
             )
             session.add(row)
             session.flush()

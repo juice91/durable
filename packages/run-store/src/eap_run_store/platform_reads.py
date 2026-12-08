@@ -15,6 +15,7 @@ All functions are blocking (SQL); call them from a thread.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -24,7 +25,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.sql.expression import Select
 
 from eap_schemas import RUN_KINDS, STEP_EVENT_STATUS
-from eap_secrets.redaction import mask_stored_value
+from eap_secrets.redaction import RUN_READ_REDACTED, mask_stored_value
 from eap_secrets.sensitive import is_sensitive_key
 from eap_run_store.definition_tables import BY_KIND, WORKFLOWS
 from eap_run_store.kb_source_launch import source_view
@@ -34,7 +35,6 @@ from eap_run_store.knowledge import KnowledgeStore
 MAX_LIMIT = 50
 DEFAULT_LIMIT = 20
 MAX_TEXT = 300
-_MASK = "<REDACTED>"
 
 
 def clamp_limit(limit: Any, default: int = DEFAULT_LIMIT) -> int:
@@ -617,9 +617,11 @@ _RUNS = text(
 def list_recent_runs(
     engine: Engine, tenant_id: str, *, limit: int = DEFAULT_LIMIT, workflow_id: str | None = None,
     agent_id: str | None = None, kind: str | None = None, status: str | None = None,
+    shown_error: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """The last `limit` top-level runs, newest first: kind, status, start, end, the error's first line (no run
-    input or output) and the workflow or agent name. Filters: workflow_id, agent_id, kind, status."""
+    input or output) and the workflow or agent name. Filters: workflow_id, agent_id, kind, status. `shown_error`
+    rewrites the whole error before its first line is taken and cut (a caller that gets it masked)."""
     if kind is not None and kind not in RUN_KINDS:
         raise ValueError(f"kind must be one of {', '.join(RUN_KINDS)}")
     for name, value in (("workflow_id", workflow_id), ("agent_id", agent_id)):
@@ -629,12 +631,13 @@ def list_recent_runs(
               "ag": str(_uuid(agent_id)) if agent_id else None, "kind": kind, "st": status, "n": clamp_limit(limit)}
     with engine.connect() as conn:
         rows = conn.execute(_RUNS, params).mappings().all()
+    shown = shown_error or str
     return {"items": [{
         "run_id": str(r["id"]), "kind": r["kind"], "status": r["status"], "workflow_id": _s(r["workflow_id"]),
         "agent_id": _s(r["agent_id"]), "name": clip_text(r["workflow_name"] or r["agent_name"]),
         "model": r["model_id"], "created_at": _iso(r["created_at"]), "started_at": _iso(r["started_at"]),
         "finished_at": _iso(r["finished_at"]),
-        "error": clip_text((r["error"] or "").splitlines()[0], 160) if r["error"] else None,
+        "error": clip_text(shown(r["error"]).splitlines()[0], 160) if r["error"] else None,
     } for r in rows]}
 
 
@@ -655,7 +658,7 @@ def _bounded_run_data(value: Any) -> Any:
 
 def _shown_run_data(value: Any) -> Any:
     """A stored run value as these reads return it: masked first (a cut JSON text no longer parses), then bounded."""
-    return _bounded_run_data(mask_stored_value(value, _MASK))
+    return _bounded_run_data(mask_stored_value(value, RUN_READ_REDACTED))
 
 
 def _render_run_input_output(value: Any) -> str:

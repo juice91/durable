@@ -339,6 +339,8 @@ class _Flow:
             raise Unsupported("retrieval_as_a_step")
         if kind in MODEL_NODES:
             return self._model(name, kind, unit, step_id)
+        if langchain and kind in ("mcpClient", "mcpClientTool"):
+            return self._mcp(name, unit, step_id)
         if langchain:
             raise Unsupported("unmapped_node")
         if kind == "httpRequest":
@@ -417,6 +419,37 @@ class _Flow:
         unit.kind, unit.step = "step", self.context.todo(unit.source_type, "mcp_tool_as_a_step", step_id)
         self.outputs[name] = self._from_step(f"steps.{step_id}.output")
         return None
+
+    # ------------------------------------------------------------------ MCP
+    def _mcp(self, name: str, unit: Unit, step_id: str) -> None:
+        """An MCP client node in the flow itself: a step when it writes out the one tool it calls."""
+        context, params, node_type = self.context, self.params(name), unit.source_type
+        url = params.get("endpointUrl") or params.get("sseEndpoint")
+        service = self.clean.identifier(self.clean.host(url) if isinstance(url, str) else None, "mcp")
+        chosen = params.get("tool")
+        if isinstance(chosen, dict):
+            chosen = chosen.get("value")
+        tool = context.tool_name(chosen or params.get("toolName"))
+        if tool is None:
+            context.connect("mcp_server", service, step_id)
+            return self._step(name, unit, context.todo(node_type, "mcp_tool_as_a_step", step_id), "output")
+        if params.get("inputMode") == "json":
+            raw = params.get("jsonInput")
+            text = raw.removeprefix("=") if isinstance(raw, str) and raw.strip() else "{}"
+            split = (lambda t: self.split(t, name)) if str(raw).startswith("=") else (lambda t: [(False, t)])
+            arguments = json_template(self.clean, text, split, body_secret(context, step_id, service))
+            if not isinstance(arguments, dict):
+                raise Unsupported("js_expression")
+        else:
+            values = get(params, "parameters", "value")
+            listed = [{"name": k, "value": v} for k, v in values.items()] if isinstance(values, dict) else []
+            arguments = self._pairs(listed, name, step_id, f"mcp {service}")
+        extra: dict[str, Any] = {}
+        if self.nodes[name].get("continueOnFail") or str(self.nodes[name].get("onError", "")).startswith("continue"):
+            extra["on_error"] = "continue"
+        if self.nodes[name].get("retryOnFail"):
+            context.warn("retry_dropped", step_id, node_type)
+        self._step(name, unit, context.mcp_tool(step_id, tool, arguments, node_type, service, **extra), "output")
 
     # ------------------------------------------------------------------ http
     def _pairs(self, raw: Any, node: str, step_id: str, hint: str) -> dict[str, Any]:

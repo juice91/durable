@@ -295,3 +295,19 @@ def test_a_viewer_cannot_ask(_wave1_world, monkeypatch):
         for table in ("runs", "workflow_import_resolutions"):
             found = conn.execute(text(f"SELECT count(*) FROM {table} WHERE tenant_id = :t"), {"t": w.tenant})
             assert found.scalar_one() == 0, table
+
+
+def test_the_mcp_read_masks_a_failed_runs_error_before_it_is_cut(tenant):
+    """`workflow.import.resolution` over MCP; the REST read Studio uses is as it was."""
+    seed(tenant)
+    wid = imported(tenant)
+    run_id = ask(tenant, wid).json()["resolution"]["run_id"]
+    error = json.dumps({"credentials": {"value": "not-a-real-password"}, "padding": "x" * 600})
+    store = RunStore(tenant.world.app.state.database_engine)
+    assert store.finish_with_end(tenant.id, uuid.UUID(run_id), "failed", None, error)
+    key = tenant.world.make_key(tenant.headers)
+    got = tenant.world.call(key, "workflow.import.resolution", {"workflow_id": wid})
+    assert not got.is_error, got.data
+    said = got.data["resolution"]["error"]
+    assert "[REDACTED]" in said and "not-a-real-password" not in said and len(said) <= 300
+    assert "not-a-real-password" in read(tenant, wid)["resolution"]["error"]

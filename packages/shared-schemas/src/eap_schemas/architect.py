@@ -62,6 +62,8 @@ from eap_schemas.workflows import (
     ForeachStep,
     InputStep,
     LoopStep,
+    McpToolStep,
+    McpToolStep,
     ParallelStep,
     SleepStep,
     SubWorkflowStep,
@@ -87,6 +89,7 @@ ARCHITECT_DENIED_TOOL_PREFIXES: tuple[str, ...] = (
     "workflows.",  # the workflow management capability: a person grants it, never a created definition
     "webhook.",
     "knowledge_search",
+    "memory.",  # shared memory is attached to an agent by a person (memory.shared), never offered as a tool
     "retrieve",
     "update_working_memory",
     "final_result",
@@ -677,8 +680,8 @@ class ArchitectBranch(_Step):
 TodoReason = Literal[
     "app_event_trigger", "binary_files", "branch_value_merge", "chat_trigger", "code_node", "condition_operator",
     "css_selector_extraction", "data_transform_missing", "error_trigger", "host_access", "http_binary_or_multipart",
-    "http_credential_type", "interactive_form", "jinja_logic", "js_expression", "mcp_tool_as_a_step",
-    "media_generation", "merge_by_key_or_position", "mutable_variables", "retrieval_as_a_step", "runtime_variable",
+    "http_credential_type", "interactive_form", "jinja_logic", "js_expression", "mcp_server_unbound",
+    "mcp_tool_as_a_step", "media_generation", "merge_by_key_or_position", "mutable_variables", "retrieval_as_a_step", "runtime_variable",
     "secret_in_url_path", "service_adapter", "unmapped_node", "unreadable_reference", "vector_store_write",
     "wait_for_callback", "webhook_response",
 ]
@@ -746,6 +749,20 @@ class ArchitectToolStep(_Step):
     on_error: Literal["fail", "continue"] = "fail"
 
 
+class ArchitectMcpToolStep(_Step):
+    """Call one tool of an enabled MCP server with fixed arguments; no model decides anything. `server` is an id of
+    list_approved_tools.mcp_servers (left out only in an imported draft that nobody has bound, which is never
+    published), `tool` one of its tools, `params` its arguments (values as in a tool step's params). `next` is a step id
+    or "end"; absent means the following step."""
+
+    kind: Literal["mcp_tool"] = "mcp_tool"
+    server: str | None = Field(default=None, min_length=1, max_length=100)
+    tool: str = Field(min_length=1, max_length=128)
+    params: dict[str, Any] = Field(default_factory=dict)
+    next: str | None = None
+    on_error: Literal["fail", "continue"] = "fail"
+
+
 class ArchitectBranchStep(_Step):
     """Go to the first case whose `when` holds, else to `default`. A case is `{"when": <condition>, "next": <step id>}`;
     a condition is `{"op": "eq|ne|gt|lt|contains|exists", "left": <$ref or literal>, "right": <$ref or literal>}`
@@ -800,6 +817,7 @@ ArchitectParallelBranch = Annotated[
     Union[
         Annotated[ArchitectBranch, Tag("agent")],
         Annotated[ArchitectToolStep, Tag("tool")],
+        Annotated[ArchitectMcpToolStep, Tag("mcp_tool")],
         Annotated[ArchitectCallStep, Tag("workflow")],
         Annotated[ArchitectSleepStep, Tag("sleep")],
         Annotated[ArchitectTodoStep, Tag("todo")],
@@ -810,7 +828,7 @@ ArchitectParallelBranch = Annotated[
 
 class ArchitectParallelStep(_Step):
     """Run 2 to 4 branches at once; the step after it starts when all have finished. A branch is one agent, tool,
-    workflow, sleep or todo step without a `next`."""
+    mcp_tool, workflow, sleep or todo step without a `next`."""
 
     kind: Literal["parallel"] = "parallel"
     branches: tuple[ArchitectParallelBranch, ...] = Field(min_length=2, max_length=MAX_BRANCHES)
@@ -819,7 +837,7 @@ class ArchitectParallelStep(_Step):
 class ArchitectBody(BaseModel):
     """The steps one iteration of a loop runs, in the Architect step format: they run in list order unless one names a
     `next`; the last one (or `next` "end") ends the iteration. `start` is the first step when absent. A body takes
-    agent, tool, workflow, branch, sleep and todo steps and one level of nested loops; never approval, input or
+    agent, tool, mcp_tool, workflow, branch, sleep and todo steps and one level of nested loops; never approval, input or
     parallel steps."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -890,14 +908,14 @@ class ArchitectInnerLoopStep(_ArchitectLoop):
 ArchitectLeafStep = Annotated[
     Union[
         ArchitectAgentStep, ArchitectToolStep, ArchitectBranchStep, ArchitectSleepStep, ArchitectCallStep,
-        ArchitectTodoStep,
+        ArchitectTodoStep, ArchitectMcpToolStep,
     ],
     Field(discriminator="kind"),
 ]
 ArchitectBodyStep = Annotated[
     Union[
         ArchitectAgentStep, ArchitectToolStep, ArchitectBranchStep, ArchitectSleepStep, ArchitectCallStep,
-        ArchitectTodoStep, ArchitectInnerForeachStep, ArchitectInnerLoopStep,
+        ArchitectTodoStep, ArchitectInnerForeachStep, ArchitectInnerLoopStep, ArchitectMcpToolStep,
     ],
     Field(discriminator="kind"),
 ]
@@ -906,7 +924,7 @@ ArchitectStep = Annotated[
     Union[
         ArchitectAgentStep, ArchitectParallelStep, ArchitectToolStep, ArchitectBranchStep, ArchitectSleepStep,
         ArchitectCallStep, ArchitectForeachStep, ArchitectLoopStep, ArchitectApprovalStep, ArchitectInputStep,
-        ArchitectTodoStep,
+        ArchitectTodoStep, ArchitectMcpToolStep,
     ],
     Field(discriminator="kind"),
 ]
@@ -938,7 +956,7 @@ def walk_architect_steps(steps: Iterable[Any]) -> Iterator[Any]:
 
 class ArchitectWorkflowSpec(BaseModel):
     """The workflow format the Architect may write: 1 up to the platform's step cap (`workflows.MAX_STEPS`; parallel
-    branches and loop body steps count) of kind agent, tool, workflow, branch, sleep, parallel (2 to 4 branches),
+    branches and loop body steps count) of kind agent, tool, mcp_tool, workflow, branch, sleep, parallel (2 to 4 branches),
     foreach, loop, approval, input or todo. Steps run in list order unless a step names a `next` (or a branch picks
     one). No code or evaluate steps. Without `input_schema` the workflow takes `{input: string}` and prompts and tool params may use
     `{{input}}`, `{{previous}}` and `{{steps.<id>}}`; with `input_schema` (an object schema) a step reads
@@ -1070,6 +1088,7 @@ class _Compiler:
 
     def __init__(self, spec: ArchitectWorkflowSpec, allowlist: Allowlist) -> None:
         self.tools = {t.id for t in allowlist.tools}
+        self.mcp = {s.id: set(s.tools) for s in allowlist.mcp_servers}
         self.agents = {a.id: a for a in allowlist.agents}
         self.workflows = {w.id: w for w in allowlist.workflows}
         self.ids = {step.id for step in walk_architect_steps(spec.steps)}
@@ -1137,6 +1156,13 @@ class _Compiler:
                 raise ValueError(f"tool_not_allowed: {step.tool}")
             return ToolStep(
                 id=step.id, tool_id=step.tool, next=after(step.next, step.tool == RETURN_TOOL_ID),
+                input=_params_input(step.params, previous, known), on_error=step.on_error,
+            )
+        if isinstance(step, ArchitectMcpToolStep):
+            if step.server is not None and step.tool not in self.mcp.get(step.server, ()):
+                raise ValueError(f"mcp_tool_not_allowed: {step.server}/{step.tool}")
+            return _built(
+                McpToolStep, id=step.id, server=step.server, tool=step.tool, next=after(step.next),
                 input=_params_input(step.params, previous, known), on_error=step.on_error,
             )
         if isinstance(step, ArchitectCallStep):
@@ -1255,6 +1281,7 @@ __all__ = [
     "ArchitectInnerForeachStep",
     "ArchitectInnerLoopStep",
     "ArchitectInputStep",
+    "ArchitectMcpToolStep",
     "ArchitectLoopStep",
     "ArchitectTodoStep",
     "SOURCE_NODE_TYPE_PATTERN",

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "eap-iam-localadmin"
-version = "0.6.0"
+version = "0.7.0"
 description = "IAM plug-in: one built-in admin account (username and password) for deployments without an identity provider"
 readme = "README.md"
 requires-python = ">=3.13"

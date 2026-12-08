@@ -19,6 +19,8 @@ from eap_run_store.member_removals import MemberAdminRemovals  # noqa: F401  004
 from eap_run_store.audit import AuditEntry, AuditLogModel, AuditStore, add_audit  # noqa: F401  0036: registers audit_log
 from eap_run_store.provenance import CapabilitySnapshotModel, DefinitionProvenanceModel, ProvenanceStore  # noqa: F401  0037, 0038: registers the tables
 from eap_run_store.executors import ExecutorClaim, ExecutorStore, WorkerExecutorModel  # noqa: F401  0045
+from eap_run_store.link_outbox import AuthzLinkOutboxModel, LinkOutboxStore  # noqa: F401  0063: registers the table
+from eap_run_store.history_scrubs import HistoryScrubStore, WorkflowHistoryScrubModel  # noqa: F401  0065: registers the table
 from eap_run_store.limits import (  # noqa: F401  0046: registers the shared limit tables
     ConcurrencyLeaseStore,
     Lease,
@@ -127,6 +129,7 @@ from eap_run_store.scorers import (  # noqa: F401  W2.3: registers the scorer ta
 from eap_run_store.api_keys import (
     API_KEY_PREFIX,
     API_KEY_SCOPES,
+    ARCHITECT_SCOPE,
     ApiKeyLimitExceeded,
     ApiKeyModel,
     ApiKeyRecord,
@@ -135,6 +138,23 @@ from eap_run_store.api_keys import (
     looks_like_api_key,
     normalize_origin,
     parse_api_key,
+)
+from eap_run_store.mcp_oauth import (  # noqa: F401  0067_mcp_oauth: registers the tables
+    ClientRecord,
+    CodeRecord,
+    GrantRecord,
+    McpOAuthStore,
+    OAuthClientModel,
+    OAuthCodeModel,
+    OAuthGrantModel,
+    OAuthRequestModel,
+    OAuthTokenModel,
+    RefreshReplay,
+    RequestNotClaimable,
+    RequestRecord,
+    TokenRecord,
+    TooManyGrants,
+    UserCodeCollision,
 )
 from eap_run_store.trace_feedback import (  # noqa: F401  0019_trace_feedback: registers the table
     TraceFeedbackModel,
@@ -228,6 +248,18 @@ from eap_run_store.memory import (
     turn_approx_tokens,
     working_memory_ledger_key,
 )
+from eap_run_store.shared_memory import (
+    RecordForget,
+    RecordWrite,
+    RecordWriter,
+    SharedMemoryRecordNotFound,
+    SharedMemoryStore,
+    SharedMemoryStoreArchived,
+    SharedMemoryStoreNameConflict,
+    SharedMemoryStoreNotFound,
+    SupersedeConflict,
+)
+from eap_run_store.shared_memory_tables import SharedMemoryRecordModel, SharedMemoryStoreModel
 from eap_run_store.metrics import (
     METRICS,
     MetricsQuery,
@@ -245,6 +277,22 @@ from eap_run_store.store import (
 )
 
 __all__ = [
+    "ARCHITECT_SCOPE",
+    "ClientRecord",
+    "CodeRecord",
+    "GrantRecord",
+    "McpOAuthStore",
+    "OAuthClientModel",
+    "OAuthCodeModel",
+    "OAuthGrantModel",
+    "OAuthRequestModel",
+    "OAuthTokenModel",
+    "RefreshReplay",
+    "RequestNotClaimable",
+    "RequestRecord",
+    "TokenRecord",
+    "TooManyGrants",
+    "UserCodeCollision",
     "NewWorkflowImport",
     "WorkflowImportStore",
     "WorkflowImportSessionModel",
@@ -420,6 +468,17 @@ __all__ = [
     "scrub_event_data",
     "turn_approx_tokens",
     "working_memory_ledger_key",
+    "RecordForget",
+    "RecordWrite",
+    "RecordWriter",
+    "SharedMemoryRecordModel",
+    "SharedMemoryRecordNotFound",
+    "SharedMemoryStore",
+    "SharedMemoryStoreArchived",
+    "SharedMemoryStoreModel",
+    "SharedMemoryStoreNameConflict",
+    "SharedMemoryStoreNotFound",
+    "SupersedeConflict",
     "RunIdConflict",
     "DerivedRunMismatch",
     "require_derived_run",

@@ -53,6 +53,19 @@ export interface ToolStep extends StepBase {
   next?: string | null;
 }
 
+/** One tool of a registered MCP server, called with fixed arguments. `server` (a name or an id) may be absent in a
+ *  draft, which then cannot be published. `pin` is written by publish: which server and tool schema the version is for. */
+export interface McpToolStep extends StepBase {
+  type: "mcp_tool";
+  server?: string | null;
+  tool: string;
+  /** "fail" when omitted. */
+  on_error?: "fail" | "continue";
+  input?: Record<string, unknown>;
+  pin?: { server_id: string; schema_hash: string; read_only: boolean } | null;
+  next?: string | null;
+}
+
 /** Run another published workflow as a child run; its output is the step's output. */
 export interface SubWorkflowStep extends StepBase {
   type: "workflow";
@@ -173,6 +186,7 @@ export interface SleepStep extends StepBase {
 export type WorkflowStep =
   | AgentStep
   | ToolStep
+  | McpToolStep
   | SubWorkflowStep
   | ApprovalStep
   | InputStep

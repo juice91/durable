@@ -60,19 +60,24 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql.expression import Insert, Select, Update
 
 from eap_run_store import RevisionMismatch, ScheduleNameConflict, ScheduleStore, definitions
-from eap_run_store.definition_errors import DefinitionConflict, DefinitionError
+from eap_run_store.agent_checks import PublishProblem, model_setting_problems, publish_problems
+from eap_run_store.definition_errors import DefinitionConflict, DefinitionError, DefinitionUnavailable
 from eap_run_store.definition_tables import BY_KIND
+from eap_run_store.mcp_publish import McpListings
 from eap_runtime import RunDeps, ToolRegistry, run_side_effect
 from eap_schemas.secrets import SecretArguments
+from eap_secrets.redaction import MASK_IN_INPUT, mask_in_input
 from eap_worker.guarded_call import agent_call_key
+from eap_worker.resource_links import link_created
 from eap_schemas import AgentSpec, reserved_tool_name_conflicts
-from eap_schemas.workflows import MAX_LOOP_ITERATIONS, MAX_STEPS
+from eap_schemas.workflows import MAX_LOOP_ITERATIONS, MAX_STEPS, WorkflowSpec
 from eap_schemas.architect import (
     ARCHITECT_GATED_TOOL_IDS,
     RESERVED_AGENT_IDS,
     Allowlist,
     ARCHITECT_STATED_SECTIONS,
     ArchitectAgentSpec,
+    ArchitectModelSettings,
     ArchitectWorkflowSpec,
     added_todos,
     compile_agent,
@@ -85,6 +90,8 @@ from eap_schemas.architect import (
 from eap_worker import architect_evals, architect_mcp
 from eap_worker.architect_allowlist import approved_for_tenant
 from eap_worker.import_resolution import resolution_guard, resolution_of
+from eap_worker.mcp_listing import mcp_listings
+from eap_worker.preflight import Preflight, refused
 from eap_worker.read_only import is_read_only, refusal
 from eap_worker.tool_calling_reports import tool_calling_reports
 from eap_worker.system_context import snapshot_hash_of
@@ -482,6 +489,7 @@ class _Kind:
 
 AGENTS = _Kind("agent")
 WORKFLOWS = _Kind("workflow")
+_VERSION_SPEC = text("SELECT spec FROM workflow_versions WHERE workflow_id = :w AND tenant_id = :t AND version = :v")
 
 
 def _fetch(conn: Connection, kind: _Kind, tenant_id: str, ref: str) -> Any:
@@ -541,9 +549,11 @@ def _save(
     engine: Engine, tenant_id: str, kind: _Kind, *, slug: str | None, derived_from: str, name: str,
     build: Callable[[dict[str, Any] | None], dict[str, Any]], confirm: bool,
     before_write: Callable[[int], None] | None = None, may_write: AgentGuard | None = None,
+    wrote: list[tuple[str, bool]] | None = None,
 ) -> dict[str, Any]:
     """Write the draft of one definition (blocking). `slug` None derives one from the name. `build` makes the spec
-    to write from the row's draft (None: a new row); its ValueError is the tool error of its code.
+    to write from the row's draft (None: a new row); its ValueError is the tool error of its code. `wrote` collects
+    `(row id, whether it is new)` of the row written, once committed.
 
     Optimistic concurrency (eap_run_store.revisions): the write is guarded by the revision this call read, so
     a person or another run that saved the same draft in between is never silently overwritten. On a
@@ -556,7 +566,7 @@ def _save(
             return _save_once(
                 engine, tenant_id, kind, slug=slug, derived_from=derived_from, name=name, build=build,
                 confirm=confirm, before_write=(lambda: before_write(attempt)) if before_write else None,
-                may_write=may_write,
+                may_write=may_write, wrote=wrote,
             )
         except RevisionMismatch as exc:
             mismatch = exc
@@ -576,7 +586,7 @@ def _save(
 def _save_once(
     engine: Engine, tenant_id: str, kind: _Kind, *, slug: str | None, derived_from: str, name: str,
     build: Callable[[dict[str, Any] | None], dict[str, Any]], confirm: bool,
-    before_write: Callable[[], None] | None, may_write: AgentGuard | None,
+    before_write: Callable[[], None] | None, may_write: AgentGuard | None, wrote: list[tuple[str, bool]] | None,
 ) -> dict[str, Any]:
     label = "agent" if kind is AGENTS else "workflow"
     with engine.begin() as conn:
@@ -634,16 +644,20 @@ def _save_once(
                     return error("not_found", f"The {label} {slug!r} was deleted while this save ran.")
                 raise RevisionMismatch(int(current), int(row["revision"]))
             revision = int(written)
+            target = (str(row["id"]), False)
         else:
             spec_json = build(None)
             if may_write is not None:
                 may_write(None, spec_json)
+            target = (str(uuid.uuid4()), True)
             try:
                 with conn.begin_nested():
-                    conn.execute(kind.insert(tenant_id, str(uuid.uuid4()), slug, name, spec_json, _now()))
+                    conn.execute(kind.insert(tenant_id, target[0], slug, name, spec_json, _now()))
             except IntegrityError:
                 return error("id_conflict", f"The id {slug!r} was taken a moment ago; call again.")
             revision = 1
+    if wrote is not None:  # after the commit
+        wrote.append(target)
     return {"id": slug, "version": None, "status": "draft", "revision": revision}
 
 
@@ -693,6 +707,52 @@ async def record_provenance(
         log.warning("architect provenance not recorded run=%s id=%s code=%s", run_id, definition_id, answer["error"].get("code"))
 
 
+def _setting_fix(name: str) -> str:
+    """How the Architect removes a model setting a model refuses: by saving without it when its format states it."""
+    if name in ArchitectModelSettings.model_fields:
+        return f"call save_agent again without model_settings.{name}, or choose a model that accepts it."
+    return (
+        f"the Architect's format has no {name} setting, so a save keeps it: ask the person to remove {name} in the "
+        "agent editor, or choose a model that accepts it."
+    )
+
+
+def _problem_fix(problem: PublishProblem) -> str:
+    if problem.setting is not None:
+        return _setting_fix(problem.setting)
+    return "change the draft so that this no longer holds and save it again, before you ask to publish."
+
+
+def _publish_refusal_warnings(engine: Engine, tenant_id: str, slug: str, spec: AgentSpec) -> list[str]:
+    """What publishing the draft just saved would be refused for, as save warnings (a draft is saved anyway)."""
+
+    def dry(conn: Connection) -> list[str]:
+        row, err = _resolve(conn, AGENTS, tenant_id, slug)
+        if err is not None:
+            return []
+        found = publish_problems(conn, tenant_id, spec, agent_id=str(row["id"]))
+        return [p.warning(_problem_fix(p)) for p in found]
+
+    try:
+        return _dry_run(engine, dry)
+    except Exception:  # noqa: BLE001 - the draft is saved; a warning is advice
+        log.warning("architect.save_agent publish check failed tenant=%s id=%s", tenant_id, slug, exc_info=True)
+        return []
+
+
+async def _link_saved(
+    engine: Engine, tenant_id: str, run_id: str | None, kind: str, wrote: list[tuple[str, bool]]
+) -> None:
+    """The row a save wrote is linked in the policy engine before the tool returns; a new one gets its owner."""
+    row_id, new = wrote[-1]
+    await link_created(engine, tenant_id, run_id, kind, row_id, new=new)
+
+
+async def _link_schedule(engine: Engine, tenant_id: str, run_id: str | None, result: dict[str, Any]) -> None:
+    if result.get("status") == "created":
+        await link_created(engine, tenant_id, run_id, "schedule", result["schedule_id"])
+
+
 async def save_agent(
     engine: Engine, tenant_id: str, spec: ArchitectAgentSpec | dict[str, Any] | str, confirm: bool = False,
     *, allowlist: Allowlist | None = None, run_id: str | None = None, may_write: AgentGuard | None = None,
@@ -708,14 +768,17 @@ async def save_agent(
         written.append(compile_agent(spec, allowlist, draft))
         return written[-1].model_dump(mode="json")
 
+    wrote: list[tuple[str, bool]] = []
     result = await asyncio.to_thread(
         _save, engine, tenant_id, AGENTS, slug=None if is_generic_id(spec.id) else spec.id, derived_from=spec.name,
-        name=spec.name, build=build, confirm=confirm, may_write=may_write,
+        name=spec.name, build=build, confirm=confirm, may_write=may_write, wrote=wrote,
     )
     if "error" in result or result.get("status") != "draft":
         return result
+    await _link_saved(engine, tenant_id, run_id, "agent", wrote)
     compiled = written[-1]
-    warnings = [f"{name!r} is a reserved platform tool name" for name in reserved_tool_name_conflicts(compiled)]
+    warnings = await asyncio.to_thread(_publish_refusal_warnings, engine, tenant_id, result["id"], compiled)
+    warnings += [f"{name!r} is a reserved platform tool name" for name in reserved_tool_name_conflicts(compiled)]
     if compiled.approvals is not None:
         warnings.append("A person approves each call of: " + ", ".join(compiled.approvals.tools))
     log.info("architect.save_agent tenant=%s run=%s id=%s", tenant_id, run_id, result["id"])
@@ -748,12 +811,14 @@ async def save_workflow(
                 "workflow: keep one exactly as it is or replace it with real steps)")
         return spec_json if guard is None else guard(spec_json, draft)
 
+    wrote: list[tuple[str, bool]] = []
     result = await asyncio.to_thread(
         _save, engine, tenant_id, WORKFLOWS, slug=None if is_generic_id(spec.id) else spec.id, derived_from=spec.name,
-        name=compiled.name, build=build, confirm=confirm,
+        name=compiled.name, build=build, confirm=confirm, wrote=wrote,
     )
     if "error" in result or result.get("status") != "draft":
         return result
+    await _link_saved(engine, tenant_id, run_id, "workflow", wrote)
     log.info("architect.save_workflow tenant=%s run=%s id=%s", tenant_id, run_id, result["id"])
     await record_provenance(tenant_id, run_id, "workflow", result["id"])
     return {**result, "warnings": []}
@@ -868,16 +933,37 @@ def _agent_publisher(
     return publish
 
 
+def _workflow_listings(engine: Engine, tenant_id: str, slug: Any, version: int | None = None) -> McpListings:
+    """What the MCP servers of the draft's (or version `version`'s) `mcp_tool` steps list now, for a publish or a
+    restore. Blocking, and called before their transaction: no server is asked while a row is locked. A definition
+    that is not there or does not validate lists nothing (the publish itself says what is wrong)."""
+    if not isinstance(slug, str):
+        return {}
+    with engine.connect() as conn:
+        row, err = _resolve(conn, WORKFLOWS, tenant_id, slug)
+        if err is not None:
+            return {}
+        spec = row["draft_spec"] if version is None else conn.execute(
+            _VERSION_SPEC, {"w": row["id"], "t": tenant_id, "v": version}).scalar_one_or_none()
+    try:
+        model = WorkflowSpec.model_validate(spec)
+    except ValidationError:
+        return {}
+    return mcp_listings(engine, tenant_id, model)
+
+
 def publish_workflow_sync(
     engine: Engine, tenant_id: str, id: str, run_id: str | None = None, publish_agents: bool = False
 ) -> dict[str, Any]:
     tool_calling = tool_calling_reports() if publish_agents else None  # before the transaction
+    listings = _workflow_listings(engine, tenant_id, id)
     slugs: dict[str, str] = {}
 
     def op(conn: Connection, row: Any) -> dict[str, Any]:
         result = definitions.publish_workflow(
             conn, tenant_id, str(row["id"]), created_by=ARCHITECT_ACTOR, created_via=_via(run_id),
             publish_agent=_agent_publisher(tenant_id, tool_calling, slugs) if publish_agents else None,
+            mcp_listings=listings,
         )
         published = _published(id, result)
         if publish_agents:
@@ -899,10 +985,12 @@ def publish_workflow_sync(
 def restore_workflow_version_sync(
     engine: Engine, tenant_id: str, id: str, version: int, discard_draft: bool = False, run_id: str | None = None
 ) -> dict[str, Any]:
+    listings = _workflow_listings(engine, tenant_id, id, version)
+
     def op(conn: Connection, row: Any) -> dict[str, Any]:
         result = definitions.restore_workflow_version(
             conn, tenant_id, str(row["id"]), version, created_by=ARCHITECT_ACTOR, created_via=_via(run_id),
-            discard_draft=discard_draft,
+            discard_draft=discard_draft, mcp_listings=listings,
         )
         return {**_published(id, result), "status": "restored", "restored_from": version}
 
@@ -1025,6 +1113,8 @@ def set_workflow_schedule_sync(
         if latest is None:
             return error("not_published", "Publish the workflow first: a schedule runs its latest published version.")
         value = {} if input is None else input
+        if message := mask_in_input(value, "input"):
+            return error(MASK_IN_INPUT, message)
         if problems := input_problems(latest.spec.get("input_schema"), value):
             return error("schedule_input_invalid", f"The input does not fit the workflow's input schema. {'; '.join(problems)}")
         try:
@@ -1117,7 +1207,9 @@ async def archive_workflow(engine: Engine, tenant_id: str, id: str, *, run_id: s
 
 
 async def set_workflow_schedule(engine: Engine, tenant_id: str, workflow_id: str, action: str, **fields: Any) -> dict[str, Any]:
-    return await asyncio.to_thread(set_workflow_schedule_sync, engine, tenant_id, workflow_id, action, **fields)
+    result = await asyncio.to_thread(set_workflow_schedule_sync, engine, tenant_id, workflow_id, action, **fields)
+    await _link_schedule(engine, tenant_id, fields.get("run_id"), result)
+    return result
 
 
 # ---- approval summaries
@@ -1175,44 +1267,73 @@ def _warnings_text(warnings: list[dict[str, str]]) -> str:
     return "Warnings: " + " ".join(f"{w['message']}" for w in warnings) if warnings else "No publish warnings."
 
 
+def _agent_refusal_fix(conn: Connection, tenant_id: str, slug: str, message: str) -> str | None:
+    """The fix of a refused agent publish that a model setting of the draft causes, else None (the default fix)."""
+    row, err = _resolve(conn, AGENTS, tenant_id, slug)
+    if err is not None or row["draft_spec"] is None:
+        return None
+    try:
+        spec = AgentSpec.model_validate(row["draft_spec"])
+    except ValidationError:
+        return None
+    found = next((p for p in model_setting_problems(spec) if p.message == message and p.setting), None)
+    if found is None:
+        return None
+    fix = _setting_fix(found.setting)
+    return f"{fix[0].upper()}{fix[1:]} Then publish."
+
+
 def approval_summary_text(engine: Engine, tenant_id: str, tool_id: str, args: dict[str, Any]) -> str | None:
-    """The approval card's summary of one gated call, with facts read now (blocking): the publish
-    warnings, the version a restore leaves and reaches, the workflows that run an agent, the schedules
-    an archive pauses, the cron in words. The publish, restore and archive facts come from a dry run
-    of the shared function (rolled back), so they are what the call itself would meet. None for a tool
-    that is not gated here."""
+    """The summary of `approval_preflight`; None for a tool that is not gated here."""
+    found = approval_preflight(engine, tenant_id, tool_id, args)
+    return None if found is None else found.summary
+
+
+def approval_preflight(engine: Engine, tenant_id: str, tool_id: str, args: dict[str, Any]) -> Preflight | None:
+    """The preflight of one gated call, with facts read now (blocking): the approval card's summary (the publish
+    warnings, the version a restore leaves and reaches, the workflows that run an agent, the schedules an archive
+    pauses, the cron in words) and, when the call would be refused anyway, why. The publish, restore and archive
+    facts come from a dry run of the shared function (rolled back), so they are what the call itself would meet.
+    None for a tool that is not gated here."""
     if tool_id not in GATED_TOOL_IDS:
         return None
     if tool_id in EVAL_GATED_TOOL_IDS:
-        return architect_evals.approval_summary(engine, tenant_id, tool_id, args)
+        return architect_evals.approval_preflight(engine, tenant_id, tool_id, args)
     if tool_id in architect_mcp.GATED_IDS:
-        return architect_mcp.approval_summary(engine, tenant_id, tool_id, args)
+        return architect_mcp.approval_preflight(engine, tenant_id, tool_id, args)
     base = _pure_summary(tool_id, args)
     slug = args.get("id")
     version = args.get("version")
     if tool_id == "architect.set_workflow_schedule":
-        return base
+        message = mask_in_input(args.get("input"), "input") if args.get("action") == "create" else None
+        return refused(f"{base} It would be refused: {message}", MASK_IN_INPUT, message) if message else Preflight(base)
     if not isinstance(slug, str):
-        return base
+        return Preflight(base)
     kind = AGENTS if "agent" in tool_id else WORKFLOWS
     label = "agent" if kind is AGENTS else "workflow"
     facts: list[str] = []
+    refusals: list[tuple[str, str, str | None]] = []  # (code, message, fix) of what the real call would meet
     agent_publish = kind is AGENTS and ("publish" in tool_id or "restore" in tool_id)
     tool_calling = {"tool_calling": tool_calling_reports()} if agent_publish else {}  # not under the dry run's lock
     with_agents = tool_id == "architect.publish_workflow" and bool(args.get("publish_agents"))
     agent_reports = tool_calling_reports() if with_agents else None
+    listed: dict[str, Any] = {}  # the MCP listings of a workflow publish or restore, read before the dry run too
+    if kind is WORKFLOWS and ("publish" in tool_id or "restore" in tool_id):
+        restoring = version if "restore" in tool_id and isinstance(version, int) else None
+        listed["mcp_listings"] = _workflow_listings(engine, tenant_id, slug, restoring)
 
     def dry(conn: Connection) -> None:
         row, err = _resolve(conn, kind, tenant_id, slug)
         if err is not None:
             facts.append(f"It would be refused: {err['error']['message']}")
+            refusals.append((err["error"]["code"], err["error"]["message"], None))
             return
         row_id = str(row["id"])
         name = row["name"]
         try:
             if tool_id.endswith("publish_agent") or tool_id.endswith("publish_workflow"):
                 fn = definitions.publish_agent if kind is AGENTS else definitions.publish_workflow
-                extra = dict(tool_calling)
+                extra = {**tool_calling, **listed}
                 if with_agents:
                     extra["publish_agent"] = _agent_publisher(tenant_id, agent_reports, {})
                 result = fn(
@@ -1233,7 +1354,7 @@ def approval_summary_text(engine: Engine, tenant_id: str, tool_id: str, args: di
                     return
                 result = fn(
                     conn, tenant_id, row_id, version, created_by=ARCHITECT_ACTOR, created_via=ARCHITECT_MARKER_PREFIX,
-                    discard_draft=bool(args.get("discard_draft")), **tool_calling,
+                    discard_draft=bool(args.get("discard_draft")), **tool_calling, **listed,
                 )
                 new = result.version["version"]
                 facts.append(
@@ -1259,13 +1380,21 @@ def approval_summary_text(engine: Engine, tenant_id: str, tool_id: str, args: di
                 names = ", ".join(w["workflow_name"] for w in workflows)
                 detail = f"published workflows run it: {names}; archiving is refused while they do"
             facts.append(f"It would be refused now: {detail}.")
+            if isinstance(exc, DefinitionUnavailable):
+                return  # it could not be checked: a person may still approve once it can
+            code = exc.code or _REFUSAL_CODES.get(exc.status_code, "refused")
+            fix = _agent_refusal_fix(conn, tenant_id, slug, detail) if kind is AGENTS else None
+            if workflows:
+                fix = "Change or archive those workflows first, then archive the agent."
+            refusals.append((code, detail, fix))
 
     try:
         _dry_run(engine, dry)
     except Exception:  # noqa: BLE001 - a summary is a courtesy; the pure one stands
         log.warning("architect approval summary failed tool=%s", tool_id, exc_info=True)
-        return base
-    return " ".join([base, *facts])
+        return Preflight(base)
+    summary = " ".join([base, *facts])
+    return refused(summary, *refusals[0]) if refusals else Preflight(summary)
 
 
 # ------------------------------------------------------------------------------------- registry
@@ -1565,10 +1694,13 @@ async def _set_workflow_schedule(
     delete). create needs name and cron (5 fields, minute hour day month weekday), optional timezone (IANA) and
     input (an object; for a workflow you made: {"input": "<the text it starts with>"}); the others name the schedule by schedule_id or name. The workflow must have a published version. A
     person approves each call."""
-    return await _gated(
+    result = await _gated(
         ctx, set_workflow_schedule_sync, workflow_id, action, name=name, cron=cron, timezone=timezone, input=input,
         schedule_id=schedule_id,
     )
+    # Outside the side effect: a replayed call gets the recorded result and links again (idempotent).
+    await _link_schedule(_engine(), ctx.deps.tenant_id, str(ctx.deps.run_id), result)
+    return result
 
 
 async def _list_eval_suites(ctx: RunContext[RunDeps], target: str, id: str) -> dict[str, Any]:
@@ -1724,6 +1856,7 @@ def register_architect_tools(registry: ToolRegistry) -> None:
 __all__ = [
     "GATED_TOOL_IDS",
     "TOOL_IDS",
+    "approval_preflight",
     "approval_summary_text",
     "archive_agent",
     "archive_workflow",

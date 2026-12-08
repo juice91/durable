@@ -318,6 +318,7 @@ def test_the_real_graph_covers_every_cross_member_import():
 def test_an_openfga_plugin_change_reruns_the_api_tests_that_run_its_model():
     result = affected.select(ROOT, ["plugins/iam-openfga/src/eap_iam_openfga/engine.py"])
     assert result.members["eap-api"] == "its tests import eap-iam-openfga"
+    assert result.members["eap-worker"] == "its tests import eap-iam-openfga"  # shared memory grants, for real
 
 
 def test_the_real_workspace_is_parsed():

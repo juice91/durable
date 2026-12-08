@@ -15,9 +15,10 @@ from eap_iam_apikey.provider import OWNER_ROLES_TTL_SECONDS, ApiKeyIdentityProvi
 KEY = "pos_" + "a" * 24 + "_" + "b" * 43
 
 
-def record(owner="zitadel:u1", scopes=("mcp", "manage")):
+def record(owner="zitadel:u1", scopes=("mcp", "manage"), memory_store_ids=None):
     return SimpleNamespace(
         id="a" * 24, tenant_id="t1", scopes=scopes, agent_ids=None, workflow_ids=None, allowed_origins=None,
+        memory_store_ids=memory_store_ids,
         created_by=owner or "admin", owner_subject=owner, owner_email="u1@example.test" if owner else None,
         prefix="pos_" + "a" * 24 + "_",
     )
@@ -61,6 +62,11 @@ def test_owner_is_the_actor_and_roles_cap_the_scopes():
     assert p.kind == "api_key" and p.subject == "a" * 24 and p.on_behalf_of == "zitadel:u1"
     assert p.scopes == {"mcp"} and p.roles == {"viewer"}
     assert p.extra["owner"] == "zitadel:u1" and p.extra["via_api_key"] == "pos_" + "a" * 24 + "_"
+
+
+def test_a_keys_memory_store_allowlist_is_on_its_principal():
+    found = auth(provider(record(owner=None, scopes=("mcp",), memory_store_ids=("m1",)), None))
+    assert found.memory_store_ids == ("m1",)
 
 
 def test_a_scope_the_role_lost_is_refused_403():

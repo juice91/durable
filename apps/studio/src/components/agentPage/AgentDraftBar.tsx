@@ -6,8 +6,9 @@
  * confirmation dialog. On the Editor tab the button runs the editor's own publish, so its notices and
  * inline errors stay with the fields; elsewhere the outcome is shown here.
  */
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { getPublishGrants, type PublishGrants } from "@/lib/agentGrants";
 import { api, ApiError, type Agent, type AgentVersion } from "@/lib/api";
 import { routes } from "@/lib/routes";
 import { compareParam } from "@/lib/routes/agents";
@@ -47,6 +48,20 @@ export function AgentDraftBar({ agent, versions, editor, onPublished }: AgentDra
   const [notice, setNotice] = useState<string | null>(null);
   const [published, setPublished] = useState<{ version: number; warnings: PublishWarning[] } | null>(null);
   const publishRef = useRef<HTMLButtonElement>(null);
+  // What publishing would newly grant (an MCP server, secret or memory store); read when the dialog opens.
+  const [grants, setGrants] = useState<PublishGrants | null>(null);
+  useEffect(() => {
+    if (!confirming) return;
+    const controller = new AbortController();
+    setGrants(null);
+    Promise.resolve()
+      .then(() => getPublishGrants("agent", agent.id, controller.signal))
+      .then((found) => {
+        if (!controller.signal.aborted) setGrants(found?.message ? found : null);
+      })
+      .catch(() => undefined); // best effort: the server refuses a publish that may not grant
+    return () => controller.abort();
+  }, [confirming, agent.id]);
 
   const live = agent.latest_version;
   const differs = live === null || (agent.draft_dirty ?? (versions ? draftDiffersFromLatest(agent, versions) : false));
@@ -119,10 +134,17 @@ export function AgentDraftBar({ agent, versions, editor, onPublished }: AgentDra
             <div className="space-y-2">
               <p>{live === null ? "The draft becomes the first published version." : `Live v${live} will be replaced for new runs by the draft.`}</p>
               <p>A published version never changes. Any publish warnings are shown after it is published.</p>
+              {grants ? (
+                <div data-testid="agent-publish-grants" className="rounded-md border border-border bg-fill-hover p-2 text-foreground">
+                  <p>{grants.message}</p>
+                  {grants.can_approve ? null : <p role="status" className="mt-1 text-caption text-muted-foreground">An admin must publish this version.</p>}
+                </div>
+              ) : null}
             </div>
           }
           confirmLabel={`Publish v${nextVersion}`}
           busy={busy}
+          confirmDisabled={grants !== null && !grants.can_approve}
           error={error}
           onConfirm={() => void publish()}
           onCancel={() => setConfirming(false)}

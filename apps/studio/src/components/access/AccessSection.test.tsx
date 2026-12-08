@@ -82,4 +82,24 @@ describe("AccessSection", () => {
     render(<AccessSection kind="agent" id="a1" />);
     expect(await screen.findByText("Not enforced yet")).toBeInTheDocument();
   });
+
+  it("shows an agent's memory store grants with their mode, grants one with a mode and removes it by id", async () => {
+    mocks.getAccess.mockResolvedValue(status({
+      can_manage: true,
+      options: { mcp_servers: [], secrets: [], memory_stores: ["facts", "notes"] },
+      grants: [{ kind: "memory_store", id: "ms1", name: "facts", access: "write", credentials: [], used_by_latest: true }],
+    }));
+    render(<AccessSection kind="agent" id="a1" />);
+    const grant = await screen.findByTestId("access-grant-memory_store-facts");
+    expect(grant).toHaveTextContent("Memory store");
+    expect(grant).toHaveTextContent("Read and write");
+    fireEvent.click(screen.getByRole("combobox", { name: "Add an MCP server, secret or memory store" }));
+    expect(screen.queryByRole("option", { name: /facts/ })).toBeNull();
+    fireEvent.click(await screen.findByRole("option", { name: "Memory store · notes (read)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(mocks.addGrant).toHaveBeenCalledWith("agent", "a1", expect.objectContaining({ kind: "memory_store", name: "notes", access: "read" })));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Remove facts" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Remove facts" }));
+    await waitFor(() => expect(mocks.removeGrant).toHaveBeenCalledWith("agent", "a1", { kind: "memory_store", name: "ms1" }));
+  });
 });

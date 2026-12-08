@@ -26,6 +26,7 @@ from eap_api.services.agents import AgentService
 from eap_api.services.errors import Conflict
 from eap_api.workflows.models import WorkflowModel, WorkflowVersionModel
 from eap_run_store import AuditStore
+from eap_run_store.mcp_publish import McpListings
 from eap_run_store.definition_errors import refuse
 from eap_run_store.definitions import (
     Published,
@@ -119,9 +120,18 @@ def stale_revision(expected: int | None, current: Callable[[], Versioned]) -> Co
 
 
 class WorkflowService(AccessBound):
-    def __init__(self, session: Session, access: Access | None = None) -> None:
+    def __init__(
+        self, session: Session, access: Access | None = None,
+        mcp_listing: Callable[[str, Any], McpListings] | None = None,
+    ) -> None:
         self._db = session
         self._access = access  # None: no caller to check (see eap_api.services.access)
+        self._mcp_listing = mcp_listing  # None: a spec with `mcp_tool` steps cannot be published through this one
+
+    def mcp_listings(self, tenant_id: str, spec: Any) -> McpListings:
+        """What the servers of the spec's `mcp_tool` steps list now: what a publish of it needs. Network I/O, so it is
+        asked before any row is locked."""
+        return {} if self._mcp_listing is None else self._mcp_listing(tenant_id, spec)
 
     def _require(self, action: str, workflow_id: str | None) -> None:
         acl.require(self._access, action, "workflow", None if workflow_id is None else str(workflow_id))
@@ -305,6 +315,7 @@ class WorkflowService(AccessBound):
         agents = AgentService(self._db, self._access)
         agent_grants: list[tuple[PublishGrants | None, int]] = []
         tool_calling = model_discovery.tool_calling_reports() if publish_agents else None  # before any row is locked
+        listings = self.mcp_listings(tenant_id, draft)
 
         def with_agent(conn: Any, agent_id: str, marker: str) -> Published:
             published, agent_plan = agents.publish_in(
@@ -314,7 +325,8 @@ class WorkflowService(AccessBound):
 
         result = self._run_op(lambda conn: publish_workflow(
             conn, tenant_id, str(workflow_id), created_by=user_id, created_via=created_via,
-            after_lock=lambda: unchanged(conn), publish_agent=with_agent if publish_agents else None))
+            after_lock=lambda: unchanged(conn), publish_agent=with_agent if publish_agents else None,
+            mcp_listings=listings))
         for agent_plan, version in agent_grants:
             grants.apply(agent_plan, f"published version {version}")
         grants.apply(plan, f"published version {result.version['version']}")
@@ -337,9 +349,11 @@ class WorkflowService(AccessBound):
         self._require_children(None if old is None else old.spec)
         plan = grants.plan("workflow", str(workflow_id), None if old is None else old.spec)
         grants.require_approvable(plan)
+        listings = self.mcp_listings(tenant_id, None if old is None else old.spec)
         result = self._run_op(
             lambda conn: restore_workflow_version(
-                conn, tenant_id, str(workflow_id), version_num, created_by=user_id, discard_draft=discard_draft
+                conn, tenant_id, str(workflow_id), version_num, created_by=user_id, discard_draft=discard_draft,
+                mcp_listings=listings,
             )
         )
         grants.apply(plan, f"restored version {version_num} as version {result.version['version']}")

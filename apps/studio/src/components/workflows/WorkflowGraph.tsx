@@ -61,6 +61,7 @@ export const NODE_STATE_CLASSES: Record<NodeState, string> = {
 export const STEP_TYPE_LABELS: Record<WorkflowStep["type"], string> = {
   agent: "Agent",
   tool: "Tool",
+  mcp_tool: "MCP tool",
   workflow: "Workflow",
   branch: "Branch",
   parallel: "Parallel",
@@ -561,7 +562,7 @@ export function useNotReachedOpen(): [boolean, (open: boolean) => void] {
 /** One line saying what a tool or agent step does: the tool id (monospace) or the agent's name (a link), then its input summary. */
 export function StepSummaryLine({ step, agentNames }: { step: WorkflowStep; agentNames?: Readonly<Record<string, string>> }) {
   const summary: StepSummary | null = stepSummary(step, agentNames);
-  const onError = (step.type === "tool" || step.type === "workflow") && step.on_error === "continue";
+  const onError = (step.type === "tool" || step.type === "mcp_tool" || step.type === "workflow") && step.on_error === "continue";
   if (!summary && !onError) return null;
   return (
     <span data-testid={`step-summary-${step.id}`} className="mt-0.5 flex min-w-0 flex-wrap items-baseline gap-x-1.5 text-caption text-foreground">

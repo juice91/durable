@@ -583,9 +583,23 @@ describe("ChatTab over AG-UI", () => {
     await send("do both");
     const first = await screen.findByRole("region", { name: "Approval for tool refund" });
     const second = await screen.findByRole("region", { name: "Approval for tool email" });
+    // The turn says it waits for the person, and takes them to the first card.
+    const banner = screen.getByTestId("chat-waiting-banner");
+    await waitFor(() => expect(banner).toHaveTextContent("Waiting for your decision on 2 cards"));
+    const scrolled: Element[] = [];
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolled.push(this);
+    };
+    fireEvent.click(within(banner).getByRole("button", { name: "Show" }));
+    expect(scrolled).toHaveLength(1);
+    expect(scrolled[0].contains(first)).toBe(true);
+    expect(scrolled[0]).toHaveFocus();
+    // The conversation list is read again, so that it can say so too.
+    await waitFor(() => expect(vi.mocked(listConversations).mock.calls.length).toBeGreaterThan(1));
     fireEvent.click(within(first).getByRole("button", { name: "Approve" }));
     // One decision of two: noted, nothing sent yet.
     await waitFor(() => expect(screen.getByTestId("agui-approval-noted")).toHaveTextContent("once every call is answered"));
+    await waitFor(() => expect(screen.getByTestId("chat-waiting-banner")).toHaveTextContent("Waiting for your decision on 1 card"));
     expect(posts()).toHaveLength(1);
     fireEvent.click(within(second).getByRole("button", { name: "Deny" }));
     const dialog = await screen.findByRole("dialog");
@@ -597,6 +611,7 @@ describe("ChatTab over AG-UI", () => {
     ]);
     expect(decideToolApproval).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.getAllByTestId("chat-message-assistant").at(-1)).toHaveTextContent("Both handled."));
+    expect(screen.queryByTestId("chat-waiting-banner")).toBeNull();
   });
 
   it("puts a refused send back in the composer and shows the field error (422 before the stream)", async () => {

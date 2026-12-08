@@ -92,3 +92,15 @@ def test_the_wave_2_actions_have_relations_and_an_unknown_one_is_still_denied():
     assert relation_for("run", "mcp_server", True) == "can_run"
     assert relation_for("run", "secret", True) is None  # a secret is used through `grant_use`, not run
     assert relation_for("frobnicate", "tenant", False) is None
+
+
+def test_a_memory_store_has_resource_relations_and_agent_read_and_write_relations():
+    rel = model_relations()["memory_store"]
+    assert {"can_read", "can_edit", "can_archive", "can_manage_access", "can_grant_use", "can_read_as_agent", "can_write_as_agent"} <= rel
+    assert "can_run" not in rel
+    meta = {t["type"]: t["metadata"]["relations"] for t in model_json()["type_definitions"] if "metadata" in t}
+    for relation in ("reader_agent", "writer_agent"):  # an agent only: never a person, a role or a workflow
+        assert meta["memory_store"][relation]["directly_related_user_types"] == [{"type": "agent"}]
+    assert relation_for("create", "memory_store", False) == "can_create_memory_store"
+    assert requirements("create", "memory_store", False).roles == ("admin", "editor")
+    assert requirements("grant_use", "memory_store", True).roles == ("admin",)

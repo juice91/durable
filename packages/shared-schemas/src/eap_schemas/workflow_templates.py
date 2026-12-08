@@ -37,6 +37,7 @@ from eap_schemas.workflows import (
     BranchStep,
     Condition,
     ForeachStep,
+    McpToolStep,
     LoopStep,
     SubWorkflowStep,
     ToolStep,
@@ -182,6 +183,8 @@ def _acts(step: Any) -> bool:
     `http.request` whose method is the literal GET only reads)."""
     if isinstance(step, SubWorkflowStep):
         return True
+    if isinstance(step, McpToolStep):
+        return step.pin is None or not step.pin.read_only  # unknown until publish read the tool
     if not isinstance(step, ToolStep):
         return False
     declaration = TOOL_DECLARATIONS.get(step.tool_id)

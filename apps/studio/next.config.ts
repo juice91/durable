@@ -15,7 +15,14 @@ const nextConfig: NextConfig = {
   experimental: { proxyTimeout: 60 * 60 * 1000 },
   async rewrites() {
     if (!apiInternalUrl) return [];
-    return [{ source: "/api/:path*", destination: `${apiInternalUrl}/api/:path*` }];
+    return [
+      { source: "/api/:path*", destination: `${apiInternalUrl}/api/:path*` },
+      // OAuth clients look for the MCP endpoint's protected-resource metadata at the origin's root
+      // (RFC 9728: `/.well-known/oauth-protected-resource/<resource path>`). It exists only when MCP OAuth is on.
+      { source: "/.well-known/oauth-protected-resource/:path*", destination: `${apiInternalUrl}/.well-known/oauth-protected-resource/:path*` },
+      // The authorization server's metadata for the issuer `/api/v1/mcp-oauth` (RFC 8414 puts the path after the well-known).
+      { source: "/.well-known/oauth-authorization-server/:path*", destination: `${apiInternalUrl}/.well-known/oauth-authorization-server/:path*` },
+    ];
   },
 };
 

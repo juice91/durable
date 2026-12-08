@@ -58,8 +58,9 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # PydanticOS tenant API keys (pos_<24 hex id>_<secret>; eap_run_store.api_keys), wherever they
     # appear. The whole key goes, the id too: a partial key would still name the row.
     (re.compile(r"\bpos_[0-9a-f]{24}_[A-Za-z0-9_-]+"), REDACTED),
-    # user:password@ in any URL (postgresql://, https://, ...).
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]*@"), r"\1" + REDACTED + "@"),
+    # user:password@ in any URL (postgresql://, https://, ...). The match starts at `://`: scanning a whole scheme from
+    # every word start is quadratic on long dotted text.
+    (re.compile(r"(?i)(?<=[a-z0-9+.-])(://)[^/\s:@]+:[^/\s@]*@"), r"\1" + REDACTED + "@"),
     # key=value, key: value, "key": "value" for credential-like keys (query strings, headers, JSON).
     (
         re.compile(rf"""(?i)(["']?(?<![A-Za-z0-9])(?:{_SENSITIVE_KEYS})["']?\s*[:=]\s*)(["']?)(?!\[REDACTED\])[^\s"'&,;}}]+"""),

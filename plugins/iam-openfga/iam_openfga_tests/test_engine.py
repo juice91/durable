@@ -5,7 +5,7 @@ import logging
 
 import httpx2
 import pytest
-from eap_iam import All, GRANT_RELATIONS, Grant, GrantError, GrantingPolicyEngine, Only, PolicyEngine, PolicyUnavailable, Principal, ResourceRef
+from eap_iam import All, GRANT_RELATIONS, Grant, GrantError, GrantingPolicyEngine, Only, PolicyEngine, PolicyUnavailable, Principal, ResourceRef, UseGrant
 from eap_iam_openfga import OpenFgaPolicy, create
 from eap_iam_openfga.settings import ENV_STORE_ID, ENV_URL
 
@@ -500,3 +500,39 @@ def test_what_an_action_needs_is_read_from_the_model(action, kind, has_id, roles
 
 def test_what_the_model_has_no_relation_for_needs_nothing_and_says_so():
     assert engine(FakeOpenFga()).requirements("fly", "agent", True) is None
+
+
+def test_a_memory_store_grant_writes_read_or_write_never_both():
+    fake = FakeOpenFga()
+    e = engine(fake)
+    agent, store = ref("agent", "a1"), ref("memory_store", "s1")
+    reader = ("agent:acme/a1", "reader_agent", "memory_store:acme/s1")
+    writer = ("agent:acme/a1", "writer_agent", "memory_store:acme/s1")
+    run(e.grant_use(UseGrant(agent, store, "read")))
+    assert fake.tuples == {reader}
+    run(e.grant_use(UseGrant(agent, store, "write")))
+    assert fake.tuples == {writer}
+    assert [g.id for g in run(e.grantees(store))] == ["a1"]
+    run(e.grant_use(UseGrant(agent, store, "read")))
+    assert fake.tuples == {reader}
+    run(e.revoke_use(UseGrant(agent, store)))  # a revoke takes whatever the agent holds
+    assert fake.tuples == set()
+    fake.allowed.add(("agent:acme/a1", "can_write_as_agent", "memory_store:acme/s1"))
+    assert run(e.may_use(UseGrant(agent, store, "write"))) and not run(e.may_use(UseGrant(agent, store, "read")))
+    assert not run(e.may_use(UseGrant(agent, ref("secret", "k"))))
+    assert fake.requests[-1][1]["tuple_key"]["relation"] == "can_use_as_agent"
+
+
+@pytest.mark.parametrize(
+    "grant",
+    [
+        UseGrant(ref("agent", "a1"), ref("memory_store", "s1")),  # read or write must be said
+        UseGrant(ref("workflow", "w1"), ref("memory_store", "s1"), "read"),  # agents only
+        UseGrant(ref("agent", "a1"), ref("secret", "k"), "write"),  # a secret has one grant
+    ],
+)
+def test_a_malformed_agent_grant_is_refused_and_writes_nothing(grant):
+    fake = FakeOpenFga()
+    with pytest.raises(GrantError):
+        run(engine(fake).grant_use(grant))
+    assert not fake.tuples and sum(fake.calls.values()) == 0

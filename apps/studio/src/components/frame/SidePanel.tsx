@@ -232,7 +232,7 @@ export function SidePanelSlot({ className }: { className?: string }) {
             data-testid="side-panel-close"
           />
         </div>
-        <div ref={context.setSlot} data-testid="side-panel-body" className="min-h-0 min-w-0 flex-1 overflow-y-auto" />
+        <div ref={context.setSlot} data-testid="side-panel-body" className="relative min-h-0 min-w-0 flex-1 overflow-y-auto" />
       </div>
     </aside>
   );

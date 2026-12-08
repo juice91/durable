@@ -54,9 +54,10 @@ OriginItem = Annotated[str, Field(min_length=1, max_length=API_KEY_ORIGIN_MAX_CH
 class ApiKeyCreate(BaseModel):
     """Body of POST /api-keys.
 
-    Leaving out both `agent_ids` and `workflow_ids` makes a tenant-wide key (every agent and
-    workflow). Giving only one restricts the key on both: the other is stored as [] (nothing), so
-    an agent-only key runs no workflow. A null (or absent) `allowed_origins` means any origin."""
+    Leaving out `agent_ids`, `workflow_ids` and `memory_store_ids` makes a tenant-wide key (every agent,
+    workflow and memory store). Giving any restricts the key on all three: the others are stored as []
+    (nothing), so an agent-only key runs no workflow and reads no memory store. A null (or absent)
+    `allowed_origins` means any origin."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -64,6 +65,7 @@ class ApiKeyCreate(BaseModel):
     scopes: list[Literal["agui:run", "mcp", "manage", "otlp", "publish", "approvals:own"]] = Field(default_factory=lambda: ["agui:run"], min_length=1, max_length=8)
     agent_ids: list[IdItem] | None = Field(default=None, max_length=API_KEY_ALLOWLIST_MAX_ITEMS)
     workflow_ids: list[IdItem] | None = Field(default=None, max_length=API_KEY_ALLOWLIST_MAX_ITEMS)
+    memory_store_ids: list[IdItem] | None = Field(default=None, max_length=API_KEY_ALLOWLIST_MAX_ITEMS)
     allowed_origins: list[OriginItem] | None = Field(default=None, max_length=API_KEY_ORIGINS_MAX_ITEMS)
     expires_at: datetime | None = None
 
@@ -78,6 +80,7 @@ class ApiKeyOut(BaseModel):
     scopes: list[str]
     agent_ids: list[str] | None
     workflow_ids: list[str] | None
+    memory_store_ids: list[str] | None = None
     allowed_origins: list[str] | None
     created_by: str
     created_at: datetime
@@ -87,6 +90,10 @@ class ApiKeyOut(BaseModel):
     # A personal key names its owner (subject and the e-mail at creation); both null for a tenant key.
     owner_subject: str | None = None
     owner_email: str | None = None
+    # A key that backs an MCP OAuth connection (a chat product's sign-in) is not one a person made: it names the
+    # connection (grant id) and says how many active connections revoking it cuts (0 or 1: a grant has its own key).
+    oauth_grant_id: str | None = None
+    oauth_active_grants: int = 0
 
 
 class ApiKeyCreated(ApiKeyOut):
@@ -109,6 +116,7 @@ def _out(record: ApiKeyRecord) -> dict:
         agent_ids=None if record.agent_ids is None else list(record.agent_ids),
         workflow_ids=None if record.workflow_ids is None else list(record.workflow_ids),
         allowed_origins=None if record.allowed_origins is None else list(record.allowed_origins),
+        memory_store_ids=None if record.memory_store_ids is None else list(record.memory_store_ids),
         created_by=record.created_by,
         created_at=record.created_at,
         expires_at=record.expires_at,
@@ -116,6 +124,9 @@ def _out(record: ApiKeyRecord) -> dict:
         last_used_at=record.last_used_at,
         owner_subject=record.owner_subject,
         owner_email=record.owner_email,
+        oauth_grant_id=record.oauth_grant_id,
+        # Grant and backing key share their expiry and are revoked together, so the key's status is the grant's.
+        oauth_active_grants=1 if record.oauth_grant_id and record.status() == "active" else 0,
     )
 
 
@@ -126,7 +137,7 @@ def _out(record: ApiKeyRecord) -> dict:
     responses={409: {"model": ErrorDetail}, 422: {"model": ErrorDetail}},
 )
 async def create_api_key(body: ApiKeyCreate, principal: PrincipalDep, service: ApiKeyServiceDep) -> JSONResponse:
-    """Create a key. 422 for an unknown agent or workflow id of this tenant, a bad origin or a past
+    """Create a key. 422 for an unknown agent, workflow or memory store id of this tenant, a bad origin or a past
     `expires_at`; 409 past the tenant's active-key cap. The response is the only place the
     plaintext key ever appears."""
     created = await run_in_threadpool(
@@ -139,6 +150,7 @@ async def create_api_key(body: ApiKeyCreate, principal: PrincipalDep, service: A
             workflow_ids=body.workflow_ids,
             allowed_origins=body.allowed_origins,
             expires_at=body.expires_at,
+            memory_store_ids=body.memory_store_ids,
         )
     )
     payload = ApiKeyCreated(**_out(created.record), key=created.key)
@@ -162,5 +174,5 @@ async def revoke_api_key(
     key_id: Annotated[str, Path(max_length=64)],
 ) -> Response:
     """Revoke a key (idempotent). The key stops working at once (every request re-reads it)."""
-    await run_in_threadpool(service.revoke, principal.tenant_id, key_id)
+    await run_in_threadpool(service.revoke, principal.tenant_id, key_id, principal.user_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

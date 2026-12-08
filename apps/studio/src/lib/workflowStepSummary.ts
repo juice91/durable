@@ -3,7 +3,7 @@ import type { WorkflowStep } from "./workflows";
 /** What a step does and how, in one line: a tool id or an agent or workflow name, then a compact input summary. */
 export interface StepSummary {
   kind: "tool" | "agent" | "workflow";
-  /** The tool id, or the agent's or workflow's name (the id when the list is not loaded). */
+  /** The tool id (an MCP tool: `server/tool`), or the agent's or workflow's name (the id when the list is not loaded). */
   lead: string;
   /** The agent's id, for the link to its page. */
   agentId?: string;
@@ -114,6 +114,11 @@ export function stepSummary(step: WorkflowStep, agentNames?: Readonly<Record<str
   if (step.type === "tool") {
     const detail = toolDetail(step.tool_id, isRecord(step.input) ? step.input : {});
     return { kind: "tool", lead: step.tool_id, detail, text: detail ? `${step.tool_id} ${detail}` : step.tool_id };
+  }
+  if (step.type === "mcp_tool") {
+    const lead = `${step.server || "(choose a server)"}/${step.tool}`;
+    const detail = keys(step.input).join(", ");
+    return { kind: "tool", lead, detail, text: detail ? `${lead} ${detail}` : lead };
   }
   if (step.type === "agent") {
     const lead = agentNames?.[step.agent_id] ?? step.agent_id;

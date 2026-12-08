@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "eap-oauth-server"
+version = "0.7.0"
+description = "MCP OAuth authorization-server protocol rules (PKCE S256, token and user-code shapes, metadata documents, authorize validation): pure, no I/O"
+readme = "README.md"
+requires-python = ">=3.13"
+license = "Apache-2.0"
+dependencies = [
+    "pydantic>=2",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/eap_oauth_server"]

@@ -31,6 +31,7 @@ from eap_schemas.architect import (
     ArchitectForeachStep,
     ArchitectInputStep,
     ArchitectLoopStep,
+    ArchitectMcpToolStep,
     ArchitectParallelStep,
     ArchitectSleepStep,
     ArchitectTodoStep,
@@ -119,7 +120,8 @@ def open_items(
                 continue
             bare_agent = (kind == "knowledge_base" and step.get("type") == "agent"
                           and str(step.get("agent_id")) not in agents_with_knowledge)
-            if step.get("tool_id") == TODO_TOOL_ID or bare_agent:
+            unbound = kind == "mcp_server" and step.get("type") == "mcp_tool" and not step.get("server")
+            if step.get("tool_id") == TODO_TOOL_ID or bare_agent or unbound:
                 lacking.append(step_id)
         if lacking:
             found.append(OpenImportItem(
@@ -254,6 +256,7 @@ ANSWER_SCHEMA: dict[str, Any] = {
 
 _STEP_CLASSES: tuple[tuple[str, type[BaseModel]], ...] = (
     ("agent", ArchitectAgentStep), ("tool", ArchitectToolStep), ("workflow", ArchitectCallStep),
+    ("mcp_tool", ArchitectMcpToolStep),
     ("branch", ArchitectBranchStep), ("sleep", ArchitectSleepStep), ("parallel", ArchitectParallelStep),
     ("foreach", ArchitectForeachStep), ("loop", ArchitectLoopStep), ("approval", ArchitectApprovalStep),
     ("input", ArchitectInputStep), ("todo", ArchitectTodoStep),
@@ -283,11 +286,12 @@ def brief(slug: str, platform: Mapping[str, Any], imported: Mapping[str, Any], *
         "A workflow was imported from another product and some of it is open. Resolve what you can.\n\n"
         "For every item of platform_data.open_items answer with exactly one outcome:\n"
         "- resolved: you replaced it in the draft with an http.request step against a documented API, an agent step with "
-        "an agent that exists, a built-in tool, a sub-workflow, or a fixed $ref. Say what changed.\n"
+        "an agent that exists, a built-in tool, an mcp_tool step on a server and tool the allowlist offers, a "
+        "sub-workflow, or a fixed $ref. Say what changed.\n"
         "- needs_person: it needs a secret, a connected account, a grant or a decision. Look for a route inside the "
         "tenant's reach first and name it: an MCP server of the catalog that is not yet installed or a tool of an "
-        "enabled one (an agent must be granted it by a person), a connected account, an http.request step, a sub-agent "
-        "or sub-workflow.\n"
+        "enabled one (a person approves the server's grant at publish), a connected account, an http.request step, a "
+        "sub-agent or sub-workflow.\n"
         "- not_possible: only when no route fits. Name the platform gap (platform_data.known_gaps) and give a tool "
         "proposal: name, purpose, input and output JSON Schema, auth, side effects, the node types it replaces, the gap "
         "and the alternatives you rejected with why. A proposal is text for people: build and enable nothing.\n\n"

@@ -86,6 +86,15 @@ DBOS's own system database (`eap_dbos`) is managed by DBOS and is not covered he
   the person who read the file; expires in minutes). Downgrade drops it: an open preview must be read again.
   `0061_model_capability_probes.py` adds `model_capability_probes` (what a probe found a model takes as input, one row
   per model id and capability, no tenant data). Downgrade drops it: every model is probed again.
+  `0065_workflow_history_scrubs.py` adds `workflow_history_scrubs` (runs whose durable history a forget still has to
+  scrub; ids only). Downgrade drops it: pending scrubs are not made.
+  `0066_api_key_memory_stores.py` adds the nullable `api_keys.memory_store_ids` allowlist. Downgrade drops it: a key
+  limited to some stores keeps its other allowlists, and older code gives no key a memory store through them.
+  `0067_mcp_oauth.py` adds the MCP OAuth tables (`mcp_oauth_clients`, `_requests`, `_grants`, `_codes`, `_tokens`; hashes only)
+  and the nullable `api_keys.oauth_grant_id` and `conversations.oauth_grant_id`. Downgrade drops them: every connection is
+  forgotten and every client connects again; a backing key stays and reaches nothing it did not before (revoke it).
+  `0068_oauth_client_delete.py` adds the nullable `mcp_oauth_clients.deleted_at`. Downgrade drops it: a deleted client
+  comes back disabled, its connections still ended.
 - `src/eap_db/metadata.py` — the target metadata: the union of `eap_api.models.Base.metadata` (which
   also holds `eap_api.mcp_servers.models` and `eap_api.workflows.models`),
   `eap_run_store.Base.metadata` and `eap_worker.tickets.metadata`. Tables are defined only in those

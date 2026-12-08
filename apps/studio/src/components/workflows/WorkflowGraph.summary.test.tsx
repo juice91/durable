@@ -47,4 +47,12 @@ describe("step summaries", () => {
     expect(screen.getByTestId("workflow-node-subtitle-write")).toHaveTextContent("Writer v3 · input: links");
     expect(screen.getByTestId("workflow-node-subtitle-route")).toHaveTextContent("1 case + default");
   });
+
+  it("an MCP tool step is labelled, says its server and tool, and marks on_error", () => {
+    const mcp = { name: "Mcp", steps: [{ id: "file", type: "mcp_tool", server: "tracker", tool: "create_issue", on_error: "continue", input: { title: "t" } }] } as unknown as WorkflowSpec;
+    render(<WorkflowStepList spec={mcp} />);
+    expect(screen.getByTestId("workflow-step-file")).toHaveTextContent("MCP tool");
+    expect(screen.getByTestId("step-summary-file")).toHaveTextContent("tracker/create_issuetitle");
+    expect(screen.getByTestId("step-on-error-file")).toHaveTextContent("on_error: continue");
+  });
 });

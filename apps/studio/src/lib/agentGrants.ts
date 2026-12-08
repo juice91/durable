@@ -4,7 +4,11 @@
 import { apiErrorFromResponse, apiHeaders, BASE_URL } from "./api";
 
 export type GrantSubjectKind = "agent" | "workflow";
-export type GrantResourceKind = "mcp_server" | "secret";
+export type GrantResourceKind = "mcp_server" | "secret" | "memory_store";
+/** A memory store grant's mode; `write` includes reading. */
+export type GrantAccess = "read" | "write";
+
+export const GRANT_ACCESS_LABEL: Record<GrantAccess, string> = { read: "Read", write: "Read and write" };
 
 export interface UseGrant {
   kind: GrantResourceKind;
@@ -12,6 +16,8 @@ export interface UseGrant {
   name: string;
   /** The names of the credentials an MCP server carries (headers, env); never a value. Empty for a secret. */
   credentials: string[];
+  /** A memory store only. */
+  access?: GrantAccess;
   /** The newest published version names it; false: granted but unused by the latest version; null: no published version. */
   used_by_latest: boolean | null;
   granted_by?: string;
@@ -21,6 +27,8 @@ export interface UseGrant {
 export interface AccessOptions {
   mcp_servers: { id: string; name: string }[];
   secrets: string[];
+  /** The live memory stores' names (agents only; left out while there is none). */
+  memory_stores?: string[];
 }
 
 export interface AccessStatus {
@@ -38,7 +46,7 @@ export interface AccessStatus {
 
 /** What publishing would newly grant (the publish card's line). */
 export interface PublishGrants {
-  newly_uses: { mcp_servers: string[]; secrets: string[] };
+  newly_uses: { mcp_servers: string[]; secrets: string[]; memory_stores?: { name: string; mode: "read" | "read_write" }[] };
   can_approve: boolean;
   dynamic?: boolean;
   /** "This version newly uses MCP server `x`, secret `y`. Approving grants them."; null when nothing is new. */
@@ -53,11 +61,11 @@ export async function getAccess(kind: GrantSubjectKind, id: string, signal?: Abo
   return response.json();
 }
 
-export async function addGrant(kind: GrantSubjectKind, id: string, resource: { kind: GrantResourceKind; name: string }): Promise<void> {
+export async function addGrant(kind: GrantSubjectKind, id: string, resource: { kind: GrantResourceKind; name: string; access?: GrantAccess }): Promise<void> {
   const response = await fetch(`${base(kind, id)}/grants`, {
     method: "POST",
     headers: apiHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify(resource),
+    body: JSON.stringify({ kind: resource.kind, name: resource.name, ...(resource.access ? { access: resource.access } : {}) }),
   });
   if (!response.ok) throw await apiErrorFromResponse(response);
 }
@@ -75,12 +83,15 @@ export async function getPublishGrants(kind: GrantSubjectKind, id: string, signa
 }
 
 /** Resources an admin could still add: the registered ones minus those already granted. */
-export function addable(status: AccessStatus): { kind: GrantResourceKind; name: string; label: string }[] {
+export function addable(status: AccessStatus): { kind: GrantResourceKind; name: string; access?: GrantAccess; label: string }[] {
   if (!status.options) return [];
   const has = (kind: GrantResourceKind, name: string) => status.grants.some((g) => g.kind === kind && g.name === name);
   return [
     ...status.options.mcp_servers.filter((s) => !has("mcp_server", s.name)).map((s) => ({ kind: "mcp_server" as const, name: s.name, label: `MCP server · ${s.name}` })),
     ...status.options.secrets.filter((n) => !has("secret", n)).map((n) => ({ kind: "secret" as const, name: n, label: `Secret · ${n}` })),
+    ...(status.options.memory_stores ?? [])
+      .filter((n) => !has("memory_store", n))
+      .flatMap((n) => (["read", "write"] as const).map((access) => ({ kind: "memory_store" as const, name: n, access, label: `Memory store · ${n} (${GRANT_ACCESS_LABEL[access].toLowerCase()})` }))),
   ];
 }
 

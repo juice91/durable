@@ -309,6 +309,60 @@ Architect's drafter runs); the HTTP, MCP and AG-UI entry points always pass one.
 | `POST /workflows/{id}/schedules` | `run` on the workflow, `create` schedule; registered |
 | schedule list / get / `PATCH` / `DELETE` | `read` (filter) / `read` / `edit` / `archive` (unregistered) |
 
+### Who links a new resource
+
+A resource without its tuple `tenant:<T> tenant <kind>:<T>/<id>` is invisible to everyone, a tenant admin included (an
+admin's list is unfiltered and names it, but opening it, publishing it or approving its publish card answers 404).
+Three things see to it that every row has its link:
+
+1. **The application registers what it creates**, after the commit and before it answers (the table below). This is the
+   only place an owner is written.
+2. **The database records every row, and a tick delivers it** ([The link outbox](#the-link-outbox)): whatever inserted
+   the row, its link arrives within seconds, and a hard delete removes the resource's tuples.
+3. **The hourly link reconcile** adds whatever is still missing ([Reconcile and backfill](#reconcile-and-backfill)). With
+   the outbox it should find nothing.
+
+The paths that register at once:
+
+| Created by | Owner |
+|---|---|
+| an API or MCP control create (the table above and wave 2's), the Architect's page, templates, imports, installs, a Bot's `workflows.manage` | the caller (a run: the person it acts for; a personal key or its run: the key's owner; a tenant key: the key) |
+| the Architect in a chat run, hand-off drafts included (worker: `architect.save_agent`, `architect.save_workflow`, a schedule made by `architect.set_workflow_schedule`) | the same rule, from the actor recorded on the run; a service, schedule or unrecorded run owns nothing. A save that updates a draft adds only the link |
+| a personal API key (`POST /iam/me/api-keys`) | its person |
+| the built-in agents the platform seeds (first use, and the reconcile of seeds at API start) | nobody |
+
+For the worker, the personal keys and the seeds a registration that fails (one retry) is logged and the resource stays;
+the outbox tick adds the link. It does not add an owner.
+
+### The link outbox
+
+Triggers on the tables of the linked kinds (agents, workflows, knowledge bases, secrets (by name), schedules, MCP
+servers, API keys) write a row to `authz_link_outbox` in the transaction that inserts or deletes the resource: `link`
+for an insert, `unlink` for a delete, both for an update that changes a row's tenant or id (no application code does
+that). It holds for the API, the worker, seeds, imports and plain SQL alike; a rolled-back insert leaves no row.
+Archiving and revoking are not deletes: those tuples stay.
+
+The worker's DBOS schedule `eap.iam_link_outbox` (`EAP_IAM_LINK_OUTBOX_TICK`, a cron with seconds first, default
+`*/5 * * * * *`; `off` turns delivery off and the rows wait; applied by the current-version worker) claims due rows with
+a lease, calls the policy engine with no transaction open, and removes what was delivered:
+
+- `link` writes the tenant link only, never an owner;
+- `unlink` removes every tuple of the object (links, owners, grants);
+- the rows of one resource go in order, so an insert followed by a delete ends unlinked. Both calls are idempotent;
+- a failed row stays and is tried again (5 s, doubling to 10 minutes); the log names the operation, tenant, kind and the
+  engine's call and status. `attempts` and `last_error_code` on the row say the same;
+- a row the engine cannot hold at all (an id with a character OpenFGA refuses) is logged and dropped;
+- under a policy that keeps no links (`openaccess`) rows are removed without a call, so the table does not grow.
+
+When the API deletes a resource and its own removal of the tuples succeeds, it also removes the rows recorded for that
+resource: a secret made again under the same name keeps its new owner. When the removal fails, the rows stay and the
+tick removes the tuples.
+
+**Not covered:** owners and grants are written by the application only (they are decisions an admin may revoke), so a
+resource made by plain SQL, or whose registration failed, has no owner. `TRUNCATE` fires no trigger. A resource deleted
+and made again under the same id by something other than the API (SQL) has its tuples removed and its tenant link
+written again. Rows written before the migration have no outbox row; the reconcile covers them.
+
 A run is checked through its parent (the model's `run` type inherits `can_read`, `can_approve` and `can_cancel` from its
 agent or workflow), so no tuple is written per run.
 
@@ -325,6 +379,7 @@ log through the run it belongs to, so no tuple is written for them.
 | | `PATCH` a base, put / delete / re-ingest / re-extract a document, reindex, sources (create / patch / sync) | `edit` |
 | | the search tester (`POST .../search`, a `knowledge.search` run) | `run` |
 | | `DELETE` a base | `archive` (unregistered) |
+| Shared memory stores | create; list; get, records (list / get); patch, forget a record; archive | `create` (tenant, registered); `read` list filter; `read`; `edit`; `archive` (the tuples stay: the records stay readable) |
 | Secrets (named, not numbered) | list, put a new one; put an existing one; delete | `read` filter; `create` (admin, registered); `edit`; `archive` (unregistered) |
 | MCP servers | create, install from the catalog; list, get, runtime state; patch, runtime start / stop / restart / logs, test; delete; call a tool | `create` (admin, registered); `read`; `edit`; `archive`; `run` (new in the model) |
 | Source connections | list, get; create, patch, delete, check | tenant `read`; tenant `manage_connections` (admin, new) |
@@ -403,8 +458,8 @@ approvals these tools ask for are decided like every other ([Approvals](#approva
 
 ## The Access tab and explain
 
-**API** (`routes/resource_access.py`; `kind` is `agent`, `workflow`, `knowledge_base`, `secret` (id: its name) or
-`mcp_server`):
+**API** (`routes/resource_access.py`; `kind` is `agent`, `workflow`, `knowledge_base`, `memory_store`, `secret` (id: its
+name) or `mcp_server`):
 
 | Endpoint | Who | What |
 |---|---|---|
@@ -414,7 +469,7 @@ approvals these tools ask for are decided like every other ([Approvals](#approva
 | `GET /api/v1/iam/explain?kind=&id=&action=` (repeat `action`; no `id`: create, or `kind=tenant`) | the caller, about themselves | per action `allowed`, a `reason` (`allowed`, `not_a_member`, `no_permission`, `engine_unavailable`) and `needed` (the roles and grants the model accepts); never who else holds anything, and the same answer for a resource that is not there |
 
 Relations are exactly the model's: `owner` everywhere (people only); `editor`, `runner`, `approver`, `viewer` on agents and
-workflows; `editor`, `runner`, `viewer` on knowledge bases; secrets and MCP servers have `owner` only (what agents may use is
+workflows; `editor`, `runner`, `viewer` on knowledge bases; `editor`, `viewer` on memory stores; secrets and MCP servers have `owner` only (what agents may use is
 the separate grant below). `editor`, `runner`, `approver` and `viewer` also take a **role**: the tuple
 `tenant:<T>#editor runner workflow:<T>/<id>` reaches everyone with that role *or a higher one*, on that resource only.
 Grants only add rights. The API lets admins change them (the model's `can_manage_access` also names owners; the API is
@@ -541,6 +596,15 @@ print a summary of counts by tuple type (`link:agent`, `owner:secret`), never an
   principals; the summary counts them. `--owner-email` resolves an account through `EAP_IAM_MEMBERSHIP` to **both** of its
   subjects (`zitadel:<id>` and the e-mail), as "Subjects in recorded data" asks.
 
+**Scheduled link reconcile.** The worker runs the additive reconcile (never `--prune`) for every tenant once at start and
+hourly (the DBOS schedule `eap.iam_link_reconcile`, applied by the current-version worker;
+`EAP_IAM_LINK_RECONCILE_SCHEDULE`, a cron with seconds first, default `0 40 * * * *`, `off` turns it off). A Postgres
+advisory lock keeps two passes from running at once. Under a policy that keeps no links (`openaccess`) the schedule is
+not applied. It is the backstop behind [the link outbox](#the-link-outbox): a pass that added something logs a warning
+with counts by tenant and kind, never an id, and repeated warnings mean the outbox is not being delivered (`off`, or
+rows that keep failing). An engine that cannot be reached fails that pass only; the next one tries again.
+Owners, grants and pruning stay manual.
+
 Both read `EAP_DATABASE_URL` (the same read role the API uses) and the `EAP_OPENFGA_*` settings. Tenant roles are not
 backfilled: they are contextual (a stored role could outlive its removal in ZITADEL). The plug-in owns no platform table, so it
 has no Alembic branch; tuples live in OpenFGA's own database (backed up nightly).
@@ -642,7 +706,8 @@ Make sure test users exist: one `editor` and one `viewer` besides your `admin` a
 
 ### 6. Link what was created in between, and smoke test
 
-A resource created between step 4 and the switch has no link yet (nobody, not even an admin, can act on it):
+A resource created between step 4 and the switch has no link yet (nobody, not even an admin, can act on it). The worker
+adds the links when it starts under `openfga`; the backfill adds the owners too:
 
 ```sh
 K -n pydanticos exec deploy/api -- python -m eap_iam_openfga.backfill --tenant studio --owner-email <your e-mail> --apply
@@ -693,22 +758,30 @@ Set `EAP_IAM_POLICY: openaccess` and `EAP_AGENT_GRANTS_ENFORCE: "0"` in `deploy/
 signed-in person is admin again and nothing is gated, as before the switch. No data is changed back and no migration is
 undone. What stays in OpenFGA (the store, the model, links, owners, grants) is harmless: `openaccess` never reads it.
 
-Before switching on again, repeat from step 3, because nothing was registered or unregistered meanwhile: run
+Before switching on again, repeat from step 3, because nothing was registered or unregistered meanwhile (the worker's
+link reconcile adds missing links at its start, but never removes a tuple): run
 `python -m eap_iam_openfga.reconcile --tenant studio --apply --prune` (dry run first without the two flags) to link new
 resources and drop the tuples of deleted ones, and check the Access tab of any secret or MCP server that was deleted and
 created again under the same name while rolled back: it would still carry the old grants.
 
 ## Agent and workflow grants
 
-An admin authorises an **agent or a workflow** to use an **MCP server** or a **named secret**. That is the only grant: runs of
+An admin authorises an **agent or a workflow** to use an **MCP server** or a **named secret**, and an **agent** to read, or
+read and write, a **shared memory store** ([Shared memory stores](memory/shared-memory.md)). Those are the only grants: runs of
 that agent may use what it was granted, whoever started the run, and nobody's personal credential is used implicitly. The
 tenant-wide rule "every member may name any `secret:<name>`, every agent may call any registered server" goes away once the
 grants are on. The design is an internal design note.
 
 | Grant | Object | Meaning |
 |---|---|---|
-| use an MCP server | `mcp_server:<t>/<server id>` | runs may call the server's tools, and the server's own bound credentials (sealed headers and env values, `secret:<name>` in a managed server's env) come with it |
+| use an MCP server | `mcp_server:<t>/<server id>` | runs may call the server's tools (an agent's calls and a workflow's `mcp_tool` steps), and the server's own bound credentials (sealed headers and env values, `secret:<name>` in a managed server's env) come with it |
 | use a secret | `secret:<t>/<name>` | runs may resolve `secret:<name>` in `http.request`, a built-in tool argument or an MCP tool argument |
+| read a memory store | `memory_store:<t>/<id>` (`reader_agent`) | the agent's runs may recall from the store (`can_read_as_agent`) |
+| read and write a memory store | `memory_store:<t>/<id>` (`writer_agent`) | also save and forget records (`can_write_as_agent`) |
+
+Memory store grants are for agents only. Unlike the other two, they are not part of a run's start-time set: the worker asks
+the engine before every call, so a revoke reaches a run in flight, and a child agent run needs the grant of every parent
+agent too.
 
 The grant is an OpenFGA tuple `agent:<t>/<id>` (or `workflow:<t>/<id>`) `granted_to` the resource; the model answers
 `can_use_as_agent`. `can_grant_use` on a server or secret is **admin only** (editors and owners lose it; the old `usable_by`
@@ -722,12 +795,14 @@ grants, so nothing below is written or enforced with it).
 - **Studio** shows an "Access" section on the agent page and on the workflow page: the granted servers and secrets, who granted
   each and when, the credentials a server carries, and "granted, unused by the latest version" for a grant the newest version no
   longer needs. Admins can add and remove; everyone who may read the agent or workflow sees the list.
-- **API**: `GET /api/v1/agents/{id}/access`, `POST /api/v1/agents/{id}/grants` (body `{kind: mcp_server | secret, name}`),
+- **API**: `GET /api/v1/agents/{id}/access`, `POST /api/v1/agents/{id}/grants` (body `{kind: mcp_server | secret | memory_store, name, access?}`; `access`, `read` or
+  `write`, is for a memory store),
   `DELETE /api/v1/agents/{id}/grants?kind=&name=`, and the same under `/workflows/{id}`. Writes are admin only (403 for an editor,
   404 for a non-member, 503 `grants_unavailable` when the engine keeps no grants). Every grant and revoke writes an audit row
   (`grant_agent_use`, `revoke_agent_use`; resource the agent or workflow, `detail.name` = `<kind>:<name>`, `detail.reason`).
 - **Publish is the grant.** When a new version of an agent or workflow (a publish, a restore, the Architect's publish card, the
-  control tool `agent.publish`) newly uses an MCP server or a literal `secret:` reference that is not granted yet, the publish
+  control tool `agent.publish`) newly uses an MCP server, a literal `secret:` reference or (an agent) a memory store in a mode
+  that is not granted yet, the publish
   card says "This version newly uses MCP server `x`, secret `y`. Approving grants them." (`GET .../publish-grants` returns the line
   and whether the caller may approve). **An admin's approval writes the grants** (audit reason `published version N`, or `approved
   publish` for a card); a person who is not an admin cannot approve such a publish (403 `grant_approval_required`). A version that
@@ -835,6 +910,12 @@ tuples, so they live in OpenFGA's database (backed up with it).
 
 ## API keys in the policy path
 
+An OAuth connection to the MCP endpoint is a tenant key underneath (scopes `mcp` and `architect`, `oauth_grant_id` set)
+that the `oauthgrant` identity plugin (`plugins/iam-oauthgrant`) resolves from an `eat_` access token. The plugin is put at the
+head of the identity chain only while `EAP_MCP_OAUTH_ENABLED` is on and answers for the MCP endpoint alone. The key's
+scopes, narrowed by `EAP_MCP_OAUTH_MAX_SCOPES`, are all the token may do; with a membership source, the token also stops
+working (401) once the person who approved is no longer an editor or an admin.
+
 An API key is decided like every caller, in the policy engine (`openfga`), after its allowlists and the scope the route
 needs (`eap_iam.permits`). The rules are data in core (`eap_iam.keys`), so every engine shares them.
 
@@ -843,13 +924,18 @@ needs (`eap_iam.permits`). The rules are data in core (`eap_iam.keys`), so every
 
 | Scope | Actions |
 |---|---|
-| `mcp` | `read` on the tenant, agents, workflows, schedules, knowledge bases, MCP servers and runs |
+| `mcp` | `read` on the tenant, agents, workflows, schedules, knowledge bases, memory stores, MCP servers and runs |
 | `agui:run` | `read` and `run` on agents and workflows; attachment upload (tenant `write`) |
 | `manage` | the `mcp` reads; `create` and `edit` agents, workflows, knowledge bases and schedules; `run` them; tenant `run` and `write` |
 | `publish` | `publish` (restore included) and `archive` agents and workflows |
 | `approvals:own` | `approve`, for runs the same key started only ([Approvals](#approvals)) |
+| `architect` | `read` on the tenant, agents, workflows and runs; `create`, `edit`, `approve`, `publish` and `archive` agents and workflows; `run` them. Only an MCP OAuth connection's backing key carries it, beside `mcp` and so with its reads ([MCP OAuth](mcp-control.md#connect-an-oauth-client-chatgpt)); no key route mints it. `approve` holds for runs the same connection started only. These are the rights the connection's cards use: the endpoint offers it the read tools and, to change anything, only `agent.chat` and `approvals.decide` |
 | `otlp` | OTLP ingest |
 | `run` | `run.external` on the key's workflows ([External access](#external-access-run-keys)) |
+
+A key's allowlists (`agent_ids`, `workflow_ids`, `memory_store_ids`) narrow this: a resource not listed looks unknown,
+and setting any of the three limits all three, the ones left out to nothing. No scope writes a memory store
+([external read access](memory/shared-memory.md#external-read-access)).
 
 So no tenant key can grant a server or a secret to an agent, create secrets, MCP servers or API keys, manage
 connections, members or settings, read the audit log or tenant-wide telemetry; and `manage` alone does not publish or

@@ -43,7 +43,7 @@ function useNames(usedBy: AccessView["used_by"]): Record<string, string> {
  * relations on it. Everyone who may read the resource sees the list; an admin adds a member or a tenant role and removes
  * grants. Under `openaccess` it only says that fine-grained access is off.
  */
-export function ResourceAccessPanel({ kind, id }: { kind: AccessKind; id: string }) {
+export function ResourceAccessPanel({ kind, id, usedBy = true }: { kind: AccessKind; id: string; /** False: the host lists the agents that use it itself. */ usedBy?: boolean }) {
   const caps = useCapabilities();
   const enabled = hasAccessTab(caps ?? null);
   const [view, setView] = useState<AccessView | null>(null);
@@ -89,7 +89,7 @@ export function ResourceAccessPanel({ kind, id }: { kind: AccessKind; id: string
     };
   }, [canManage, hasMembership]);
 
-  const names = useNames(view?.used_by ?? []);
+  const names = useNames(usedBy ? (view?.used_by ?? []) : []);
 
   if (caps === undefined) return <p role="status" className="text-label text-muted-foreground">Loading access…</p>;
   if (!enabled || view?.supported === false) {
@@ -171,7 +171,7 @@ export function ResourceAccessPanel({ kind, id }: { kind: AccessKind; id: string
         <p data-testid="access-read-only" className="text-caption text-muted-foreground">Only an admin can change access.</p>
       )}
       {error ? <p role="alert" data-testid="resource-access-error" className="text-caption text-destructive-text">{error}</p> : null}
-      {view.used_by.length > 0 ? (
+      {usedBy && view.used_by.length > 0 ? (
         <div data-testid="access-used-by" className="flex min-w-0 flex-col gap-1">
           <h2 className="text-label font-semibold text-foreground">Agents and workflows that may use it</h2>
           <ul className="min-w-0">

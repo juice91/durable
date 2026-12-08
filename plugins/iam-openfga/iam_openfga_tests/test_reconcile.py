@@ -7,6 +7,7 @@ import io
 import httpx2
 import pytest
 from eap_iam import CatalogEntry
+from eap_iam_openfga.engine import OpenFgaPolicy
 from eap_iam_openfga.client import TupleKey
 from eap_iam_openfga.reconcile import amain, build_plan, desired_tuples
 
@@ -237,3 +238,31 @@ def test_an_owner_email_resolves_to_the_account_and_to_the_address_only_with_cfa
     finally:
         clear_local()
     assert found == ["zitadel:u1", "owner@example.com"][:expected]
+
+
+# --- what the worker's scheduled reconcile asks the engine for ---------------------------------------------------------
+
+
+def test_the_engine_adds_missing_links_only_and_a_second_pass_adds_nothing():
+    from eap_iam import LinkReconcilingPolicyEngine
+
+    fake = FakeOpenFga()
+    kept = {
+        ("user:zitadel%3Au1", "owner", "agent:studio/a1"),  # a grant of a person
+        ("tenant:studio", "tenant", "agent:studio/gone"),  # of an object the catalog no longer lists
+        ("tenant:studio", "tenant", "workflow:studio/w1"),  # already linked
+    }
+    fake.tuples |= kept
+    engine = OpenFgaPolicy(fake.client())
+    assert isinstance(engine, LinkReconcilingPolicyEngine)
+    added = asyncio.run(engine.reconcile_links(CATALOG))
+    assert added == {
+        "studio": {"agent": 2, "secret": 1, "knowledge_base": 1, "schedule": 1, "mcp_server": 1, "api_key": 1},
+        "other": {"agent": 1},
+    }
+    assert kept <= fake.tuples
+    written = fake.tuples - kept
+    assert len(written) == 8 and all(relation == "tenant" for _, relation, _ in written)  # no owner, no grant
+    writes = fake.calls["write"]
+    assert asyncio.run(engine.reconcile_links(CATALOG)) == {}
+    assert fake.calls["write"] == writes

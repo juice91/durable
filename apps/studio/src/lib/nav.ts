@@ -8,6 +8,7 @@ import {
   KnowledgeIcon,
   LogsIcon,
   McpIcon,
+  MemoryStoresIcon,
   MetricsIcon,
   ProcessorsIcon,
   ScorersIcon,
@@ -91,10 +92,11 @@ export const navItems: readonly NavItem[] = [
   { id: "processors", label: "Processors", href: routes.processors(), icon: ProcessorsIcon, group: "primitives", gKey: "p", keywords: ["guardrails"] },
   // RM.16
   { id: "knowledge", label: "Knowledge", href: routes.knowledge(), icon: KnowledgeIcon, group: "primitives", gKey: "k", keywords: ["knowledge bases", "rag", "documents", "retrieval"] },
+  { id: "memory", label: "Memory stores", href: routes.memoryStores(), icon: MemoryStoresIcon, group: "primitives", gKey: "v", keywords: ["shared memory", "memory", "facts", "records"] },
   { id: "webhooks", label: "Webhooks", href: routes.webhooks(), icon: WebhooksIcon, group: "primitives", gKey: "b", keywords: ["inbound", "trigger", "hook", "hmac", "github", "signature"] },
   { id: "external-access", label: "External access", href: routes.externalAccess(), icon: ExternalAccessIcon, group: "primitives", gKey: "y", keywords: ["external agents", "export", "mcp", "a2a", "client", "api key", "run key"] },
   // Evaluation (W1.5): evals across every agent of the tenant
-  { id: "datasets", label: "Test suites", href: routes.datasets(), icon: DatasetsIcon, group: "evaluation", gKey: "d", keywords: ["datasets", "eval suites", "cases", "evals"] },
+  { id: "test-suites", label: "Test suites", href: routes.testSuites(), icon: DatasetsIcon, group: "evaluation", gKey: "d", keywords: ["datasets", "eval suites", "cases", "evals"] },
   { id: "scorers", label: "Scorers", href: routes.scorers(), icon: ScorersIcon, group: "evaluation", gKey: "s", keywords: ["evaluators", "judges", "scores", "metrics"] },
   { id: "experiments", label: "Test runs", href: routes.experiments(), icon: ExperimentsIcon, group: "evaluation", gKey: "e", keywords: ["eval runs", "runs", "results", "compare", "experiments", "test runs"] },
   // Observability

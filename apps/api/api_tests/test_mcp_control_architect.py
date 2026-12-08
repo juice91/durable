@@ -67,6 +67,13 @@ def test_a_connect_takes_a_plain_https_url_only(world, architect, url):  # noqa:
     assert "pass-VALUE" not in str(reply.data) and servers(world, tenant) == []
 
 
+def test_a_url_read_masked_is_not_registered(world, architect):  # noqa: F811
+    tenant, bearer = architect
+    reply = world.call(bearer, "mcp.server.connect", {"name": "docs", "url": "https://mcp.example.com/[REDACTED]/mcp"})
+    assert reply.error["code"] == "mask_in_input" and reply.error["message"].startswith("url contains "), reply.data
+    assert servers(world, tenant) == []
+
+
 @pytest.mark.parametrize("value", [
     "tok-VALUE-123", "Bearer tok-VALUE-123", "Bearer secret:tok tok-VALUE-123", "tok-VALUE-123 secret:tok",
     "secret:Not A Name",
