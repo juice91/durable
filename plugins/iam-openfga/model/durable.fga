@@ -21,6 +21,7 @@ type tenant
     define can_create_agent: editor
     define can_create_workflow: editor
     define can_create_knowledge_base: editor
+    define can_create_memory_store: editor
     define can_create_schedule: editor
     define can_create_secret: admin
     define can_create_mcp_server: admin
@@ -79,6 +80,24 @@ type knowledge_base
     define can_archive: owner or admin from tenant
     define can_manage_access: owner or admin from tenant
     define can_grant_use: runner
+
+# A shared memory store (docs/memory/shared-memory.md). People: like a knowledge base. Agents: an admin grants an agent
+# read, or read and write; no role implies either.
+type memory_store
+  relations
+    define tenant: [tenant]
+    define owner: [user, group#member]
+    define editor: [user, group#member, tenant#admin, tenant#editor, tenant#viewer] or owner or editor from tenant
+    define viewer: [user, group#member, tenant#admin, tenant#editor, tenant#viewer] or editor or viewer from tenant
+    define reader_agent: [agent]
+    define writer_agent: [agent]
+    define can_read: viewer
+    define can_edit: editor
+    define can_archive: owner or admin from tenant
+    define can_manage_access: owner or admin from tenant
+    define can_grant_use: admin from tenant
+    define can_read_as_agent: reader_agent or writer_agent
+    define can_write_as_agent: writer_agent
 
 type secret
   relations

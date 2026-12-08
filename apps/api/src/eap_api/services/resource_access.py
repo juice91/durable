@@ -1,5 +1,5 @@
 """The Access tab of a resource (design 7.3, docs/iam.md "The Access tab and explain"): who holds which relation on an
-agent, workflow, knowledge base, secret or MCP server, and an admin's changes to that.
+agent, workflow, knowledge base, memory store, secret or MCP server, and an admin's changes to that.
 
 Whoever may read the resource sees the list; only an admin (a person with the tenant's `manage_settings`) grants or
 revokes. A grant names a member of the tenant (checked against the membership source) or a tenant role. Every change
@@ -20,7 +20,7 @@ from eap_api.services.errors import Forbidden, InvalidInput, NotFound, Unavailab
 log = logging.getLogger("eap_api.resource_access")
 
 # The kinds with an Access tab in Studio.
-ACCESS_KINDS: tuple[str, ...] = ("agent", "workflow", "knowledge_base", "secret", "mcp_server")
+ACCESS_KINDS: tuple[str, ...] = ("agent", "workflow", "knowledge_base", "memory_store", "secret", "mcp_server")
 ACTION_GRANT = "grant_access"
 ACTION_REVOKE = "revoke_access"
 
@@ -64,7 +64,7 @@ class ResourceAccessService(AccessBound):
         return body
 
     def _used_by(self, kind: str, resource_id: str) -> list[dict[str, str]]:
-        """The agents and workflows granted this server or secret, as far as the caller may read them."""
+        """The agents and workflows granted this server, secret or memory store, as far as the caller may read them."""
         if kind not in USE_RESOURCE_KINDS or not self._access.supports_grants:
             return []
         grantees = self._access.grantees(kind, resource_id)

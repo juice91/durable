@@ -16,7 +16,7 @@ mkdir -p "${SOURCE_ROOT}/.dev"  # gitignored
 INIT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pgv-init.XXXXXX")"
 NEW_INIT="$(mktemp -d "${TMPDIR:-/tmp}/pgv-new-init.XXXXXX")"
 NEW_IMAGE=$(sed -n 's/^ *image: \(pgvector\/pgvector:[^ ]*\)$/\1/p' "${SOURCE_ROOT}/infrastructure/docker/compose.yaml")
-PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+PORT=""  # the host port of the last published container: Docker picks it, run_pg reads it back
 WF="wf_pgv_${TAG}"
 
 cleanup() {
@@ -35,17 +35,22 @@ cp "${SOURCE_ROOT}/infrastructure/docker/init-scripts/"* "$NEW_INIT"/
 grep -vi vector "${NEW_INIT}/01-setup-databases.sh" > "${INIT_DIR}/01-setup-databases.sh"
 chmod 755 "$INIT_DIR" "$NEW_INIT" "$INIT_DIR"/* "$NEW_INIT"/*
 
-run_pg() { # container image volume initdir [port] [extra docker args...]
-    local name="$1" image="$2" vol="$3" init="$4" port="${5:-}"
+run_pg() { # container image volume initdir [publish|""] [extra docker args...]
+    local name="$1" image="$2" vol="$3" init="$4" publish="${5:-}" mapped
     shift 5 || shift 4
     local pub=()
-    [[ -n "$port" ]] && pub=(-p "127.0.0.1:${port}:5432")
+    # No host port here: choosing one before Docker binds it races with everything else on the host.
+    [[ -n "$publish" ]] && pub=(-p "127.0.0.1::5432")
     # ${pub[@]+...}: an empty array under set -u is an error in bash 3.2 (macOS).
     docker create --name "$name" "$@" ${pub[@]+"${pub[@]}"} \
         -e POSTGRES_USER=eap_admin -e POSTGRES_PASSWORD=eap_admin_password -e POSTGRES_DB=postgres \
         -v "${vol}:/var/lib/postgresql/data" "$image" >/dev/null
     docker cp "${init}/." "${name}:/docker-entrypoint-initdb.d"
     docker start "$name" >/dev/null
+    [[ -n "$publish" ]] || return 0
+    mapped=$(docker port "$name" 5432/tcp) || fail "no published port on ${name}"
+    PORT="${mapped##*:}"
+    [[ "$PORT" =~ ^[1-9][0-9]*$ ]] || fail "unreadable published port on ${name}: '${mapped}'"
 }
 wait_pg() {
     for _ in $(seq 1 90); do
@@ -75,15 +80,16 @@ counts() { # every base table of both databases: db.schema.table=count
 }
 wf_fingerprint() { psql_in "$1" eap_admin eap_dbos -c "SELECT status, md5(w::text) FROM dbos.workflow_status w WHERE workflow_uuid = '$WF'"; }
 dbos_tables() { psql_in "$1" eap_admin eap_dbos -c "SELECT table_name FROM information_schema.tables WHERE table_schema = 'dbos' ORDER BY 1"; }
+dbos_url() { echo "postgresql://eap_dbos:eap_dbos_password@127.0.0.1:${PORT}/eap_dbos"; }
 ensure() { (cd "$SOURCE_ROOT" && bash -c 'source scripts/dev-lib.sh; ensure_vector_extension "$1"' _ "$1"); }
 
 echo "1. postgres:17 with data in eap_app and eap_dbos"
-run_pg "$C" postgres:17 "$V" "$INIT_DIR" "$PORT"; wait_pg "$C"; wait_port "$PORT"
+run_pg "$C" postgres:17 "$V" "$INIT_DIR" publish; wait_pg "$C"; wait_port "$PORT"
 psql_in "$C" eap_app eap_app -c "CREATE TABLE proof_rows (id int PRIMARY KEY, payload text);
     INSERT INTO proof_rows SELECT g, md5(g::text) FROM generate_series(1, 1000) g"
 psql_in "$C" eap_dbos eap_dbos -c "CREATE TABLE proof_checkpoints (id text PRIMARY KEY, status text);
     INSERT INTO proof_checkpoints SELECT 'c_' || g, 'PENDING' FROM generate_series(1, 300) g"
-DBOS_URL="postgresql://eap_dbos:eap_dbos_password@127.0.0.1:${PORT}/eap_dbos"
+DBOS_URL=$(dbos_url)
 (cd "$SOURCE_ROOT" && uv run python tests/scripts/pgvector_dbos_probe.py start "$DBOS_URL" "$WF") >/dev/null 2>&1 || true
 BEFORE_WF=$(wf_fingerprint "$C")
 [[ "$BEFORE_WF" == PENDING\|* ]] || fail "expected a PENDING workflow row before the swap, got '${BEFORE_WF}'"
@@ -114,7 +120,8 @@ docker rm -f "$CL" >/dev/null; docker volume rm -f "$VL" >/dev/null
 
 echo "3. swap to ${NEW_IMAGE} on the same volume"
 docker stop "$C" >/dev/null; docker rm "$C" >/dev/null
-run_pg "$C" "$NEW_IMAGE" "$V" "$NEW_INIT" "$PORT"; wait_pg "$C"; wait_port "$PORT"
+run_pg "$C" "$NEW_IMAGE" "$V" "$NEW_INIT" publish; wait_pg "$C"; wait_port "$PORT"
+DBOS_URL=$(dbos_url)  # the new container has its own host port
 [[ -z "$(psql_in "$C" eap_admin eap_app -c "select 1 from pg_extension where extname='vector'")" ]] \
     || fail "init script re-ran on an existing volume"
 set +e; OUT1=$(ensure "$C" 2>&1); RC=$?; set -e

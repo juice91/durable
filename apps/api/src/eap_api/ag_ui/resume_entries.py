@@ -61,6 +61,7 @@ EDITED_ARGS_UNSUPPORTED = "edited_args_unsupported"
 RESUME_PAYLOAD_INVALID = "resume_payload_invalid"
 RESUME_UNKNOWN_INTERRUPT = "resume_unknown_interrupt"
 RESUME_WITH_INPUT = "resume_with_input"
+INTERRUPTS_OPEN = "interrupts_open"
 
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _TOOL_ID = re.compile(rf"^approval:({_UUID}):tool:(.+)$")
@@ -220,6 +221,7 @@ def open_approvals(reader: Any, tenant_id: str, open_rows: Iterable[Mapping[str,
 __all__ = [
     "CANCELLED_COMMENT",
     "EDITED_ARGS_UNSUPPORTED",
+    "INTERRUPTS_OPEN",
     "InterruptRef",
     "RESUME_PAYLOAD_INVALID",
     "RESUME_UNKNOWN_INTERRUPT",

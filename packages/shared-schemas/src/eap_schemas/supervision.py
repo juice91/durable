@@ -132,7 +132,7 @@ def _versioned(ref: str, version: Any) -> str:
 def _footprint(specs: Iterable[dict[str, Any]]) -> dict[str, set[str]]:
     """What the workflow specs reach, as reason prefix -> names."""
     found: dict[str, set[str]] = {
-        "uses a new secret": set(), "uses a new MCP server": set(), "uses a new tool": set(),
+        "uses a new secret": set(), "uses a new MCP server": set(), "calls a new MCP tool": set(), "uses a new tool": set(),
         "reaches a new host": set(), "runs a new agent": set(), "runs a new workflow": set(),
         "sends": set(), "computes a new value at run time": set(),
     }
@@ -146,6 +146,8 @@ def _footprint(specs: Iterable[dict[str, Any]]) -> dict[str, set[str]]:
         for path, node in _walk(spec.get("steps"), "steps"):
             if node.get("type") == "workflow" and isinstance(node.get("workflow_id"), str):
                 found["runs a new workflow"].add(_versioned(node["workflow_id"], node.get("version")))
+            if node.get("type") == "mcp_tool" and isinstance(node.get("server"), str):
+                found["calls a new MCP tool"].add(f"{node['server']}/{node.get('tool')}")
             template = node.get("$template")
             if template is not None and _COMPUTED_SECRET.search(_json(template)):
                 found["computes a new value at run time"].add(f"secret name {_json(template)}")

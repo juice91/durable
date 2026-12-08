@@ -688,8 +688,11 @@ def test_agent_tool_approval_is_an_interrupt_and_resume_decides_through_decide(a
     check(first)
     (iid,) = interrupt_ids(first)
     assert ":tool:" in iid
-    # Q5: a new message while the call waits re-sends the interrupt; nothing is recorded.
-    s, d, again = post(client, agent_url(agent), body("t", "a2", messages=[user_msg("u1", GATED_PROMPT), user_msg("u2")]), h)
+    # A new message while the call waits is refused (422 interrupts_open), nothing is recorded.
+    s, d, _ = post(client, agent_url(agent), body("t", "a2", messages=[user_msg("u1", GATED_PROMPT), user_msg("u2")]), h)
+    assert (s, err_types(d)[0]) == (422, "interrupts_open")
+    # Q5: a re-POST of what the client already sent re-sends the interrupt; nothing is recorded.
+    s, d, again = post(client, agent_url(agent), body("t", "a2", messages=[user_msg("u1", GATED_PROMPT)]), h)
     assert s == 200, d
     check(again)
     assert interrupt_ids(again) == [iid]

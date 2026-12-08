@@ -1,5 +1,6 @@
 """Agent-bound grants (docs/iam.md, "Agent and workflow grants"): an admin authorises an agent or a workflow to use an
-MCP server or a named secret. The grant is a stored tuple in the policy engine; every grant and revoke leaves an audit row.
+MCP server or a named secret, or an agent to read (or read and write) a shared memory store. The grant is a stored tuple
+in the policy engine; every grant and revoke leaves an audit row.
 
 Two entry points use it:
 
@@ -19,8 +20,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from eap_iam import USE_RESOURCE_KINDS, USE_SUBJECT_KINDS, enforcement_requested
-from eap_run_store import AuditEntry, AuditStore
+from eap_iam import ACCESS_READ, ACCESS_USE, ACCESS_WRITE, MEMORY_STORE_KIND, USE_SUBJECT_KINDS, enforcement_requested
+from eap_run_store import AuditEntry, AuditStore, SharedMemoryStore
 from eap_run_store.secrets import SecretStore, TenantSecretModel
 from eap_run_store.sub_workflows import referenced_specs, tool_workflow_specs
 from eap_schemas.permissions import GrantUses, grant_uses
@@ -38,11 +39,13 @@ ACTION_GRANT = "grant_agent_use"
 ACTION_REVOKE = "revoke_agent_use"
 APPROVAL_REQUIRED = "grant_approval_required"
 GRANTS_UNAVAILABLE = "grants_unavailable"
+_MODE_WORDS = {"read": "read", "read_write": "read and write"}
 
 
 @dataclass(frozen=True)
 class PublishGrants:
-    """What a version newly uses and no grant covers yet: the servers (id and name) and the secret names."""
+    """What a version newly uses and no grant covers yet: the servers (id and name), the secret names and the memory
+    stores (id, name, mode; `previous` is the access the agent already holds, restored if the approval is undone)."""
 
     subject_kind: str
     subject_id: str
@@ -50,17 +53,23 @@ class PublishGrants:
     secrets: tuple[str, ...] = ()
     can_approve: bool = True
     dynamic: bool = False
+    memory_stores: tuple[dict[str, str], ...] = ()
 
     def __bool__(self) -> bool:
-        return bool(self.mcp_servers or self.secrets)
+        return bool(self.mcp_servers or self.secrets or self.memory_stores)
 
     def describe(self) -> str:
         parts = [f"MCP server `{m['name']}`" for m in self.mcp_servers] + [f"secret `{n}`" for n in self.secrets]
+        parts += [f"memory store `{s['name']}` ({_MODE_WORDS[s['mode']]})" for s in self.memory_stores]
         return ", ".join(parts)
 
     @staticmethod
     def card(plans: Sequence[PublishGrants]) -> dict[str, Any]:
         """The publish card's line (`to_json`) for one approval that publishes one or several definitions."""
+        stores: dict[str, dict[str, str]] = {}
+        for found in (s for p in plans for s in p.memory_stores):
+            if found["id"] not in stores or found["mode"] == "read_write":
+                stores[found["id"]] = found
         return PublishGrants(
             plans[0].subject_kind,
             plans[0].subject_id,
@@ -68,11 +77,15 @@ class PublishGrants:
             tuple(sorted({n for p in plans for n in p.secrets})),
             can_approve=all(p.can_approve for p in plans),
             dynamic=any(p.dynamic for p in plans),
+            memory_stores=tuple(stores.values()),
         ).to_json()
 
     def to_json(self) -> dict[str, Any]:
+        newly: dict[str, Any] = {"mcp_servers": [m["name"] for m in self.mcp_servers], "secrets": list(self.secrets)}
+        if self.memory_stores:  # only then: a card without shared memory reads as it always did
+            newly["memory_stores"] = [{"name": s["name"], "mode": s["mode"]} for s in self.memory_stores]
         return {
-            "newly_uses": {"mcp_servers": [m["name"] for m in self.mcp_servers], "secrets": list(self.secrets)},
+            "newly_uses": newly,
             "can_approve": self.can_approve,
             "dynamic": self.dynamic,
             "message": (
@@ -128,7 +141,13 @@ class AgentGrantService(AccessBound):
             mcp_servers=tuple(sorted({name for uses in found for name in uses.mcp_servers})),
             secrets=tuple(sorted({name for uses in found for name in uses.secrets})),
             dynamic=any(uses.dynamic for uses in found),
+            memory_stores=found[0].memory_stores,  # an agent's own: a workflow attaches none
         )
+
+    def _stores(self) -> list[dict[str, Any]]:
+        """The tenant's shared memory stores, archived ones included, live ones first (a name is unique among those)."""
+        found = SharedMemoryStore(self.db.get_bind()).list(self._tenant(), include_archived=True)
+        return sorted(found, key=lambda s: s["archived"])
 
     def _bound_credentials(self, server_ids: list[str]) -> dict[str, list[str]]:
         """The names of the credentials each server carries (header and env names, never a value)."""
@@ -145,7 +164,8 @@ class AgentGrantService(AccessBound):
         return {k: sorted(v) for k, v in out.items()}
 
     def _resolve(self, kind: str, name: str) -> tuple[str, str]:
-        """(object id, display name) of a server (by name or id) or a secret (by name); NotFound when there is none."""
+        """(object id, display name) of a server or a memory store (by name or id) or a secret (by name); NotFound when
+        there is none."""
         if kind == "mcp_server":
             servers = self._servers()
             if name in servers:
@@ -158,7 +178,12 @@ class AgentGrantService(AccessBound):
             if not is_secret_name(name) or name not in self._secret_names():
                 raise NotFound("secret not found")
             return name, name
-        raise InvalidInput("a grant names an MCP server or a secret", code="invalid_resource_kind")
+        if kind == MEMORY_STORE_KIND:
+            stores = self._stores()
+            for s in [*(s for s in stores if s["id"] == name), *(s for s in stores if s["name"] == name)]:
+                return s["id"], s["name"]
+            raise NotFound("Memory store not found")
+        raise InvalidInput("a grant names an MCP server, a secret or a memory store", code="invalid_resource_kind")
 
     # -- audit ----------------------------------------------------------------------------------------------------
 
@@ -220,18 +245,35 @@ class AgentGrantService(AccessBound):
             name = servers_by_id[sid]
             grants.append({
                 "kind": "mcp_server", "id": sid, "name": name, "credentials": creds.get(sid, []),
-                "used_by_latest": None if used is None else name in used.mcp_servers, **when.get(f"mcp_server:{name}", {}),
+                "used_by_latest": None if used is None else bool({name, sid} & set(used.mcp_servers)), **when.get(f"mcp_server:{name}", {}),
             })
         for name in secret_ids:
             grants.append({
                 "kind": "secret", "id": name, "name": name, "credentials": [],
                 "used_by_latest": None if used is None else name in used.secrets, **when.get(f"secret:{name}", {}),
             })
+        stores = {s["id"]: s for s in self._stores()} if subject_kind == "agent" else {}
+        if stores:
+            writes = set(self._access.used_by(subject_kind, subject_id, MEMORY_STORE_KIND, ACCESS_WRITE))
+            latest = None if used is None else {store_id for store_id, _mode in used.memory_stores}
+            for sid in self._access.used_by(subject_kind, subject_id, MEMORY_STORE_KIND):
+                if sid not in stores:
+                    continue
+                name = stores[sid]["name"]
+                grants.append({
+                    "kind": MEMORY_STORE_KIND, "id": sid, "name": name, "credentials": [],
+                    "access": ACCESS_WRITE if sid in writes else ACCESS_READ,
+                    "used_by_latest": None if latest is None else sid in latest,
+                    **when.get(f"{MEMORY_STORE_KIND}:{name}", {}),
+                })
         base["grants"] = sorted(grants, key=lambda g: (g["kind"], g["name"]))
         if can_manage:
             base["options"] = {
                 "mcp_servers": sorted(servers_by_id.values()), "secrets": sorted(self._secret_names()),
             }
+            live = sorted(s["name"] for s in stores.values() if not s["archived"])
+            if live:
+                base["options"]["memory_stores"] = live
         return base
 
     def _can_manage(self) -> bool:
@@ -243,19 +285,31 @@ class AgentGrantService(AccessBound):
         assert self._access is not None
         return self._access
 
-    def grant(self, subject_kind: str, subject_id: str, kind: str, name: str, reason: str | None = None) -> dict[str, Any]:
-        """Authorise the agent or workflow to use the server or secret. Admin only; idempotent."""
+    def grant(
+        self, subject_kind: str, subject_id: str, kind: str, name: str, reason: str | None = None,
+        access_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Authorise the agent or workflow to use the server or secret, or the agent to read (`access_mode` "read", the
+        default) or read and write ("write") the memory store. Admin only; idempotent."""
         access = self._require_supported()
         self._check_subject(subject_kind, subject_id)
+        memory = kind == MEMORY_STORE_KIND
+        if memory and subject_kind != "agent":
+            raise InvalidInput("a memory store is granted to agents only", code="invalid_subject")
+        if access_mode is not None and not memory:
+            raise InvalidInput(f"a {kind} grant has no access mode", code="invalid_access")
         resource_id, display = self._resolve(kind, name)
         access.require("grant_use", kind, resource_id)  # NotFound / Forbidden: only an admin grants
         if kind == "secret" and SecretStore(self.db.get_bind(), None).reserved(access.tenant_id, [resource_id]):
             raise InvalidInput(
                 "this secret is the client secret of an OAuth client; nothing may be granted it", code="secret_reserved"
             )
-        access.grant_use(subject_kind, subject_id, kind, resource_id)
+        if memory and SharedMemoryStore(self.db.get_bind()).get(access.tenant_id, resource_id)["archived"]:
+            raise InvalidInput("this memory store is archived; nothing may be granted it", code="memory_store_archived")
+        mode = (access_mode or ACCESS_READ) if memory else ACCESS_USE
+        access.grant_use(subject_kind, subject_id, kind, resource_id, mode)
         self._record(ACTION_GRANT, subject_kind, subject_id, kind, display, reason)
-        return {"kind": kind, "id": resource_id, "name": display}
+        return {"kind": kind, "id": resource_id, "name": display, **({"access": mode} if memory else {})}
 
     def revoke(self, subject_kind: str, subject_id: str, kind: str, name: str, reason: str | None = None) -> None:
         access = self._require_supported()
@@ -275,17 +329,41 @@ class AgentGrantService(AccessBound):
         if not uses:
             return PublishGrants(subject_kind, subject_id, dynamic=uses.dynamic)
         servers = self._servers()
+        # A spec names a server by name; an `mcp_tool` step may also name it by id.
+        by_id = {s["id"]: s for s in servers.values()}
+        used = {s["id"]: s for n in uses.mcp_servers if (s := servers.get(n) or by_id.get(n)) is not None}
         granted_servers = set(self._access.used_by(subject_kind, subject_id, "mcp_server")) if uses.mcp_servers else set()
         granted_secrets = set(self._access.used_by(subject_kind, subject_id, "secret")) if uses.secrets else set()
-        new_servers = tuple(
-            servers[n] for n in uses.mcp_servers if n in servers and servers[n]["id"] not in granted_servers
-        )
+        new_servers = tuple(s for server_id, s in used.items() if server_id not in granted_servers)
         known_secrets = self._secret_names() if uses.secrets else set()
         new_secrets = tuple(n for n in uses.secrets if n in known_secrets and n not in granted_secrets)
+        new_stores = self._new_stores(subject_kind, subject_id, uses)
         can = all(self._access.allowed("grant_use", "mcp_server", s["id"]) for s in new_servers) and all(
             self._access.allowed("grant_use", "secret", n) for n in new_secrets
+        ) and all(self._access.allowed("grant_use", MEMORY_STORE_KIND, s["id"]) for s in new_stores)
+        return PublishGrants(
+            subject_kind, subject_id, new_servers, new_secrets, can_approve=can, dynamic=uses.dynamic,
+            memory_stores=new_stores,
         )
-        return PublishGrants(subject_kind, subject_id, new_servers, new_secrets, can_approve=can, dynamic=uses.dynamic)
+
+    def _new_stores(self, subject_kind: str, subject_id: str, uses: GrantUses) -> tuple[dict[str, str], ...]:
+        """The attached stores no grant covers: a read use is covered by either grant, a read and write use by a write
+        grant only. A store the tenant has no live row of is left to the publish check (422)."""
+        if not uses.memory_stores or subject_kind != "agent":
+            return ()
+        assert self._access is not None
+        readable = set(self._access.used_by(subject_kind, subject_id, MEMORY_STORE_KIND))
+        writable = set(self._access.used_by(subject_kind, subject_id, MEMORY_STORE_KIND, ACCESS_WRITE))
+        live = {s["id"]: s["name"] for s in self._stores() if not s["archived"]}
+        new: list[dict[str, str]] = []
+        for store_id, mode in uses.memory_stores:
+            held = writable if mode == "read_write" else readable
+            if store_id in live and store_id not in held:
+                new.append({
+                    "id": store_id, "name": live[store_id], "mode": mode,
+                    **({"previous": ACCESS_READ} if store_id in readable else {}),
+                })
+        return tuple(new)
 
     def require_approvable(self, plan: PublishGrants | None) -> None:
         """A publish that newly uses an ungranted server or secret can be approved by an admin only."""
@@ -305,6 +383,10 @@ class AgentGrantService(AccessBound):
         for name in plan.secrets:
             self._access.grant_use(plan.subject_kind, plan.subject_id, "secret", name)
             self._record(ACTION_GRANT, plan.subject_kind, plan.subject_id, "secret", name, reason)
+        for store in plan.memory_stores:
+            mode = ACCESS_WRITE if store["mode"] == "read_write" else ACCESS_READ
+            self._access.grant_use(plan.subject_kind, plan.subject_id, MEMORY_STORE_KIND, store["id"], mode)
+            self._record(ACTION_GRANT, plan.subject_kind, plan.subject_id, MEMORY_STORE_KIND, store["name"], reason)
 
     def undo(self, plan: PublishGrants | None) -> None:
         """Take back what `apply` wrote (the approval it belonged to was not recorded). Best effort: a failure is logged."""
@@ -317,5 +399,16 @@ class AgentGrantService(AccessBound):
             for name in plan.secrets:
                 self._access.revoke_use(plan.subject_kind, plan.subject_id, "secret", name)
                 self._record(ACTION_REVOKE, plan.subject_kind, plan.subject_id, "secret", name, "approval not recorded")
+            for store in plan.memory_stores:
+                if store.get("previous"):  # it could read before: put that grant back
+                    self._access.grant_use(
+                        plan.subject_kind, plan.subject_id, MEMORY_STORE_KIND, store["id"], store["previous"]
+                    )
+                else:
+                    self._access.revoke_use(plan.subject_kind, plan.subject_id, MEMORY_STORE_KIND, store["id"])
+                self._record(
+                    ACTION_REVOKE, plan.subject_kind, plan.subject_id, MEMORY_STORE_KIND, store["name"],
+                    "approval not recorded",
+                )
         except Exception:  # noqa: BLE001
             log.exception("could not take back grants of an approval that was not recorded")

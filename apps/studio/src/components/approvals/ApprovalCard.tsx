@@ -14,6 +14,8 @@ import { JsonSchemaForm } from "@/components/tools/JsonSchemaForm";
 import { ProvenanceFooter } from "@/components/architect/ProvenanceFooter";
 import { isPublishTool, PublishGrantsLine } from "./PublishGrantsLine";
 import { serverFieldErrors, validateAgainstSchema } from "@/lib/schemaValidation";
+import { deadlineSentence } from "@/lib/approvalDeadline";
+import { approvalRefusal, refusalComment, refusalText, type ApprovalRefusal } from "@/lib/approvalRefusal";
 import { deadlineCountdown, timeoutActionText } from "@/lib/workflowDeadlines";
 import type { JsonSchema } from "@/lib/tools";
 
@@ -27,7 +29,7 @@ export const TOOL_NOT_WAITING_MESSAGE =
   "This tool call is no longer waiting for approval (already decided, timed out, or the run ended). The view was refreshed.";
 
 export type ApprovalTarget =
-  | { kind: "tool"; runId: string; toolCallId: string; toolName: string; args: unknown; deadline: string | null; /** What the call would do, in words (a tool with a registry summariser). */ summary?: string | null; /** A child run's question: who asks and why. */ askedBy?: AskedBy | null }
+  | { kind: "tool"; runId: string; toolCallId: string; toolName: string; args: unknown; deadline: string | null; /** What the call would do, in words (a tool with a registry summariser). */ summary?: string | null; /** A child run's question: who asks and why. */ askedBy?: AskedBy | null; /** Why the call could not succeed if it were approved. */ refusal?: ApprovalRefusal | null }
   | {
       kind: "step";
       runId: string;
@@ -55,6 +57,10 @@ export interface ApprovalSubject {
 }
 
 const APPROVE_ACTION = ["approve"] as const;
+
+const BUTTON = "rounded-md px-4 py-1.5 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
+const PRIMARY = "bg-primary text-primary-foreground";
+const SECONDARY = "border border-input text-foreground";
 
 export interface ApprovalCardProps {
   /** Without one the buttons are offered and the server decides. */
@@ -165,10 +171,18 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
   // A child run's question: the person's comment is the answer the run reads.
   const question = approval.kind === "tool" ? parseAgentQuestion(approval.toolName, approval.args) : null;
   const [dialogError, setDialogError] = useState<string | null>(null);
+  // A call that could not succeed: the card says so and offers to deny it with what to change.
+  const refusal =
+    approval.kind === "tool" && !secretRequest && question === null ? approvalRefusal(approval.toolName, approval.summary, approval.refusal) : null;
+  const suggestedComment = refusal ? comment.trim() || refusalComment(refusal, maxComment) : "";
   const tooLong = comment.length > maxComment;
   const commentId = `approval-comment-${key}`;
   const now = useNow(15_000);
   const countdown = deadlineCountdown(approval.deadline, now);
+  const showsOnTimeout = approval.kind === "step" && !pause && Boolean(approval.onTimeout || approval.deadlineReason === "run");
+  const expiry = showsOnTimeout
+    ? null
+    : deadlineSentence(asksQuestion ? "question" : tool ? "tool" : resumeSchema ? "input" : "step", approval.deadline, now);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -177,7 +191,8 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
     };
   }, []);
 
-  const decide = async (decision: "approve" | "deny") => {
+  /** `note` replaces the typed comment, and the decision was made outside the confirm dialog. */
+  const decide = async (decision: "approve" | "deny", note?: string) => {
     if (busy || tooLong) return;
     if (decision === "approve" && resumeSchema) {
       const problems = validateAgainstSchema(resumeSchema, formValue);
@@ -204,9 +219,9 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
         setSecretValue("");
       }
       if (submit) {
-        await submit(decision, comment);
+        await submit(decision, note ?? comment);
       } else if (approval.kind === "tool") {
-        await decideToolApproval(approval.runId, approval.toolCallId, decision, comment);
+        await decideToolApproval(approval.runId, approval.toolCallId, decision, note ?? comment);
       } else if (resumeSchema && decision === "approve" && approval.kind === "step") {
         await resumeStep(approval.runId, approval.stepId, formValue, comment);
       } else {
@@ -241,7 +256,7 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
       } else {
         message = reason instanceof Error && reason.message ? reason.message : "The decision could not be recorded; try again.";
       }
-      if (decision === "deny" && status !== 409 && status !== 404) setDialogError(message);
+      if (decision === "deny" && note === undefined && status !== 409 && status !== 404) setDialogError(message);
       else setError(message);
     } finally {
       if (mounted.current) setBusy(null);
@@ -274,7 +289,12 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
           ) : null}
         </p>
       </div>
-      {approval.kind === "step" && !pause && (approval.onTimeout || approval.deadlineReason === "run") ? (
+      {expiry ? (
+        <p data-testid={`approval-expiry-${key}`} className="text-xs text-muted-foreground">
+          {expiry}
+        </p>
+      ) : null}
+      {approval.kind === "step" && showsOnTimeout ? (
         <p data-testid={`approval-on-timeout-${key}`} className="text-xs text-muted-foreground">
           At the deadline:{" "}
           {approval.deadlineReason === "run" ? "The run fails: its own deadline comes first" : timeoutActionText(approval.onTimeout, approval.timeoutNext)}
@@ -399,14 +419,35 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
           {error}
         </p>
       ) : null}
+      {refusal ? (
+        <div data-testid={`approval-refusal-${key}`} className="space-y-1 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm text-warning-text">
+          <p className="break-words font-medium">Approving will fail: {refusalText(refusal)}</p>
+          {mayDecide ? (
+            <p data-testid={`approval-refusal-comment-${key}`} className="break-words text-xs">
+              &quot;Deny and ask to fix&quot; tells the agent: {suggestedComment}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
       {mayDecide ? (
         <div className="flex flex-wrap gap-2">
+          {refusal ? (
+            <button
+              type="button"
+              onClick={() => decide("deny", suggestedComment)}
+              disabled={Boolean(busy) || tooLong}
+              aria-busy={busy === "deny"}
+              className={`${BUTTON} ${PRIMARY}`}
+            >
+              Deny and ask to fix
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => decide("approve")}
             disabled={Boolean(busy) || tooLong || grantsBlocked || (secretRequest !== null && !secretValue)}
             aria-busy={busy === "approve"}
-            className="rounded-md bg-primary px-4 py-1.5 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+            className={`${BUTTON} ${refusal ? SECONDARY : PRIMARY}`}
           >
             {question !== null ? "Answer" : resumeSchema ? "Submit" : pause ? "Continue" : "Approve"}
           </button>

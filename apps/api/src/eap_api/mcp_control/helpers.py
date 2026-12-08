@@ -18,6 +18,7 @@ from eap_api.services.agent_messages import RunMessageService
 from eap_api.services.approvals import ApprovalService
 from eap_api.services.schedules import ScheduleService
 from eap_api.services.workflow_runs import WorkflowRunService
+from eap_secrets.redaction import MASK_IN_INPUT, mask_in_input
 
 MAX_PAGE = 100
 DEFAULT_PAGE = 50
@@ -54,6 +55,14 @@ def clip(text: str | None, limit: int = MAX_REPORT_BYTES) -> tuple[str | None, b
 
 
 MAX_SPEC_BYTES = 256 * 1024  # the shared request body cap (eap_api.request_guard.DEFAULT_MAX_BODY_BYTES)
+
+
+def refuse_masked(**values: Any) -> None:
+    """Refuse (`mask_in_input`) an argument that still holds the mask of a read: the caller, the Architect's bridge
+    included, would store `[REDACTED]` over the real value. Named as the tool names it."""
+    for field, value in values.items():
+        if message := mask_in_input(value, field):
+            raise McpToolError(MASK_IN_INPUT, message)
 
 
 def guard_json(value: Any, what: str, *, max_bytes: int = MAX_SPEC_BYTES, max_depth: int = 32) -> None:

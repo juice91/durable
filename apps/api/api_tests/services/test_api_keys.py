@@ -75,3 +75,25 @@ def test_revoking_an_unknown_key_is_not_found():
     assert raised.value.detail == API_KEY_NOT_FOUND_DETAIL
     store.revoked = object()
     ApiKeyService(store, FakeDb([])).revoke("t", "yes")
+
+
+def test_revoking_the_key_of_a_connection_ends_the_connection_too_and_an_ordinary_key_touches_no_grant():
+    calls: list[tuple] = []
+
+    class Grants:
+        def revoke_grants_of_key(self, *args):
+            calls.append(args)
+            return 1
+
+    class Keys(FakeStore):
+        def __init__(self, grant_id):
+            super().__init__()
+            self.grant_id = grant_id
+
+        def get(self, tenant_id, key_id):
+            return SimpleNamespace(oauth_grant_id=self.grant_id)
+
+    ApiKeyService(Keys("og_1"), FakeDb([]), None, None, Grants()).revoke("t", "k1", "zitadel:root")
+    assert len(calls) == 1 and calls[0][:3] == ("t", "k1", "zitadel:root")
+    ApiKeyService(Keys(None), FakeDb([]), None, None, Grants()).revoke("t", "k2", "zitadel:root")
+    assert len(calls) == 1

@@ -90,7 +90,7 @@ sent). With a reducer `max_response_bytes` may go up to 1048576 (1 MiB); without
 
 | reducer | runs | the result goes to |
 | --- | --- | --- |
-| `response_query: {expression}` | the JMESPath engine of [`json.query`](json-query.md) over the JSON body (expression at most 500 characters) | `json` (`text` is absent) |
+| `response_query: {expression}` | the JMESPath engine of [`json.query`](json-query.md) over the JSON body (expression at most 500 characters) | `json` (`text` is absent); `root()` is the whole JSON body, after `drop_response_paths` |
 | `extract_html: {mode, base_url?, max_graphemes?, root_selector?, include_patterns?, exclude_patterns?, allowed_hosts?, limit?, exclude_urls?, exclude_terms?}` | [`html.extract`](html-extract.md) over the text body; `base_url` defaults to the request URL | `text` (`json` is absent) |
 | `parse_feed: {max_items?, max_age_hours?, include_terms?, exclude_terms?, exclude_urls?, label?}` | [`feed.parse`](feed-parse.md) over the text body | `text` |
 
@@ -222,6 +222,8 @@ connection is made, and proxies from the environment are ignored. Redirects are 
 
 ## Notes
 
+- AT Protocol: `com.atproto.repo.putRecord` replaces the whole record, so changing one is read, merge, then write with
+  `swapRecord`; see [Changing an AT Protocol record](../workflows/authoring.md#changing-an-at-protocol-record).
 - The tool is declared `side_effect`, and every method but `GET` is on the side-effect ledger, in an agent run as in
   a workflow step: a worker that stops after the request was sent and before the result was saved does not send it
   again; the run ends `needs_attention`. A `GET` is repeated.

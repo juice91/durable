@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Shared memory tools and log scrubbing apply only to a spec with memory.shared, which no run recorded by an older build can have (the field did not exist and specs forbid unknown fields); for every other spec the toolset, the DBOS steps and every recorded value are unchanged."
+}

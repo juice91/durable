@@ -58,12 +58,15 @@ from eap_run_store.definition_errors import (
     DefinitionInvalid,
     DefinitionNotFound,
 )
+from eap_run_store.mcp_publish import McpListings, listing_problems, pins_of, with_pins, without_pins
 from eap_run_store.schedules import WorkflowScheduleModel
 from eap_run_store.workflow_checks import (
     agent_step_cost_cap_warnings,
     agent_step_ids,
     agents_to_publish,
+    atproto_put_without_read_warnings,
     judge_cost_cap_warnings,
+    mcp_side_effect_warnings,
     loop_agent_approval_warnings,
     optional_input_ref_warnings,
     output_ref_checks,
@@ -371,7 +374,7 @@ def lock_workflow(conn: Connection, tenant_id: str, workflow_id: str) -> Row:
 def latest_workflow_version(conn: Connection, tenant_id: str, workflow_id: str) -> Row | None:
     return conn.execute(
         text(
-            "SELECT version, spec_hash FROM workflow_versions WHERE workflow_id = :id AND tenant_id = :t"
+            "SELECT version, spec, spec_hash FROM workflow_versions WHERE workflow_id = :id AND tenant_id = :t"
             " ORDER BY version DESC LIMIT 1"
         ),
         {"id": str(workflow_id), "t": tenant_id},
@@ -407,10 +410,12 @@ _DEADLOCK = "40P01"
 
 
 def _workflow_problems_and_warnings(
-    conn: Connection, tenant_id: str, workflow_id: str, spec: WorkflowSpec
-) -> list[dict[str, str]]:
-    """The publish checks (422 naming every problem) and the publish warnings of a workflow spec.
-    Locks the workflows and agents the spec runs FOR SHARE in id order (see reference_problems)."""
+    conn: Connection, tenant_id: str, workflow_id: str, spec: WorkflowSpec, mcp_listings: McpListings | None
+) -> tuple[WorkflowSpec, list[dict[str, str]]]:
+    """The publish checks (422 naming every problem), then the spec as a version stores it (every `mcp_tool` step
+    pinned to what `mcp_listings` holds) and the publish warnings. Locks the workflows and agents the spec runs FOR
+    SHARE in id order (see reference_problems)."""
+    spec = without_pins(spec)  # a pin an author or an older version left says nothing about this publish
     try:
         problems = reference_problems(conn, spec, tenant_id, lock=True, workflow_id=str(workflow_id))
     except OperationalError as exc:
@@ -418,6 +423,7 @@ def _workflow_problems_and_warnings(
             raise
         # Two publishes that reference each other: one of them is refused, so no cycle can be committed.
         raise DefinitionConflict("concurrent publish, retry") from None
+    problems += listing_problems(conn, spec, tenant_id, mcp_listings)
     ref_problems, warnings = output_ref_checks(conn, spec, tenant_id)
     problems += ref_problems
     warnings += loop_agent_approval_warnings(conn, spec, tenant_id)
@@ -425,6 +431,7 @@ def _workflow_problems_and_warnings(
     warnings += agent_step_cost_cap_warnings(conn, spec, tenant_id)
     warnings += optional_input_ref_warnings(spec)
     warnings += unsafe_tool_warnings(spec)
+    warnings += atproto_put_without_read_warnings(spec)
     warnings += step_id_convention_warnings(spec)
     if problems:
         unpublished = unpublished_agents(conn, spec, tenant_id)
@@ -433,7 +440,8 @@ def _workflow_problems_and_warnings(
             # version of each agent, so every one needs a version first.
             raise DefinitionInvalid("; ".join(problems), code=AGENT_NOT_PUBLISHED, agents=unpublished)
         raise DefinitionInvalid("; ".join(problems))
-    return warnings
+    spec = with_pins(spec, mcp_listings)
+    return spec, warnings + mcp_side_effect_warnings(spec)
 
 
 def _publish_step_agents(
@@ -463,13 +471,17 @@ def _publish_step_agents(
 def publish_workflow(
     conn: Connection, tenant_id: str, workflow_id: str, *, created_by: str, created_via: str | None = None,
     after_lock: Callable[[], None] | None = None, publish_agent: AgentPublisher | None = None,
+    mcp_listings: McpListings | None = None,
 ) -> Published:
     """Publish the draft as the next immutable version (409 when it equals the latest one; 409 for an
     archived workflow). The warnings are AC.9 (refs into unpinned or text agents' output), LP.5
     (pinned loop body agents with an approval policy) and LP.16 (`cost_cap_unpriced_model`).
 
     `publish_agent` (opt-in): first publish, through it and in this transaction, every agent a step runs
-    that has no published version; the caller's rollback takes them all back when anything is refused."""
+    that has no published version; the caller's rollback takes them all back when anything is refused.
+
+    `mcp_listings`: what each server an `mcp_tool` step names listed just before this transaction (see
+    `mcp_publish`); the version pins its steps to it."""
     workflow = lock_workflow(conn, tenant_id, workflow_id)
     if workflow.archived:
         raise DefinitionConflict(WORKFLOW_ARCHIVED)
@@ -492,11 +504,11 @@ def publish_workflow(
         if getattr(exc.orig, "sqlstate", None) != _DEADLOCK:
             raise
         raise DefinitionConflict("concurrent publish, retry") from None
-    warnings = _workflow_problems_and_warnings(conn, tenant_id, workflow_id, spec)
+    spec, warnings = _workflow_problems_and_warnings(conn, tenant_id, workflow_id, spec, mcp_listings)
 
     spec_hash = canonical_workflow_hash(spec)
     latest = latest_workflow_version(conn, tenant_id, workflow_id)
-    if latest is not None and latest.spec_hash == spec_hash:
+    if latest is not None and latest.spec_hash == spec_hash and pins_of(latest.spec) == pins_of(spec.model_dump(mode="json")):
         raise DefinitionConflict(f"no changes since version {latest.version}")
 
     version = _insert_workflow_version(
@@ -522,12 +534,14 @@ def _workflow_draft_hash(draft_spec: dict | None) -> str | None:
 def restore_workflow_version(
     conn: Connection, tenant_id: str, workflow_id: str, version_num: int, *, created_by: str,
     created_via: str | None = None, discard_draft: bool = False, after_lock: Callable[[], None] | None = None,
+    mcp_listings: McpListings | None = None,
 ) -> Published:
     """Roll back by publishing version `latest + 1` whose spec equals version `version_num`, like an
     agent restore: no version row is changed, the spec is re-validated under today's policy (what it
     points at, loop caps), the draft becomes the restored spec. 409 when the source is (or equals)
     the latest version or the draft has unpublished changes and `discard_draft` is not set. Workflow
-    versions have no `restored_from` column, so the link is not stored."""
+    versions have no `restored_from` column, so the link is not stored. `mcp_tool` steps are checked and pinned
+    again against `mcp_listings`, as at a publish."""
     workflow = lock_workflow(conn, tenant_id, workflow_id)
     if workflow.archived:
         raise DefinitionConflict(WORKFLOW_ARCHIVED)
@@ -546,8 +560,9 @@ def restore_workflow_version(
     assert latest is not None  # the source exists
     if latest.version == source.version:
         raise DefinitionConflict(f"version {version_num} is already the latest version")
-    if latest.spec_hash == source.spec_hash:
-        raise DefinitionConflict(f"version {version_num} has the same spec as the latest version {latest.version}")
+    same_spec = DefinitionConflict(f"version {version_num} has the same spec as the latest version {latest.version}")
+    if latest.spec_hash == source.spec_hash and not pins_of(source.spec):
+        raise same_spec
     if (
         not discard_draft
         and workflow.draft_spec is not None
@@ -562,10 +577,14 @@ def restore_workflow_version(
     except ValidationError as exc:
         messages = "; ".join(err["msg"].removeprefix("Value error, ") for err in exc.errors())
         raise DefinitionInvalid(f"version {version_num} is no longer a valid workflow spec: {messages}") from None
-    warnings = _workflow_problems_and_warnings(conn, tenant_id, workflow_id, spec)
+    spec, warnings = _workflow_problems_and_warnings(conn, tenant_id, workflow_id, spec, mcp_listings)
+    # A spec without `mcp_tool` steps is restored byte for byte; one with them carries the pins of today.
+    stored = spec.model_dump(mode="json") if pins_of(source.spec) else dict(source.spec)
+    if latest.spec_hash == source.spec_hash and pins_of(latest.spec) == pins_of(stored):
+        raise same_spec
 
     restored = _insert_workflow_version(
-        conn, tenant_id, workflow_id, latest.version + 1, dict(source.spec), source.spec_hash, created_by,
+        conn, tenant_id, workflow_id, latest.version + 1, stored, source.spec_hash, created_by,
         created_via,
     )
     revision = conn.execute(
@@ -573,7 +592,7 @@ def restore_workflow_version(
             "UPDATE workflows SET draft_spec = CAST(:spec AS jsonb), name = :name, updated_at = :now,"
             " revision = revision + 1 WHERE id = :id AND tenant_id = :t RETURNING revision"
         ),
-        {"spec": _dump(dict(source.spec)), "name": spec.name, "now": _now(), "id": str(workflow_id), "t": tenant_id},
+        {"spec": _dump(stored), "name": spec.name, "now": _now(), "id": str(workflow_id), "t": tenant_id},
     ).scalar_one()
     warnings += on_workflow_published(conn, tenant_id, workflow_id, spec)
     return Published(restored, warnings, int(revision))

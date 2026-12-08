@@ -422,7 +422,7 @@ export function AgentLayout({ agentId, children }: AgentLayoutProps) {
               {agent?.archived ? <ArchivedBanner agent={agent} onChanged={setAgent} mayUnarchive={mayArchive} /> : null}
               {agent && agent.id === agentId ? <AgentDraftBar key={agent.id} agent={agent} versions={versions} editor={tab === "editor" ? editorPublish : null} onPublished={reload} /> : null}
               {agent ? <PermissionNotice kind="agent" id={agentId} actions={agent.builtin_role === "architect" ? ARCHITECT_ACTIONS : AGENT_ACTIONS} className="flex min-w-0 flex-col gap-2 px-4 pt-2 empty:hidden" /> : null}
-              <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">{children}</div>
+              <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">{children}</div>
             </>
           )}
         </div>

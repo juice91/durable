@@ -9,9 +9,10 @@ from eap_iam.chain import (
     IdentityChain,
 )
 from eap_iam.config import IamSettings, auth_mode, require_iam_configured
-from eap_iam.constraints import ACTION_SCOPES, ROLE_SCOPES, has_required_scope, permits, scopes_for_roles
+from eap_iam.constraints import ACTION_SCOPES, ROLE_SCOPES, allowlist, has_required_scope, permits, scopes_for_roles
 from eap_iam.keys import (
     APPROVALS_OWN_SCOPE,
+    ARCHITECT_SCOPE,
     PUBLISH_SCOPE,
     TENANT_KEY_ACTIONS,
     acting_key,
@@ -28,6 +29,7 @@ from eap_iam.protocols import (
     ExplainingPolicyEngine,
     GrantingPolicyEngine,
     IdentityProvider,
+    LinkReconcilingPolicyEngine,
     MembershipSource,
     PasswordSignInProvider,
     PolicyEngine,
@@ -81,6 +83,11 @@ from eap_iam.types import (
     SignInResult,
 )
 from eap_iam.use_grants import (
+    ACCESS_READ,
+    ACCESS_USE,
+    ACCESS_WRITE,
+    MEMORY_ACCESS,
+    MEMORY_STORE_KIND,
     ENFORCE_ENV,
     FEATURE_AGENT_GRANTS,
     USE_RESOURCE_KINDS,

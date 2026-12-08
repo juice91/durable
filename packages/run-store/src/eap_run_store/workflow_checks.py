@@ -21,6 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
 from eap_run_store.agent_checks import WARNING_COST_CAP_UNPRICED, cost_cap_zero_reason, draft_hash
+from eap_run_store.mcp_publish import server_problems
 from eap_run_store.sub_workflows import max_depth, sub_workflow_problems
 from eap_schemas import AgentSpec
 from eap_schemas import settings as platform_settings
@@ -32,18 +33,22 @@ from eap_schemas.workflows import (
     TODO_TOOL_ID,
     REF_KEY,
     REF_PATTERN,
+    TEMPLATE_KEY,
     AgentStep,
     EvaluateStep,
     ForeachStep,
+    McpToolStep,
     Step,
     ToolStep,
     WorkflowSpec,
     input_markers,
+    is_template,
     iter_refs,
     loop_exit_refs,
     parse_ref,
     run_concurrency,
     static_execution_bound,
+    step_targets,
     walk_steps,
 )
 
@@ -325,6 +330,7 @@ def reference_problems(
                     f"step '{step.id}': tool '{step.tool_id}' is not allowed on this platform "
                     "(not in the EAP_ALLOWED_TOOLS allowlist)"
                 )
+    problems += server_problems(conn, spec, tenant_id)
     problems += tool_input_problems(spec)
     problems += judge_model_problems(spec)
     return problems
@@ -755,6 +761,117 @@ def unsafe_tool_warnings(spec: WorkflowSpec) -> list[dict[str, str]]:
         for where, _, step in _walk_with_paths(spec.steps)
         if isinstance(step, ToolStep) and step.tool_id in UNSAFE_TOOL_IDS
     ]
+
+
+WARNING_MCP_SIDE_EFFECT = "mcp_side_effect_tool"
+
+
+def mcp_side_effect_warnings(spec: WorkflowSpec) -> list[dict[str, str]]:
+    """One `mcp_side_effect_tool` warning per `mcp_tool` step of a published spec whose tool does not declare itself
+    read-only: it runs with no approval of each call, so the person publishing is told."""
+    return [
+        {
+            "code": WARNING_MCP_SIDE_EFFECT, "path": where,
+            "message": (
+                f"step '{step.id}': tool '{step.tool}' of MCP server '{step.server}' is not read-only and runs without "
+                "approval of each call; put an approval step before it if a person should decide"
+            ),
+        }
+        for where, _, step in _walk_with_paths(spec.steps)
+        if isinstance(step, McpToolStep) and (step.pin is None or not step.pin.read_only)
+    ]
+
+
+WARNING_ATPROTO_PUT_WITHOUT_READ = "atproto_put_without_read"
+_HTTP_TOOL_IDS = frozenset({"http.request"}) | UNSAFE_TOOL_IDS
+_ATPROTO_GET_RECORD = "/xrpc/com.atproto.repo.getRecord"
+_ATPROTO_PUT_RECORD = "/xrpc/com.atproto.repo.putRecord"
+
+
+def _calls_xrpc(step: Step, method_path: str) -> bool:
+    """Whether `step` is an HTTP tool step whose `url` (a literal or a `$template`) ends in `method_path`. A URL that
+    is a `$ref` is only known at run time and matches nothing."""
+    if not isinstance(step, ToolStep) or step.tool_id not in _HTTP_TOOL_IDS:
+        return False
+    url = step.input.get("url")
+    if is_template(url):
+        url = url[TEMPLATE_KEY]
+    if not isinstance(url, str):
+        return False
+    return url.split("?", 1)[0].split("#", 1)[0].rstrip("/").endswith(method_path)
+
+
+def _body_has_swap_record(step: ToolStep) -> bool:
+    """Whether the step itself shows `swapRecord` at the top of its body (`json`, or the text of `body`)."""
+    for field in ("json", "body"):
+        value = step.input.get(field)
+        if is_template(value):
+            value = value[TEMPLATE_KEY]
+        if isinstance(value, dict) and "swapRecord" in value:
+            return True
+        if isinstance(value, str) and '"swapRecord"' in value:
+            return True
+    return False
+
+
+def _steps_after(by_id: dict[str, Step]) -> dict[str, set[str]]:
+    """For each step of one graph, the steps that can run after it. A parallel branch's steps all run before the
+    join, whether or not they name it as `next`."""
+    direct = {step_id: set(step_targets(step)) for step_id, step in by_id.items()}
+
+    def reach(roots: set[str], stop: str | None = None) -> set[str]:
+        seen: set[str] = set()
+        todo = [r for r in roots if r != stop]
+        while todo:
+            node = todo.pop()
+            if node not in seen:
+                seen.add(node)
+                todo.extend(t for t in direct[node] if t != stop)
+        return seen
+
+    for step in by_id.values():
+        if step.type == "parallel":
+            for node in reach(set(step.branches), stop=step.join):
+                direct[node].add(step.join)
+    return {step_id: reach(targets) for step_id, targets in direct.items()}
+
+
+def atproto_put_without_read_warnings(spec: WorkflowSpec) -> list[dict[str, str]]:
+    """One `atproto_put_without_read` warning per HTTP step (at every depth) that calls
+    `com.atproto.repo.putRecord` with no step before it that calls `getRecord`, or with no `swapRecord` in its body.
+    putRecord replaces the whole record, so what is not sent again is lost. A warning, never a refusal."""
+    warnings: list[dict[str, str]] = []
+
+    def walk(steps: tuple[Step, ...], prefix: str, read_before: bool) -> None:
+        by_id = {step.id: step for step in steps}
+        after = _steps_after(by_id)
+        reads = {
+            step.id for step in steps
+            if any(_calls_xrpc(inner, _ATPROTO_GET_RECORD) for _, inner in walk_steps((step,)))
+        }
+        for i, step in enumerate(steps):
+            where = f"{prefix}[{i}]"
+            read = read_before or any(step.id in after[earlier] for earlier in reads)
+            if isinstance(step, LOOP_STEP_TYPES):
+                walk(step.body.steps, f"{where}.body.steps", read)
+            if not _calls_xrpc(step, _ATPROTO_PUT_RECORD):
+                continue
+            problems = [] if read else ["no earlier step reads the record with com.atproto.repo.getRecord"]
+            if not _body_has_swap_record(step):
+                problems.append("its body has no swapRecord")
+            if problems:
+                warnings.append({
+                    "code": WARNING_ATPROTO_PUT_WITHOUT_READ,
+                    "path": where,
+                    "message": (
+                        f"step '{step.id}': com.atproto.repo.putRecord replaces the whole record, so every field not "
+                        f"sent again is lost, and {' and '.join(problems)}. Read the record first, keep its fields, "
+                        "change only what is meant to change, and send swapRecord with the cid just read"
+                    ),
+                })
+
+    walk(spec.steps, "steps", False)
+    return warnings
 
 
 WARNING_STEP_ID_CONVENTION = "step_id_convention"

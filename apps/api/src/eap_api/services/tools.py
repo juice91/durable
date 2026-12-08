@@ -19,6 +19,7 @@ from eap_api.ports import RunLauncher
 from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.errors import Conflict, InvalidInput, NotFound, Unavailable
+from eap_api.services.runs import finished_for_good
 from eap_api.services.run_filters import plain_refusals
 from eap_iam import enforcement_requested, grant_set_document
 from eap_observability.context import current_trace_context
@@ -130,7 +131,7 @@ class ToolService(AccessBound):
         NotFound for an unknown tool; InvalidInput for a tool not in EAP_ALLOWED_TOOLS, an input the tool
         rejects or one over 32 KiB; Conflict when `run_id` is already used by a different request, or by a run
         that may use a secret this caller may not grant. A retry with the same `run_id` and input answers again
-        and re-enqueues (DBOS attaches it to the existing workflow).
+        and re-enqueues (DBOS attaches it to the existing workflow); a finished run is only answered.
 
         A failed hand-off is Unavailable. The run this request created (or re-queued) is then marked
         failed with ENQUEUE_FAILED_ERROR, if it is still queued, so it is not left queued with no
@@ -176,30 +177,31 @@ class ToolService(AccessBound):
         # failed and it re-queues now; it never touches a run some workflow already drives.
         owns_handoff = created or run_store.requeue_after_enqueue_failure(tenant_id, new_id)
 
-        try:
-            # Exactly what the stored row says, so a retry starts the recorded run.
-            launcher.launch_tool(
-                run_id=new_id,
-                tenant_id=tenant_id,
-                tool_id=run["tool_id"],
-                input_json=run["input"],
-                traceparent=run.get("traceparent"),
-            )
-        except Exception as exc:
-            # Type and code only: the error can quote the DBOS database URL or the enqueued payload.
-            log_failure(
-                log, "enqueue failed", exc, code="enqueue_failed", level=logging.ERROR,
-                run_id=str(new_id), tenant_id=tenant_id,
-            )
-            if owns_handoff:
-                try:
-                    run_store.mark_enqueue_failed(tenant_id, new_id)
-                except Exception as mark_exc:  # noqa: BLE001 - the refusal below is the answer either way
-                    log_failure(
-                        log, "marking enqueue failure failed", mark_exc, code="enqueue_failed_mark",
-                        level=logging.ERROR, run_id=str(new_id), tenant_id=tenant_id,
-                    )
-            raise Unavailable(NOT_STARTED) from None
+        if owns_handoff or not finished_for_good(run):
+            try:
+                # Exactly what the stored row says, so a retry starts the recorded run.
+                launcher.launch_tool(
+                    run_id=new_id,
+                    tenant_id=tenant_id,
+                    tool_id=run["tool_id"],
+                    input_json=run["input"],
+                    traceparent=run.get("traceparent"),
+                )
+            except Exception as exc:
+                # Type and code only: the error can quote the DBOS database URL or the enqueued payload.
+                log_failure(
+                    log, "enqueue failed", exc, code="enqueue_failed", level=logging.ERROR,
+                    run_id=str(new_id), tenant_id=tenant_id,
+                )
+                if owns_handoff:
+                    try:
+                        run_store.mark_enqueue_failed(tenant_id, new_id)
+                    except Exception as mark_exc:  # noqa: BLE001 - the refusal below is the answer either way
+                        log_failure(
+                            log, "marking enqueue failure failed", mark_exc, code="enqueue_failed_mark",
+                            level=logging.ERROR, run_id=str(new_id), tenant_id=tenant_id,
+                        )
+                raise Unavailable(NOT_STARTED) from None
         run = run_store.get_run(tenant_id, new_id) or run
         run_status, display_status = run["status"], run["display_status"]
         if run["error"] == ENQUEUE_FAILED_ERROR:

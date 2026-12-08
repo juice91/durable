@@ -17,6 +17,11 @@ import logging
 from collections.abc import Sequence
 
 from eap_iam import (
+    ACCESS_READ,
+    ACCESS_USE,
+    ACCESS_WRITE,
+    MEMORY_ACCESS,
+    MEMORY_STORE_KIND,
     All,
     AccessRequirement,
     Decision,
@@ -30,6 +35,7 @@ from eap_iam import (
     IdFilter,
     Only,
     Principal,
+    ResourceCatalog,
     ResourceRef,
     UseGrant,
     USE_RESOURCE_KINDS,
@@ -57,11 +63,15 @@ from eap_iam_openfga.names import (
     tenant_ref,
     user_ref,
 )
+from eap_iam_openfga.reconcile import add_missing_links
 
 log = logging.getLogger("eap.iam.openfga")
 
 FEATURES = frozenset({"grants", "list_filter", "explain", "contextual_roles", "agent_grants"})
 GRANTED_TO = "granted_to"  # agent-bound grants: `agent:<t>/<id> granted_to secret:<t>/<name>`
+# A memory store's two grants (`agent:<t>/<id> reader_agent|writer_agent memory_store:<t>/<id>`) and what asks them.
+MEMORY_GRANTED = {ACCESS_READ: "reader_agent", ACCESS_WRITE: "writer_agent"}
+MEMORY_ASKED = {ACCESS_READ: "can_read_as_agent", ACCESS_WRITE: "can_write_as_agent"}
 
 
 def _deny(reason: str, **explain: str) -> Decision:
@@ -255,6 +265,10 @@ class OpenFgaPolicy:
                 writes.append(TupleKey(user_ref(creator), "owner", obj))
         await self.client.write(writes)
 
+    async def reconcile_links(self, catalog: ResourceCatalog) -> dict[str, dict[str, int]]:
+        """Add the missing tenant links of every resource the catalog lists (additive; see `reconcile`)."""
+        return await add_missing_links(self.client, catalog)
+
     async def unregister_resource(self, resource: ResourceRef) -> None:
         """Delete every tuple of the resource (links and grants), and for an agent or workflow the run links below it."""
         obj = object_ref(resource)
@@ -263,7 +277,8 @@ class OpenFgaPolicy:
             found += await self.client.read({"user": obj, "object": f"{KIND_RUN}:"})
             # What this agent or workflow was granted to use goes with it.
             for kind in USE_RESOURCE_KINDS:
-                found += await self.client.read({"user": obj, "object": f"{kind}:"})
+                if kind != MEMORY_STORE_KIND or resource.kind == "agent":
+                    found += await self.client.read({"user": obj, "object": f"{kind}:"})
         if found:
             await self.client.write(deletes=found)
 
@@ -315,35 +330,70 @@ class OpenFgaPolicy:
 
     @staticmethod
     def _use_key(grant: UseGrant) -> TupleKey:
-        if grant.subject.kind not in USE_SUBJECT_KINDS or grant.resource.kind not in USE_RESOURCE_KINDS:
+        """The tuple a grant is stored as. A memory store is granted to an agent, for `read` or `write`; everything else
+        has one grant."""
+        kind = grant.resource.kind
+        if grant.subject.kind not in USE_SUBJECT_KINDS or kind not in USE_RESOURCE_KINDS:
             raise GrantError("invalid_relation", "an agent or workflow may be granted an MCP server or a secret")
+        if kind == MEMORY_STORE_KIND:
+            if grant.subject.kind != "agent" or grant.access not in MEMORY_ACCESS:
+                raise GrantError("invalid_relation", "a memory store is granted to an agent, for read or write")
+            relation = MEMORY_GRANTED[grant.access]
+        elif grant.access != ACCESS_USE:
+            raise GrantError("invalid_relation", f"a {kind} grant has no {grant.access!r} access")
+        else:
+            relation = GRANTED_TO
         if grant.subject.tenant_id != grant.resource.tenant_id:
             raise GrantError("invalid_resource", "a grant stays inside one tenant")
-        return TupleKey(subject_object_ref(grant.subject), GRANTED_TO, object_ref(grant.resource))
+        return TupleKey(subject_object_ref(grant.subject), relation, object_ref(grant.resource))
+
+    @classmethod
+    def _use_keys(cls, grant: UseGrant) -> list[TupleKey]:
+        """Every tuple the pair (subject, resource) can hold: what a revoke removes."""
+        if grant.resource.kind != MEMORY_STORE_KIND:
+            return [cls._use_key(grant)]
+        return [cls._use_key(UseGrant(grant.subject, grant.resource, access)) for access in MEMORY_ACCESS]
 
     async def grant_use(self, grant: UseGrant) -> None:
-        await self.client.write([self._use_key(grant)])
+        key = self._use_key(grant)
+        others = [k for k in self._use_keys(grant) if k != key]  # an agent holds read or write, never both
+        await self.client.write([key], deletes=others)
 
     async def revoke_use(self, grant: UseGrant) -> None:
-        await self.client.write(deletes=[self._use_key(grant)])
+        if grant.resource.kind == MEMORY_STORE_KIND:
+            grant = UseGrant(grant.subject, grant.resource, ACCESS_READ)
+        await self.client.write(deletes=self._use_keys(grant))
 
-    async def used_by(self, subject: ResourceRef, kind: str) -> list[str]:
-        """The ids of `kind` the agent or workflow may use: one ListObjects (`can_use_as_agent`). An id the platform
-        could not have made (another tenant) never comes back."""
-        if subject.kind not in USE_SUBJECT_KINDS or kind not in USE_RESOURCE_KINDS:
+    async def may_use(self, grant: UseGrant) -> bool:
+        key = self._use_key(grant)
+        relation = MEMORY_ASKED[grant.access] if grant.resource.kind == MEMORY_STORE_KIND else "can_use_as_agent"
+        return await self.client.check(TupleKey(key.user, relation, key.object), ())
+
+    async def used_by(self, subject: ResourceRef, kind: str, access: str | None = None) -> list[str]:
+        """The ids of `kind` the agent or workflow may use: one ListObjects (`can_use_as_agent`; a memory store:
+        `can_read_as_agent`, or `can_write_as_agent` for `access="write"`). An id the platform could not have made
+        (another tenant) never comes back."""
+        memory = kind == MEMORY_STORE_KIND
+        if subject.kind not in USE_SUBJECT_KINDS or kind not in USE_RESOURCE_KINDS or (memory and subject.kind != "agent"):
             raise GrantError("invalid_relation", "an agent or workflow may use an MCP server or a secret")
-        objects = await self.client.list_objects(object_ref(subject), "can_use_as_agent", kind, ())
+        if (access or ACCESS_READ) not in MEMORY_ACCESS or (access is not None and not memory):
+            raise GrantError("invalid_relation", f"a {kind} grant has no {access!r} access")
+        relation = MEMORY_ASKED[access or ACCESS_READ] if memory else "can_use_as_agent"
+        objects = await self.client.list_objects(object_ref(subject), relation, kind, ())
         if len(objects) >= self.client.settings.list_limit:
             log.warning("openfga list_objects reached its limit (%s) for agent grants", self.client.settings.list_limit)
         return sorted(i for o in objects if (i := strip_object(o, kind, subject.tenant_id)) is not None)
 
     async def grantees(self, resource: ResourceRef) -> list[ResourceRef]:
         if resource.kind not in USE_RESOURCE_KINDS:
-            raise GrantError("invalid_relation", "only an MCP server or a secret has grantees")
-        found = await self.client.read({"object": object_ref(resource), "relation": GRANTED_TO})
-        out: list[ResourceRef] = []
+            raise GrantError("invalid_relation", "only an MCP server, a secret or a memory store has grantees")
+        granted = tuple(MEMORY_GRANTED.values()) if resource.kind == MEMORY_STORE_KIND else (GRANTED_TO,)
+        found = []
+        for relation in granted:
+            found += await self.client.read({"object": object_ref(resource), "relation": relation})
+        out: set[ResourceRef] = set()
         for t in found:
             parts = split_object(t.user)
-            if t.relation == GRANTED_TO and parts and parts[1] == resource.tenant_id and parts[0] in USE_SUBJECT_KINDS:
-                out.append(ResourceRef(parts[0], parts[2], resource.tenant_id))
+            if t.relation in granted and parts and parts[1] == resource.tenant_id and parts[0] in USE_SUBJECT_KINDS:
+                out.add(ResourceRef(parts[0], parts[2], resource.tenant_id))
         return sorted(out, key=lambda r: (r.kind, str(r.id)))

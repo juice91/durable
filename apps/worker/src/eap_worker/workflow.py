@@ -357,6 +357,7 @@ from eap_run_store import ENQUEUE_FAILED_ERROR, AgentMessageStore, AgUiStore, Co
 from eap_schemas import settings as platform_settings
 from eap_schemas import AgentSpec, approval_required_tool_names
 from eap_schemas import ModelSettings as ModelSettingsSpec
+from eap_schemas.approvals import refused_tool_error
 from eap_schemas.architect import ARCHITECT_READ_TOOL_IDS
 from eap_schemas.tools import ungated_always_gated_tools
 from eap_worker.db_retry import DB_STEP_RETRY
@@ -448,6 +449,7 @@ from eap_worker.platform_tools import (
     platform_toolset_for_run,
     strip_knowledge_images,
 )
+from eap_worker import shared_memory
 from eap_worker.models import PLACEHOLDER_MODEL, fallback_chain, make_resolver, model_id_for
 from eap_worker.pricing import (
     USAGE_OUTPUT_BELOW_REASONING,
@@ -473,6 +475,11 @@ from eap_worker.processors import (
 )
 from eap_worker.client_context import CONTEXT_KEY_SUFFIX, strip_client_context, with_client_context
 from eap_worker.runtime import WorkerDeps, declared_context, get_runtime
+from eap_worker.supervision_facts import (
+    instructions_with_supervision_facts,
+    strip_supervision_facts_messages,
+    wants as wants_supervision_facts,
+)
 from eap_worker.system_context import (
     EVENT_KEY as SYSTEM_CONTEXT_EVENT_KEY,
     EVENT_TYPE as SYSTEM_CONTEXT_EVENT_TYPE,
@@ -506,6 +513,8 @@ def _instructions(ctx: RunContext[WorkerDeps]) -> str:
     text = base if memory is None else instructions_with_memory(base, memory)
     # The built-in Architect's recorded platform-facts block (eap_worker.system_context); other runs have none.
     text = instructions_with_system_context(text, ctx.deps)
+    # Any agent with `workflows.manage` gets the platform's fixed supervision-facts block (pure, nothing recorded).
+    text = instructions_with_supervision_facts(text, spec)
     return f"{text}\n\n{READ_ONLY_NOTE}" if is_read_only(ctx.deps) else text
 
 
@@ -1360,12 +1369,19 @@ def _tool_sources(part: ToolReturnPart) -> list[Any] | None:
 _TOOL_RESULT_STATUS = {"failed": "error", "retried": "error", "denied": "denied"}
 
 
+def _result_status(part: ToolReturnPart) -> str:
+    if part.outcome == "denied" and refused_tool_error(part.content) is not None:
+        return "error"  # nobody denied it: it would have been refused, so no one was asked
+    return _TOOL_RESULT_STATUS.get(part.outcome, "ok")
+
+
 async def _record_tool_results(
     run_id: str,
     tenant_id: str,
     calls: list[ToolCallPart],
     *sources: list[Any],
     client_names: frozenset[str] = frozenset(),
+    spec: AgentSpec | None = None,
 ) -> None:
     """One `tool_result` event per call. AGUI.7: a client tool call without a result (`client_names`)
     is pending (the client executes it; the next turn records its result): no event."""
@@ -1380,9 +1396,12 @@ async def _record_tool_results(
                 "tool_name": call.tool_name,
                 # pydantic-ai 2.x returns a tool's ModelRetry / ToolFailed as a return with outcome
                 # 'retried' / 'failed'. AC.6: a denied or timed-out approval is 'denied' (content: the
-                # denial message the model read). Other outcomes (interrupted) stay "ok" as before.
-                "status": _TOOL_RESULT_STATUS.get(part.outcome, "ok"),
-                "content": to_jsonable_python(part.content, fallback=str),
+                # denial message the model read); a call refused before anyone was asked is "error". Other outcomes (interrupted) stay "ok" as before.
+                "status": _result_status(part),
+                "content": shared_memory.stored_result(
+                    call.tool_name, to_jsonable_python(part.content, fallback=str), part.outcome,
+                    part.metadata.get("records") if isinstance(part.metadata, dict) else None, spec,
+                ),
             }
             sources = _tool_sources(part)
             if sources is not None:
@@ -1392,7 +1411,9 @@ async def _record_tool_results(
                 "tool_call_id": call.tool_call_id,
                 "tool_name": call.tool_name,
                 "status": "error",
-                "content": to_jsonable_python(part.content, fallback=str),
+                "content": shared_memory.stored_result(
+                    call.tool_name, to_jsonable_python(part.content, fallback=str), "retried", None, spec
+                ),
             }
         else:
             data = {"tool_call_id": call.tool_call_id, "tool_name": call.tool_name, "status": "no_result"}
@@ -1890,7 +1911,7 @@ async def _drive_agent(
                 if pending:
                     await _record_tool_results(
                         run_id, tenant_id, pending, request_parts, _all_parts(run.all_messages()),
-                        client_names=client_names,
+                        client_names=client_names, spec=spec,
                     )
                     pending = []
                 if awaiting_retry is not None and request_parts:
@@ -1971,6 +1992,7 @@ async def _drive_agent(
                     for call_id, args in logged_args.items():
                         message = processed_output_call(message, call_id, args)
                         logged_all[(n, call_id)] = args
+                    message = shared_memory.stored_message(message, spec)  # no record text in the log
                     data: dict[str, Any] = {"model_request": n, "text": text, "message": message, **fallback_data}
                     if candidate:
                         data["output_candidate"] = True
@@ -1989,10 +2011,14 @@ async def _drive_agent(
                             {
                                 "tool_call_id": call.tool_call_id,
                                 "tool_name": call.tool_name,
-                                "args": scrub_memory_tool_args(
+                                "args": shared_memory.stored_args(
                                     call.tool_name,
-                                    logged_args.get(call.tool_call_id, to_jsonable_python(call.args_as_dict(), fallback=str)),
-                                    memory,
+                                    scrub_memory_tool_args(
+                                        call.tool_name,
+                                        logged_args.get(call.tool_call_id, to_jsonable_python(call.args_as_dict(), fallback=str)),
+                                        memory,
+                                    ),
+                                    spec,
                                 ),
                             },
                         )
@@ -2016,7 +2042,7 @@ async def _drive_agent(
                     request_state["n"] = n
             if pending:
                 await _record_tool_results(
-                    run_id, tenant_id, pending, _all_parts(run.all_messages()), client_names=client_names
+                    run_id, tenant_id, pending, _all_parts(run.all_messages()), client_names=client_names, spec=spec
                 )
             assert run.result is not None
             new_messages = scrub_memory_messages(
@@ -2025,11 +2051,14 @@ async def _drive_agent(
             )
             if deps.system_context is not None:  # the platform-facts block is rebuilt each run, never stored
                 new_messages = strip_system_context_messages(new_messages)
+            if wants_supervision_facts(spec):  # the supervision-facts block is appended each run, never stored
+                new_messages = strip_supervision_facts_messages(new_messages)
             new_messages = strip_client_context(new_messages, context_block)  # this turn's only, never history
             new_messages = strip_knowledge_images(new_messages)  # the bytes stay in the blob store
             # The stored messages keep the logged arguments too; what the tool really ran with (the
             # capability's decision on the validated arguments) wins over the pre-run recomputation.
             new_messages = _patch_logged_args(new_messages, logged_all, deps.step_decisions)
+            new_messages = shared_memory.stored_messages(new_messages, spec)  # after every other rewrite of the calls
             result_output = run.result.output
             if isinstance(result_output, DeferredToolRequests):
                 # AGUI.7: only client calls end a run this way (SpecCapability resolves approvals).
@@ -2066,6 +2095,7 @@ async def _drive_agent(
         # messages get the same treatment as an answered turn's.
         if spec.output is not None and has_output:
             new_messages = scrub_retry_inputs(replace_responses(new_messages, stored))
+            new_messages = shared_memory.stored_messages(new_messages, spec)  # `stored` holds the responses as logged
         elif has_output:
             new_messages = processed_messages(new_messages, processed, strip_thinking_parts=True)
         return None, new_messages, None, pending_client
@@ -2074,6 +2104,7 @@ async def _drive_agent(
         if has_output:
             value = await _final_structured_output(run_id, tenant_id, spec, value)
             new_messages = scrub_retry_inputs(replace_responses(new_messages, stored))
+            new_messages = shared_memory.stored_messages(new_messages, spec)
         return canonical_json(value), new_messages, value, []
     if not has_output:
         return result_output, new_messages, None, []

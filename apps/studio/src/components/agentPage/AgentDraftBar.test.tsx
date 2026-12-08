@@ -28,12 +28,17 @@ vi.mock("@/components/agents/specSections", async (importOriginal) => {
   return { ...original, fetchProcessorCatalog: vi.fn(() => new Promise(() => undefined)), fetchModels: vi.fn(() => new Promise(() => undefined)) };
 });
 vi.mock("@/lib/knowledge", () => ({ listKnowledgeBases: vi.fn(async () => []), listEmbeddingModels: vi.fn(async () => []) }));
+vi.mock("@/lib/agentGrants", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@/lib/agentGrants")>();
+  return { ...original, getPublishGrants: vi.fn() };
+});
 vi.mock("@/lib/traces", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/lib/traces")>();
   return { ...original, listTraceRuns: vi.fn(async () => ({ items: [], next_before: null })) };
 });
 
 import { api, ApiError, type Agent, type AgentSpec, type AgentVersion } from "@/lib/api";
+import { getPublishGrants } from "@/lib/agentGrants";
 import { routes } from "@/lib/routes";
 import { compareParam } from "@/lib/routes/agents";
 import { FrameHarness, mockMatchMedia, setWindowWidth, TEST_WIDE_WIDTH, type MatchMediaControl } from "@/components/frame/frameTesting";
@@ -85,6 +90,7 @@ beforeEach(() => {
   vi.mocked(api.agents.get).mockImplementation(async () => agent);
   vi.mocked(api.agents.list).mockImplementation(async () => [agent]);
   vi.mocked(api.versions.list).mockImplementation(async () => versions);
+  vi.mocked(getPublishGrants).mockResolvedValue({ newly_uses: { mcp_servers: [], secrets: [] }, can_approve: true, message: null });
 });
 
 afterEach(() => {
@@ -185,5 +191,25 @@ describe("agent page header publish", () => {
     fireEvent.change(await screen.findByDisplayValue("Lead writer"), { target: { value: "Lead writer 2" } });
     expect(await screen.findByTestId("agent-publish")).toBeDisabled();
     expect(screen.getByTestId("agent-draft-notice")).toHaveTextContent("This agent has unsaved edits. Save the draft to publish them.");
+  });
+
+  it("the confirm dialog says what publishing would newly grant, a memory store included", async () => {
+    const message = "This version newly uses memory store `facts` (read and write). Approving grants them.";
+    vi.mocked(getPublishGrants).mockResolvedValue({ newly_uses: { mcp_servers: [], secrets: [], memory_stores: [{ name: "facts", mode: "read_write" }] }, can_approve: true, message });
+    open("traces");
+    fireEvent.click(await screen.findByTestId("agent-publish"));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByTestId("agent-publish-grants")).toHaveTextContent(message);
+    expect(getPublishGrants).toHaveBeenCalledWith("agent", "a1", expect.anything());
+    expect(within(dialog).getByRole("button", { name: "Publish v1" })).toBeEnabled();
+  });
+
+  it("someone who may not grant it is told an admin must publish, and cannot confirm", async () => {
+    vi.mocked(getPublishGrants).mockResolvedValue({ newly_uses: { mcp_servers: [], secrets: [], memory_stores: [{ name: "facts", mode: "read" }] }, can_approve: false, message: "This version newly uses memory store `facts` (read). Approving grants them." });
+    open("traces");
+    fireEvent.click(await screen.findByTestId("agent-publish"));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByTestId("agent-publish-grants")).toHaveTextContent("An admin must publish this version.");
+    expect(within(dialog).getByRole("button", { name: "Publish v1" })).toBeDisabled();
   });
 });

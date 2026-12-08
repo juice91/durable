@@ -42,14 +42,14 @@ describe("the Members tab follows the capabilities", () => {
   it("is shown when a membership source exists and the caller may manage members", async () => {
     fetchMock.mockImplementation(caps({ name: "zitadel", mutable: true }, ["tenant.manage_members"]));
     page();
-    expect(await screen.findByRole("tab", { name: "Members" })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "Members" })).toBeInTheDocument();
   });
 
   it("is hidden with no membership plug-in", async () => {
     fetchMock.mockImplementation(caps(null, ["tenant.manage_members"]));
     page();
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
-    expect(screen.queryByRole("tab", { name: "Members" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Members" })).toBeNull();
   });
 
   it("is hidden from a caller who may not manage members, and ?tab=members falls back", async () => {
@@ -57,8 +57,8 @@ describe("the Members tab follows the capabilities", () => {
     fetchMock.mockImplementation(caps({ name: "zitadel", mutable: true }, []));
     page();
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
-    expect(screen.queryByRole("tab", { name: "Members" })).toBeNull();
-    expect(screen.getByRole("tab", { name: "Appearance" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByRole("link", { name: "Members" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Appearance" })).toHaveAttribute("aria-current", "page");
     expect(screen.queryByTestId("members-stub")).toBeNull();
   });
 });

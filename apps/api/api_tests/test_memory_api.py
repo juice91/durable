@@ -507,7 +507,7 @@ class TestForgetResource:
         assert r.status_code == 200, r.text
         assert r.json() == {
             "resource_id": "u1", "agent_id": a1, "working_memories_deleted": 1, "message_embeddings_deleted": 1,
-            "conversations_deleted": [], "busy_conversations": [],
+            "shared_records_deleted": 0, "conversations_deleted": [], "busy_conversations": [],
         }
         assert self.resource_rows(app, tenant, "u1") == 2  # a2's remain
         r = client.delete(f"{API}/memory/resources/u1?include_conversations=true", headers=h)

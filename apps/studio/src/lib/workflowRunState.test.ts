@@ -25,6 +25,12 @@ describe("mergeEvents", () => {
 });
 
 describe("deriveRunView", () => {
+  it("names the server and the tool of an MCP tool step", () => {
+    const spec = { ...demoSpec, start: "file", steps: [{ id: "file", type: "mcp_tool" as const, server: "tracker", tool: "create_issue" }] };
+    const view = deriveRunView(spec, [ev("step_started", { step_id: "file", step_type: "mcp_tool", server: "tracker", tool: "create_issue", input: {} }, 1)], "running");
+    expect(view.steps.file).toMatchObject({ stepType: "mcp_tool", toolId: "tracker/create_issue", state: "running" });
+  });
+
   it("is pending everywhere before any step event", () => {
     const view = deriveRunView(demoSpec, [], "queued");
     expect(new Set(Object.values(states(view)))).toEqual(new Set(["pending"]));

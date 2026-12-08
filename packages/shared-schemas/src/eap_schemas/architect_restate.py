@@ -20,6 +20,7 @@ from eap_schemas.architect import (
     RETURN_TOOL_ID,
     Allowlist,
     AllowlistAgent,
+    AllowlistMcpServer,
     AllowlistTool,
     AllowlistWorkflow,
     ArchitectWorkflowSpec,
@@ -27,7 +28,7 @@ from eap_schemas.architect import (
     compile_workflow,
     default_input_schema,
 )
-from eap_schemas.workflows import TODO_TOOL_ID, WorkflowSpec
+from eap_schemas.workflows import TODO_TOOL_ID, WorkflowSpec, drop_pins
 
 
 def _refused(why: str) -> ValueError:
@@ -75,6 +76,7 @@ class _Restater:
         self.agents = agents
         self.workflows = workflows
         self.tools: set[str] = set()
+        self.mcp: dict[str, set[str]] = {}
 
     def graph(
         self, steps: list[dict[str, Any]], previous: str | None, known: set[str]
@@ -123,6 +125,11 @@ class _Restater:
         elif kind == "tool":
             self.tools.add(step["tool_id"])
             out.update(tool=step["tool_id"], params=_params(step["input"], previous, known))
+        elif kind == "mcp_tool":
+            if step.get("server") is not None:
+                self.mcp.setdefault(step["server"], set()).add(step["tool"])
+                out["server"] = step["server"]
+            out.update(tool=step["tool"], params=_params(step["input"], previous, known))
         elif kind == "workflow":
             child = self.workflows.get(step["workflow_id"])
             if child is None:
@@ -195,6 +202,7 @@ def restate_workflow(
     except ValidationError:
         raise _refused("the draft is not a valid workflow") from None
     data = spec.model_dump(mode="json")
+    drop_pins(data["steps"])  # publish writes them; the format has no field for them
     # The format starts at its first step.
     steps = sorted(data["steps"], key=lambda step: step["id"] != data["start"])
     restater = _Restater(agents, workflows)
@@ -214,6 +222,9 @@ def restate_workflow(
 
     offered = Allowlist(
         tools=tuple(AllowlistTool(id=t, title=t, description=t) for t in sorted(restater.tools)),
+        mcp_servers=tuple(
+            AllowlistMcpServer(id=n, name=n, tools=tuple(sorted(t))) for n, t in sorted(restater.mcp.items())
+        ),
         agents=tuple(AllowlistAgent(id=s, name=s, row_id=row) for row, s in agents.items()),
         workflows=tuple(AllowlistWorkflow(id=i, name=i, published_version=1, row_id=row) for row, i in workflows.items()),
     )

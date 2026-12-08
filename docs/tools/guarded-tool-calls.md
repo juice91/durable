@@ -1,7 +1,7 @@
 # How a tool call is guarded
 
-Every tool call goes through one path, whoever makes it: an agent's built-in tool, an MCP tool, a workflow tool step
-and a tool test run (`eap_worker.guarded_call`). In order:
+Every tool call goes through one path, whoever makes it: an agent's built-in tool, an MCP tool, a workflow `tool` or
+[`mcp_tool`](../workflows/authoring.md#mcp-tool-steps) step and a tool test run (`eap_worker.guarded_call`). In order:
 
 1. **Names.** The `secret:<name>` references in the arguments, in the positions the tool's declaration resolves.
 2. **Grants.** Under [agent-bound grants](../iam.md#agent-and-workflow-grants) every name must be in the run's set,
@@ -19,7 +19,7 @@ step with that code; an agent's model sees it as the tool's answer.
 
 | Caller | Resolves |
 |---|---|
-| Workflow tool step | only a reference the published definition writes, at that place in the step's `input` |
+| Workflow `tool` or `mcp_tool` step | only a reference the published definition writes, at that place in the step's `input` |
 | Tool test run | the references in the input the person typed |
 | Agent run | the references in the model's arguments, after a person approves the call |
 
@@ -38,7 +38,8 @@ its input (`workflow.return`) or only names a secret (`secrets.request`) resolve
 
 ## The side-effect ledger
 
-A tool declared `side_effect` is recorded before it is called. If the worker stops after the call and before the
+A tool declared `side_effect` (for an `mcp_tool` step: any tool the server does not declare read-only) is recorded
+before it is called. If the worker stops after the call and before the
 result is saved, the recovered run does not call it again: it ends `needs_attention`. A declaration changes this:
 
 | Declaration | Effect |

@@ -134,8 +134,11 @@ describe("a run started from the chat", () => {
     const region = await screen.findByRole("region", { name: "Waiting in the started run" });
     expect(region).toHaveTextContent("Post the digest.");
     expect(listRunApprovals).toHaveBeenCalledWith("wf-run-1", expect.anything());
+    expect(await screen.findByTestId("chat-waiting-banner")).toHaveTextContent("Waiting for your decision on 1 card");
     fireEvent.click(within(region).getByRole("button", { name: /^Approve/ }));
     await waitFor(() => expect(decideToolApproval).toHaveBeenCalled());
+    // Decided: nothing waits for the person any more.
+    await waitFor(() => expect(screen.queryByTestId("chat-waiting-banner")).toBeNull());
     expect(vi.mocked(decideToolApproval).mock.calls[0].slice(0, 3)).toEqual(["wf-run-1", "c9", "approve"]);
   });
 
@@ -145,6 +148,24 @@ describe("a run started from the chat", () => {
     await screen.findByRole("link", { name: "Open workflow run" });
     await waitFor(() => expect(listRunApprovals).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole("region", { name: "Waiting in the started run" })).toBeNull();
+  });
+
+  it("counts the turn's own waiting call, with the card's warning when it would be refused", async () => {
+    vi.mocked(getRun).mockResolvedValue({ run_id: "run-1", status: "waiting_approval" } as never);
+    vi.mocked(getConversation).mockResolvedValue({
+      id: "conv-1", agent_id: "agent-1", title: "Chat", turn_count: 1, created_at: "2026-11-15T00:00:00Z", updated_at: "2026-11-15T00:00:00Z",
+      runs: [{ ...turnRun(), status: "waiting_approval", display_status: "waiting_approval" }],
+    });
+    vi.mocked(listEvents).mockResolvedValue([
+      ev(0, "run_started", { input: "publish it" }),
+      ev(1, "model_message", { model_request: 0, text: "", tool_calls: [{ tool_call_id: "p1", tool_name: "architect__publish_agent", args: { id: "a1" } }] }),
+      ev(2, "tool_approval_waiting", { tool_call_id: "p1", tool_name: "architect__publish_agent", args: { id: "a1" }, deadline: "2099-01-02T10:31:00Z", refusal: { code: "model_setting", message: "the model takes no temperature", fix: "Remove it." } }),
+    ]);
+    window.history.replaceState({}, "", routes.agentChat("agent-1", { conversation: "conv-1" }));
+    render(<ChatTab agentId="agent-1" conversationId="conv-1" />);
+    expect(await screen.findByTestId("chat-waiting-banner")).toHaveTextContent("Waiting for your decision on 1 card");
+    expect(screen.getByTestId("approval-refusal-tool-p1")).toHaveTextContent("Approving will fail: the model takes no temperature. Remove it.");
+    expect(screen.getByTestId("approval-expiry-tool-p1")).toHaveTextContent("it is denied.");
   });
 
   it("has no axe violations", async () => {

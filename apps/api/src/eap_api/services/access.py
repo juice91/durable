@@ -21,6 +21,7 @@ from typing import Any, TypeVar
 
 import anyio
 from eap_iam import (
+    ACCESS_USE,
     All,
     Except,
     Grant,
@@ -35,6 +36,8 @@ from eap_iam import (
     acting_key,
     key_owner,
 )
+from eap_run_store.link_outbox import LinkOutboxStore
+from sqlalchemy.exc import SQLAlchemyError
 
 from eap_api.services.authz import AuthzService, GrantsUnsupported
 from eap_api.services.errors import Forbidden, InvalidInput, NotFound, Unavailable
@@ -49,7 +52,7 @@ UNAVAILABLE = "authorization is unavailable"
 NOT_FOUND = {
     "agent": "Agent not found", "workflow": "Workflow not found", "schedule": "Schedule not found",
     "run": "Run not found", "knowledge_base": "Knowledge base not found", "secret": "secret not found",
-    "mcp_server": "MCP server not found", "api_key": "API key not found",
+    "mcp_server": "MCP server not found", "api_key": "API key not found", "memory_store": "Memory store not found",
 }
 
 
@@ -62,8 +65,9 @@ def run_sync(call: Callable[..., Awaitable[T]], *args: Any) -> T:
 
 
 class Access:
-    def __init__(self, authz: AuthzService, principal: Principal) -> None:
+    def __init__(self, authz: AuthzService, principal: Principal, outbox: LinkOutboxStore | None = None) -> None:
         self._authz = authz
+        self._outbox = outbox
         self.principal = principal
         self._allowed: set[tuple[str, str, str | None]] = set()  # decisions of this request: allows only
 
@@ -129,6 +133,11 @@ class Access:
                 log.error("policy register failed (attempt %s): %s", attempt, exc.detail)
         raise Unavailable(UNAVAILABLE, code="authz_unavailable")
 
+    def link(self, kind: str, resource_id: str) -> None:
+        """Link a resource nobody owns (a built-in agent the platform seeded while serving this caller). Never raises:
+        the seeded row stands and the scheduled link reconcile adds a link that could not be written."""
+        run_sync(self._authz.register_or_log, self._ref(kind, resource_id), None)
+
     # -- agent-bound grants ----------------------------------------------------------------------------------------
 
     @property
@@ -148,14 +157,17 @@ class Access:
         except GrantError as exc:
             raise InvalidInput(exc.detail, code=exc.code) from None
 
-    def used_by(self, subject_kind: str, subject_id: str, kind: str) -> list[str]:
-        return self._grants(self._authz.used_by, self._ref(subject_kind, subject_id), kind)
+    def used_by(self, subject_kind: str, subject_id: str, kind: str, access: str | None = None) -> list[str]:
+        return self._grants(self._authz.used_by, self._ref(subject_kind, subject_id), kind, access)
 
     def grantees(self, kind: str, resource_id: str) -> list[ResourceRef]:
         return self._grants(self._authz.grantees, self._ref(kind, resource_id))
 
-    def grant_use(self, subject_kind: str, subject_id: str, kind: str, resource_id: str) -> None:
-        self._grants(self._authz.grant_use, UseGrant(self._ref(subject_kind, subject_id), self._ref(kind, resource_id)))
+    def grant_use(self, subject_kind: str, subject_id: str, kind: str, resource_id: str, access: str = ACCESS_USE) -> None:
+        """`access`: a memory store is granted for `read` or `write`; everything else has one grant."""
+        self._grants(
+            self._authz.grant_use, UseGrant(self._ref(subject_kind, subject_id), self._ref(kind, resource_id), access)
+        )
 
     def revoke_use(self, subject_kind: str, subject_id: str, kind: str, resource_id: str) -> None:
         self._grants(self._authz.revoke_use, UseGrant(self._ref(subject_kind, subject_id), self._ref(kind, resource_id)))
@@ -179,11 +191,33 @@ class Access:
         self._grants(self._authz.revoke, Grant(subject, relation, self._ref(kind, resource_id), subject_type=subject_type))
 
     def unregister(self, kind: str, resource_id: str) -> None:
+        """Remove every tuple of a resource the caller just deleted. When that worked, what the database recorded for
+        the delivery tick is settled here: a late unlink would also remove the owner of a resource made again under the
+        same name. When it did not, the rows stay and the tick removes the tuples."""
+        recorded = self._recorded(kind, resource_id)
         try:
             run_sync(self._authz.unregister, self._ref(kind, resource_id))
         except PolicyUnavailable as exc:
             log.error("policy unregister failed: %s", exc.detail)
             raise Unavailable(UNAVAILABLE, code="authz_unavailable") from None
+        self._settle(recorded)
+
+    def _recorded(self, kind: str, resource_id: str) -> list[int]:
+        if self._outbox is None:
+            return []
+        try:
+            return self._outbox.pending(self.tenant_id, kind, str(resource_id))
+        except SQLAlchemyError as exc:  # the delete stands; the tick delivers what is recorded
+            log.warning("link outbox not read: %s", type(exc).__name__)
+            return []
+
+    def _settle(self, recorded: list[int]) -> None:
+        if self._outbox is None or not recorded:
+            return
+        try:
+            self._outbox.settle(recorded)
+        except SQLAlchemyError as exc:
+            log.warning("link outbox not settled: %s", type(exc).__name__)
 
 
 class AccessBound:

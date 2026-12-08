@@ -1,9 +1,11 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { Monitor, Moon, Sun } from "lucide-react";
 import { BASE_URL } from "@/lib/api";
+import { cn } from "@/lib/cn";
 import { ICON_STROKE_WIDTH } from "@/lib/icons";
 import { routes } from "@/lib/routes";
 import { SETTINGS_TABS, type SettingsTab } from "@/lib/routes/settings";
@@ -14,6 +16,7 @@ import { ShortcutTable } from "@/components/shortcuts/ShortcutTable";
 import { ApiKeysSection } from "@/components/apiKeys/ApiKeysSection";
 import { AuditSection } from "@/components/audit/AuditSection";
 import { MembersSection } from "./MembersSection";
+import { OAuthClientsSection, useOAuthClientsAllowed } from "./OAuthClientsSection";
 import { ProfileSection } from "./ProfileSection";
 import { canReadAudit, hasMembers } from "@/lib/iam";
 import { useCapabilities } from "@/lib/useIam";
@@ -22,11 +25,10 @@ import { ConnectionsSection } from "./ConnectionsSection";
 import { ConnectedAccountsSection } from "./ConnectedAccountsSection";
 import { AppsSection } from "./AppsSection";
 import { ProvidersSettings } from "./ProvidersSettings";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/Tabs";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { useTheme } from "@/components/theme/ThemeProvider";
 import { useChatProtocol, type ChatProtocol } from "@/components/chat/chatProtocol";
-import { Button } from "@/components/ui/Button";
+import { Button, focusRing } from "@/components/ui/Button";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { toast } from "@/components/ui/Toaster";
 import { BROWSER_DATA, browserDataCounts, clearBrowserData, type ClearGroup } from "./browserData";
@@ -237,11 +239,63 @@ const TAB_LABELS: Record<SettingsTab, string> = {
   "connected-accounts": "Connected accounts",
   apps: "Apps",
   "api-keys": "API keys",
+  "oauth-clients": "OAuth clients",
   members: "Members",
   audit: "Audit",
   "browser-data": "Browser data",
   about: "About",
 };
+
+/** The section list, in reading order: whose setting it is. Every SETTINGS_TABS id is in exactly one group. */
+const SETTINGS_GROUPS: { id: string; title: string; tabs: SettingsTab[] }[] = [
+  { id: "personal", title: "Personal", tabs: ["profile", "appearance", "chat", "shortcuts", "connected-accounts"] },
+  { id: "workspace", title: "Workspace", tabs: ["providers", "secrets", "connections", "apps", "api-keys", "members", "audit"] },
+  { id: "platform", title: "Platform", tabs: ["oauth-clients"] },
+  { id: "browser", title: "This browser", tabs: ["browser-data", "about"] },
+];
+
+/**
+ * The sections as grouped links, styled like the sidebar: a column beside the content, and below `md` wrapped rows above
+ * it, so no entry is ever out of sight. Navigation, not an ARIA tablist: each section is its own URL.
+ */
+function SettingsNav({ visible, current }: { visible: SettingsTab[]; current: SettingsTab }) {
+  return (
+    <nav aria-label="Settings sections" className="flex min-w-0 flex-col gap-2 md:w-48 md:shrink-0">
+      {SETTINGS_GROUPS.map((group) => {
+        const tabs = group.tabs.filter((id) => visible.includes(id));
+        if (tabs.length === 0) return null;
+        const titleId = `settings-group-${group.id}`;
+        return (
+          <div key={group.id} className="flex min-w-0 flex-col gap-0.5">
+            <span id={titleId} className="px-2 pb-1 pt-2 text-caption font-medium text-muted-foreground">
+              {group.title}
+            </span>
+            <ul aria-labelledby={titleId} className="flex flex-wrap gap-0.5 md:flex-col md:flex-nowrap">
+              {tabs.map((id) => (
+                <li key={id} className="min-w-0">
+                  <Link
+                    href={routes.settingsTab(id)}
+                    scroll={false}
+                    aria-current={id === current ? "page" : undefined}
+                    data-testid={`settings-tab-${id}`}
+                    className={cn(
+                      "flex h-sidebar-item min-w-0 items-center rounded-md px-2 text-label font-medium text-muted-foreground transition-colors motion-reduce:transition-none",
+                      "hover:bg-fill-hover hover:text-foreground",
+                      id === current && "bg-fill-selected text-foreground",
+                      focusRing,
+                    )}
+                  >
+                    <span className="truncate">{TAB_LABELS[id]}</span>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </div>
+        );
+      })}
+    </nav>
+  );
+}
 
 function ShortcutsSection() {
   return (
@@ -262,6 +316,7 @@ const TAB_CONTENT: Record<SettingsTab, () => React.ReactNode> = {
   "connected-accounts": () => <ConnectedAccountsSection />,
   apps: () => <AppsSection />,
   "api-keys": () => <ApiKeysSection />,
+  "oauth-clients": () => <OAuthClientsSection />,
   members: () => <MembersSection />,
   audit: () => <AuditSection />,
   "browser-data": () => <BrowserDataSection />,
@@ -272,33 +327,28 @@ function parseTab(value: string | null): SettingsTab {
   return (SETTINGS_TABS as readonly string[]).includes(value ?? "") ? (value as SettingsTab) : "appearance";
 }
 
-/** The Settings page body: one section per tab; the selected tab lives in the URL (`/settings?tab=secrets`). */
+/** The Settings page body: the section list and the selected section, which lives in the URL (`/settings?tab=secrets`). */
 export function SettingsSections() {
-  const router = useRouter();
   const requested = parseTab(useSearchParams().get("tab"));
-  // A tab that would only say "not allowed" is not shown: Members needs a membership source and the right to manage it
-  // (design 7.2), Audit the right to read it. While the capabilities load neither is there; the server refuses anyway.
+  // A section that would only say "not allowed" is not shown: Members needs a membership source and the right to manage it
+  // (design 7.2), Audit the right to read it, OAuth clients the platform client admin role. While the capabilities load neither is there; the server refuses anyway.
   const caps = useCapabilities();
+  // OAuth clients are the platform's, not the tenant's: the tab is there only when the API lets this person manage them
+  // (a listed platform client admin; 403 or 404 means no).
+  const clientsAllowed = useOAuthClientsAllowed();
   const visible = SETTINGS_TABS.filter(
-    (id) => (id !== "members" || hasMembers(caps ?? null)) && (id !== "audit" || (caps !== undefined && canReadAudit(caps))),
+    (id) =>
+      (id !== "members" || hasMembers(caps ?? null)) &&
+      (id !== "audit" || (caps !== undefined && canReadAudit(caps))) &&
+      (id !== "oauth-clients" || clientsAllowed === true),
   );
   const tab: SettingsTab = visible.includes(requested) ? requested : "appearance";
   return (
-    <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-col gap-4 px-4 py-6">
-      <Tabs value={tab} onValueChange={(next) => router.push(routes.settingsTab(parseTab(next)), { scroll: false })}>
-        <TabsList aria-label="Settings sections">
-          {visible.map((id) => (
-            <TabsTrigger key={id} value={id} data-testid={`settings-tab-${id}`}>
-              {TAB_LABELS[id]}
-            </TabsTrigger>
-          ))}
-        </TabsList>
-        {visible.map((id) => (
-          <TabsContent key={id} value={id} className="pt-4">
-            {TAB_CONTENT[id]()}
-          </TabsContent>
-        ))}
-      </Tabs>
+    <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-col gap-4 px-4 py-6 md:max-w-none md:flex-row md:items-start md:justify-center md:gap-6">
+      <SettingsNav visible={visible} current={tab} />
+      <div data-testid="settings-content" className="min-w-0 md:max-w-[46rem] md:flex-1">
+        {TAB_CONTENT[tab]()}
+      </div>
     </div>
   );
 }

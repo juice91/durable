@@ -205,7 +205,8 @@ The rules, errors and an example are in [AG-UI, page context](../ag-ui.md#page-c
 - **Observational memory** condenses long conversations into notes.
 - **Semantic recall** looks up related earlier messages by meaning; it needs an embedding model.
 
-Memory can be read, edited, expired by retention settings and forgotten for one user through the API.
+Memory can be read, edited, expired by retention settings and forgotten for one user through the API. The durable
+engine's own record of past runs is covered by two further settings: [Workflow history](../configuration.md#workflow-history).
 
 ## Check quality
 

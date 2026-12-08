@@ -190,14 +190,16 @@ from eap_schemas.memory import (
     validate_working_memory_text,
 )
 
+from eap_run_store.ann import EXACT_RECALL_MAX_ROWS, nearest_with_exact_fallback, set_hnsw_settings
+from eap_run_store.history_scrubs import ALL, MEMORY, record_scrubs
 from eap_run_store.knowledge import (
     HNSW_DIMENSIONS,
     HNSW_EF_CONSTRUCTION,
     HNSW_M,
-    HNSW_MAX_EF_SEARCH,
-    MIN_EF_SEARCH,
+    HNSW_MAX_SCAN_TUPLES,
     vector_literal,
 )
+from eap_run_store.shared_memory_tables import delete_person_records
 from eap_run_store.store import (
     TERMINAL_RUN_STATUSES,
     Base,
@@ -675,6 +677,7 @@ class ForgetResult:
     conversations: tuple[str, ...]  # conversations deleted (include_conversations)
     busy_conversations: tuple[str, ...]  # skipped: a turn was still queued or running
     message_embeddings: int = 0  # recall rows of the resource deleted (RM.8)
+    shared_records: int = 0  # records of shared memory stores hard-deleted (their provenance or subject)
 
 
 @dataclass(frozen=True)
@@ -1975,19 +1978,29 @@ class MemoryStore:
         return IndexTurnResult(conv, turn, run, conv_row["resource_id"], tuple(inserted), tuple(existing))
 
     @staticmethod
-    def _recall_sql(dims: int, scope_clause: str, exclude: bool, with_min_score: bool) -> str:
+    def _recall_where(dims: int, scope_clause: str, exclude: bool) -> str:
+        # The rows a recall may return: shared by the search and by the fallback's scope count.
         # `dims` is one of HNSW_DIMENSIONS (checked), inlined so that the partial index predicate
-        # and the cast match the index definition exactly.
-        distance = f"(m.embedding::public.vector({dims})) OPERATOR(public.<=>) CAST(:q AS public.vector({dims}))"
+        # matches the index definition exactly.
         excl = " AND NOT (m.conversation_id = :c AND m.turn = ANY(CAST(:ex AS integer[])))" if exclude else ""
+        return (
+            f" FROM message_embeddings m WHERE m.tenant_id = :t AND m.agent_id = :a AND {scope_clause}"
+            f" AND m.embedding_model = :model AND m.dimensions = {dims}{excl}"
+        )
+
+    @classmethod
+    def _recall_sql(cls, dims: int, scope_clause: str, exclude: bool, with_min_score: bool, exact: bool = False) -> str:
+        # The cast matches the index definition exactly. `exact`: ORDER BY `distance + 0`, an
+        # expression no HNSW index matches, so the scope's rows are read by a btree (or the whole
+        # table) and sorted by exact distance, ties by id.
+        distance = f"(m.embedding::public.vector({dims})) OPERATOR(public.<=>) CAST(:q AS public.vector({dims}))"
+        order = f"({distance}) + 0, m.id" if exact else distance
         cut = " WHERE hits.distance <= :max_distance" if with_min_score else ""
         return (
             "SELECT * FROM ("
             f" SELECT m.id, m.conversation_id, m.turn, m.run_id, m.role, m.text, m.created_at, {distance} AS distance"
-            " FROM message_embeddings m"
-            f" WHERE m.tenant_id = :t AND m.agent_id = :a AND {scope_clause}"
-            f" AND m.embedding_model = :model AND m.dimensions = {dims}{excl}"
-            f" ORDER BY {distance} LIMIT :k"
+            f"{cls._recall_where(dims, scope_clause, exclude)}"
+            f" ORDER BY {order} LIMIT :k"
             f") hits{cut} ORDER BY hits.distance, hits.id"
         )
 
@@ -2003,7 +2016,9 @@ class MemoryStore:
         top_k: int,
         min_score: float | None,
         exclude_turns: Iterable[int],
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[tuple[str, str, str], dict[str, Any]]:
+        """((ANN SQL, exact SQL, bounded scope count SQL), params), with this transaction's HNSW
+        settings applied."""
         _require_tenant(tenant_id)
         agent = _require_agent(agent_id)
         conv = str(conversation_id)
@@ -2042,11 +2057,16 @@ class MemoryStore:
             params["ex"] = excluded
         if min_score is not None:
             params["max_distance"] = 1.0 - float(min_score)
-        ef_search = min(HNSW_MAX_EF_SEARCH, max(MIN_EF_SEARCH, 4 * int(top_k)))
-        # SET LOCAL equivalents (bindable): reset when this transaction ends.
-        session.execute(text("SELECT set_config('hnsw.ef_search', :v, true)"), {"v": str(ef_search)})
-        session.execute(text("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)"))
-        return self._recall_sql(dims, scope_clause, bool(excluded), min_score is not None), params
+        set_hnsw_settings(session, int(top_k), max_scan_tuples=HNSW_MAX_SCAN_TUPLES)
+        shape = (dims, scope_clause, bool(excluded))
+        with_min = min_score is not None
+        count_sql = f"SELECT count(*) FROM (SELECT 1{self._recall_where(*shape)} LIMIT :bound) found"
+        return (self._recall_sql(*shape, with_min), self._recall_sql(*shape, with_min, exact=True), count_sql), params
+
+    @staticmethod
+    def _nearest_recall(session, statements: tuple[str, str, str], params: Mapping[str, Any]) -> Sequence[Any]:
+        """The ANN query, and the exact one when it under-fills a small scope (see `search_recall`)."""
+        return nearest_with_exact_fallback(session, statements, params, max_exact_rows=EXACT_RECALL_MAX_ROWS)
 
     def search_recall(
         self,
@@ -2062,7 +2082,7 @@ class MemoryStore:
         exclude_turns: Iterable[int] = (),
     ) -> list[RecallHit]:
         """The `top_k` indexed messages nearest to `query_embedding` by cosine distance, for the turn
-        running in `conversation_id`, in one SQL query.
+        running in `conversation_id`.
 
         Rows must have this tenant and agent, `embedding_model` (rows under another model are
         ignored) and the query's dimensions, and lie in the scope: `resource` = the
@@ -2072,20 +2092,25 @@ class MemoryStore:
         return. Ranking: the partial HNSW index of the query's dimension, `ORDER BY distance LIMIT
         top_k`, then the `min_score` cut (score = 1 - distance), re-sorted by exact distance (ties
         by id). Hits are messages (a turn's user and assistant rows count separately).
-        `hnsw.ef_search = max(40, 4 × top_k)` and `hnsw.iterative_scan = relaxed_order` hold for
-        this transaction only. The iterative scan stops after `hnsw.max_scan_tuples` index tuples
-        (pgvector default 20,000): when the filters are very selective (a small resource in a large
-        index of the same dimension, or most turns excluded), recall can come back with fewer than
-        `top_k` hits even though more matching rows exist.
+        `hnsw.ef_search = max(40, 4 × top_k)`, `hnsw.iterative_scan = relaxed_order` and
+        `hnsw.max_scan_tuples = HNSW_MAX_SCAN_TUPLES` are set for this transaction only.
+
+        Exact-search fallback: the HNSW index is shared by every tenant, so the ANN query can come
+        back with fewer than `top_k` rows although more match: a small scope behind many nearer
+        rows exhausts the scan, and rows behind many identical vectors (or deleted ones not yet
+        vacuumed) can be unreachable in the graph at any scan limit. Then, when the matching rows
+        number at most EXACT_RECALL_MAX_ROWS (and more than were returned), the same query runs
+        again, exactly (no index), in the same transaction. Larger scopes keep the ANN result. A
+        full ANN result is returned as is: like any ANN search it is approximate.
 
         Raises ConversationNotFound (unknown, another tenant's or another agent's conversation),
         ValueError for unsupported dimensions, scope, top_k (1..50) or min_score."""
         with self.Session() as session:
-            sql, params = self._prepare_recall(
+            statements, params = self._prepare_recall(
                 session, tenant_id, agent_id, conversation_id, query_embedding, embedding_model, scope, top_k,
                 min_score, exclude_turns,
             )
-            rows = session.execute(text(sql), params).mappings().all()
+            rows = self._nearest_recall(session, statements, params)
             session.commit()
         return [
             RecallHit(
@@ -2116,14 +2141,14 @@ class MemoryStore:
         exclude_turns: Iterable[int] = (),
         disable_seqscan: bool = True,
     ) -> str:
-        """EXPLAIN of exactly the SQL `search_recall` runs, with the same settings (diagnostics and
-        tests). On a small table the planner prefers a sequential scan, or a btree index on the
+        """EXPLAIN of exactly the ANN SQL `search_recall` runs, with the same settings (diagnostics
+        and tests). On a small table the planner prefers a sequential scan, or a btree index on the
         tenant, agent or conversation plus a sort by distance, whenever statistics exist. So
         `disable_seqscan` (default True) also turns sorts off for the EXPLAIN only (`SET LOCAL`,
         rolled back): the plan then shows whether the ordered vector index of the dimension is
         usable at all, independently of the table's size and statistics."""
         with self.Session() as session:
-            sql, params = self._prepare_recall(
+            (sql, _exact_sql, _count_sql), params = self._prepare_recall(
                 session, tenant_id, agent_id, conversation_id, query_embedding, embedding_model, scope, top_k,
                 min_score, exclude_turns,
             )
@@ -2569,7 +2594,10 @@ class MemoryStore:
         (`scrub_event_data`) and deletes all their side_effects rows (tool results and ledger), then
         deletes the conversation row. Usage rows and run totals are untouched. Resource-scoped
         working memory is untouched. Returns False when the tenant has no such conversation
-        (idempotent). Raises TurnInProgress when its latest turn is still queued or running."""
+        (idempotent). Raises TurnInProgress when its latest turn is still queued or running.
+
+        In the same transaction it records that the workflow history of those runs must be scrubbed whole
+        (eap_run_store.history_scrubs)."""
         _require_tenant(tenant_id)
         conv = str(conversation_id)
         params = {"t": tenant_id, "c": conv}
@@ -2609,6 +2637,7 @@ class MemoryStore:
                 ),
                 params,
             ).scalars().all()
+            record_scrubs(session, tenant_id, run_ids, ALL)  # their workflow history, in DBOS's database
             _scrub_runs(session, tenant_id, run_ids, all_side_effects=True)
             session.execute(text("DELETE FROM conversations WHERE tenant_id = :t AND id = :c"), params)
             session.commit()
@@ -2631,13 +2660,17 @@ class MemoryStore:
         embeddings indexed under the resource (that agent's, or every agent's), scrub the
         `memory_updated` events of those conversations' runs (they carry key names) and delete
         their working memory ledger rows. The turns' own text stays (see the module docstring).
+        The records of shared memory stores written from those conversations, or whose subject is
+        the resource id, are hard-deleted too (that agent's writes only, or everybody's).
         Then, with `include_conversations`, delete each of those conversations through
         delete_conversation, one transaction each; one whose turn started in between is skipped and
         reported in `busy_conversations`. Idempotent.
 
         In that transaction it also sets each locked conversation's forget watermark to its highest
         existing turn (upsert to the max), so a post-turn index step of a turn that existed before
-        the forget, running late or recovered, skips (see index_turn)."""
+        the forget, running late or recovered, skips (see index_turn). It also records, for every run of
+        those conversations, and for every run that wrote one of the deleted shared records, that the memory their
+        workflow history holds must be scrubbed (eap_run_store.history_scrubs)."""
         _require_tenant(tenant_id)
         validate_resource_id(resource_id)
         if not resource_id:
@@ -2677,6 +2710,7 @@ class MemoryStore:
             embeddings = session.execute(
                 delete(embeddings_table).where(*of_resource(embeddings_table, "resource_id"))
             ).rowcount
+            shared_writers = delete_person_records(session, tenant_id, resource_id, ids, agent_id=agent)
             # The watermarks: every turn that exists now is forgotten; later turns (higher numbers,
             # created under the same conversation lock after this commits) index normally.
             if ids:
@@ -2696,6 +2730,10 @@ class MemoryStore:
                 text("SELECT id FROM runs WHERE tenant_id = :t AND conversation_id = ANY(:ids) ORDER BY id"),
                 {"t": tenant_id, "ids": list(ids)},
             ).scalars().all()
+            # A shared record about the resource may come from a run outside its conversations (another person's turn,
+            # a sub-agent's run): that run's history holds the deleted text too.
+            elsewhere = sorted({run for run in shared_writers if run} - set(writer_runs))
+            record_scrubs(session, tenant_id, [*writer_runs, *elsewhere], MEMORY)
             _scrub_runs(session, tenant_id, writer_runs, event_type="memory_updated")
             session.commit()
         deleted: list[str] = []
@@ -2707,7 +2745,7 @@ class MemoryStore:
                         deleted.append(conv)
                 except TurnInProgress:
                     busy.append(conv)
-        return ForgetResult(notes, tuple(deleted), tuple(busy), embeddings)
+        return ForgetResult(notes, tuple(deleted), tuple(busy), embeddings, len(shared_writers))
 
 
 __all__ = [

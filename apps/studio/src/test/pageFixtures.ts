@@ -114,6 +114,8 @@ const PROCESSOR_RESULTS = {
   next_before: null,
 };
 
+const MEMORY_STORE = { id: "ms1", name: "Customer facts", description: "What we know about customers", embedding_model: "test:hash", dimensions: 1536, archived: false, revision: 1, created_by: "dev", created_at: "2026-11-14T10:00:00Z", updated_at: "2026-11-14T10:00:00Z" };
+const MEMORY_RECORD = { id: "rec1", store_id: "ms1", subject: "customer:42", content: "Prefers e-mail", valid_from: "2026-11-14T10:00:00Z", invalidated_at: null, superseded_by: null, active: true, writer_kind: "agent", writer_id: "a1", run_id: "run-1", conversation_id: "c1", turn: 1, resource_id: "user-7", source: "tool", trust: "internal", embedding_model: "test:hash", created_at: "2026-11-14T10:00:00Z" };
 const KB = {
   id: "kb1",
   tenant_id: "t1",
@@ -184,9 +186,9 @@ export function respond(url: URL): unknown {
   // AC.16: the Tests tab's suite list and eval runs.
   if (p === "/agents/a1/eval-suites") return { items: [{ id: "s1", agent_id: "a1", name: "Refund suite", description: null, evaluators: [{ kind: "equals_expected" }], case_count: 2, archived: false, archived_at: null, created_at: T0, updated_at: T1 }] };
   if (p === "/agents/a1/evals/runs") return { items: [], next_cursor: null };
-  // W1.5: the tenant-wide Datasets, Scorers and Experiments lists.
+  // W1.5: the tenant-wide Test suites, Scorers and Test runs lists.
   if (p === "/eval-suites") return { items: [{ id: "s1", agent_id: "a1", name: "Refund suite", description: null, evaluators: [{ kind: "equals_expected" }], case_count: 2, archived: false, archived_at: null, created_at: T0, updated_at: T1, agent_name: "Support bot", agent_archived: false, last_run: { run_id: "er1", version: 2, status: "completed", display_status: "completed", created_at: T1, updated_at: T1, aggregates: { cases: 2, passed: 1, failed: 1, errors: 0, pass_rate: 0.5 } } }], next_cursor: null };
-  // Parity 2: one dataset (suite) of an agent, and a workflow's suites on its Tests tab.
+  // Parity 2: one test suite of an agent, and a workflow's suites on its Tests tab.
   if (p === "/eval-suites/s1") return { id: "s1", agent_id: "a1", workflow_id: null, target_kind: "agent", target_id: "a1", target_name: "Support bot", name: "Refund suite", description: null, evaluators: [{ kind: "equals_expected" }], case_count: 1, archived: false, archived_at: null, created_at: T0, updated_at: T1, cases: [{ id: "c1", suite_id: "s1", name: "Refund case", input: "I want a refund", expected_output: null, metadata: {}, evaluators: [], position: 0, created_at: T0, updated_at: T1 }] };
   if (p === "/workflows/w1/evals/suites") return { items: [{ id: "ws1", agent_id: null, workflow_id: "w1", target_kind: "workflow", target_id: "w1", target_name: "Triage", name: "Triage cases", description: null, evaluators: [{ kind: "equals_expected" }], case_count: 1, archived: false, archived_at: null, created_at: T0, updated_at: T1 }] };
   if (p === "/evals/runs") return { items: [{ ...run("er1", { kind: "eval" }), suite_id: "s1", suite_hash: "h", suite_name: "Refund suite", agent_name: "Support bot", aggregates: { cases: 2, passed: 1, failed: 1, errors: 0, pass_rate: 0.5, scores_avg: { quality: 0.75 }, duration_ms_p50: 120, cost_usd: "0.0002" } }], next_cursor: null };
@@ -207,6 +209,9 @@ export function respond(url: URL): unknown {
   if (p === "/mcp-servers") return [MCP_SERVER];
   if (p === "/secrets") return [{ name: "slack-token", created_at: T0, updated_at: T0, used_by: [{ server_id: "m1", name: MCP_SERVER.name }] }];
   if (p === "/mcp-servers/m1") return MCP_SERVER;
+  if (p === "/memory-stores") return { items: [MEMORY_STORE] };
+  if (p === "/memory-stores/ms1") return MEMORY_STORE;
+  if (p === "/memory-stores/ms1/records") return { items: [MEMORY_RECORD], next_cursor: "more" };
   if (p === "/knowledge-bases") return { items: [KB] };
   if (p === "/knowledge-bases/kb1") return { ...KB, ingest_tokens: 4200, ingest_cost_usd: "0.0004", ingest_requests: 3, image_capable: false };
   if (p === "/knowledge-bases/kb1/documents") return { items: [kbDocument("install.md"), kbDocument("billing.md", { status: "failed", error: "embedding_failed: provider down", chunk_count: 0, active_version: null })], next_after: null };

@@ -256,7 +256,7 @@ describe("sidebar", () => {
     expect(groups).toEqual(navSections.map((section) => section.group.id));
     // AC.15 fills the untitled approvals group, first.
     expect(groups[0]).toBe("approvals");
-    // W1.5 fills the Evaluation group (Datasets, Scorers, Experiments).
+    // W1.5 fills the Evaluation group (Test suites, Scorers, Test runs).
     expect(groups).toContain("evaluation");
     for (const el of sidebar().querySelectorAll("[data-nav-group]")) expect(el.querySelectorAll("li").length).toBeGreaterThan(0);
     expect(groups[groups.length - 1]).toBe("settings");

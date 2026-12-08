@@ -19,8 +19,8 @@ interface Loaded {
 }
 
 /**
- * `/datasets/:id`: one dataset, i.e. a test suite of an agent or a workflow. The header names the
- * dataset; below it the suite view has New item, Import CSV, Import JSON and Schema, the evaluators,
+ * `/test-suites/:id`: one test suite of an agent or a workflow. The header names the
+ * suite; below it the suite view has New item, Import CSV, Import JSON and Schema, the evaluators,
  * the items, the Run action and (for an agent) the run history.
  */
 export function DatasetDetail({ suiteId }: { suiteId: string }) {
@@ -82,7 +82,7 @@ export function DatasetDetail({ suiteId }: { suiteId: string }) {
   return (
     <>
       <PageHeader
-        crumbs={[navCrumb("datasets"), { label: name ?? "Test suite", testId: "dataset-title" }]}
+        crumbs={[navCrumb("test-suites"), { label: name ?? "Test suite", testId: "dataset-title" }]}
         documentTitle={name ? `${name} · Test suites` : "Test suite"}
       />
       <div className="mx-auto w-full min-w-0 max-w-6xl space-y-4 p-4 md:p-6" data-testid="dataset-detail">
@@ -101,7 +101,7 @@ export function DatasetDetail({ suiteId }: { suiteId: string }) {
               versions={loaded.versions}
               suiteId={suiteId}
               dataset
-              backHref={routes.datasets()}
+              backHref={routes.testSuites()}
               hasMemory={loaded.agent ? agentHasMemory(loaded.agent, loaded.versions as AgentVersion[]) : false}
               runs={runs}
               runsError={runsError}

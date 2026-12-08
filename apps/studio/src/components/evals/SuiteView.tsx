@@ -59,7 +59,7 @@ interface SuiteViewProps {
   agent?: Agent | null;
   versions: RunVersion[] | AgentVersion[];
   suiteId: string;
-  /** The dataset page: the header also has New item and Schema, and the Cases section no Add button. */
+  /** The test suite page: the header also has New item and Schema, and the Cases section no Add button. */
   dataset?: boolean;
   /** Where "Suites" (back) and a deleted suite lead; defaults to the target's Tests tab. */
   backHref?: string;

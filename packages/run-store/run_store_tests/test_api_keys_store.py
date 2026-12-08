@@ -173,3 +173,23 @@ def test_one_allowlist_stores_the_other_as_empty(store, engine, tenant):
             text("SELECT id, workflow_ids FROM api_keys WHERE id = :i"), {"i": agent_only.record.id}
         ).all())
     assert rows[agent_only.record.id] == []
+
+
+def test_a_memory_store_allowlist_restricts_the_key_on_every_dimension(store, tenant):
+    only_stores = store.create(tenant, name="m", created_by="alice", scopes=["mcp"], memory_store_ids=["s", "s"]).record
+    assert (only_stores.memory_store_ids, only_stores.agent_ids, only_stores.workflow_ids) == (("s",), (), ())
+    only_agents = store.create(tenant, name="a", created_by="alice", agent_ids=["a"]).record
+    assert (only_agents.memory_store_ids, only_agents.workflow_ids) == ((), ())
+    wide = store.create(tenant, name="w", created_by="alice").record
+    assert (wide.memory_store_ids, wide.agent_ids, wide.workflow_ids) == (None, None, None)
+    assert store.get(tenant, only_stores.id).memory_store_ids == ("s",)
+    with pytest.raises(ValueError, match="memory_store_ids"):
+        store.create(tenant, name="bad", created_by="alice", memory_store_ids=[""])
+
+
+def test_a_run_key_takes_no_memory_store_allowlist(store, tenant):
+    with pytest.raises(ValueError, match="run key reaches no memory store"):
+        store.create(
+            tenant, name="r", created_by="alice", scopes=["run"], workflow_ids=["w"], memory_store_ids=["s"],
+            external_client_id="3f2f6b3e-0000-4000-8000-000000000000",
+        )

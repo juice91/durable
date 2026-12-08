@@ -216,6 +216,17 @@ def test_redact_masks_a_bare_api_key():
     # Not a key: the prefix alone, or an id of the wrong shape.
     assert obs.redact("pos_ and pos_xyz_abc stay") == "pos_ and pos_xyz_abc stay"
 
+
+def test_redact_reads_long_dotted_text_once():
+    """Every dot starts a word, so a URL pattern that scans ahead for `://` from each one is quadratic: 40,000 of these
+    characters took seconds. At this size that is far past what a test run takes; one pass is milliseconds."""
+    dotted = "a." * 200_000
+    assert obs.redact(dotted, max_length=len(dotted)) == dotted
+    for scheme in ("postgresql", "git+ssh", "a.b-c", dotted + "https"):
+        out = obs.redact(f"{scheme}://someone:{URL_PASSWORD}@host/x", max_length=len(dotted) * 2)
+        assert out == f"{scheme}://[REDACTED]@host/x"
+    assert obs.redact("see ://a:b@c and mail me:you@d") == "see ://a:b@c and mail me:you@d"  # no scheme, no URL
+
 def test_exception_type_name_is_bounded_and_safe():
     assert obs.exception_type(ValueError("SENTINEL")) == "ValueError"
     weird = type("Bad name; SENTINEL", (Exception,), {})

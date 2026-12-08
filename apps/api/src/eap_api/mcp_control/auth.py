@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from eap_iam import ACTION_MCP_READ, AuthError, RequestView
+from eap_iam import ACTION_MCP_READ, ARCHITECT_SCOPE, AuthError, RequestView
 
 from eap_api.auth import KEY_ROUTE_KINDS, MCP_ROUTE_KINDS, AgUiPrincipal, to_agui_principal  # noqa: F401
 from eap_api.deps import iam_of
@@ -34,6 +34,26 @@ class McpAuthError(Exception):
 
 def has_manage(principal: AgUiPrincipal) -> bool:
     return principal.kind in ("dev", "user") or MANAGE_SCOPE in principal.scopes
+
+
+def is_architect_only(principal: AgUiPrincipal) -> bool:
+    """A key with the `architect` scope and no `manage` (an OAuth grant's backing key). It may call exactly the tools and
+    resources tagged `architect`: every read, and of the changing tools only `agent.chat` and `approvals.decide`
+    (`eap_api.mcp_control.server.register`). The backing key also holds `mcp`, which the reads need."""
+    return principal.kind == "api_key" and ARCHITECT_SCOPE in principal.scopes and not has_manage(principal)
+
+
+def oauth_ids(principal: AgUiPrincipal) -> tuple[str | None, str | None]:
+    """The OAuth grant and client a request came through, from the identity plug-in's extras; None for any other caller."""
+    extra = principal.iam.extra if principal.iam is not None else {}
+    grant, client = extra.get("oauth_grant"), extra.get("oauth_client")
+    return (None if grant is None else str(grant), None if client is None else str(client))
+
+
+def is_connection_without_manage(principal: AgUiPrincipal) -> bool:
+    """A chat product connected by OAuth that holds no `manage`. What is withheld from connected chat products stays
+    withheld whatever else it holds: its client's scopes may have been narrowed to `mcp` since it connected."""
+    return principal.kind == "api_key" and oauth_ids(principal)[0] is not None and not has_manage(principal)
 
 
 def actor_id(principal: AgUiPrincipal) -> str:

@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Adds the hidden tool memory.search, run only by tool runs this release starts; no existing workflow or tool gains, loses or reorders a step. The new Architect denied prefix memory. names no tool the Architect could have had before."
+}

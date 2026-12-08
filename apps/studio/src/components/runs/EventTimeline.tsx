@@ -1,6 +1,8 @@
 import { permissionDeniedMessage } from "@/lib/agentGrants";
+import { routes } from "@/lib/routes";
 import { subjectLabel } from "@/lib/subjects";
 import React from "react";
+import Link from "next/link";
 import { CopyableText } from "@/components/ui/CopyableText";
 import { SafeMarkdown } from "@/components/markdown/SafeMarkdown";
 import { formatMatchCounts } from "@/lib/processors";
@@ -225,7 +227,33 @@ function IngestLine({ data }: { data: RunEvent["data"] }) {
   );
 }
 
+const SHARED_MEMORY_ACTIONS: Record<string, string> = { created: "saved", superseded: "superseded", forgotten: "forgotten" };
+
+/** A shared memory write (ids only: the log keeps no record text), linking the store and the record. */
+function SharedMemoryLine({ data }: { data: Record<string, unknown> }) {
+  const store = typeof data.store_id === "string" ? data.store_id : null;
+  const record = typeof data.record_id === "string" ? data.record_id : null;
+  const link = "text-primary underline-offset-4 hover:underline";
+  return (
+    <div data-testid="event-memory-shared">
+      <Facts
+        testId="event-memory-shared-facts"
+        title={`Shared memory record ${SHARED_MEMORY_ACTIONS[factText(data.action) ?? ""] ?? "updated"}`}
+        tone="normal"
+        facts={[["redacted", factNumber(data.redacted)]]}
+      />
+      {store ? (
+        <p className="mt-1 flex gap-3 text-xs">
+          <Link href={routes.memoryStore(store)} className={link}>Store</Link>
+          {record ? <Link href={routes.memoryStore(store, { record })} className={link}>Record</Link> : null}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function MemoryLine({ data, failed }: { data: RunEvent["data"]; failed: boolean }) {
+  if (data.scope === "shared" && !failed) return <SharedMemoryLine data={data as Record<string, unknown>} />;
   const stage = factText(data.stage);
   const usage = data.usage && typeof data.usage === "object" ? (data.usage as Record<string, unknown>) : null;
   const covers =

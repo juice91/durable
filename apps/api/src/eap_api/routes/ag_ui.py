@@ -45,9 +45,12 @@ The POST, in order, everything before the stream opens:
    (an earlier decision wins and is shown), then records the AG-UI run on that same turn with
    `from_seq` = the latest answered `tool_approval_waiting` seq, and streams the turn from there
    (no new turn, no hand-off);
-5b. (AGUI.8, Q5) a new runId without `resume[]` while the latest turn has an open interrupt
-   records nothing: the stream sends `RUN_STARTED`, `CUSTOM pydanticos.run`, `MESSAGES_SNAPSHOT`
-   (with the gated calls) and the open interrupts again as `RUN_FINISHED{outcome: interrupt}`;
+5b. (AGUI.8, Q5) a new runId without `resume[]` and without new input (the history the client
+   already sent, nothing more) while the latest turn has an open interrupt records nothing: the
+   stream sends `RUN_STARTED`, `CUSTOM pydanticos.run`, `MESSAGES_SNAPSHOT` (with the gated calls)
+   and the open interrupts again as `RUN_FINISHED{outcome: interrupt}`. New user text or tool
+   results in that request are 422 `interrupts_open` (before anything is written): the Q5 stream
+   would drop them, since its snapshot does not hold them;
 6. the previous turn still running (TurnBusy): the stream opens with `RUN_STARTED` and
    `CUSTOM pydanticos.waiting`, waits up to EAP_AGUI_PREVIOUS_TURN_WAIT_S (120 s) for it, then
    records the turn and sends `CUSTOM pydanticos.run` and `MESSAGES_SNAPSHOT` (with the answer the
@@ -111,6 +114,7 @@ from eap_api.ag_ui.input import (
     thread_resource_id,
 )
 from eap_api.ag_ui.resume_entries import (
+    INTERRUPTS_OPEN,
     RESUME_WITH_INPUT,
     ResumeDecision,
     ThreadInterrupts,
@@ -609,6 +613,15 @@ def _record(c: _Ctx, new: _NewTurn) -> _Prepared:
     return _fresh(c, run, record, created)
 
 
+def _carries_new_input(effective: AgUiInput, seen: list[tuple[str, ...]]) -> bool:
+    """The request carries input the thread has not recorded: tool results, or user messages whose
+    ids no run of the thread holds. The regenerate of an already recorded tail (`_deduped`) is not."""
+    recorded = {i for ids in seen for i in ids}
+    return bool(effective.tool_results) or (
+        effective.has_user_input and any(i not in recorded for i in effective.input_message_ids)
+    )
+
+
 def _prepare_post(
     c: _Ctx, body: Any, mapped: AgUiInput, last_event_id: str | None, decisions: list[ResumeDecision] | None = None
 ) -> _Prepared | _Wait:
@@ -652,7 +665,8 @@ def _prepare_post(
     with c.svc.locked_agent(c.tenant_id, c.agent_id) as locked:
         # A new runId: validate everything before anything is written.
         thread = resolve_agent_thread(c.svc, c.tenant_id, c.agent_id, mapped.thread_id)
-        effective = _deduped(body, mapped, c.svc.thread_message_ids(c.tenant_id, c.agent_id, mapped.thread_id))
+        seen = c.svc.thread_message_ids(c.tenant_id, c.agent_id, mapped.thread_id)
+        effective = _deduped(body, mapped, seen)
         options = locked.new_turn_options(
             version=effective.options.version,
             request_context=effective.options.request_context,
@@ -673,6 +687,13 @@ def _prepare_post(
             interrupts = _open_and_decided_interrupts(c, latest)
         else:
             pending, latest, interrupts = [], None, ThreadInterrupts([], [], [])
+        if interrupts.open and not effective.resume and _carries_new_input(effective, seen):
+            # Q5 is for a client that re-POSTs what it already sent; its snapshot would drop this
+            # input, and the turn "succeeds" (the person's message vanishes), so refuse it.
+            raise AgUiInputError(
+                status.HTTP_422_UNPROCESSABLE_CONTENT, INTERRUPTS_OPEN, ["messages"],
+                "this thread's latest turn is waiting for an approval; answer it first (resume), then send the message",
+            )
         check_tool_results(effective, [p.tool_call_id for p in pending])
         check_resume_covers(effective, interrupts.open, interrupts.decided)
         if effective.resume and (effective.has_user_input or effective.tool_results):

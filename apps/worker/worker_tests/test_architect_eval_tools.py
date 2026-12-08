@@ -141,6 +141,22 @@ def test_add_cases_in_a_batch_and_refuse_bad_ones(engine, tenant):
     assert architect_evals.list_eval_suites_sync(engine, tenant, "workflow", "daily")["suites"][0]["case_count"] == 3
 
 
+@pytest.mark.parametrize("fields", [
+    {"inputs": {"dry": True, "note": "[REDACTED]"}},
+    {"inputs": {"dry": True}, "expected": "<REDACTED>"},
+    {"inputs": {"dry": True}, "metadata": {"from": "[REDACTED]"}},
+])
+def test_a_case_holding_a_mask_marker_is_refused_before_a_person_is_asked(engine, tenant, fields):
+    published_workflow(engine, tenant)
+    sid = make_suite(engine, tenant)
+    batch = [{"name": "ok", "inputs": {"dry": True}}, {"name": "masked", **fields}]
+    for call in ({"name": "masked", **fields}, {"cases": batch}):
+        found = architect_evals.approval_preflight(engine, tenant, "architect.add_eval_case", {"suite_id": sid, **call})
+        assert found.refusal is not None and found.refusal["code"] == "mask_in_input"
+        assert architect_evals.add_eval_case_sync(engine, tenant, sid, **call)["error"]["code"] == "mask_in_input"
+    assert architect_evals.list_eval_suites_sync(engine, tenant, "workflow", "daily")["suites"][0]["case_count"] == 0
+
+
 # ------------------------------------------------------------------------------------ scorers
 
 

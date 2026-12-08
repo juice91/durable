@@ -21,6 +21,10 @@ API_KEY_ALIAS_IDENTITY = ("apikey",)
 # The identity plug-in of inbound webhook signatures. It answers only the hook route (the one route that accepts the
 # `webhook` principal kind), so it is part of the chain whenever it is installed, whatever EAP_IAM_IDENTITY lists.
 WEBHOOK_IDENTITY = "webhook"
+# The identity plug-in of MCP OAuth access tokens. It answers only the MCP control mount and only `eat_` bearers, so it is
+# part of the chain, and asked first, whenever it is installed and EAP_MCP_OAUTH_ENABLED is on.
+OAUTH_GRANT_IDENTITY = "oauthgrant"
+OAUTH_ENABLED_ENV = "EAP_MCP_OAUTH_ENABLED"
 
 AUTH_CONFIGURATION_ERROR = (
     "no production authentication is configured; set EAP_AUTH_MODE=dev for local development only "
@@ -81,6 +85,12 @@ def require_iam_configured(
 
     if WEBHOOK_IDENTITY in identity and WEBHOOK_IDENTITY not in identity_names:
         identity_names.append(WEBHOOK_IDENTITY)
+    if (
+        OAUTH_GRANT_IDENTITY in identity
+        and OAUTH_GRANT_IDENTITY not in identity_names
+        and (env.get(OAUTH_ENABLED_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+    ):
+        identity_names.insert(0, OAUTH_GRANT_IDENTITY)
     if len(set(identity_names)) != len(identity_names):
         raise IamConfigError(f"EAP_IAM_IDENTITY lists a plug-in twice: {','.join(identity_names)}")
     unknown = [n for n in identity_names if n not in identity]

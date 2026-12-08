@@ -26,6 +26,20 @@ describe("WorkflowOpenItems", () => {
     expect(notice).toHaveTextContent(/cannot be published/);
   });
 
+  it("lists an MCP tool step that has no server yet, also inside a loop, and not a bound one", () => {
+    render(<WorkflowOpenItems spec={spec([
+      { id: "file", type: "mcp_tool", tool: "create_issue" },
+      { id: "each_1", type: "loop", body: { steps: [{ id: "note", type: "mcp_tool", tool: "add_note" }] } },
+      { id: "bound", type: "mcp_tool", server: "tracker", tool: "close_issue" },
+    ])} />);
+    const notice = screen.getByRole("region", { name: "Open items" });
+    expect(notice).toHaveTextContent("2 open items");
+    expect(notice).toHaveTextContent("file: mcp server unbound (create_issue)");
+    expect(notice).toHaveTextContent("note: mcp server unbound (add_note)");
+    expect(notice).toHaveTextContent(/choose its MCP server/);
+    expect(notice).not.toHaveTextContent("close_issue");
+  });
+
   it("shows nothing for a complete draft", () => {
     const { container } = render(<WorkflowOpenItems spec={spec([{ id: "a", type: "agent" }])} />);
     expect(container).toBeEmptyDOMElement();

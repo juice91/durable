@@ -18,7 +18,7 @@ from .test_scorer_suggestions_api import GOOD, flat, entry
 
 pytestmark = requires_pg
 
-READ = {"scorer.list", "eval.suite.list", "eval.run.get"}
+READ = {"scorer.list", "eval.suite.list", "eval.suite.get", "eval.run.get"}
 MANAGE = {"scorer.create", "scorer.attach", "scorer.suggest", "eval.suite.create", "eval.case.add", "eval.run.start"}
 REGEX = {"kind": "regex", "pattern": "refund", "negate": True}
 
@@ -108,7 +108,7 @@ def test_suites_cases_and_runs(evals_world):
 
     listed = world.call(read_key, "eval.suite.list", {"agent_id": agent_id})
     assert [(s["name"], s["case_count"]) for s in listed.data["items"]] == [("Smoke", 1)]
-    assert world.call(read_key, "eval.suite.list", {}).is_error
+    assert world.call(read_key, "eval.suite.list", {"agent_id": agent_id, "workflow_id": agent_id}).error["code"] == "invalid"
 
     started = world.call(manage_key, "eval.run.start", {"suite_id": suite_id})
     assert not started.is_error, started.data
@@ -172,3 +172,55 @@ def test_a_restricted_key_only_reaches_its_agents(evals_world):
     assert world.call(restricted, "scorer.suggest", {"agent_id": other}).data["error"]["code"] == "not_found"
     assert world.call(restricted, "scorer.create", {"name": "n", "evaluator": REGEX}).data["error"]["code"] == "forbidden"
     assert not world.call(restricted, "eval.suite.create", {"name": "mine", "agent_id": mine}).is_error
+
+
+def test_suite_get_and_the_tenant_wide_list(evals_world):
+    """What a Studio link /datasets/<id> points to: one suite with its target, and the list Studio's page shows."""
+    world = evals_world
+    _, h, read_key, manage_key = keys(world)
+    _, _, other_read, other_manage = keys(world)
+    agent_id = world.publish_agent(h)
+    workflow_id = world.publish_workflow(h, agent_id)
+    one = world.call(manage_key, "eval.suite.create", {"name": "Agent suite", "agent_id": agent_id, "evaluators": [REGEX]}).data
+    two = world.call(manage_key, "eval.suite.create", {"name": "Flow suite", "workflow_id": workflow_id}).data
+    world.call(manage_key, "eval.case.add", {"suite_id": one["id"], "name": "c1", "input": "hi"})
+
+    got = world.call(read_key, "eval.suite.get", {"suite_id": one["id"]})
+    assert not got.is_error, got.data
+    assert (got.data["id"], got.data["name"], got.data["target_kind"], got.data["target_id"], got.data["case_count"]) == (
+        one["id"], "Agent suite", "agent", agent_id, 1)
+    assert got.data["target_name"] == "Helper" and got.data["evaluators"][0]["kind"] == "regex"
+    assert world.call(read_key, "eval.suite.get", {"suite_id": two["id"]}).data["target_kind"] == "workflow"
+    assert world.call(read_key, "eval.suite.get", {"suite_id": str(uuid.uuid4())}).error["code"] == "not_found"
+    assert world.call(read_key, "eval.suite.get", {"suite_id": "nope"}).error["code"] == "invalid"
+    assert world.call(other_read, "eval.suite.get", {"suite_id": one["id"]}).error["code"] == "not_found"  # another tenant
+
+    everything = world.call(read_key, "eval.suite.list", {})  # neither target: the tenant's suites
+    assert not everything.is_error, everything.data
+    assert {s["name"] for s in everything.data["items"]} == {"Agent suite", "Flow suite"} and everything.data["total"] == 2
+    by_name = {s["name"]: s for s in everything.data["items"]}
+    assert by_name["Agent suite"]["case_count"] == 1 and by_name["Agent suite"]["last_run"] is None
+    assert by_name["Flow suite"]["target_kind"] == "workflow" and by_name["Flow suite"]["target_name"] == "Echo flow"
+    assert world.call(other_read, "eval.suite.list", {}).data == {"items": [], "total": 0, "next_offset": None}
+
+    first = world.call(read_key, "eval.suite.list", {"limit": 1}).data
+    assert len(first["items"]) == 1 and first["next_offset"] == 1 and first["total"] == 2
+    second = world.call(read_key, "eval.suite.list", {"limit": 1, "offset": first["next_offset"]}).data
+    assert len(second["items"]) == 1 and second["next_offset"] is None
+    assert {first["items"][0]["name"], second["items"][0]["name"]} == {"Agent suite", "Flow suite"}
+
+    world.call(manage_key, "eval.suite.create", {"name": "Old", "agent_id": agent_id})
+    assert world.call(read_key, "eval.suite.list", {}).data["total"] == 3
+    assert [s["name"] for s in world.call(read_key, "eval.suite.list", {"agent_id": agent_id}).data["items"]] == ["Agent suite", "Old"]
+
+
+def test_a_restricted_key_lists_and_gets_only_its_suites(evals_world):
+    world = evals_world
+    _, h, _, manage_key = keys(world)
+    mine, other = world.publish_agent(h), world.publish_agent(h)
+    mine_suite = world.call(manage_key, "eval.suite.create", {"name": "mine", "agent_id": mine}).data["id"]
+    theirs = world.call(manage_key, "eval.suite.create", {"name": "theirs", "agent_id": other}).data["id"]
+    restricted = world.make_key(h, scopes=["agui:run", "manage"], agent_ids=[mine])
+    assert [s["name"] for s in world.call(restricted, "eval.suite.list", {}).data["items"]] == ["mine"]
+    assert world.call(restricted, "eval.suite.get", {"suite_id": mine_suite}).data["name"] == "mine"
+    assert world.call(restricted, "eval.suite.get", {"suite_id": theirs}).error["code"] == "not_found"

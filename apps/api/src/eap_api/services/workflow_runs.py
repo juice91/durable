@@ -30,6 +30,7 @@ from eap_api.services.run_cancel import (  # noqa: F401 - re-exported: the route
     CANCELLABLE_KINDS,
     RunCancelService,
 )
+from eap_api.services.runs import finished_for_good
 from eap_api.services.workflow_inputs import input_schema_errors, non_finite_errors
 from eap_api.services.workflows import WorkflowService
 from eap_api.text_checks import MAX_REPORTED_ERRORS
@@ -211,30 +212,31 @@ class WorkflowRunService(AccessBound):
         run_store = self._runs
         owns_handoff = created or run_store.requeue_after_enqueue_failure(tenant_id, run_id)
 
-        try:
-            self._launcher.launch_workflow(
-                run_id=run_id,
-                tenant_id=tenant_id,
-                workflow_version_id=version_key,
-                input_json=run["input"],
-                traceparent=run.get("traceparent"),
-            )
-        except Exception as exc:
-            log_failure(
-                log, "enqueue failed", exc, code="enqueue_failed", level=logging.ERROR,
-                run_id=str(run_id), tenant_id=tenant_id,
-            )
-            if owns_handoff:
-                try:
-                    run_store.mark_enqueue_failed(tenant_id, run_id)
-                except Exception as mark_exc:  # noqa: BLE001 - the 503 below is the answer either way
-                    log_failure(
-                        log, "marking enqueue failure failed", mark_exc, code="enqueue_failed_mark",
-                        level=logging.ERROR, run_id=str(run_id), tenant_id=tenant_id,
-                    )
-            raise refuse(
-                503, "Run recorded but could not be started; retry the same request (same run_id)"
-            ) from None
+        if owns_handoff or not finished_for_good(run):
+            try:
+                self._launcher.launch_workflow(
+                    run_id=run_id,
+                    tenant_id=tenant_id,
+                    workflow_version_id=version_key,
+                    input_json=run["input"],
+                    traceparent=run.get("traceparent"),
+                )
+            except Exception as exc:
+                log_failure(
+                    log, "enqueue failed", exc, code="enqueue_failed", level=logging.ERROR,
+                    run_id=str(run_id), tenant_id=tenant_id,
+                )
+                if owns_handoff:
+                    try:
+                        run_store.mark_enqueue_failed(tenant_id, run_id)
+                    except Exception as mark_exc:  # noqa: BLE001 - the 503 below is the answer either way
+                        log_failure(
+                            log, "marking enqueue failure failed", mark_exc, code="enqueue_failed_mark",
+                            level=logging.ERROR, run_id=str(run_id), tenant_id=tenant_id,
+                        )
+                raise refuse(
+                    503, "Run recorded but could not be started; retry the same request (same run_id)"
+                ) from None
         run = run_store.get_run(tenant_id, run_id) or run
         run_status, display_status = run["status"], run["display_status"]
         if run["error"] == ENQUEUE_FAILED_ERROR:

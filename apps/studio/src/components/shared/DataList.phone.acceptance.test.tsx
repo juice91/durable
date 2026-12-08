@@ -14,6 +14,7 @@ const USERS = [
   "app/knowledge/page.tsx",
   "app/mcp/[id]/page.tsx",
   "app/mcp/page.tsx",
+  "app/memory/page.tsx",
   "app/tools/page.tsx",
   "app/traces/page.tsx",
   "app/workflows/[id]/traces/page.tsx",
@@ -33,6 +34,7 @@ const USERS = [
   "components/knowledge/DocumentsTab.tsx",
   "components/knowledge/IngestRunsTab.tsx",
   "components/logs/LogsList.tsx",
+  "components/memoryStores/RecordsTab.tsx",
   "components/processors/ProcessorList.tsx",
   // W2.5: the tenant-wide Threads page.
   "components/threads/ThreadsPage.tsx",

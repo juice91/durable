@@ -44,10 +44,14 @@ from eap_worker import observational as _observational  # noqa: F401  (eap-obser
 from eap_worker import retention as _retention  # noqa: F401  (eap.memory_retention and its steps, RM.15)
 from eap_worker import attachment_retention as _attachment_retention  # noqa: F401  (eap.attachment_retention)
 from eap_worker import audit_retention as _audit_retention  # noqa: F401  (eap.audit_retention, IAM P0b)
+from eap_worker import history_retention as _history_retention  # noqa: F401  (eap.history_retention)
+from eap_worker import history_scrub as _history_scrub  # noqa: F401  (eap.history_scrub)
 from eap_worker import mcp_catalog_mirror as _mcp_catalog_mirror  # noqa: F401  (eap.mcp_catalog_mirror and its steps)
 from eap_worker import mcp_runtime_sweep as _mcp_runtime_sweep  # noqa: F401  (eap.mcp_runtime_sweep and its step)
 from eap_worker import eval_run as _eval_run  # noqa: F401  (eap.eval_run, its steps and eap-judge, AC.11)
 from eap_worker import kb_source_sync as _kb_source_sync  # noqa: F401  (eap.kb_source_sync, its segment child and steps)
+from eap_worker import link_outbox as _link_outbox  # noqa: F401  (eap.iam_link_outbox and its step)
+from eap_worker import link_reconcile as _link_reconcile  # noqa: F401  (eap.iam_link_reconcile and its step)
 
 APP_NAME = "eap-worker"
 log = logging.getLogger("eap_worker.app")
@@ -167,10 +171,18 @@ def _apply_schedules() -> None:
     _attachment_retention.apply_attachment_retention_schedule()
     # eap.audit_retention: audit_log rows older than EAP_AUDIT_RETENTION_DAYS (default 400) are pruned daily.
     _audit_retention.apply_audit_retention_schedule()
+    # eap.history_retention: old finished workflows are deleted when EAP_DBOS_HISTORY_RETENTION_DAYS is set.
+    _history_retention.apply_history_retention_schedule()
+    # eap.history_scrub: every 30 s; removes forgotten text from workflow history (EAP_FORGET_SCRUBS_WORKFLOW_HISTORY).
+    _history_scrub.apply_history_scrub_schedule()
     # eap.mcp_catalog_mirror: hourly by default, removed on EAP_MCP_CATALOG_SCHEDULE=off.
     _mcp_catalog_mirror.apply_catalog_schedule()
     # eap.mcp_runtime_sweep: every minute, removed on EAP_MCP_RUNTIME_SWEEP_SCHEDULE=off.
     _mcp_runtime_sweep.apply_runtime_sweep_schedule()
+    # eap.iam_link_outbox: every 5 s by default; delivers the links and unlinks the database recorded.
+    _link_outbox.apply_link_outbox_schedule()
+    # eap.iam_link_reconcile: hourly and once now, under a policy engine that keeps links.
+    _link_reconcile.apply_link_reconcile_schedule()
 
 
 def _start_heartbeat(settings: WorkerSettings) -> ExecutorLiveness:
@@ -228,8 +240,12 @@ def validate_startup(settings: WorkerSettings) -> None:
     _retention.RetentionConfig.from_env()
     _attachment_retention.AttachmentRetentionConfig.from_env()
     _audit_retention.AuditRetentionConfig.from_env()
+    _history_retention.HistoryRetentionConfig.from_env()
+    _history_scrub.HistoryScrubConfig.from_env()
     _mcp_catalog_mirror.CatalogMirrorConfig.from_env()
     _mcp_runtime_sweep.RuntimeSweepConfig.from_env()
+    _link_outbox.LinkOutboxConfig.from_env()
+    _link_reconcile.LinkReconcileConfig.from_env()
     queue_polling_interval()
     check_pool_settings()
     ExecutorTakeoverConfig.from_env()

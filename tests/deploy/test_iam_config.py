@@ -108,13 +108,18 @@ def test_the_deployed_chain_answers_401_to_an_access_jwt_alone_and_to_the_dev_be
 def test_the_configmap_passes_the_start_up_checks_of_an_internet_facing_api():
     from eap_api.external_settings import check_external_startup
     from eap_api.inbound_guard import check_webhook_startup
+    from eap_api.mcp_oauth_settings import check_oauth_startup
     from eap_iam import check_iam
 
     data = _config()
     settings = check_iam({**data, "EAP_IAM_IGNORE_PLUGINS": ""})
-    assert settings.mode == MODE and ",".join(n for n in settings.identity if n != "webhook") == IDENTITY
+    # `webhook` and `oauthgrant` join the chain by their own switches, not through EAP_IAM_IDENTITY.
+    assert settings.mode == MODE and ",".join(n for n in settings.identity if n not in ("webhook", "oauthgrant")) == IDENTITY
     check_webhook_startup(data, auth_mode=settings.mode)
     check_external_startup(data, auth_mode=settings.mode)
+    check_oauth_startup(data, auth_mode=settings.mode)
+
+
 
 
 def test_the_api_runs_without_proxy_headers_and_migrate_runs_the_plugin_branches():
@@ -171,6 +176,10 @@ def _workload_env(name: str) -> dict:
     (container,) = doc["spec"]["template"]["spec"]["containers"]
     assert {"configMapRef": {"name": "pydanticos-config"}} in container["envFrom"], name
     return {e["name"]: e for e in container["env"]}
+
+
+def test_the_public_origin_of_the_hook_paths_is_left_to_the_installer():
+    assert "EAP_WEBHOOK_BASE_URL" not in _config()  # unset: a trigger cannot be enabled until the installer names theirs
 
 
 def test_openfga_settings_are_in_the_configmap():

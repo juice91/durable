@@ -5,7 +5,7 @@
 - DELETE /iam/access/{kind}/{id}/grants?relation=&subject_type=&subject=      revoke (admin only); 204
 - GET    /iam/explain?kind=&id=&action=     the caller's own decision(s) and what each action needs
 
-`kind` is agent, workflow, knowledge_base, secret (id: its name) or mcp_server. With the transitional `openaccess`
+`kind` is agent, workflow, knowledge_base, memory_store, secret (id: its name) or mcp_server. With the transitional `openaccess`
 engine the status reports `supported: false` and a write answers 503 `grants_unavailable`."""
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ router = APIRouter(
 Relation = Literal["owner", "editor", "runner", "approver", "viewer"]
 Role = Literal["admin", "editor", "viewer"]
 ObjectId = Annotated[str, Path(min_length=1, max_length=200)]
-ExplainKind = Literal["agent", "workflow", "knowledge_base", "secret", "mcp_server", "schedule", "api_key", "tenant"]
+ExplainKind = Literal["agent", "workflow", "knowledge_base", "memory_store", "secret", "mcp_server", "schedule", "api_key", "tenant"]
 ActionName = Annotated[str, Field(pattern=r"^[a-z_]{1,40}$")]
 
 
@@ -54,7 +54,7 @@ class AccessView(BaseModel):
     can_manage: bool
     relations: list[RelationView]
     grants: list[GrantView]
-    used_by: list[ResourceView]  # agents and workflows granted a server or secret (those the caller may read)
+    used_by: list[ResourceView]  # agents and workflows granted a server, secret or memory store (those the caller may read)
 
 
 class GrantBody(BaseModel):

@@ -8,7 +8,7 @@ import { DatasetDetail } from "./DatasetDetail";
 const renderDetail = () => render(<TooltipProvider><DatasetDetail suiteId="s1" /></TooltipProvider>);
 
 vi.mock("next/navigation", () => ({
-  usePathname: () => "/datasets/s1",
+  usePathname: () => "/test-suites/s1",
   useParams: () => ({}),
   useRouter: () => ({ push: vi.fn(), replace: vi.fn(), back: vi.fn(), prefetch: vi.fn() }),
   useSearchParams: () => new URLSearchParams(),
@@ -58,18 +58,18 @@ afterEach(() => {
 });
 
 describe("DatasetDetail", () => {
-  it("shows the dataset with New item, Import CSV, Import JSON and Schema", async () => {
+  it("shows the test suite with New item, Import CSV, Import JSON and Schema", async () => {
     renderDetail();
     await waitFor(() => expect(screen.getByTestId("eval-suite-title")).toHaveTextContent("Refunds"));
     expect(screen.getByTestId("dataset-target-line")).toHaveTextContent("agent · Support bot");
     for (const name of ["New item", "Import CSV", "Import JSON", "Schema"]) {
       expect(screen.getByRole("button", { name })).toBeInTheDocument();
     }
-    expect(screen.getByRole("link", { name: /Suites/ })).toHaveAttribute("href", "/datasets");
+    expect(screen.getByRole("link", { name: /Suites/ })).toHaveAttribute("href", "/test-suites");
     expect(await screen.findByText("Case 1")).toBeInTheDocument();
   });
 
-  it("opens the Schema sheet with the evaluators of an agent dataset", async () => {
+  it("opens the Schema sheet with the evaluators of an agent test suite", async () => {
     renderDetail();
     await screen.findByText("Case 1");
     fireEvent.click(screen.getByRole("button", { name: "Schema" }));
@@ -78,7 +78,7 @@ describe("DatasetDetail", () => {
     expect(within(sheet).queryByTestId("eval-schema-input")).toBeNull();
   });
 
-  it("shows the workflow's input schema in the Schema sheet of a workflow dataset", async () => {
+  it("shows the workflow's input schema in the Schema sheet of a workflow test suite", async () => {
     handlers["/eval-suites/s1"] = () => json(workflowSuite());
     renderDetail();
     await screen.findByText("Case 1");
@@ -114,7 +114,7 @@ describe("DatasetDetail", () => {
     expect(await screen.findByTestId("eval-suite-import-error")).toHaveTextContent("Row 3: name is required");
   });
 
-  it("says when the dataset does not exist", async () => {
+  it("says when the test suite does not exist", async () => {
     handlers["/eval-suites/s1"] = () => json({ detail: "Eval suite not found" }, 404);
     renderDetail();
     expect(await screen.findByText("Test suite not found.")).toBeInTheDocument();

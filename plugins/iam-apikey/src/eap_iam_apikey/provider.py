@@ -153,6 +153,7 @@ class ApiKeyIdentityProvider:
             scopes=frozenset(scopes),
             agent_ids=record.agent_ids,
             workflow_ids=record.workflow_ids,
+            memory_store_ids=record.memory_store_ids,
             allowed_origins=record.allowed_origins,
             extra=extra,
         )
@@ -205,7 +206,8 @@ class ApiKeyIdentityProvider:
                 raise AuthError(INVALID_API_KEY_DETAIL)
         key = key_principal(
             tenant_id=tenant_id, key_id=record.id, provider=PROVIDER_RUN_TOKEN, scopes=record.scopes,
-            agent_ids=record.agent_ids, workflow_ids=record.workflow_ids, owner=owner, roles=roles,
+            agent_ids=record.agent_ids, workflow_ids=record.workflow_ids, memory_store_ids=record.memory_store_ids,
+            owner=owner, roles=roles,
         )
         return key.model_copy(update={"kind": "run", "subject": subject, "extra": {**key.extra, "key_id": record.id}})
 

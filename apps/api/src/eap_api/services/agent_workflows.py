@@ -20,6 +20,7 @@ Every change, and every refused one, leaves an audit row naming the run.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import json
 import uuid
@@ -42,6 +43,7 @@ from eap_run_store import (
     RunStore,
     ScheduleStore,
 )
+from eap_run_store.mcp_publish import McpListings
 from eap_run_store.actor import RunActor
 from eap_run_store.approvals import decision_event_key
 from eap_run_store.definition_errors import DefinitionError
@@ -189,7 +191,9 @@ class AgentWorkflowService:
     def __init__(
         self, session: Session, authz: AuthzService, runs: RunStore, event_log: EventLog, launcher: RunLauncher,
         schedules: ScheduleStore, store: AgentSupervisionStore, audit: AuditStore,
+        mcp_listing: Callable[[str, Any], McpListings] | None = None,
     ) -> None:
+        self._mcp_listing = mcp_listing
         self._db = session
         self._authz = authz
         self._run_store = runs
@@ -310,7 +314,7 @@ class AgentWorkflowService:
     # ------------------------------------------------------------------------------------- services
 
     def _workflows(self, call: _Call) -> WorkflowService:
-        return WorkflowService(self._db, call.access)
+        return WorkflowService(self._db, call.access, self._mcp_listing)
 
     def _schedule_service(self, call: _Call) -> ScheduleService:
         return ScheduleService(self._db, self._schedules, call.access)
@@ -698,8 +702,11 @@ class AgentWorkflowService:
         wid = workflow["id"]
         errors: list[str] = []
         warnings: list[str] = []
+        listings = self._workflows(call).mcp_listings(call.tenant, workflow["draft_spec"])
         try:
-            result = publish_workflow(self._db.connection(), call.tenant, wid, created_by=self._user_id(call.principal))
+            result = publish_workflow(
+                self._db.connection(), call.tenant, wid, created_by=self._user_id(call.principal),
+                mcp_listings=listings)
             warnings = [w["message"] for w in result.warnings]
         except DefinitionError as exc:
             errors = [_detail(exc)]

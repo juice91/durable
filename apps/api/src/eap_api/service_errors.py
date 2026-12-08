@@ -39,6 +39,8 @@ _STATUS: tuple[tuple[type[ServiceError], int], ...] = (
 
 def status_of(exc: ServiceError) -> int:
     """The HTTP status of a refusal (a stale revision is 412, see service_error_response)."""
+    if exc.http_status is not None:
+        return exc.http_status
     return next((code for kind, code in _STATUS if isinstance(exc, kind)), 500)
 
 

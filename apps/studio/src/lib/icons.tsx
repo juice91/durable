@@ -2,6 +2,7 @@ import React from "react";
 import {
   BookOpen,
   Bot,
+  Brain,
   Cable,
   ChartLine,
   Database,
@@ -49,6 +50,7 @@ export const ToolsIcon = studioIcon(Wrench, "ToolsIcon");
 export const McpIcon = studioIcon(Plug, "McpIcon");
 export const ProcessorsIcon = studioIcon(ShieldCheck, "ProcessorsIcon");
 export const KnowledgeIcon = studioIcon(BookOpen, "KnowledgeIcon");
+export const MemoryStoresIcon = studioIcon(Brain, "MemoryStoresIcon");
 export const MetricsIcon = studioIcon(ChartLine, "MetricsIcon");
 export const TracesIcon = studioIcon(ListTree, "TracesIcon");
 export const ThreadsIcon = studioIcon(MessagesSquare, "ThreadsIcon");

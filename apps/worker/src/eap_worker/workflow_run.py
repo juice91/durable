@@ -323,6 +323,7 @@ from eap_schemas.workflows import (
     LoopStep,
     MAX_STEPS,
     MAX_WORKFLOW_INPUT_BYTES,
+    McpToolStep,
     ParallelStep,
     REF_KEY,
     SubWorkflowStep,
@@ -352,7 +353,7 @@ from eap_worker.dbos_private import (
 )
 from eap_worker.eval_run import run_judge
 from eap_worker.grants import ensure_grant_set
-from eap_worker.guarded_call import ToolPolicy
+from eap_worker.guarded_call import MCP_POLICY, ToolPolicy
 from eap_worker.evaluators import (
     JUDGE_FAILED,
     MAX_REASON_CHARS,
@@ -369,6 +370,7 @@ from eap_worker.runtime import get_runtime
 from eap_worker.spans_step import record_spans
 from eap_worker.tool_run import _REJECTIONS, call_tool_guarded, check_tool_step
 from eap_worker.workflow import _heartbeat, agent_run, append_event_step, finish_run_step
+from eap_worker.workflow_mcp import workflow_mcp_call_step
 from eap_worker.workflow_eval import (
     MISSING,
     RefMissing,
@@ -1446,14 +1448,16 @@ class _Interpreter:
         resolved: dict[str, Any] | None = None
         # A waiting step's deadline resolves like a sleep's value, only when it is a $ref or $template.
         timed_by_ref = isinstance(step, (ApprovalStep, InputStep)) and isinstance(step.wait_value()[1], dict)
-        if (isinstance(step, (AgentStep, ToolStep, SubWorkflowStep, SleepStep)) or timed_by_ref) and problem is None:
+        if (isinstance(step, (AgentStep, ToolStep, McpToolStep, SubWorkflowStep, SleepStep)) or timed_by_ref) and (
+            problem is None
+        ):
             try:
                 if isinstance(step, SleepStep):
                     template = dict([step.sleep_value()])
                 else:
                     template = dict([step.wait_value()]) if timed_by_ref else step.input
                 resolved = resolve_template(template, self.context())
-                masked = isinstance(step, (ToolStep, SubWorkflowStep))
+                masked = isinstance(step, (ToolStep, McpToolStep, SubWorkflowStep))
                 data["input"] = mask_recorded_input(resolved) if masked else resolved
                 if isinstance(step, SubWorkflowStep) and (wait := step.wait_value()) is not None:
                     # Beside the child's input, never in it.
@@ -1465,6 +1469,8 @@ class _Interpreter:
                         child_run_id=child_run_id(self.run_id, step_id, self.scope))
         elif isinstance(step, ToolStep):
             data["tool_id"] = step.tool_id
+        elif isinstance(step, McpToolStep):
+            data.update(server=step.server, tool=step.tool)
         elif isinstance(step, SubWorkflowStep):
             data.update(workflow_id=str(step.workflow_id), workflow_version=self._child_version(step),
                         child_run_id=child_run_id(self.run_id, step_id, self.scope))
@@ -1607,6 +1613,8 @@ class _Interpreter:
             return await self._agent(step, resolved or {})
         if isinstance(step, ToolStep):
             return await self._tool(step, resolved or {})
+        if isinstance(step, McpToolStep):
+            return await self._mcp_tool(step, resolved or {})
         if isinstance(step, SubWorkflowStep):
             return await self._sub_workflow(step, resolved or {})
         if isinstance(step, BranchStep):
@@ -1824,6 +1832,22 @@ class _Interpreter:
                 raise
             self._kept_error = failure.code  # the result stays the output (an exception still fails)
         return result
+
+    async def _mcp_tool(self, step: McpToolStep, resolved: dict[str, Any]) -> Any:
+        """One MCP tool call (eap_worker.workflow_mcp). Output: what the server answered."""
+        pin = None if step.pin is None else step.pin.model_dump(mode="json")
+        result = await workflow_mcp_call_step(
+            self.run_id, self.tenant_id, step.id, step.tool, pin, resolved,
+            self.scope_text if self.scope else "", authored_references(step.input, MCP_POLICY.secrets),
+        )
+        try:
+            _raise_tool_error(result, step.id)
+        except WorkflowStepError as failure:
+            if step.on_error != "continue":
+                raise
+            self._kept_error = failure.code  # the error is the output
+            return result
+        return result["output"]
 
     # ------------------------------------------------------------------ loop (while / until)
 

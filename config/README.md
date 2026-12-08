@@ -12,6 +12,12 @@ is recorded with `cost_usd` null ("no price"). Cost is computed once, when the r
 and never recomputed, so editing this file changes the cost of future requests only. An invalid file
 prices nothing (and the worker logs an error) until it is fixed.
 
+The `litellm:*` price of 0 is for genuinely free local models only. A paid upstream model reached
+through the gateway needs an exact `litellm:<alias>` key that mirrors its direct-provider price (as
+`litellm:cf-deepseek-v4.1-flash` mirrors `cloudflare:@cf/deepseek-ai/deepseek-v4.1-flash-1017`; keep
+the two in step), or its cost is recorded as 0. Adding the key prices
+[future requests only](#model-prices): requests already recorded keep their cost.
+
 `model-prices.test.json` prices `test:*` at fixed non-zero values so that tests can check the
 cost arithmetic (the worker tests point `EAP_MODEL_PRICES_FILE` at it). The embedders
 `test:hash` and `test:hash768` have their own price (USD 0.13 per million input tokens) for the

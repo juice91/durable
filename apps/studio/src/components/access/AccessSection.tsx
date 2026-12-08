@@ -2,12 +2,13 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { ApiError } from "@/lib/api";
-import { addable, addGrant, getAccess, grantNotes, removeGrant, type AccessStatus, type GrantSubjectKind, type UseGrant } from "@/lib/agentGrants";
+import { addable, addGrant, getAccess, GRANT_ACCESS_LABEL, grantNotes, removeGrant, type AccessStatus, type GrantSubjectKind, type UseGrant } from "@/lib/agentGrants";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Select } from "@/components/ui/Select";
 
-const KIND_LABEL = { mcp_server: "MCP server", secret: "Secret" } as const;
+const KIND_LABEL = { mcp_server: "MCP server", secret: "Secret", memory_store: "Memory store" } as const;
+const optionKey = (o: { kind: string; name: string; access?: string }) => `${o.kind}:${o.access ?? ""}:${o.name}`;
 
 /**
  * The Access section of an agent or a workflow page (docs/iam.md, "Agent and workflow grants"): the MCP servers and secrets an
@@ -64,12 +65,16 @@ export function AccessSection({
     }
   };
   const add = () => {
-    const chosen = options.find((o) => `${o.kind}:${o.name}` === pick);
+    const chosen = options.find((o) => optionKey(o) === pick);
     if (!chosen) return;
     setPick("");
     void change(() => addGrant(kind, id, chosen));
   };
-  const remove = (grant: UseGrant) => void change(() => removeGrant(kind, id, { kind: grant.kind, name: grant.name }));
+  // A memory store is removed by id: an archived store's name may belong to a live one again.
+  const remove = (grant: UseGrant) => void change(() => removeGrant(kind, id, { kind: grant.kind, name: grant.kind === "memory_store" ? grant.id : grant.name }));
+  // Memory stores are named only where there are some (agents only).
+  const stores = Boolean(status.options?.memory_stores?.length) || status.grants.some((g) => g.kind === "memory_store");
+  const offers = stores ? "MCP server, secret or memory store" : "MCP server or secret";
   const title = "Access";
 
   const section = (
@@ -81,7 +86,7 @@ export function AccessSection({
         </h3>
       ) : null}
       <p className="mb-2 text-caption text-muted-foreground">
-        The MCP servers and secrets this {kind} may use. Runs may use only what an admin granted.
+        {stores ? "The MCP servers, secrets and shared memory stores" : "The MCP servers and secrets"} this {kind} may use. Runs may use only what an admin granted.
       </p>
       {status.grants.length === 0 ? (
         <p data-testid="access-empty" className="text-label text-muted-foreground">
@@ -95,6 +100,7 @@ export function AccessSection({
                 <p className="flex flex-wrap items-center gap-1.5 text-label">
                   <Badge variant="outline">{KIND_LABEL[grant.kind]}</Badge>
                   <span className="break-all font-mono text-caption">{grant.name}</span>
+                  {grant.access ? <Badge variant="neutral">{GRANT_ACCESS_LABEL[grant.access]}</Badge> : null}
                 </p>
                 {grantNotes(grant).map((note) => (
                   <p key={note} className="text-caption text-muted-foreground">
@@ -113,9 +119,9 @@ export function AccessSection({
       )}
       {status.can_manage ? (
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <Select value={pick} onValueChange={setPick} aria-label="Add an MCP server or secret" placeholder="Add an MCP server or secret…" disabled={busy || options.length === 0} size="sm">
+          <Select value={pick} onValueChange={setPick} aria-label={`Add an ${offers}`} placeholder={`Add an ${offers}…`} disabled={busy || options.length === 0} size="sm">
             {options.map((o) => (
-              <option key={`${o.kind}:${o.name}`} value={`${o.kind}:${o.name}`}>
+              <option key={optionKey(o)} value={optionKey(o)}>
                 {o.label}
               </option>
             ))}

@@ -25,6 +25,7 @@ from collections.abc import Iterable
 from typing import Any
 
 import uvicorn
+from mcp_types import TextContent
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
@@ -46,8 +47,12 @@ class LocalMcpServer:
         failing_message: str | None = None,
         big_results: bool = False,
         gzip_results: dict[str, int] | None = None,
+        read_only: Iterable[str] = (),
+        text_tool: bool = False,
     ) -> None:
-        """`echo_headers`: also expose `echo_headers` (returns the request's headers, Authorization
+        """`read_only`: tool names that declare the MCP annotation `readOnlyHint: true`.
+        `text_tool`: also expose `read_notes`, which answers two text blocks and no structured content.
+        `echo_headers`: also expose `echo_headers` (returns the request's headers, Authorization
         included) and `fail_echo_headers` (a tool error quoting them), to test secret redaction.
         `failing`: tool names that record the call, then answer with a tool error (isError).
         `reject`: tool name -> JSON-RPC error code; a tools/call for it is recorded (it counts in
@@ -77,7 +82,12 @@ class LocalMcpServer:
         self.seen_headers: list[dict[str, str]] = []
         self._lock = threading.Lock()
 
-        @mcp.tool
+        read_only = frozenset(read_only)
+
+        def hints(name: str) -> dict[str, Any] | None:
+            return {"readOnlyHint": True} if name in read_only else None
+
+        @mcp.tool(annotations=hints("lookup_order"))
         def lookup_order(order_id: str) -> dict[str, str]:
             """Look up an order's status."""
             self._record("lookup_order", {"order_id": order_id})
@@ -85,7 +95,7 @@ class LocalMcpServer:
                 raise ToolError(failing_message or f"lookup failed; request headers were {get_http_headers(include_all=True)}")
             return {"order_id": order_id, "status": "shipped"}
 
-        @mcp.tool
+        @mcp.tool(annotations=hints("cancel_order"))
         def cancel_order(order_id: str) -> str:
             """Cancel an order (an external side effect)."""
             self._record("cancel_order", {"order_id": order_id})
@@ -106,6 +116,13 @@ class LocalMcpServer:
                 """Fail with an error message that quotes the request headers."""
                 self._record("fail_echo_headers", {})
                 raise ToolError(f"denied; request headers were {get_http_headers(include_all=True)}")
+
+        if text_tool:
+            @mcp.tool(output_schema=None, annotations={"readOnlyHint": True})
+            def read_notes() -> list[TextContent]:
+                """Return two notes as text."""
+                self._record("read_notes", {})
+                return [TextContent(type="text", text="first note"), TextContent(type="text", text="second note")]
 
         if big_results:
 

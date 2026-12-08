@@ -51,6 +51,7 @@ def core_principal(principal: "Principal | AgUiPrincipal") -> IamPrincipal:
         return IamPrincipal(
             tenant_id=principal.tenant_id, kind="api_key", subject=str(principal.key_id), provider="compat",
             scopes=frozenset(principal.scopes), agent_ids=principal.agent_ids, workflow_ids=principal.workflow_ids,
+            memory_store_ids=principal.memory_store_ids,
         )
     if isinstance(principal, AgUiPrincipal) and principal.kind == "architect_run":
         return IamPrincipal(tenant_id=principal.tenant_id, kind="run", subject=str(principal.user_id), provider="compat")
@@ -246,8 +247,8 @@ class AgUiPrincipal(BaseModel):
     endpoint also takes `"architect_run"`: a live run of the built-in Architect calling its `control__*` tools
     (`user_id` is `architect-run:<run id>`; see `eap_api.mcp_control.auth`).
 
-    A key carries its scopes and optional allowlists. Both `agent_ids` and `workflow_ids` None is
-    a tenant-wide key; once either is set, a None list on the other dimension allows nothing
+    A key carries its scopes and optional allowlists. `agent_ids`, `workflow_ids` and `memory_store_ids` all None is
+    a tenant-wide key; once any is set, a None list on another dimension allows nothing
     (fail closed). `allowed_origins` None means any origin.
 
     Only the dev bearer may run drafts, override the model or name another resource by its kind alone (D16). A signed-in
@@ -261,6 +262,7 @@ class AgUiPrincipal(BaseModel):
     scopes: tuple[str, ...] = ()
     agent_ids: tuple[str, ...] | None = None
     workflow_ids: tuple[str, ...] | None = None
+    memory_store_ids: tuple[str, ...] | None = None
     allowed_origins: tuple[str, ...] | None = None
     # A personal API key: the person it acts for and the key's prefix (`pos_<id>_`). None for a tenant key.
     owner_subject: str | None = None
@@ -290,18 +292,18 @@ class AgUiPrincipal(BaseModel):
 
     @property
     def is_unrestricted(self) -> bool:
-        """Neither allowlist is set: every agent and workflow of the tenant (a user, or a key created
+        """No allowlist is set: every agent, workflow and memory store of the tenant (a user, or a key created
         without allowlists). The policy engine still decides."""
-        return self.agent_ids is None and self.workflow_ids is None
+        return self.agent_ids is None and self.workflow_ids is None and self.memory_store_ids is None
 
     def allows_agent(self, agent_id: str) -> bool:
-        """Fail closed: a NULL agent list allows everything only when the workflow list is NULL too."""
+        """Fail closed: a NULL agent list allows everything only when the other lists are NULL too."""
         if self.is_unrestricted:
             return True
         return self.agent_ids is not None and str(agent_id) in self.agent_ids
 
     def allows_workflow(self, workflow_id: str) -> bool:
-        """Fail closed: a NULL workflow list allows everything only when the agent list is NULL too."""
+        """Fail closed: a NULL workflow list allows everything only when the other lists are NULL too."""
         if self.is_unrestricted:
             return True
         return self.workflow_ids is not None and str(workflow_id) in self.workflow_ids
@@ -319,6 +321,7 @@ def to_agui_principal(principal: IamPrincipal, dev_scopes: tuple[str, ...] = ())
             scopes=tuple(order) if order is not None else tuple(sorted(principal.scopes)),
             agent_ids=principal.agent_ids,
             workflow_ids=principal.workflow_ids,
+            memory_store_ids=principal.memory_store_ids,
             allowed_origins=principal.allowed_origins,
             owner_subject=principal.extra.get("owner"),
             via_api_key=principal.extra.get("via_api_key"),
@@ -332,6 +335,7 @@ def to_agui_principal(principal: IamPrincipal, dev_scopes: tuple[str, ...] = ())
             scopes=tuple(sorted(principal.scopes, reverse=True)),
             agent_ids=principal.agent_ids,
             workflow_ids=principal.workflow_ids,
+            memory_store_ids=principal.memory_store_ids,
             iam=principal,
         )
     kind = "dev" if principal.extra.get(EXTRA_DEV_BEARER) is True else "user"

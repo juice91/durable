@@ -11,7 +11,7 @@ import { ExperimentsPage } from "./ExperimentsPage";
 import { ScorersPage } from "./ScorersPage";
 
 vi.mock("next/navigation", () => ({
-  usePathname: () => "/datasets",
+  usePathname: () => "/test-suites",
   useParams: () => ({}),
   useRouter: () => ({ push: vi.fn(), replace: vi.fn(), back: vi.fn(), prefetch: vi.fn() }),
   useSearchParams: () => new URLSearchParams(),
@@ -59,12 +59,12 @@ describe("Evaluation navigation", () => {
     const section = navSections.find((s) => s.group.id === "evaluation");
     expect(section?.group.title).toBe("Evaluation");
     expect(section?.items.map((i) => i.label)).toEqual(["Test suites", "Scorers", "Test runs"]);
-    expect(section?.items.map((i) => i.href)).toEqual(["/datasets", "/scorers", "/experiments"]);
+    expect(section?.items.map((i) => i.href)).toEqual(["/test-suites", "/scorers", "/experiments"]);
   });
 });
 
-describe("Datasets", () => {
-  it("lists suites across agents and workflows with target, items and last run, linking to the dataset page", async () => {
+describe("Test suites", () => {
+  it("lists suites across agents and workflows with target, items and last run, linking to the test suite page", async () => {
     responses["/eval-suites"] = () =>
       json({
         items: [
@@ -83,9 +83,9 @@ describe("Datasets", () => {
     expect(within(rows[2]).getByTestId("dataset-target")).toHaveTextContent("workflow · Triage");
     expect(within(rows[0]).getByTestId("dataset-last-run")).toHaveTextContent("75%");
     expect(within(rows[1]).getByTestId("dataset-last-run")).toHaveTextContent("Never run");
-    expect(within(rows[0]).getByRole("link", { name: /Suite 4/ })).toHaveAttribute("href", routes.dataset("s9"));
-    expect(within(rows[1]).getByRole("link", { name: /Suite 2/ })).toHaveAttribute("href", "/datasets/s2");
-    expect(within(rows[2]).getByRole("link", { name: /Suite 3/ })).toHaveAttribute("href", "/datasets/s3");
+    expect(within(rows[0]).getByRole("link", { name: /Suite 4/ })).toHaveAttribute("href", routes.testSuite("s9"));
+    expect(within(rows[1]).getByRole("link", { name: /Suite 2/ })).toHaveAttribute("href", "/test-suites/s2");
+    expect(within(rows[2]).getByRole("link", { name: /Suite 3/ })).toHaveAttribute("href", "/test-suites/s3");
   });
 
   it("loads further pages with Load more", async () => {

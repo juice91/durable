@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Linking a saved resource in the policy engine is a plain call after the commit, with no DBOS operation and no change to a recorded value; the link reconcile is a new workflow that no older run recorded."
+}

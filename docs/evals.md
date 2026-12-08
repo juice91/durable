@@ -194,6 +194,11 @@ Tools (the same suites, cases and runs as Studio and the [MCP tools](mcp-control
 Each approval card says what will happen, for example "Create test suite 'Dry runs' for workflow 'Daily
 note'." A suite runs only a published version, so publish first.
 
+Studio also calls a test suite a **dataset**: its list is "Test suites" and one suite is at `/test-suites/<id>` (older links say
+`/datasets/<id>` and still resolve). A person who pastes such a link gets it resolved by `control__link_resolve`; the control tools
+`control__eval_suite_get` (one suite) and `control__eval_suite_list` (with no target: every suite of the tenant) read it
+([Studio links](mcp-control.md#studio-links)).
+
 ## The pattern for a posting workflow
 
 For a workflow that posts, test the path up to the post, not the post:

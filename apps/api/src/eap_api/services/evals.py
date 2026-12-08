@@ -48,6 +48,7 @@ from eap_api.services.run_options import (
     resolve_workflow_target,
     stored_target,
 )
+from eap_api.services.runs import finished_for_good
 from eap_api.services.workflow_inputs import input_schema_errors, non_finite_errors
 from eap_api.services.workflow_tool_access import require_workflow_tool_run
 from eap_api.text_checks import unstorable_strings
@@ -699,6 +700,8 @@ class EvalService(AccessBound):
         retry re-enqueues the recorded run, a failed enqueue marks an owned queued run failed, 503)."""
         run_id = uuid.UUID(str(run["id"]))
         owns_handoff = created or self.run_store.requeue_after_enqueue_failure(tenant_id, run_id)
+        if not owns_handoff and finished_for_good(run):
+            return run
         try:
             self.launcher.launch_eval(
                 run_id=run_id, tenant_id=tenant_id, input_json=run["input"], traceparent=run.get("traceparent")

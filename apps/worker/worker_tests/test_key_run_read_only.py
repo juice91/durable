@@ -24,7 +24,7 @@ class Engine:
 
     async def check(self, principal, action, resource):
         self.asked.append(principal)
-        allowed = acting_key(principal) is None or "manage" in principal.scopes
+        allowed = acting_key(principal) is None or bool({"manage", "architect"} & principal.scopes)
         return Decision(allowed=allowed, reason="t")
 
 
@@ -66,3 +66,15 @@ def test_a_personal_keys_run_is_the_owner_narrowed_to_the_key(monkeypatch):
     actor = RunActor(kind="user", subject="eve", on_behalf_of="eve", roles=("viewer",), key_id="key1")
     result, _ = read_only_for(monkeypatch, record(["mcp", "manage"], owner="eve"), actor)
     assert result is True  # a viewer's key carries no write scope, whatever it was made with
+
+
+def test_a_key_with_the_architect_scope_starts_an_editor_like_run(monkeypatch):
+    # The architect scope creates definitions (drafts, cards); it is not read-only, and `mcp` beside it changes nothing.
+    result, engine = read_only_for(monkeypatch, record(["mcp", "architect"]), TENANT_KEY_RUN)
+    assert result is False
+    assert all(p.kind == "api_key" and p.subject == "key1" for p in engine.asked)
+
+
+def test_a_key_with_mcp_alone_is_still_read_only(monkeypatch):
+    result, _ = read_only_for(monkeypatch, record(["mcp"]), TENANT_KEY_RUN)
+    assert result is True

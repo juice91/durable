@@ -115,7 +115,7 @@ def test_the_named_entries_and_their_status():
 
 def test_architect_format_matches_the_authoring_format():
     assert set(architect_step_kinds()) == {
-        "agent", "tool", "parallel", "branch", "sleep", "workflow", "foreach", "loop", "approval", "input"}
+        "agent", "tool", "mcp_tool", "parallel", "branch", "sleep", "workflow", "foreach", "loop", "approval", "input"}
 
 
 # ----------------------------------------------------------------------------------------------- gaps
@@ -273,6 +273,9 @@ def test_list_filters_and_refuses_unknown_values():
     assert [g["id"] for g in designed["known_gaps"]] == [g.id for g in known_gaps()]
     hit = run(svc.list(VIEWER, query="text check verbatim"))
     assert "tool_option.text.check.verbatim_exempt" in {e["id"] for e in hit["entries"]}
+    for word in ("dataset", "datasets", "test suite", "Test suites"):  # a person's word for a test suite finds the Evals feature
+        found = run(svc.list(VIEWER, query=word))
+        assert "feature.evals" in {e["id"] for e in found["entries"]}, word
     with_schema = run(svc.list(VIEWER, kind="tool", include_schemas=True, query="http.request"))
     assert any(e.get("input_schema") for e in with_schema["entries"])
     with pytest.raises(InvalidInput) as bad:

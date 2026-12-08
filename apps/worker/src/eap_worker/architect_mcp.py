@@ -26,6 +26,7 @@ from eap_run_store.mcp_catalog import CatalogStore
 from eap_schemas.secrets import secret_names
 from eap_worker import architect_allowlist
 from eap_worker import control_bridge as bridge
+from eap_worker.preflight import Preflight, refused
 
 log = logging.getLogger("eap_worker.architect_mcp")
 
@@ -299,19 +300,28 @@ def pure_summary(tool_id: str, args: dict[str, Any]) -> str:
     return f"{verb} the MCP server {args.get('server')!r}."
 
 
+class _Refused(Exception):
+    def __init__(self, code: str, message: str, fix: str, facts: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.code, self.message, self.fix, self.facts = code, message, fix, facts or []
+
+
+_FIX_ENTRY = "Search the catalog again (list_mcp_catalog) and pass the name, version and index of an entry it lists."
+
+
 def _install_facts(engine: Engine, args: dict[str, Any]) -> list[str]:
     name = args.get("catalog_name")
     entry = CatalogStore(engine).get(name) if isinstance(name, str) else None
     if entry is None:
-        return ["It would be refused: the catalog has no entry of that name."]
+        raise _Refused("catalog_entry_not_found", "the catalog has no entry of that name.", _FIX_ENTRY)
     if entry.version != args.get("version"):
-        return [f"It would be refused: the catalog entry is now at version {entry.version!r}."]
+        raise _Refused("catalog_changed", f"the catalog entry is now at version {entry.version!r}.", _FIX_ENTRY)
     package_index, remote_index = args.get("package_index"), args.get("remote_index")
     as_remote = remote_index is not None or (package_index is None and not entry.packages)
     items: Any = entry.remotes if as_remote else entry.packages
     index = (remote_index if as_remote else package_index) or 0
     if not isinstance(index, int) or not 0 <= index < len(items):
-        return ["It would be refused: the entry has no such package or remote."]
+        raise _Refused("invalid_arguments", "the entry has no such package or remote.", _FIX_ENTRY)
     env = args.get("env") if isinstance(args.get("env"), dict) else {}
     if as_remote:
         remote = items[index]
@@ -326,11 +336,41 @@ def _install_facts(engine: Engine, args: dict[str, Any]) -> list[str]:
         if v.secret and v.name in env and not str(env[v.name]).startswith("secret:")
     )
     if bad:
-        facts.append(f"It would be refused: {', '.join(bad)} must be a secret:<name> reference.")
+        raise _Refused(
+            "secret_reference_required", f"{', '.join(bad)} must be a secret:<name> reference.",
+            "Ask for each value with secrets.request and pass secret:<name> instead of the value.", facts,
+        )
     return facts
 
 
-def approval_summary(engine: Engine, tenant_id: str, tool_id: str, args: dict[str, Any]) -> str:
+def _connect_facts(args: dict[str, Any]) -> list[str]:
+    url = args.get("url")
+    headers = args.get("headers") if isinstance(args.get("headers"), dict) else {}
+    if not isinstance(url, str) or safe_url(url) != url or not url.startswith("https://"):
+        raise _Refused(
+            "invalid_url", "the URL must be plain https, without user info, query or fragment.",
+            "Pass the plain https URL; a credential goes into a header as secret:<name>.",
+        )
+    if any("secret:" not in str(v) for v in headers.values()):
+        raise _Refused(
+            "secret_reference_required", "every header value must be a secret:<name> reference.",
+            "Ask for each value with secrets.request and pass secret:<name> instead of the value.",
+        )
+    return ["Its tools become available to grant; nothing is run on the platform."]
+
+
+def _state_facts(engine: Engine, tenant_id: str, args: dict[str, Any]) -> list[str]:
+    server = args.get("server")
+    row = _find_server(engine, tenant_id, server) if isinstance(server, str) else None
+    if row is None:
+        raise _Refused(
+            "not_found", "the tenant has no such MCP server.", "Check the name with list_mcp_servers, then call again.")
+    where = safe_url(row.url) if row.url else "managed by the platform"
+    state = "enabled" if row.enabled else "disabled"
+    return [f"Server {row.name!r} ({where}) is {state} now."]
+
+
+def approval_preflight(engine: Engine, tenant_id: str, tool_id: str, args: dict[str, Any]) -> Preflight:
     """`pure_summary` with the facts read now (blocking): the package or remote of the catalog entry, the URL of the
     server whose state changes, and what the call would be refused for."""
     base = pure_summary(tool_id, args)
@@ -338,31 +378,21 @@ def approval_summary(engine: Engine, tenant_id: str, tool_id: str, args: dict[st
         if tool_id == "architect.install_mcp_server":
             facts = _install_facts(engine, args)
         elif tool_id == "architect.connect_mcp_server":
-            url = args.get("url")
-            headers = args.get("headers") if isinstance(args.get("headers"), dict) else {}
-            facts = ["Its tools become available to grant; nothing is run on the platform."]
-            if not isinstance(url, str) or safe_url(url) != url or not url.startswith("https://"):
-                facts = ["It would be refused: the URL must be plain https, without user info, query or fragment."]
-            elif any("secret:" not in str(v) for v in headers.values()):
-                facts = ["It would be refused: every header value must be a secret:<name> reference."]
+            facts = _connect_facts(args)
         else:
-            server = args.get("server")
-            row = _find_server(engine, tenant_id, server) if isinstance(server, str) else None
-            if row is None:
-                facts = ["It would be refused: the tenant has no such MCP server."]
-            else:
-                where = safe_url(row.url) if row.url else "managed by the platform"
-                state = "enabled" if row.enabled else "disabled"
-                facts = [f"Server {row.name!r} ({where}) is {state} now."]
+            facts = _state_facts(engine, tenant_id, args)
+    except _Refused as no:
+        summary = " ".join([base, *no.facts, f"It would be refused: {no.message}"])
+        return refused(summary, no.code, no.message, no.fix)
     except Exception:  # noqa: BLE001 - a summary is a courtesy; the pure one stands
         log.warning("architect approval summary failed tool=%s", tool_id, exc_info=True)
-        return base
-    return " ".join([base, *facts])
+        return Preflight(base)
+    return Preflight(" ".join([base, *facts]))
 
 
 __all__ = [
     "GATED_IDS",
-    "approval_summary",
+    "approval_preflight",
     "connect_mcp_server_sync",
     "install_mcp_server_sync",
     "list_mcp_catalog",

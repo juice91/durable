@@ -24,7 +24,7 @@ from datetime import datetime
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from eap_iam import APPROVALS_OWN_SCOPE, acting_key, key_owner
+from eap_iam import APPROVALS_OWN_SCOPE, ARCHITECT_SCOPE, acting_key, key_owner
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
@@ -35,6 +35,7 @@ from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.agent_grants import AgentGrantService, PublishGrants
 from eap_api.services.errors import Forbidden, NotFound
+from eap_api.services.masking import mask_approval, mask_value
 from eap_api.services.workflow_runs import NOT_WAITING_DETAIL as STEP_NOT_WAITING
 from eap_api.services.workflow_runs import canonical_json, resume_data_errors
 from eap_api.services.workflow_tool_access import require_workflow_tool_run
@@ -292,13 +293,13 @@ class ApprovalService(AccessBound):
         elif agent_id:
             acl.require(self._access, action, "agent", str(agent_id))
 
-    def _asked_by(self, tenant_id: str, row: dict[str, Any]) -> dict[str, Any] | None:
+    def _asked_by(self, tenant_id: str, row: dict[str, Any], *, masked: bool) -> dict[str, Any] | None:
         """A child run's question: who asks, with what task, and why a person got it. The parent is named only to
         someone who may read its agent too (the card itself belongs to the child's)."""
         if self._db is None:
             return None
         found = AgentMessageStore(self._db.get_bind()).question_context(
-            tenant_id, str(row["run_id"]), row["approval_key"]
+            tenant_id, str(row["run_id"]), row["approval_key"], shown_task=mask_value if masked else None
         )
         if found is None:
             return None
@@ -309,9 +310,9 @@ class ApprovalService(AccessBound):
             found |= {"parent_run_id": None, "parent_agent_id": None, "parent_agent_name": None}
         return found
 
-    def _extras(self, tenant_id: str, row: dict[str, Any], *, detail: bool) -> dict[str, Any]:
+    def _extras(self, tenant_id: str, row: dict[str, Any], *, detail: bool, masked: bool = False) -> dict[str, Any]:
         if row["kind"] == "tool" and row["tool_name"] == ASK_PARENT_TOOL_NAME:
-            return {"summary": None, "asked_by": self._asked_by(tenant_id, row)}
+            return {"summary": None, "asked_by": self._asked_by(tenant_id, row, masked=masked)}
         if row["kind"] == "tool":
             # `summary`: what the call would do, in words, as the waiting event carries it (null when the
             # tool has no summariser).
@@ -347,8 +348,10 @@ class ApprovalService(AccessBound):
         cursor: str | None = None,
         limit: int = 50,
         run_id: str | None = None,
+        masked: bool = False,
     ) -> dict[str, Any]:
-        """The tenant's approvals: {items, next_cursor}; a cursor this API did not issue is refused (422)."""
+        """The tenant's approvals: {items, next_cursor}; a cursor this API did not issue is refused (422).
+        `masked`: as an MCP caller gets them (`services.masking`); Studio shows the card as it is."""
         try:
             rows, next_cursor = self._store.list(
                 tenant_id, status=status, kind=kind, agent_id=agent_id, run_id=run_id, cursor=cursor, limit=limit,
@@ -357,7 +360,12 @@ class ApprovalService(AccessBound):
             )
         except InvalidRunCursor:
             raise refuse(422, INVALID_CURSOR_DETAIL) from None
-        items = [self._with_grants(tenant_id, r, {**approval_json(r), **self._extras(tenant_id, r, detail=True)}) for r in rows]
+        items = [
+            self._with_grants(tenant_id, r, {**approval_json(r), **self._extras(tenant_id, r, detail=True, masked=masked)})
+            for r in rows
+        ]
+        if masked:
+            items = [mask_approval(i) for i in items]
         return {"items": items, "next_cursor": next_cursor}
 
     def get(self, tenant_id: str, run_id: uuid.UUID, kind: str, key: str) -> dict[str, Any]:
@@ -371,14 +379,15 @@ class ApprovalService(AccessBound):
     # -- decisions ----------------------------------------------------------------------------------------------
 
     def _require_person(self, tenant_id: str, run_id: uuid.UUID | str) -> None:
-        """A person decides. A key decides only with the `approvals:own` scope and only for a run it started itself or
-        through a run it started; a run never decides."""
+        """A person decides. A key decides only with the `approvals:own` or the `architect` scope (the latter is an OAuth
+        grant: the person confirmed in the chat product) and only for a run it started itself or through a run it
+        started; a run never decides."""
         if self._access is None:
             return
         principal = self._access.principal
         if principal.kind in ("user", "service"):
             return
-        if principal.kind == "api_key" and APPROVALS_OWN_SCOPE in principal.scopes:
+        if principal.kind == "api_key" and {APPROVALS_OWN_SCOPE, ARCHITECT_SCOPE} & set(principal.scopes):
             if self._store.run_starting_key(tenant_id, str(run_id)) == acting_key(principal):
                 return
         raise Forbidden(APPROVAL_NEEDS_PERSON_DETAIL, code=APPROVAL_NEEDS_PERSON)

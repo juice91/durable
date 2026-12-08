@@ -167,6 +167,28 @@ def test_recall_index_observer_reflector_and_working_memory_spans():
     assert wm["attributes"]["version"] == 4
 
 
+def test_shared_memory_writes_and_their_embeddings_nest_under_the_tool_call():
+    events = _events([
+        ("start", "run_started", {}),
+        ("tool:c9:call", "tool_call", {"tool_call_id": "c9", "tool_name": "remember_shared_memory", "args": {}}),
+        ("embed:shared:c9", "embedding", {"model_id": "test:hash", "inputs": 1, "input_tokens": 4}),
+        ("memory:shared:c9", "memory_updated", {"scope": "shared", "action": "superseded", "store_id": "s1",
+                                                "record_id": "m2", "superseded_id": "m1", "tool_call_id": "c9",
+                                                "redacted": 1, "content": SECRET}),
+        ("tool:c9:result", "tool_result", {"tool_call_id": "c9", "tool_name": "remember_shared_memory", "status": "ok"}),
+    ])
+    spans = _by_kind(build_trace(TraceInput(root=RunData(run=_run(), events=events, requests={}))))
+    assert "observer" not in spans
+    (span,) = spans["working_memory"]
+    assert span["name"] == "shared memory" and span["parent_id"] == "r1:tool:c9"
+    assert span["attributes"] == {
+        "event_key": "memory:shared:c9", "tool_call_id": "c9", "scope": "shared", "action": "superseded",
+        "store_id": "s1", "record_id": "m2", "superseded_id": "m1", "redacted": 1,
+    }
+    (embedding,) = spans["embedding"]
+    assert embedding["parent_id"] == "r1:tool:c9"
+
+
 def test_failed_recall_embedding_is_an_error_span():
     events = _events([
         ("start", "run_started", {}),

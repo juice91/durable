@@ -62,7 +62,7 @@ export function DatasetsPage() {
   const list = usePagedList((after, signal) => listAllSuites({ after, signal }), "Failed to load test suites");
   return (
     <>
-      <PageHeader crumbs={[navCrumb("datasets", { current: true })]} />
+      <PageHeader crumbs={[navCrumb("test-suites", { current: true })]} />
       <div className="mx-auto flex w-full min-w-0 max-w-7xl flex-col gap-4 px-4 py-6">
         <p className="text-body text-muted-foreground">The test suites of every agent and workflow. Open one to edit its items, import a file and run it.</p>
         <DataList<OverviewSuite>
@@ -71,7 +71,7 @@ export function DatasetsPage() {
           rows={list.rows}
           columns={columns}
           getRowId={(s) => s.id}
-          getRowHref={(s) => routes.dataset(s.id)}
+          getRowHref={(s) => routes.testSuite(s.id)}
           getRowLabel={(s) => `${s.name}, ${targetText({ kind: s.target_kind, name: s.target_name ?? s.agent_name })}, ${s.case_count} items`}
           getRowTestId={() => "dataset-row"}
           searchPlaceholder="Search by test suite or target"

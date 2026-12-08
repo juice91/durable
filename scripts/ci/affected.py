@@ -68,9 +68,10 @@ SCHEMA_FILE = re.compile(
 TEST_ONLY_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     # The API suite exercises the IAM plug-ins through the identity chain (the key, dev bearer and policy acceptance tests)
     # and the real OpenFGA model (per-resource authorisation tests run `OpenFgaPolicy` over a model-evaluating double).
-    "eap-api": ("eap-worker", "eap-iam-apikey", "eap-iam-cfaccess", "eap-iam-devloopback", "eap-iam-localadmin", "eap-iam-openaccess", "eap-iam-openfga", "eap-iam-webhook", "eap-iam-zitadel"),
+    "eap-api": ("eap-worker", "eap-iam-apikey", "eap-iam-cfaccess", "eap-iam-devloopback", "eap-iam-localadmin", "eap-iam-oauthgrant", "eap-iam-openaccess", "eap-iam-openfga", "eap-iam-webhook", "eap-iam-zitadel"),
     "eap-pricing": ("eap-api", "eap-worker"),
     "eap-schemas": ("eap-agent-runtime", "eap-worker"),
+    "eap-worker": ("eap-iam-openfga", "eap-kb-sources-acme"),
 }
 
 _NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")

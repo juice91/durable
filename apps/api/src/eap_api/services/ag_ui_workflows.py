@@ -28,6 +28,7 @@ from eap_api.services.ag_ui import (
 from eap_api.services.agent_archive import archived_step_problems
 from eap_api.services.errors import Conflict, InvalidInput, NotFound, Unavailable
 from eap_api.services.run_filters import plain_refusals
+from eap_api.services.runs import finished_for_good
 from eap_api.services.workflow_inputs import input_schema_errors, non_finite_errors
 from eap_api.services.workflow_runs import MAX_WORKFLOW_INPUT_BYTES
 from eap_api.services.workflows import WorkflowService
@@ -193,7 +194,8 @@ class AgUiWorkflowService(AgUiService):
     def relaunch(self, tenant_id: str, run: dict[str, Any], *, created: bool) -> dict[str, Any]:
         """Hand the run to the worker (again: DBOS attaches a re-enqueue to the existing workflow).
         A failed enqueue marks a run this request owns failed and is 503; the same POST heals.
-        Returns the run as it stands afterwards."""
+        Returns the run as it stands afterwards.
+        A finished run is only returned (`finished_for_good`)."""
         run_id = uuid.UUID(str(run["id"]))
         with Session(self.engine) as db:
             version_id = db.execute(
@@ -206,6 +208,8 @@ class AgUiWorkflowService(AgUiService):
         if version_id is None:  # the version is immutable; never expected
             raise NotFound("Version not found")
         owns_handoff = created or self.run_store.requeue_after_enqueue_failure(tenant_id, run_id)
+        if not owns_handoff and finished_for_good(run):
+            return run
         try:
             self.launcher.launch_workflow(
                 run_id=run_id, tenant_id=tenant_id, workflow_version_id=str(version_id),

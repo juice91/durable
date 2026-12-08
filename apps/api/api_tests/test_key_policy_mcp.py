@@ -101,3 +101,19 @@ def test_a_key_without_the_approval_scope_decides_nothing_over_mcp(world, keys):
     for caller in (key, keys("manage", owner="ann"), keys("manage", "approvals:own", owner="ann")):
         reply = world.call(caller, "approvals.decide", args)
         assert reply.is_error and reply.error["code"] == "approval_needs_person", reply.data
+
+
+def test_a_connected_chat_products_key_reads_through_the_policy_and_authors_nothing(world, keys):  # noqa: F811
+    agent_id = world.call(keys("manage"), "agent.save_draft", {"spec": SPEC}).data["id"]
+    chat = keys("mcp", "architect")
+    for tool, args in (
+        ("agent.get", {"agent_id": agent_id}),
+        ("kb.list", {}),
+        ("memory.store.list", {}),
+        ("settings.connection.list", {}),
+        ("mcp.server.list", {}),
+    ):
+        reply = world.call(chat, tool, args)
+        assert not reply.is_error, (tool, reply.data)
+    refused = world.call(chat, "agent.save_draft", {"spec": SPEC})  # the policy allows `create`; the tool list does not
+    assert refused.is_error and refused.error["code"] == "scope_required", refused.data

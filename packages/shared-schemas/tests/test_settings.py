@@ -156,3 +156,25 @@ def test_every_default_satisfies_its_own_rule() -> None:
 ])
 def test_credentials_are_marked_secret(name) -> None:
     assert settings.declared(name).secret
+
+
+def test_the_mcp_oauth_settings_are_declared_with_their_defaults_and_bounds() -> None:
+    assert settings.get("EAP_MCP_OAUTH_ENABLED", {}) is False
+    assert settings.get("EAP_MCP_OAUTH_ACCESS_TOKEN_SECONDS", {}) == 900
+    assert settings.get("EAP_MCP_OAUTH_REFRESH_IDLE_DAYS", {}) == 30
+    assert settings.get("EAP_MCP_OAUTH_GRANT_MAX_DAYS", {}) == 90
+    assert settings.get("EAP_MCP_OAUTH_MAX_GRANTS_PER_TENANT", {}) == 200
+    assert settings.get("EAP_MCP_OAUTH_USER_CODE_SECONDS", {}) == 600
+    assert settings.get("EAP_MCP_OAUTH_REQUESTS_PER_IP_PER_MINUTE", {}) == 60
+    assert settings.get("EAP_MCP_OAUTH_MAX_SCOPES", {}) == "mcp architect"
+    assert settings.get("EAP_MCP_OAUTH_ACCESS_TOKEN_SECONDS", {"EAP_MCP_OAUTH_ACCESS_TOKEN_SECONDS": "900"}) == 900
+    with pytest.raises(SettingError):
+        settings.get("EAP_MCP_OAUTH_ACCESS_TOKEN_SECONDS", {"EAP_MCP_OAUTH_ACCESS_TOKEN_SECONDS": "30"})
+
+
+def test_the_mcp_oauth_scope_cap_allows_only_mcp_architect_and_manage() -> None:
+    name = "EAP_MCP_OAUTH_MAX_SCOPES"
+    assert settings.get(name, {name: "mcp architect manage"}) == "mcp architect manage"
+    for bad in ("mcp architect approvals:own", "publish", "mcp,architect"):
+        with pytest.raises(SettingError, match="^EAP_MCP_OAUTH_MAX_SCOPES must be a space-separated list of"):
+            settings.get(name, {name: bad})

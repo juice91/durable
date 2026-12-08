@@ -34,8 +34,12 @@ ROLES = {"ann": ["admin"], "vic": ["viewer"], "edi": ["editor"]}
 #   oauth/callback           a provider's redirect; a single-use state names the attempt
 #   internal/*               the worker's own short-lived token, checked by the service
 #   external/*               `run` API keys behind their own door (404 while external access is off)
+#   mcp-oauth/*, /.well-known/  the OAuth protocol of the MCP endpoint: discovery documents, and a client's own
+#                            credentials (a PKCE-bound code, a refresh token, a client secret); registered only while
+#                            EAP_MCP_OAUTH_ENABLED is on (docs/mcp-control.md, "Connect an OAuth client")
 OWN_CREDENTIAL = (
     f"{API}/hooks/", f"{API}/auth/local", f"{API}/oauth/callback", f"{API}/internal/", f"{API}/external/",
+    f"{API}/mcp-oauth/", "/.well-known/",
 )
 
 

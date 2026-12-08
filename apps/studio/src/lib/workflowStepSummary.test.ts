@@ -49,6 +49,12 @@ describe("stepSummary", () => {
     expect(stepSummary({ id: "w", type: "agent", agent_id: "agent-9" })?.lead).toBe("agent-9");
   });
 
+  it("an MCP tool step: server/tool and the input keys; a step without a server says so", () => {
+    const step = { id: "s", type: "mcp_tool", server: "tracker", tool: "create_issue", input: { title: "t", priority: 1 } } as WorkflowStep;
+    expect(stepSummary(step)).toMatchObject({ kind: "tool", lead: "tracker/create_issue", detail: "title, priority", text: "tracker/create_issue title, priority" });
+    expect(stepSummary({ id: "s", type: "mcp_tool", tool: "create_issue" } as WorkflowStep)).toMatchObject({ lead: "(choose a server)/create_issue", detail: "" });
+  });
+
   it("a branch has no summary", () => {
     expect(stepSummary({ id: "b", type: "branch", cases: [], default: "x" } as unknown as WorkflowStep)).toBeNull();
   });

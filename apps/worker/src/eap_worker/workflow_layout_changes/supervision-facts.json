@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "agents that list workflows.manage get a fixed supervision-facts block appended to their instructions, a pure function of the installed eap_schemas; no step, event or recorded value is added or changed, and the block is stripped from stored messages"
+}

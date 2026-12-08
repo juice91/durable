@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "a new mcp_tool step type with its own step eap.workflow_mcp_call: no run recorded before this build holds one, so every earlier run takes the same operations and records the same values; an Architect publish or restore only lists MCP servers when the definition has such a step, the agent path's argument check was split into a helper without changing what it records, and the list of import open-item codes gained mcp_server_unbound"
+}

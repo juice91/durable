@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from datetime import date, datetime, timezone
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import ValidationError
@@ -27,8 +28,9 @@ from eap_pricing import (
     price_known,
 )
 from eap_processors import processor_errors
-from eap_run_store.definition_errors import refuse
+from eap_run_store.definition_errors import DefinitionError, DefinitionUnavailable, refuse
 from eap_run_store.knowledge import KnowledgeStore
+from eap_run_store.shared_memory import SharedMemoryStore
 from eap_schemas import AgentSpec, canonical_spec_hash, reserved_tool_name_conflicts
 from eap_schemas.agent_messages import ASK_PARENT_TOOL_NAME, MESSAGING_TOOL_NAMES
 from eap_schemas.agent_tools import (
@@ -97,7 +99,7 @@ def check_publishable(
     today's policy, not the one in force when the source version was published), and by a draft
     test run (`draft_run`, run_options._draft_target). 422 on the first failure.
 
-    A draft run skips only the knowledge base existence check: a draft whose knowledge bases were
+    A draft run skips only the knowledge base and shared memory store checks: a draft whose knowledge bases were
     deleted (DELETE /knowledge-bases/{id} lists draft references and needs force=true) runs like a
     published version that attaches one, and its retrieve tool answers "The attached knowledge bases
     no longer exist." The worker resolves knowledge bases within the run's tenant only, so an id of
@@ -122,13 +124,7 @@ def check_publishable(
     # a provider can lack a setting altogether (Anthropic: penalties and seed; OpenAI: top_k), so a
     # spec that sets one would fail on every run: refuse it at publish instead.
     for name in unsupported_settings(spec.model.provider, spec.model_settings):
-        raise refuse(
-            status_code=422,
-            detail=(
-                f"model '{spec.model.provider}:{spec.model.name}' does not accept a {name} "
-                f"setting; remove {name} from the agent's model settings"
-            ),
-        )
+        raise refuse(status_code=422, detail=_primary_setting_refusal(spec.model, name))
 
     _check_fallback_models(policy, spec)
 
@@ -173,6 +169,7 @@ def check_publishable(
     _check_platform_tools(spec)
     if not draft_run:
         _check_knowledge_bases(conn, tenant_id, spec)
+        _check_shared_memory(conn, tenant_id, spec)
         check_agent_tools(conn, tenant_id, spec, agent_id)
         check_workflow_tools(conn, tenant_id, spec)
 
@@ -404,13 +401,65 @@ def _check_fallback_models(policy: ModelPolicy, spec: AgentSpec) -> None:
                 ),
             )
         for name in unsupported_settings(ref.provider, spec.model_settings):
-            raise refuse(
-                status_code=422,
-                detail=(
-                    f"fallback_models[{i}]: model '{ref.provider}:{ref.name}' does not accept a {name} "
-                    f"setting; remove model_settings.{name} or this fallback model"
-                ),
-            )
+            raise refuse(status_code=422, detail=_fallback_setting_refusal(i, ref, name))
+
+
+def _primary_setting_refusal(ref: Any, name: str) -> str:
+    return (
+        f"model '{ref.provider}:{ref.name}' does not accept a {name} "
+        f"setting; remove {name} from the agent's model settings"
+    )
+
+
+def _fallback_setting_refusal(i: int, ref: Any, name: str) -> str:
+    return (
+        f"fallback_models[{i}]: model '{ref.provider}:{ref.name}' does not accept a {name} "
+        f"setting; remove model_settings.{name} or this fallback model"
+    )
+
+
+PUBLISH_WOULD_BE_REFUSED = "Publishing would be refused: "
+
+
+@dataclass(frozen=True)
+class PublishProblem:
+    """One reason a publish of a draft would be refused now; `setting` names the model setting at fault, if one is."""
+
+    message: str
+    setting: str | None = None
+
+    def warning(self, fix: str) -> str:
+        return f"{PUBLISH_WOULD_BE_REFUSED}{self.message}. Fix: {fix}"
+
+
+def model_setting_problems(spec: AgentSpec) -> list[PublishProblem]:
+    """Every model setting of `spec` that its model or a fallback model does not accept."""
+    problems = [
+        PublishProblem(_primary_setting_refusal(spec.model, name), name)
+        for name in unsupported_settings(spec.model.provider, spec.model_settings)
+    ]
+    problems += [
+        PublishProblem(_fallback_setting_refusal(i, ref, name), name)
+        for i, ref in enumerate(spec.fallback_models)
+        for name in unsupported_settings(ref.provider, spec.model_settings)
+    ]
+    return problems
+
+
+def publish_problems(
+    conn: Connection, tenant_id: str, spec: AgentSpec, *, agent_id: str | None = None
+) -> list[PublishProblem]:
+    """What a publish of the draft `spec` would be refused for, read now, for a save to warn about: every model
+    setting no model of it accepts, and the first other refusal of `check_publishable`. Reads only."""
+    problems = model_setting_problems(spec)
+    try:
+        check_publishable(conn, tenant_id, spec, agent_id=agent_id)
+    except DefinitionUnavailable:
+        pass  # could not be checked now: not a fault of the draft
+    except DefinitionError as exc:
+        if all(p.message != exc.detail for p in problems):
+            problems.append(PublishProblem(exc.detail))
+    return problems
 
 
 # Publish warnings (agent capabilities milestone, AC.7): advice in the publish and restore
@@ -581,6 +630,30 @@ def _check_memory_features(spec: AgentSpec) -> None:
             policy.resolve(model_id)
         except EmbeddingModelNotAllowed as exc:
             raise refuse(status_code=422, detail=f"memory.semantic_recall: {exc}") from None
+
+
+def _check_shared_memory(conn: Connection, tenant_id: str, spec: AgentSpec) -> None:
+    """Every attached shared memory store must be a live store of the principal's tenant whose embedding model is
+    still allowlisted: 422 naming the first that is not (another tenant's is reported like an unknown one). Whether
+    the agent may read or write it is the authorisation service's question (agent grants), not this check's."""
+    refs = (spec.memory.shared if spec.memory is not None else None) or ()
+    if not refs:
+        return
+    found = {
+        s["id"]: s
+        for s in SharedMemoryStore(conn.engine).list(tenant_id, include_archived=True, ids=[r.store_id for r in refs])
+    }
+    policy = EmbeddingModelPolicy.from_env()
+    for ref in refs:
+        store = found.get(ref.store_id)
+        if store is None:
+            raise refuse(status_code=422, detail=f"memory store '{ref.store_id}' does not exist in this tenant")
+        if store["archived"]:
+            raise refuse(status_code=422, detail=f"memory store '{store['name']}' is archived")
+        try:
+            policy.resolve(store["embedding_model"])
+        except EmbeddingModelNotAllowed as exc:
+            raise refuse(status_code=422, detail=f"memory store '{store['name']}': {exc}") from None
 
 
 def _check_platform_tools(spec: AgentSpec) -> None:

@@ -138,6 +138,29 @@ def test_agent_grants_use_the_model_end_to_end(fga):
     assert _run(policy.used_by(w1, "secret")) == []
 
 
+def test_memory_store_grants_read_or_write_against_a_real_server(fga):
+    from eap_iam import UseGrant
+
+    policy, _, _ = fga
+    seed(policy, kinds=("agent", "memory_store"), ids=("a1", "a2"))
+    a1, a2, store = R("agent", "a1"), R("agent", "a2"), R("memory_store", "a1")
+    can = lambda agent, access: _run(policy.may_use(UseGrant(agent, store, access)))  # noqa: E731
+    assert not can(a1, "read") and not can(a1, "write")
+    _run(policy.grant_use(UseGrant(a1, store, "read")))
+    assert can(a1, "read") and not can(a1, "write") and not can(a2, "read")
+    assert _run(policy.used_by(a1, "memory_store")) == ["a1"] and _run(policy.used_by(a1, "memory_store", "write")) == []
+    _run(policy.grant_use(UseGrant(a1, store, "write")))  # replaces the read grant
+    assert can(a1, "read") and can(a1, "write") and _run(policy.used_by(a1, "memory_store", "write")) == ["a1"]
+    assert [g.id for g in _run(policy.grantees(store))] == ["a1"]
+    _run(policy.grant_use(UseGrant(a1, store, "read")))  # and back: the write grant goes
+    assert can(a1, "read") and not can(a1, "write")
+    _run(policy.revoke_use(UseGrant(a1, store, "read")))
+    assert not can(a1, "read") and _run(policy.grantees(store)) == []
+    _run(policy.grant_use(UseGrant(a1, store, "write")))
+    _run(policy.unregister_resource(a1))  # the agent goes: its memory grant goes too
+    assert _run(policy.grantees(store)) == []
+
+
 def test_an_owner_acts_on_their_own_resource_without_a_role(fga):
     policy, _, _ = fga
     _run(policy.register_resource(R("agent", "mine"), creator="u-owner"))

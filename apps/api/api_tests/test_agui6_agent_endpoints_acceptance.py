@@ -250,7 +250,7 @@ def test_same_run_id_different_body_is_refused_and_same_body_is_idempotent(ag, t
     for v in variants:
         s, d, _ = post(client, agent, v, h)
         assert (s, d) == (409, want), v
-    assert len(runs_of(app, tenant)) == 1 and len(worker.calls) == 3
+    assert len(runs_of(app, tenant)) == 1 and len(worker.calls) == 1  # finished: a resend hands nothing off
     # By design (D4) ids and context are not fingerprinted: the same input attaches again.
     ok(client, agent, body("t", "r1", user("u9", "hello"), context=[{"description": "d", "value": "v"}]), h)
     assert len(runs_of(app, tenant)) == 1

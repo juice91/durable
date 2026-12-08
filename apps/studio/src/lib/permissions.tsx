@@ -9,7 +9,7 @@ import { explainAccess, type Explanation } from "./access";
 import type { IamCapabilities } from "./iam";
 import { canExplain, useCapabilities } from "./useIam";
 
-export type PermissionKind = "agent" | "workflow" | "knowledge_base" | "secret" | "mcp_server" | "schedule" | "api_key" | "tenant";
+export type PermissionKind = "agent" | "workflow" | "knowledge_base" | "memory_store" | "secret" | "mcp_server" | "schedule" | "api_key" | "tenant";
 
 export interface Permissions {
   /** The answer is not there yet: offer nothing, so a control never flashes and then vanishes. */

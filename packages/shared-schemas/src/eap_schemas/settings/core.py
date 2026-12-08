@@ -66,6 +66,7 @@ class Setting:
     above: float | None = None  # exclusive lower bound
     choices: tuple[str, ...] = ()
     words: tuple[str, ...] = ()  # words accepted in place of a number (`off`, `keep`)
+    members: tuple[str, ...] = ()  # `str` only: a space-separated list whose every word is one of these
     default_note: str | None = None
 
 
@@ -81,6 +82,8 @@ def rule(setting: Setting) -> str:
     if setting.kind == "choice":
         return f"one of {_listed(setting.choices)}"
     if setting.kind == "str":
+        if setting.members:
+            return f"a space-separated list of {_listed(setting.members)}"
         return "a string"
     noun = "a whole number" if setting.kind == "int" else "a number"
     low, high = setting.minimum, setting.maximum
@@ -105,6 +108,8 @@ def parse(setting: Setting, raw: str | None) -> Value:
     if not text:
         return setting.default
     if setting.kind == "str":
+        if setting.members and not (text.split() and set(text.split()) <= set(setting.members)):
+            raise SettingError(setting.name, rule(setting))
         return text
     lowered = text.lower()
     if setting.kind == "bool":

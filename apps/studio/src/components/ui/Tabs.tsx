@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useId } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import * as TabsPrimitive from "@radix-ui/react-tabs";
@@ -50,6 +50,8 @@ export interface LinkTab {
   count?: number;
   icon?: React.ReactNode;
   testId?: string;
+  /** Why the tab cannot be opened: it is shown disabled, not as a link, with this as its description. */
+  disabledReason?: string;
 }
 
 export interface LinkTabsProps {
@@ -69,6 +71,20 @@ export function isLinkTabActive(href: string, pathname: string | null | undefine
   return pathname === path || pathname.startsWith(path.endsWith("/") ? path : `${path}/`);
 }
 
+/** A tab that cannot be opened now: focusable, so its reason can be reached, but not a link. */
+function DisabledTab({ item, reason, active }: { item: LinkTab; reason: string; active: boolean }) {
+  const reasonId = useId();
+  return (
+    <>
+      <span role="link" aria-disabled="true" aria-current={active ? "page" : undefined} aria-describedby={reasonId} tabIndex={0} title={reason} data-testid={item.testId} className={cn(tabClass, "cursor-not-allowed opacity-50 hover:text-muted-foreground", active && activeTabClass)}>
+        {item.icon}
+        {item.label}
+      </span>
+      <span id={reasonId} className="sr-only">{reason}</span>
+    </>
+  );
+}
+
 /**
  * Tabs that are links (route tabs: Chat · Traces · Editor). A `nav` landmark with `aria-current="page"`
  * on the active tab: navigation semantics, not an ARIA tablist, because each tab is its own URL.
@@ -80,6 +96,9 @@ export function LinkTabs({ items, label, pathname, className }: LinkTabsProps) {
     <nav aria-label={label} className={cn(listClass, "border-b-0", className)}>
       {items.map((item) => {
         const active = item.active ?? isLinkTabActive(item.href, path);
+        if (item.disabledReason) {
+          return <DisabledTab key={item.href} item={item} reason={item.disabledReason} active={active} />;
+        }
         return (
           <Link key={item.href} href={item.href} aria-current={active ? "page" : undefined} data-testid={item.testId} className={cn(tabClass, active && activeTabClass)}>
             {item.icon}

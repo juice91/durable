@@ -39,6 +39,10 @@ os.environ.setdefault("EAP_MCP_RUNTIME_SWEEP_SCHEDULE", "off")
 os.environ.setdefault("EAP_RUN_SUBSCRIPTIONS_TICK", "off")
 # ... nor may it finish other tests' runs, whose workflows are in another DBOS schema.
 os.environ.setdefault("EAP_STRANDED_RUNS_SCHEDULE", "off")
+# ... nor deliver the resource link outbox behind the back of the tests that read it (they run a pass themselves).
+os.environ.setdefault("EAP_IAM_LINK_OUTBOX_TICK", "off")
+# ... nor scrub the workflow history of forgotten memory behind the back of those tests.
+os.environ.setdefault("EAP_WORKFLOW_HISTORY_SCRUB_TICK", "off")
 
 
 def pytest_configure(config):

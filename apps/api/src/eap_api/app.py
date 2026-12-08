@@ -22,7 +22,7 @@ async def lifespan(app: FastAPI):
     from eap_api.deps import close_limiters
 
     # Each MCP endpoint's streamable-HTTP session manager (control and external) runs for the life of the app.
-    _reconcile_architect_seeds(app)
+    await _link_new_seeds(app, _reconcile_architect_seeds(app))
     async with AsyncExitStack() as running:
         for name in ("mcp_control_app", "external_mcp_app"):
             mcp_app = getattr(app.state, name, None)
@@ -110,20 +110,36 @@ async def _model_probes(app: FastAPI) -> None:
         await asyncio.sleep(MODEL_PROBE_EVERY_SECONDS)
 
 
-def _reconcile_architect_seeds(app: FastAPI) -> None:
-    """Bring every tenant's existing Architect up to the current seed's built-in tool ids (best effort)."""
+def _reconcile_architect_seeds(app: FastAPI) -> list[tuple[str, str]]:
+    """Bring every tenant's existing Architect up to the current seed's built-in tool ids (best effort). Returns the
+    `(tenant, agent id)` of the built-in agents it created, which are still to be linked in the policy engine."""
     import logging
 
+    made: list[tuple[str, str]] = []
     try:
         from eap_api.service_deps.restore_quiesce import restore_gate_of
         from eap_api.services.architect import reconcile_all_seeds
 
         if restore_gate_of(app).quiesced():
             logging.getLogger(__name__).warning("the platform is quiesced after a restore: the API takes no change")
-            return
-        reconcile_all_seeds(app.state.database_engine)
+            return made
+        reconcile_all_seeds(app.state.database_engine, made)
     except Exception:
         logging.getLogger(__name__).warning("architect seed: startup reconcile skipped", exc_info=True)
+    return made
+
+
+async def _link_new_seeds(app: FastAPI, made: list[tuple[str, str]]) -> None:
+    """Link the built-in agents the start created (best effort: the worker's link reconcile adds what is missing)."""
+    if not made:
+        return
+    try:
+        from eap_api.service_deps.iam import authz_of
+        from eap_api.services.architect import link_seeded
+
+        await link_seeded(authz_of(app), made)
+    except Exception as exc:  # noqa: BLE001 - a start never fails for this
+        log_failure(logging.getLogger(__name__), "seeded agents not linked", exc, code="seed_link_failed")
 
 
 def create_app(database_url: str | None = None) -> FastAPI:
@@ -161,6 +177,10 @@ def create_app(database_url: str | None = None) -> FastAPI:
     from eap_api.external_settings import check_external_startup
 
     check_external_startup(auth_mode=mode)
+    # EAP_MCP_OAUTH_ENABLED needs EAP_AUTH_MODE=production and EAP_EXTERNAL_BASE_URL, else startup fails.
+    from eap_api.mcp_oauth_settings import check_oauth_startup
+
+    check_oauth_startup(auth_mode=mode)
     # A malformed EAP_ACCOUNT_RETURN_URLS fails startup (connected accounts).
     from eap_api.account_settings import return_urls
 
@@ -395,6 +415,9 @@ def create_app(database_url: str | None = None) -> FastAPI:
     from eap_api.routes.memory import router as memory_router
 
     app.include_router(memory_router, prefix="/api/v1")
+    from eap_api.routes.memory_stores import router as memory_stores_router  # shared memory stores
+
+    app.include_router(memory_stores_router, prefix="/api/v1")
     from eap_api.routes.iam import router as iam_router  # IAM P0a: GET /iam/capabilities
     from eap_api.routes.audit import router as audit_router  # IAM P0b: GET /audit
 
@@ -426,6 +449,22 @@ def create_app(database_url: str | None = None) -> FastAPI:
     from eap_api.routes.architect import router as architect_router  # Architect: seed, options, draft, page save
 
     app.include_router(architect_router, prefix="/api/v1")
+
+    # MCP OAuth (docs/mcp-control.md, "Connect an OAuth client"): the person-only consent routes and the platform's
+    # clients answer 404 `not_enabled` while EAP_MCP_OAUTH_ENABLED is off; the public protocol routes (metadata,
+    # authorize, token, revoke) are registered only when it is on.
+    from eap_api.mcp_oauth_settings import McpOAuthSettings
+    from eap_api.routes.mcp_oauth_consent import clients_router as oauth_clients_router
+    from eap_api.routes.mcp_oauth_consent import router as oauth_consent_router
+
+    app.include_router(oauth_consent_router, prefix="/api/v1")
+    app.include_router(oauth_clients_router, prefix="/api/v1")
+    if McpOAuthSettings.from_env().enabled:
+        from eap_api.routes.mcp_oauth import router as mcp_oauth_router
+        from eap_api.routes.mcp_oauth import well_known_router as mcp_oauth_well_known_router
+
+        app.include_router(mcp_oauth_router, prefix="/api/v1")
+        app.include_router(mcp_oauth_well_known_router)
 
     # PydanticOS controlled through MCP: POST /api/v1/mcp (Streamable HTTP; tenant API keys, scope `manage`
     # for mutations). See eap_api.mcp_control and docs/mcp-control.md.

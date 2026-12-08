@@ -1,10 +1,10 @@
 import { seg, withQuery } from "./query";
 
 export const evaluationRoutes = {
-  /** `/datasets`: the test suites of every agent and workflow (W1.5). A row opens `/datasets/:id`. */
-  datasets: (): string => "/datasets",
-  /** `/datasets/:id`: one dataset (suite) with its cases, imports and schema. */
-  dataset: (id: string): string => `/datasets/${seg(id)}`,
+  /** `/test-suites`: the test suites of every agent and workflow (W1.5). A row opens `/test-suites/:id`. */
+  testSuites: (): string => "/test-suites",
+  /** `/test-suites/:id`: one test suite with its cases, imports and schema. */
+  testSuite: (id: string): string => `/test-suites/${seg(id)}`,
   /** `/scorers`: the evaluators the suites use, with their recent scores. */
   scorers: (): string => "/scorers",
   /** `/experiments`: the eval runs of every agent and workflow, newest first. */

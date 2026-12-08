@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "adds the new scheduled workflow eap.iam_link_outbox and its one step; no recorded operation of an existing workflow changes"
+}

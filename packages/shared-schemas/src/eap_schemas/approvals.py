@@ -12,7 +12,8 @@ No I/O.
 
 from __future__ import annotations
 
-from typing import Annotated, Tuple
+import json
+from typing import Annotated, Any, Tuple
 
 from pydantic import Field, field_validator
 
@@ -28,6 +29,10 @@ MAX_APPROVAL_COMMENT_CHARS = 500
 DENIED_MESSAGE = "The user denied this tool call."
 TIMED_OUT_MESSAGE = "No one approved this tool call in time; it was not run."
 EVAL_DENIED_MESSAGE = "Tool approval is not available during evaluation."
+# A gated call that was never put to a person because it could not succeed: the code of the tool error the model
+# reads, and the type of the call's outcome in the worker.
+WOULD_BE_REFUSED = "would_be_refused"
+_REFUSED_PREFIX = '{"error": {"code": "would_be_refused"'
 
 
 class ApprovalPolicy(OmitNoneModel):
@@ -61,6 +66,30 @@ def denial_message(comment: str | None = None) -> str:
     return DENIED_MESSAGE
 
 
+def refused_tool_message(refusal: dict[str, Any]) -> str:
+    """The model-visible tool error (JSON) of a call that raised no approval card. `refusal` is
+    `{code, message, fix}`: why it would be refused and what to do about it."""
+    reason = str(refusal.get("message") or "").rstrip()
+    reason += "" if reason.endswith((".", "!", "?")) else "."
+    message = (
+        "This call would be refused, so no approval was asked for and nothing changed. "
+        f"Reason: {reason} Fix: {refusal.get('fix') or ''}"
+    ).rstrip()
+    error = {"code": WOULD_BE_REFUSED, "message": message, "reason_code": refusal.get("code")}
+    return json.dumps({"error": error}, ensure_ascii=False)
+
+
+def refused_tool_error(content: Any) -> dict[str, Any] | None:
+    """The error of a `refused_tool_message`, or None for any other tool result (a person's denial starts with
+    DENIED_MESSAGE, so a comment that quotes one is not mistaken for it)."""
+    if not isinstance(content, str) or not content.startswith(_REFUSED_PREFIX):
+        return None
+    try:
+        return json.loads(content)["error"]
+    except (ValueError, KeyError):
+        return None
+
+
 __all__ = [
     "ApprovalPolicy",
     "DEFAULT_APPROVAL_TIMEOUT_HOURS",
@@ -71,5 +100,8 @@ __all__ = [
     "MAX_APPROVAL_TIMEOUT_HOURS",
     "MAX_APPROVAL_TOOLS",
     "TIMED_OUT_MESSAGE",
+    "WOULD_BE_REFUSED",
     "denial_message",
+    "refused_tool_error",
+    "refused_tool_message",
 ]

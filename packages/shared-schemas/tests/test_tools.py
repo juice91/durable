@@ -82,3 +82,8 @@ def test_tool_declaration_rejects_ids_outside_agent_spec_pattern() -> None:
             external_idempotent=False,
             input_model=EmptyInput,
         )
+
+
+def test_json_query_declaration_tells_the_filter_scope_rule_and_root():
+    description = TOOL_DECLARATIONS["json.query"].description
+    assert "a name is the element's" in description and "root() is the whole data" in description

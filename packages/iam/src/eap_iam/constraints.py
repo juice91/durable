@@ -52,15 +52,21 @@ def has_required_scope(principal: Principal, action: str) -> bool:
     return needed is None or any(scope in principal.scopes for scope in needed)
 
 
-def _allows(allowlist: tuple[str, ...] | None, other: tuple[str, ...] | None, resource_id: str | None) -> bool:
-    # Fail closed: a NULL list allows everything only when the other list is NULL too.
-    if allowlist is None and other is None:
-        return True
-    return allowlist is not None and resource_id is not None and str(resource_id) in allowlist
+# The allowlist of a principal that names the resources of each kind a key can be limited to.
+ALLOWLISTS: dict[str, str] = {"agent": "agent_ids", "workflow": "workflow_ids", "memory_store": "memory_store_ids"}
+
+
+def allowlist(principal: Principal, kind: str) -> tuple[str, ...] | None:
+    """The ids of `kind` the principal's allowlists let it reach; None: no restriction. Fail closed: a NULL list allows
+    everything only when every list is NULL."""
+    name = ALLOWLISTS.get(kind)
+    if name is None or all(getattr(principal, other) is None for other in ALLOWLISTS.values()):
+        return None
+    return getattr(principal, name) or ()
 
 
 def permits(principal: Principal, action: str, resource: ResourceRef | None = None) -> bool:
-    """The pure constraint check: the scope the action needs, then the agent / workflow allowlists.
+    """The pure constraint check: the scope the action needs, then the agent / workflow / memory store allowlists.
 
     Only API-key principals and the runs a key started carry constraints; every other kind passes here and is decided
     by the policy engine."""
@@ -68,8 +74,7 @@ def permits(principal: Principal, action: str, resource: ResourceRef | None = No
         return True
     if not has_required_scope(principal, action):
         return False
-    if resource is not None and resource.kind == "agent":
-        return _allows(principal.agent_ids, principal.workflow_ids, resource.id)
-    if resource is not None and resource.kind == "workflow":
-        return _allows(principal.workflow_ids, principal.agent_ids, resource.id)
-    return True
+    if resource is None:
+        return True
+    listed = allowlist(principal, resource.kind)
+    return listed is None or (resource.id is not None and str(resource.id) in listed)

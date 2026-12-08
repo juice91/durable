@@ -22,6 +22,7 @@ import type { AgentSpec } from "@/lib/api";
 // ------------------------------------------------------------------ limits (eap_schemas mirrors)
 
 export const MAX_KNOWLEDGE_BASES_PER_AGENT = 8;
+export const MAX_SHARED_MEMORY_STORES = 5;
 export const KB_DEFAULT_TOP_K = 8;
 export const KB_MAX_TOP_K = 20;
 export const MAX_FILTER_KEYS = 16;
@@ -156,7 +157,18 @@ export interface RedactSpec {
   action?: "redact" | unknown;
 }
 
+export type SharedMemoryMode = "read" | "read_write";
+
+/** One attached shared memory store (`SharedMemoryRef`). */
+export interface SharedMemoryRefSpec {
+  store_id: string;
+  mode?: SharedMemoryMode;
+}
+
+export const SHARED_MEMORY_MODE_LABEL: Record<SharedMemoryMode, string> = { read: "Read", read_write: "Read and write" };
+
 export interface MemorySpec {
+  shared?: SharedMemoryRefSpec[];
   history?: HistorySpec;
   working?: WorkingSpec;
   observational?: ObservationalSpec;
@@ -278,9 +290,10 @@ export function memoryValue(memory: MemorySpec | null): MemorySpec | undefined {
       working: memory.working ? normalizeWorking(memory.working) : undefined,
       observational: memory.observational ? normalizeObservational(memory.observational) : undefined,
       semantic_recall: memory.semantic_recall ? normalizeSemanticRecall(memory.semantic_recall) : undefined,
+      shared: memory.shared?.length ? memory.shared.map((ref) => dumpShape(ref, ["store_id", "mode"], { mode: "read" })) : undefined,
       redact: memory.redact ? normalizeRedact(memory.redact) : undefined,
     },
-    ["history", "working", "observational", "semantic_recall", "redact"],
+    ["history", "working", "observational", "semantic_recall", "shared", "redact"],
   );
 }
 
@@ -638,6 +651,10 @@ export function memoryProblems(spec: AgentSpec | null | undefined): FieldProblem
     add("recall-min_score", scoreProblem(r.min_score, "Minimum score"));
     add("recall-scope", scopeProblem(r.scope));
   }
+  if (memory.shared) {
+    if (memory.shared.length > MAX_SHARED_MEMORY_STORES) add("shared", `At most ${MAX_SHARED_MEMORY_STORES} shared memory stores per agent`);
+    else if (new Set(memory.shared.map((ref) => ref.store_id)).size !== memory.shared.length) add("shared", "A shared memory store is attached more than once");
+  }
   if (memory.redact) {
     const problem = redactProblem(memory.redact);
     if (problem) problems.push({ field: "redact-kinds", message: problem, soft: problem.startsWith("Unknown kind") || undefined });
@@ -681,6 +698,7 @@ export function memoryStatus(spec: AgentSpec | null | undefined): KnowledgeMemor
   if (memory.working) parts.push("Working");
   if (memory.observational) parts.push("Observational");
   if (memory.semantic_recall) parts.push("Recall");
+  if (memory.shared?.length) parts.push(`Shared ${memory.shared.length}`);
   return { text: parts.join(" · "), valid: true };
 }
 
@@ -774,6 +792,10 @@ export function memorySummaryLines(spec: AgentSpec | null | undefined): [string,
     lines.push(["Semantic recall", `${r.embedding_model}, top ${formatNumber(r.top_k ?? RECALL_DEFAULTS.top_k)}, ${scope}`]);
   }
   lines.push(["Redaction", memory.redact ? (memory.redact.kinds ?? PII_KINDS).join(", ") : "Same as input redaction"]);
+  if (memory.shared?.length) {
+    const writable = memory.shared.filter((ref) => ref.mode === "read_write").length;
+    lines.push(["Shared memory", `${plural(memory.shared.length, "store")}, ${writable} writable`]);
+  }
   return lines;
 }
 

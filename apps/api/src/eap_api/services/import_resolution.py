@@ -24,6 +24,7 @@ from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.architect import ArchitectService, require_architect
 from eap_api.services.errors import Conflict, Forbidden, NotFound
+from eap_api.services.masking import mask_value
 from eap_api.services.run_options import version_row
 from eap_api.services.runs import RunService
 from eap_api.services.workflows import WorkflowService
@@ -86,9 +87,10 @@ class ImportResolutionService(AccessBound):
 
     # ------------------------------------------------------------------------------------------- reading
 
-    def get(self, tenant_id: str, workflow_id: str) -> dict[str, Any]:
+    def get(self, tenant_id: str, workflow_id: str, *, masked: bool = False) -> dict[str, Any]:
         """What is open in an imported workflow and the latest answer of the Architect. An ended run's answer is judged
-        and stored the first time it is read."""
+        and stored the first time it is read. `masked`: the run's error as an MCP caller gets it (`services.masking`);
+        the answer's items were scrubbed before they were stored, and the drafts are definitions."""
         workflow, _ = WorkflowService(self._db, self._access).get(tenant_id, workflow_id)
         record = self._import(tenant_id, workflow["id"])
         row = self._resolutions.latest(tenant_id, workflow["id"])
@@ -105,7 +107,7 @@ class ImportResolutionService(AccessBound):
             "workflow_id": workflow["id"], "import_id": record["id"],
             "open_items": [i.model_dump(mode="json") for i in items],
             "original": original, "draft": without_input_defaults(draft),
-            "resolution": None if row is None else _wire(row, run),
+            "resolution": None if row is None else _masked_wire(row, run) if masked else _wire(row, run),
         }
 
     def _import(self, tenant_id: str, workflow_id: str) -> dict[str, Any]:
@@ -356,3 +358,12 @@ def _wire(row: Mapping[str, Any], run: Mapping[str, Any] | None) -> dict[str, An
         "items": result.get("items") or [], "widens": result.get("widens") or [],
         "changed": bool(result.get("changed")), "error": result.get("error"),
     }
+
+
+def _masked_wire(row: Mapping[str, Any], run: Mapping[str, Any] | None) -> dict[str, Any]:
+    wire = _wire(row, run)
+    error = wire["error"]
+    if error is not None:
+        # From the run's whole error: the stored one is already cut.
+        error = mask_value(run["error"])[:300] if run is not None and run.get("error") else mask_value(error)
+    return {**wire, "error": error}

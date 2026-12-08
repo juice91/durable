@@ -6,6 +6,7 @@ in IAM P2 (the transitional `openaccess` engine allows every user)."""
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import Any
 
@@ -20,15 +21,19 @@ from eap_iam import (
     IdFilter,
     Only,
     PolicyEngine,
+    PolicyUnavailable,
     Principal,
     ResourceRef,
     UseGrant,
     acting_key,
+    allowlist,
     permits,
     supports_grants,
 )
 
 from eap_api.services.errors import Forbidden, NotFound
+
+log = logging.getLogger("eap_api.authz")
 
 # What the capabilities answer reports: (resource kind, action) pairs the caller may exercise, as `kind.action`.
 CAPABILITY_ACTIONS: tuple[tuple[str, str], ...] = (
@@ -75,12 +80,11 @@ class AuthzService:
     async def filter_ids(
         self, principal: Principal, action: str, kind: str, candidate_ids: Sequence[str] | None = None
     ) -> IdFilter:
-        if acting_key(principal) is not None and kind in ("agent", "workflow"):
+        if acting_key(principal) is not None:
             # A key's allowlists are constraints (permits), not engine data: a restricted key sees only its own ids,
             # and of those only what the engine lets it see.
-            own, other = (principal.agent_ids, principal.workflow_ids) if kind == "agent" else (principal.workflow_ids, principal.agent_ids)
-            if own is not None or other is not None:
-                listed = tuple(own or ())
+            listed = allowlist(principal, kind)
+            if listed is not None:
                 if candidate_ids is not None:
                     wanted = set(candidate_ids)
                     listed = tuple(i for i in listed if i in wanted)
@@ -97,6 +101,19 @@ class AuthzService:
     async def register(self, resource: ResourceRef, creator: str | None, parent: ResourceRef | None = None) -> None:
         """Tell the engine about a resource the caller just created (tenant link, owner), before the response."""
         await self._engine.register_resource(resource, creator, parent)
+
+    async def register_or_log(self, resource: ResourceRef, creator: str | None) -> None:
+        """`register` for a create that must stand when the engine cannot be told (one retry): the failure is logged
+        and the worker's scheduled link reconcile adds the link."""
+        for attempt in (1, 2):
+            try:
+                await self.register(resource, creator)
+                return
+            except PolicyUnavailable as exc:
+                log.error(
+                    "policy register failed (attempt %s) kind=%s tenant=%s id=%s: %s",
+                    attempt, resource.kind, resource.tenant_id, resource.id, exc.detail,
+                )
 
     async def unregister(self, resource: ResourceRef) -> None:
         await self._engine.unregister_resource(resource)
@@ -119,8 +136,9 @@ class AuthzService:
     async def revoke_use(self, grant: UseGrant) -> None:
         await self._grant_engine().revoke_use(grant)
 
-    async def used_by(self, subject: ResourceRef, kind: str) -> list[str]:
-        return await self._grant_engine().used_by(subject, kind)
+    async def used_by(self, subject: ResourceRef, kind: str, access: str | None = None) -> list[str]:
+        engine = self._grant_engine()
+        return await (engine.used_by(subject, kind) if access is None else engine.used_by(subject, kind, access))
 
     async def grantees(self, resource: ResourceRef) -> list[ResourceRef]:
         return await self._grant_engine().grantees(resource)

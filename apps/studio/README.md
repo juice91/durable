@@ -50,6 +50,8 @@ components never write paths by hand. Query parameters below are part of the URL
 | `/external-access` | External agents: clients and their `run` keys, workflow exports and the enable card (`docs/external-access.md`). |
 | `/processors` | Processor catalog. |
 | `/processors/:type` | One processor type (overview, test console, recent outcomes, used by). |
+| `/memory` | Shared memory stores list (docs/memory/shared-memory.md). |
+| `/memory/:id[?tab=search\|access][&record=<record id>]` | One store: Records (default), Search (`tab=search`, the search tester; disabled for an archived store) or Access (`tab=access`, people and granted agents). `record` opens that record's Sheet. Hosts the trace Sheet with `traceTab` as its tab parameter. |
 | `/knowledge` | Knowledge bases list. |
 | `/knowledge/:id[?tab=search\|runs][&doc=<document key>]` | One knowledge base: Documents tab (default), Search (`tab=search`, the search tester) or Ingest runs (`tab=runs`). `doc` opens that document's Sheet. Hosts the trace Sheet with `traceTab` as its tab parameter. |
 | `/metrics` | Metrics, with the Overview at the top. Parameters: `range` (default `7d`, left out), `from`/`to` (with `range=custom`), `interval`, `agent_id`, `model`, `provider`, `kind`. |
@@ -57,7 +59,8 @@ components never write paths by hand. Query parameters below are part of the URL
 | `/traces` | Traces list. Filters: `status` (comma-separated), `from`, `to`, `model`, `provider`, `agent_id`, `kind`. |
 | `/traces?trace=<runId>[&tab=events\|logs]` | The trace Sheet over the Traces list. `spans` is the default tab and is left out. `routes.run(id)` is the Sheet on `tab=events`. |
 | `/logs` | Logs. Filters: `q`, `level`, `agent_id`, `run_id`, and `from`/`to` or `range`. Hosts the trace Sheet (`?trace=&tab=`). |
-| `/settings` | Settings, in tabs chosen by `?tab=` (appearance, chat, shortcuts, providers, secrets, connections, api-keys, browser-data, about); `/settings/providers` redirects to `?tab=providers`. |
+| `/connect/approve` | Approve a connection: a chat product that connects over MCP OAuth shows a short code; the person types it here, sees who asks and for what, and approves or denies ([MCP control](../../docs/mcp-control.md#connect-an-oauth-client-chatgpt)). Needs a signed-in person; an API key is refused. |
+| `/settings` | Settings, one section chosen by `?tab=` from a grouped list beside it (above it on a narrow screen): Personal (profile, appearance, chat, shortcuts, connected-accounts), Workspace (providers, secrets, connections, apps, api-keys, members, audit), Platform (oauth-clients), This browser (browser-data, about). Members, audit and oauth-clients are listed only for who may use them; `/settings/providers` redirects to `?tab=providers`. |
 
 The trace Sheet opens on any page that hosts it, with `?trace=<runId>`. Its tab parameter is `tab`
 everywhere except on workflow pages (`/workflows/:id`, `/workflows/:id/traces`,
@@ -81,6 +84,7 @@ Old URLs redirect on the server (`LEGACY_RULES` in `src/lib/routes/legacy.ts`, i
 | `/settings/providers` | `/settings?tab=providers` (Providers is a tab of Settings) | ST.1 |
 | `/traces/:runId` | `/traces?trace=<runId>` | SL.12 |
 | `/runs/:id` | `/traces?trace=<id>&tab=events` | SL.12 |
+| `/datasets`, `/datasets/:id` | `/test-suites`, `/test-suites/:id` (permanent, 308; the query string is kept) | TS.1 |
 
 An id that cannot be a path segment (`.` or `..`) sends an agent URL to `/agents` instead. Redirect
 targets are always same-origin paths.
@@ -109,6 +113,7 @@ for the second key.
 | `g` then `b` | Go to Webhooks |
 | `g` then `y` | Go to External access |
 | `g` then `k` | Go to Knowledge |
+| `g` then `v` | Go to Memory stores |
 | `g` then `d` | Go to Test suites |
 | `g` then `s` | Go to Scorers |
 | `g` then `e` | Go to Test runs |

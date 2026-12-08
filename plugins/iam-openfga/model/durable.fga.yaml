@@ -20,6 +20,12 @@ tuples:
   - {user: tenant:acme, relation: tenant, object: schedule:acme/r1}
   - {user: tenant:acme, relation: tenant, object: mcp_server:acme/r1}
   - {user: tenant:acme, relation: tenant, object: api_key:acme/r1}
+  - {user: tenant:acme, relation: tenant, object: memory_store:acme/r1}
+  - {user: tenant:acme, relation: tenant, object: memory_store:acme/r2}
+  - {user: tenant:other, relation: tenant, object: memory_store:other/r1}
+  - {user: user:owen, relation: owner, object: memory_store:acme/r2}
+  - {user: agent:acme/r1, relation: reader_agent, object: memory_store:acme/r1}
+  - {user: agent:acme/r2, relation: writer_agent, object: memory_store:acme/r2}
   - {user: tenant:other, relation: tenant, object: agent:other/r9}
   - {user: tenant:other, relation: tenant, object: secret:other/r1}
   - {user: user:owen, relation: owner, object: agent:acme/r2}
@@ -595,3 +601,51 @@ tests:
       - {user: "user:vera", object: "agent:acme/r2", assertions: {can_approve: false}}
       - {user: "user:eddie", object: "agent:acme/r1", assertions: {can_approve: false}}
       - {user: "user:zed", object: "workflow:acme/r2", assertions: {can_read: false, can_run: false}}
+  - name: "matrix: memory stores (like knowledge bases; granting agents is for admins)"
+    check:
+      - {user: "user:vera", object: "memory_store:acme/r1", assertions: {can_read: true, can_edit: false, can_archive: false, can_manage_access: false, can_grant_use: false}}
+      - {user: "user:eddie", object: "memory_store:acme/r1", assertions: {can_read: true, can_edit: true, can_archive: false, can_manage_access: false, can_grant_use: false}}
+      - {user: "user:alice", object: "memory_store:acme/r1", assertions: {can_read: true, can_edit: true, can_archive: true, can_manage_access: true, can_grant_use: true}}
+      - {user: "user:owen", object: "memory_store:acme/r2", assertions: {can_edit: true, can_archive: true, can_grant_use: false}}
+      - {user: "user:vera", object: "tenant:acme", assertions: {can_create_memory_store: false}}
+      - {user: "user:eddie", object: "tenant:acme", assertions: {can_create_memory_store: true}}
+  - name: "memory grants: a reader reads only, a writer reads and writes, no role implies agent use"
+    check:
+      - {user: "agent:acme/r1", object: "memory_store:acme/r1", assertions: {can_read_as_agent: true, can_write_as_agent: false}}
+      - {user: "agent:acme/r2", object: "memory_store:acme/r2", assertions: {can_read_as_agent: true, can_write_as_agent: true}}
+      - {user: "agent:acme/r2", object: "memory_store:acme/r1", assertions: {can_read_as_agent: false, can_write_as_agent: false}}
+      - {user: "agent:acme/r1", object: "memory_store:acme/r2", assertions: {can_read_as_agent: false, can_write_as_agent: false}}
+      - {user: "user:alice", object: "memory_store:acme/r1", assertions: {can_read_as_agent: false, can_write_as_agent: false}}
+  - name: "memory stores: tenant isolation"
+    check:
+      - {user: "user:zed", object: "memory_store:acme/r1", assertions: {can_read: false, can_edit: false, can_grant_use: false}}
+      - {user: "user:alice", object: "memory_store:other/r1", assertions: {can_read: false, can_edit: false}}
+      - {user: "agent:other/r9", object: "memory_store:acme/r1", assertions: {can_read_as_agent: false, can_write_as_agent: false}}
+      - {user: "agent:acme/r1", object: "memory_store:other/r1", assertions: {can_read_as_agent: false}}
+  - name: "memory stores: list what a person and an agent reach"
+    list_objects:
+      - user: user:vera
+        type: memory_store
+        assertions:
+          can_read:
+            - memory_store:acme/r1
+            - memory_store:acme/r2
+          can_edit: []
+      - user: user:zed
+        type: memory_store
+        assertions:
+          can_read:
+            - memory_store:other/r1
+      - user: "agent:acme/r1"
+        type: memory_store
+        assertions:
+          can_read_as_agent:
+            - memory_store:acme/r1
+          can_write_as_agent: []
+      - user: "agent:acme/r2"
+        type: memory_store
+        assertions:
+          can_read_as_agent:
+            - memory_store:acme/r2
+          can_write_as_agent:
+            - memory_store:acme/r2

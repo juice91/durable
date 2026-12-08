@@ -100,7 +100,7 @@ What an operator must or may set. Internal knobs are in [Tuning settings](config
 | `EAP_LOCAL_ADMIN_USERNAME` | API | unset | `localadmin`: with the initial password, creates the account at start. |
 | `EAP_LOCAL_ADMIN_INITIAL_PASSWORD` | API | unset | `localadmin`: the account's first password. **Secret.** |
 | `EAP_LOCAL_ADMIN_TENANT` | API | `studio` | `localadmin`: the account's tenant. |
-| `EAP_STUDIO_URL` | API, Studio | unset | Where people reach Studio. |
+| `EAP_STUDIO_URL` | API, Studio | unset | Where people reach Studio. The Architect is told this address, and `link.resolve` checks a pasted link's host against it. |
 | `EAP_ZITADEL_ISSUER` | API, worker | unset | `zitadel`: the public issuer, the exact `iss`. |
 | `EAP_ZITADEL_API_URL` | API, worker | the issuer | `zitadel`: where the API calls ZITADEL. |
 | `EAP_ZITADEL_PROJECT_ID` | API, worker | unset | `zitadel`: the project whose tokens are accepted. |
@@ -167,7 +167,7 @@ What an operator must or may set. Internal knobs are in [Tuning settings](config
 | `EAP_WEBHOOK_IP_RATE_PER_MINUTE` | API | `120` | Webhook requests per client address a minute. |
 | `EAP_TRUSTED_PROXY_CIDRS` | API | nobody | Peers whose `CF-Connecting-IP` is believed ([Expose Studio and the API](expose.md)). |
 | `EAP_EXTERNAL_ACCESS_ENABLED` | API | `off` | [External agents](external-access.md) over MCP and A2A. |
-| `EAP_EXTERNAL_BASE_URL` | API | unset | The public address external agents use, and where a provider sends a person back after [connecting an account](design/connected-accounts.md). |
+| `EAP_EXTERNAL_BASE_URL` | API | unset | The public address external agents use, where a provider sends a person back after [connecting an account](design/connected-accounts.md), and the public address of the MCP OAuth authorization server. |
 | `EAP_ACCOUNT_RETURN_URLS` | API | unset | Pages a connected-account sign-in may end on, `name=https://…` pairs, comma separated (for example `studio=https://studio.example.com/settings/connected-accounts`). Unset: nobody can connect. |
 | `EAP_EXTERNAL_MAX_ACTIVE_RUNS_PER_CLIENT` | API | `5` | Active external runs of one client. |
 | `EAP_EXTERNAL_MAX_ACTIVE_RUNS_PER_TENANT` | API | `20` | Active external runs of one tenant. |
@@ -209,6 +209,8 @@ What an operator must or may set. Internal knobs are in [Tuning settings](config
 | `EAP_KB_IMAGE_MAX_BYTES_PER_DOCUMENT` | worker | `20971520` | Image bytes indexed of one document. |
 | `EAP_MEMORY_RETENTION_DAYS` | worker | unset keeps it | Delete memory older than this many days; `off` also removes the schedule. |
 | `EAP_AUDIT_RETENTION_DAYS` | API, worker | `400` | Days of audit log kept. |
+| `EAP_DBOS_HISTORY_RETENTION_DAYS` | worker | unset keeps it | Delete the durable [workflow history](configuration.md#workflow-history) of workflows that finished more than this many days ago (`off` and `keep` delete nothing). Keep it no longer than your memory retention. |
+| `EAP_FORGET_SCRUBS_WORKFLOW_HISTORY` | worker | `on` | Forgetting a person's memory, and deleting a conversation, also remove that text from the durable [workflow history](configuration.md#workflow-history); `0` turns it off. |
 | `EAP_SCORING_JUDGE_DAILY_CALLS` | API, worker | `500` | Daily cap per tenant on [LLM-judge scorers](evals.md#llm-judge-scorers-on-live-runs): calls (`0` is off). |
 | `EAP_SCORING_JUDGE_DAILY_COST_USD` | API, worker | unset: no cost limit | The same cap in USD. |
 
@@ -227,6 +229,20 @@ What an operator must or may set. Internal knobs are in [Tuning settings](config
 | `EAP_MCP_RUNNER_NODE_IMAGE` | API, worker | the platform's own | Image that runs `npm` packages. |
 | `EAP_MCP_RUNNER_PYTHON_IMAGE` | API, worker | the platform's own | Image that runs `pypi` packages. |
 
+### MCP OAuth
+
+| Variable | Read by | Default | Purpose |
+| --- | --- | --- | --- |
+| `EAP_MCP_OAUTH_ENABLED` | API | `off` | Serve the OAuth authorization server for the MCP control endpoint ([MCP control](mcp-control.md)). Needs `EAP_AUTH_MODE=production` and `EAP_EXTERNAL_BASE_URL`. |
+| `EAP_MCP_OAUTH_MAX_SCOPES` | API | `mcp architect` | The most a connection may be granted, a space-separated list of `mcp`, `architect` and `manage`. A grant above it is narrowed on every request, and a client cannot be allowed to ask for more. |
+| `EAP_MCP_OAUTH_CLIENT_ADMINS` | API | nobody | Subjects (space separated) of the signed-in people who may register, list, edit, disable and delete OAuth clients, which belong to the platform and not to a tenant. They must also be admins of their tenant. Unset: nobody can, through the API. |
+| `EAP_MCP_OAUTH_ACCESS_TOKEN_SECONDS` | API | `900` | Lifetime of an access token, in seconds. |
+| `EAP_MCP_OAUTH_REFRESH_IDLE_DAYS` | API | `30` | A refresh token unused this many days stops working. |
+| `EAP_MCP_OAUTH_GRANT_MAX_DAYS` | API | `90` | A connection ends this many days after it was approved. |
+| `EAP_MCP_OAUTH_MAX_GRANTS_PER_TENANT` | API | `200` | Active connections one tenant may hold. |
+| `EAP_MCP_OAUTH_USER_CODE_SECONDS` | API | `600` | How long the short code of a connection request is valid. |
+| `EAP_MCP_OAUTH_REQUESTS_PER_IP_PER_MINUTE` | API | `60` | OAuth requests per client address a minute, before any credential is read (0: no limit). |
+
 ### Observability
 
 | Variable | Read by | Default | Purpose |
@@ -243,6 +259,64 @@ What an operator must or may set. Internal knobs are in [Tuning settings](config
 | `COMPOSE_PROFILES` | Compose | unset | `observability` adds the Grafana stack. |
 
 <!-- generated:deployment-settings:end -->
+
+## Workflow history
+
+The worker's durable engine (DBOS) records, in its system database, each workflow's input, the result of every step and
+the output: prompts, answers, recalled messages, memory notes, retrieved passages and tool results. This is separate
+from the application tables that Studio and the API read, and [memory retention](../apps/worker/README.md#settings-rag-and-memory)
+does not reach it. Two independent settings do; either works without the other.
+
+| Setting | Default | What it removes |
+| --- | --- | --- |
+| `EAP_DBOS_HISTORY_RETENTION_DAYS` | unset: keep everything | Whole workflow histories, by age |
+| `EAP_FORGET_SCRUBS_WORKFLOW_HISTORY` | on | The text that forgetting memory or deleting a conversation removes, from the history of the runs concerned |
+
+Both are read by the worker; configure every worker alike.
+
+### History retention
+
+With `EAP_DBOS_HISTORY_RETENTION_DAYS` set (1 to 36500), `eap.history_retention` runs hourly and deletes the history of
+workflows that succeeded, errored or were cancelled more than that many days ago, at most 20 000 a run in batches of
+200. It keeps every unfinished workflow, every workflow under an unfinished parent and every workflow of a run that is
+not finished. `keep`, `off` or unset delete nothing and remove the schedule (unlike memory retention, where an unset
+worker leaves another worker's schedule alone). A workflow that exhausted its recovery attempts is never deleted.
+
+### Scrub on forget
+
+Forgetting a person's memory and deleting a conversation record the affected runs in the same transaction. Every 30
+seconds (`EAP_WORKFLOW_HISTORY_SCRUB_TICK`) the worker replaces the matching history with the marker
+`eap:history-scrubbed`:
+
+- forgetting without `include_conversations`: the results of the steps that can hold memory text (memory and recall,
+  model responses, tool calls, processors, scoring). The turn's own input and history stay, as they do in the
+  application tables. The same for every run that wrote a [shared memory record](memory/shared-memory.md#deleting-a-persons-data)
+  the forget deletes, wherever it ran.
+- forgetting with `include_conversations`, and deleting a conversation: every input, step result, output, event, stream
+  and message of those runs' workflows.
+
+A run with a workflow still unfinished is retried later (30 s, doubling to an hour); so is a scrub that failed. Rows
+wait while no worker runs the tick. `0` turns the option off: recorded rows are then removed and no history is touched,
+and turning it on again does not reach back. Runs of their own started by a run (sub-agents, child workflows) are not
+scrubbed, as the application tables keep them (unless they wrote a deleted shared record), and nor is a run elsewhere
+that only recalled one. Deleting a single note or observation is an edit, not a forget.
+
+### What you give up
+
+Studio's runs, steps, traces and test results come from the application database and stay. For a run whose history was
+deleted or scrubbed:
+
+- DBOS's own tools can no longer show its step results, and cannot fork or resume it from a step (deleted: not at all;
+  scrubbed: the steps hold the marker). The platform's **re-run** starts a new run from the application database.
+- A run whose history was deleted no longer shows the **Recovered** marker, and its recovery count reads 0.
+- Retrying a request with the `run_id` of a finished run answers the recorded run and starts nothing.
+- Backups of the DBOS database made earlier still hold the text until they expire.
+
+History retention and memory retention are separate settings. Keep history no longer than memory
+(`EAP_DBOS_HISTORY_RETENTION_DAYS` at most `EAP_MEMORY_RETENTION_DAYS`), or expired memory text outlives its expiry in
+the history: memory retention records nothing to scrub.
+
+Both sweeps report counts only, as the workflow's result and in the worker log.
 
 ## Hosts that may use plain http
 

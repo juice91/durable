@@ -162,6 +162,9 @@ class ConversationModel(Base):
     # The raw AG-UI threadId a conversation was derived from (0016_ag_ui, D3): set once at creation,
     # NULL for every other conversation. Unique per tenant and agent.
     external_thread_id: Mapped[StrAnnotated | None] = mapped_column("external_thread_id", String, nullable=True)
+    # The MCP OAuth grant whose Architect turns started this conversation (0067_mcp_oauth); NULL for every other one.
+    # Only that grant may continue it.
+    oauth_grant_id: Mapped[StrAnnotated | None] = mapped_column("oauth_grant_id", String, nullable=True)
 
     __table_args__ = (
         # Lets runs reference (tenant_id, conversation_id), so a run can only join its own tenant's thread.
@@ -674,6 +677,7 @@ def _iso_conversation(
         "agent_id": conv.agent_id,
         "resource_id": conv.resource_id,
         "external_thread_id": conv.external_thread_id,
+        "oauth_grant_id": conv.oauth_grant_id,
         "title": conv.title,
         "created_at": conv.created_at,
         "updated_at": conv.updated_at,
@@ -864,6 +868,10 @@ def run_filter_conditions(
     if visible is not None:
         conds.append(visible)
     return conds, slow
+
+
+_AGENT_NAMES = text("SELECT id, name FROM agents WHERE tenant_id = :t AND CAST(id AS text) = ANY(:ids)")
+_WORKFLOW_NAMES = text("SELECT id, name FROM workflows WHERE tenant_id = :t AND CAST(id AS text) = ANY(:ids)")
 
 
 def _run_select() -> Any:
@@ -2568,6 +2576,19 @@ class RunStore:
                     raise MetricsQueryTimeout(timeout_ms) from None
                 raise
 
+    def target_names(
+        self, tenant_id: str, agent_ids: Sequence[str], workflow_ids: Sequence[str]
+    ) -> dict[str, str]:
+        """The names of these agents and workflows of the tenant, by id (what a list of runs shows them as). An id
+        that is not the tenant's is absent."""
+        names: dict[str, str] = {}
+        with self.Session() as session:
+            for query, ids in ((_AGENT_NAMES, agent_ids), (_WORKFLOW_NAMES, workflow_ids)):
+                if ids:
+                    rows = session.execute(query, {"t": tenant_id, "ids": [str(i) for i in ids]})
+                    names.update({str(i): name for i, name in rows})
+        return names
+
     def chat_usage(self, tenant_id: str, run_ids: list[UUID | str]) -> dict[str, dict[str, Any]]:
         """The chat model's own usage per run (its own requests, not its child runs'), with the
         null rules of the trace's `chat_*` split (eap_run_store.trace._UsageSplit): one statement
@@ -2682,8 +2703,12 @@ class RunStore:
         *,
         resource_id: str | None = None,
         external_thread_id: str | None = None,
+        oauth_grant_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Create a conversation; idempotent on a client-supplied `conversation_id`.
+
+        `oauth_grant_id` (0067_mcp_oauth): the MCP OAuth grant whose chat product started it; only that grant may
+        continue it through the MCP endpoint.
 
         `resource_id` (RESOURCE_ID_PATTERN, else ValueError) is set once and never changed; the API
         defaults it to the principal's user id. Returns (conversation, created). Raises
@@ -2716,6 +2741,7 @@ class RunStore:
                         title=title,
                         resource_id=resource_id,
                         external_thread_id=external_thread_id,
+                        oauth_grant_id=oauth_grant_id,
                         created_at=now,
                         updated_at=now,
                     )
@@ -3648,6 +3674,23 @@ class EventLog:
         out = [_ordered(r, i - len(legacy)) for i, r in enumerate(legacy)]
         out += [_ordered(r, int(r.root_order)) for r in ordered]
         return [o for o in out if after is None or o.position > after]
+
+    def page_events(
+        self, tenant_id: str, run_id: UUID | str, *, after_seq: int = -1, limit: int,
+        types: Sequence[str] | None = None,
+    ) -> list[tuple[str, RunEvent]]:
+        """At most `limit` events of the run after `after_seq` in seq order, as (event_key, event), only of `types` when
+        given: the bounded read of a log of any length. [] for another tenant's run."""
+        conditions = [
+            ExecutionEventModel.tenant_id == tenant_id,
+            ExecutionEventModel.run_id == str(run_id),
+            ExecutionEventModel.seq > after_seq,
+        ]
+        if types is not None:
+            conditions.append(ExecutionEventModel.type.in_(list(types)))
+        query = select(ExecutionEventModel).where(*conditions).order_by(ExecutionEventModel.seq).limit(limit)
+        with self.Session() as session:
+            return [(e.event_key, _run_event_from_model(e)) for e in session.execute(query).scalars()]
 
     def list_events(self, tenant_id: str, run_id: UUID, after_seq: int = -1) -> list[RunEvent]:
         """List events for a run after a given seq. Returns empty for another tenant's run."""

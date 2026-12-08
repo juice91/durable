@@ -209,6 +209,11 @@ def test_the_architect_is_told_links_mode_has_the_same_exclusions_as_parse_feed(
     assert "extract_html in links mode take exclude_urls and exclude_terms" in text and "not with json.query" in text
 
 
+def test_the_architect_is_told_the_filter_scope_rule_and_root():
+    text = ARCHITECT_INSTRUCTIONS
+    assert "never a sibling key of the data" in text and "p[?!contains(root().e, uri)]" in text
+
+
 def test_the_picker_prefers_a_general_chat_model_over_tunes_code_embedding_and_medical_names():
     from eap_schemas.architect_seed import rank_model_ids
 
@@ -293,6 +298,27 @@ def test_the_drafter_text_states_the_platform_step_cap():
 
 def test_the_architect_is_told_to_build_bluesky_facets_with_atproto_richtext():
     assert "build text and facets with atproto.richtext and pass `facets` in the createRecord record" in ARCHITECT_INSTRUCTIONS
+
+
+def test_the_architect_never_replaces_a_whole_atproto_record():
+    flat = " ".join(ARCHITECT_INSTRUCTIONS.split())
+    assert "com.atproto.repo.putRecord replaces the whole record" in flat
+    assert "app.bsky.actor.profile, rkey self" in flat and "read-modify-write" in flat
+    read, put = flat.index("com.atproto.repo.getRecord first"), flat.index("putRecord with swapRecord")
+    assert read < put and "the cid just read" in flat
+    assert "keep every field" in flat and "change only what the person asked for" in flat
+    assert "Never build the record from the inputs" in flat
+    assert "A new post is com.atproto.repo.createRecord" in flat
+
+
+def test_the_http_tools_state_the_atproto_record_rule():
+    from eap_schemas.tools import HIDDEN_TOOL_DECLARATIONS, TOOL_DECLARATIONS
+
+    declarations = {**TOOL_DECLARATIONS, **HIDDEN_TOOL_DECLARATIONS}
+    for tool_id in ("http.request", "http.request_unsafe"):
+        text = declarations[tool_id].description
+        assert "com.atproto.repo.putRecord replaces the whole record" in text, tool_id
+        assert "com.atproto.repo.getRecord" in text and "swapRecord" in text, tool_id
 
 
 def test_the_architect_is_taught_the_step_naming_convention():
@@ -385,3 +411,31 @@ def test_the_architect_is_not_told_its_own_tools_are_beyond_it():
     assert "your_own_tool" in flat and "control_operation" in flat
     assert "never a reason to say you cannot do something" in flat
     assert "a capability that is `available` with writable_by_architect false means a person builds it" not in flat
+
+
+def test_the_architect_resolves_links_and_never_concludes_from_a_failed_search():
+    """The 2026-12-06 failure: a /datasets/<id> link was searched as a word, found nowhere, and answered "the platform has no
+    datasets". The three rules that prevent it are pinned here (their words, not a model's behaviour)."""
+    text = " ".join(ARCHITECT_INSTRUCTIONS.split())
+    # a link is resolved first, with the control tool
+    assert "When a person gives you a link" in text and "resolve it before anything else: call control__link_resolve" in text
+    assert "Do not guess what an id is, and do not search for it first" in text
+    # test suites are what Studio calls datasets, and the tools that read them
+    assert 'Test suites are what Studio also calls datasets' in text and "/test-suites/<id> (older links say /datasets/<id>)" in text
+    assert "control__eval_suite_get" in text and "control__eval_suite_list without an agent or a workflow lists them all" in text
+    # nothing found is not proof of absence: say what was checked
+    assert "A search that finds nothing is not proof that something does not exist" in text
+    assert "say what you checked and that it was not found there" in text
+    assert 'Never write "the platform has no X" or "this is not yours"' in text and "unless a tool said exactly that" in text
+    # the tools it names exist as control tools under the bridge's naming
+    from eap_schemas.architect import control_tool_name
+
+    assert control_tool_name("link.resolve") == "control__link_resolve"
+    assert control_tool_name("eval.suite.get") == "control__eval_suite_get"
+    assert control_tool_name("eval.suite.list") == "control__eval_suite_list"
+
+
+def test_the_architects_instructions_stay_a_reasonable_size():
+    # No length budget is enforced elsewhere (the text is ~20 500 characters with the link rules); this ceiling
+    # keeps a runaway addition visible, so raise it on purpose when instructions must grow.
+    assert len(ARCHITECT_INSTRUCTIONS) < 23_000

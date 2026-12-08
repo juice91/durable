@@ -1,4 +1,4 @@
-"""Tenant-wide eval lists for the Datasets, Scorers and Experiments pages: shape, pagination and
+"""Tenant-wide eval lists for the Test suites, Scorers and Test runs pages: shape, pagination and
 tenant isolation. Same harness as test_evals_api (fake DBOS client, results written to the store)."""
 
 from __future__ import annotations

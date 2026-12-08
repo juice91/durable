@@ -9,6 +9,7 @@ import { approvalRoutes } from "./approvals";
 import { evaluationRoutes } from "./evaluation";
 import { knowledgeRoutes } from "./knowledge";
 import { mcpRoutes } from "./mcp";
+import { memoryStoreRoutes } from "./memoryStores";
 import { observabilityRoutes } from "./observability";
 import { processorRoutes } from "./processors";
 import { settingsRoutes } from "./settings";
@@ -28,6 +29,7 @@ export const ROUTE_AREAS = {
   mcp: mcpRoutes,
   processors: processorRoutes,
   knowledge: knowledgeRoutes,
+  memoryStores: memoryStoreRoutes,
   evaluation: evaluationRoutes,
   observability: observabilityRoutes,
   settings: settingsRoutes,
@@ -44,6 +46,7 @@ export const routes = {
   ...mcpRoutes,
   ...processorRoutes,
   ...knowledgeRoutes,
+  ...memoryStoreRoutes,
   ...evaluationRoutes,
   ...observabilityRoutes,
   ...settingsRoutes,
@@ -66,4 +69,5 @@ export type {
 export { agentChatPathState, agentTabOf } from "./agents";
 export { APPROVAL_SHEET_PARAM, type ApprovalsRouteOptions } from "./approvals";
 export type { KnowledgeBaseRouteOptions, KnowledgeTab } from "./knowledge";
+export type { MemoryStoreTab } from "./memoryStores";
 export { isSafeTarget, legacyTarget, LEGACY_RULES, type LegacyRule, type LegacySearchParams } from "./legacy";

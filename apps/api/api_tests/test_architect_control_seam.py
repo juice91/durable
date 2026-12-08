@@ -81,7 +81,7 @@ def test_the_tools_that_would_let_the_architect_approve_itself_are_refused_and_t
 
     listed = asyncio.run(tags())
     assert len(listed) >= 40 and "human_only" in listed["approvals.decide"] and "manage" in listed["eval.suite.create"]
-    assert "human_only" not in listed["eval.suite.create"] and listed["eval.suite.list"] == {"read"}
+    assert "human_only" not in listed["eval.suite.create"] and listed["eval.suite.list"] == {"read", "architect"}
 
 
 @pytest.mark.parametrize("case", ["ended", "not_architect", "not_builtin", "other_tenant", "expired", "bad_signature", "no_secret"])

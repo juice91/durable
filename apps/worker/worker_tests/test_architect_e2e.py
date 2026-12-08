@@ -284,11 +284,12 @@ def test_archive_via_approval_pauses_the_workflows_schedule(world):
     })
     assert schedule["active"] is True
 
-    # The agent cannot be archived while a published workflow runs it.
+    # The agent cannot be archived while a published workflow runs it: nobody is asked to approve that.
     run_id = world.architect_run("architect.archive_agent", {"id": "greeter"})
-    world.decide(run_id, True)
-    refused = tool_result(world.finish(run_id), "architect__archive_agent")
-    assert refused["error"]["code"] == "conflict"
+    output = world.finish(run_id)["output"]
+    assert "would_be_refused" in output and "published workflows run it: Morning greeting" in output
+    assert "Change or archive those workflows first" in output
+    assert world.sql("SELECT 1 FROM pending_approvals WHERE tenant_id = :t") == []
 
     run_id = world.architect_run("architect.archive_workflow", {"id": "morning"})
     waiting = world.decide(run_id, True)

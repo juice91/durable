@@ -223,7 +223,7 @@ export function SidebarNav({ rail = false, onNavigate, label = "Main" }: Sidebar
   const badges = useNavBadges();
   return (
     <>
-      <nav aria-label={label} className={cn("flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-2 py-2", rail && "items-center")}>
+      <nav aria-label={label} className={cn("relative flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-2 py-2", rail && "items-center")}>
         {main.map((section, index) => (
           <React.Fragment key={section.group.id}>
             {rail && index > 0 ? <span aria-hidden="true" className="h-px w-6 shrink-0 bg-border" /> : null}

@@ -58,6 +58,10 @@ ACCESS_FREE_SERVICES: dict[str, str] = {
                             "proven by its HMAC signature (the tenant comes from the trigger row)",
     "ConnectCallbackService": "the identity provider's redirect takes no credential: a single-use state names the connect "
                               "attempt, and nothing is connected until the signed-in starter completes it",
+    "McpOAuthService": "OAuth for the MCP endpoint: the protocol routes take no tenant caller (a registered client and PKCE "
+                       "prove the exchange); the consent, grant and client routes take a person and ask AuthzService "
+                       "themselves (editor to approve, admin to list or revoke every grant, a platform client admin to "
+                       "register clients); it reads no tenant resource",
     "AgUiService": "the AG-UI entry points ask require_access in the handler (test_every_agui_handler_asks_the_policy)",
     "AgUiWorkflowService": "the AG-UI workflow entry points ask require_access in the handler (same test)",
 }
@@ -231,7 +235,7 @@ def _outside_call_service(node: ast.AST) -> set[str]:
 
 
 # Helpers of the MCP package that go through call_service themselves (checked below).
-MCP_SERVICE_HELPERS = {"tenant_run", "wait_for_run", "run_report"}
+MCP_SERVICE_HELPERS = {"tenant_run", "wait_for_run", "run_report", "resolve_resource"}
 
 
 def test_the_mcp_helpers_go_through_call_service():

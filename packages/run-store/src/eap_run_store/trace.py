@@ -709,6 +709,7 @@ _MARKER_EVENTS = frozenset(
 )
 AGENT_TOOL_ATTRIBUTES = ("agent_id", "version", "child_run_id", "depth", "timeout_seconds")
 WORKING_MEMORY_ATTRIBUTES = ("tool_call_id", "scope", "format", "version", "changed_keys", "other_changed_keys", "redacted")
+SHARED_MEMORY_ATTRIBUTES = ("tool_call_id", "scope", "action", "store_id", "record_id", "superseded_id", "redacted")
 _EMBED_STAGE_KINDS = {"recall": "memory_recall", "index": "memory_index"}
 
 _RUN_STATUS = {"completed": "ok", "skipped": "ok", "failed": "error", "needs_attention": "error"}
@@ -1304,7 +1305,7 @@ class _Builder:
         failed = data.get("status") == "failed" or key.endswith(":failed")
         parent = run_span
         parts = key.split(":")
-        if kind == "embedding" and len(parts) >= 3 and parts[1] == "retrieve":
+        if kind == "embedding" and len(parts) >= 3 and parts[1] in ("retrieve", "shared"):
             candidate = f"{rid}:tool:{parts[2]}"
             parent = candidate if candidate in self.ids else run_span
         attrs: dict[str, Any] = {"event_key": key}
@@ -1338,16 +1339,19 @@ class _Builder:
         self.add(f"{rid}:{key}", run_span, "ingest", str(phase or key), event["ts"], event["ts"], "ok", attrs)
 
     def _memory(self, rd: RunData, event: dict[str, Any], previous: dict[str, Any] | None, run_span: str) -> None:
-        """`memory_updated` / `memory_observe_failed`: working memory (`memory:wm:{call}`, under its
-        tool call) or the observer / reflector (`memory:observe|reflect:{turn}[:failed]`)."""
+        """`memory_updated` / `memory_observe_failed`: working memory (`memory:wm:{call}`) or a shared memory write
+        (`memory:shared:{call}`), each under its tool call, or the observer / reflector
+        (`memory:observe|reflect:{turn}[:failed]`)."""
         rid = rd.run["id"]
         key, data = event["event_key"], event.get("data") or {}
         parts = key.split(":")
-        if len(parts) >= 3 and parts[1] == "wm":
+        if len(parts) >= 3 and parts[1] in ("wm", "shared"):
             parent = f"{rid}:tool:{parts[2]}"
-            attrs = {"event_key": key, **{k: data[k] for k in WORKING_MEMORY_ATTRIBUTES if k in data}}
+            allowed, name = ((WORKING_MEMORY_ATTRIBUTES, "working memory") if parts[1] == "wm"
+                             else (SHARED_MEMORY_ATTRIBUTES, "shared memory"))
+            attrs = {"event_key": key, **{k: data[k] for k in allowed if k in data}}
             self.add(
-                f"{rid}:{key}", parent if parent in self.ids else run_span, "working_memory", "working memory",
+                f"{rid}:{key}", parent if parent in self.ids else run_span, "working_memory", name,
                 event["ts"], event["ts"], "ok", attrs,
             )
             return

@@ -140,19 +140,25 @@ class LokiEntry:
 
 
 class LogSource(Protocol):
-    def query_range(self, query: str, *, start_ns: int, end_ns: int, limit: int) -> list[LokiEntry]: ...
+    """`direction` is passed only to ask for the oldest entries ("forward"); the default is the newest."""
+
+    def query_range(
+        self, query: str, *, start_ns: int, end_ns: int, limit: int, direction: str = "backward"
+    ) -> list[LokiEntry]: ...
 
 
 @dataclass(frozen=True)
 class LokiClient:
-    """Loki's query_range over plain HTTP (stdlib), newest entries first."""
+    """Loki's query_range over plain HTTP (stdlib), newest entries first unless asked forward."""
 
     base_url: str
     timeout_seconds: float = LOKI_TIMEOUT_SECONDS
 
-    def query_range(self, query: str, *, start_ns: int, end_ns: int, limit: int) -> list[LokiEntry]:
+    def query_range(
+        self, query: str, *, start_ns: int, end_ns: int, limit: int, direction: str = "backward"
+    ) -> list[LokiEntry]:
         params = urllib.parse.urlencode(
-            {"query": query, "start": str(start_ns), "end": str(end_ns), "limit": str(limit), "direction": "backward"}
+            {"query": query, "start": str(start_ns), "end": str(end_ns), "limit": str(limit), "direction": direction}
         )
         url = f"{self.base_url.rstrip('/')}/loki/api/v1/query_range?{params}"
         request = urllib.request.Request(url, headers={"Accept": "application/json"})
@@ -335,8 +341,10 @@ class LogService(AccessBound):
         from_: datetime | None,
         to: datetime | None,
         limit: int,
+        oldest_first: bool = False,
     ) -> dict[str, Any]:
-        """The tenant's log records, newest first, with the window actually searched (see GET /logs)."""
+        """The tenant's log records, newest first (`oldest_first`: the window's first `limit`, in time order), with the
+        window actually searched (see GET /logs)."""
         run_store = self.run_store
         db = self.db
         run = None
@@ -410,7 +418,8 @@ class LogService(AccessBound):
         if not slots.try_acquire():
             raise Unavailable(BUSY)
         try:
-            entries = source.query_range(query, start_ns=_ns(start), end_ns=_ns(end), limit=limit)
+            direction = {"direction": "forward"} if oldest_first else {}
+            entries = source.query_range(query, start_ns=_ns(start), end_ns=_ns(end), limit=limit, **direction)
         except LokiUnavailable as exc:
             log_failure(log, "log search: loki unavailable", exc, code="loki_unavailable", tenant_id=tenant_id)
             raise Unavailable(UNAVAILABLE) from None
@@ -429,7 +438,7 @@ class LogService(AccessBound):
             and (run_text is None or e.labels.get(RUN_LABEL) == run_text)
             and (allowed_runs is None or e.labels.get(RUN_LABEL) in allowed_runs)
         ]
-        entries.sort(key=lambda e: e.ts_ns, reverse=True)
+        entries.sort(key=lambda e: e.ts_ns, reverse=not oldest_first)
         return {
             "items": [_item(e) for e in entries[:limit]],
             "from": start.isoformat(),

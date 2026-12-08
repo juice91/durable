@@ -6,6 +6,7 @@ import { useAccount } from "@/components/account/useAccount";
 import { Badge } from "@/components/ui/Badge";
 import { accountLinks, formatUntil, roleMeaning, signInMethod } from "@/lib/account";
 import { actorLabel, EMPTY_AUDIT_FILTERS, listAudit, type AuditRow } from "@/lib/audit";
+import { ConnectedApps } from "./ConnectedApps";
 import { PersonalApiKeys } from "./PersonalApiKeys";
 import { displayName, providerLabel, rolesEnforced, type IamCapabilities } from "@/lib/iam";
 
@@ -82,7 +83,7 @@ function RecentActivity() {
   );
 }
 
-/** Settings → Profile: who you are, your roles, this session, the account pages, your recent activity and your personal API keys. */
+/** Settings → Profile: who you are, your roles, this session, the account pages, your recent activity, your personal API keys and the apps you connected. */
 export function ProfileSection() {
   const { me, caps, picture, expiresAt } = useAccount();
   if (!me) return <p role="status" className="text-label text-muted-foreground">Loading your profile…</p>;
@@ -141,6 +142,7 @@ export function ProfileSection() {
       ) : null}
       <RecentActivity />
       <PersonalApiKeys me={me} />
+      <ConnectedApps />
     </div>
   );
 }

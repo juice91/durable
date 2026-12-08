@@ -211,6 +211,14 @@ def lock_agent(db: Session, tenant_id: str, agent_id: uuid.UUID | str) -> AgentM
     return agent
 
 
+def finished_for_good(run: dict[str, Any]) -> bool:
+    """True when the recorded run's outcome is final, so a retry must not hand it to the worker again. Enqueuing its id
+    attaches to its workflow only while that workflow's history exists; once it is deleted
+    (EAP_DBOS_HISTORY_RETENTION_DAYS) the same enqueue would start a new workflow and run the run a second time.
+    A run left failed by a hand-off is not final: that is what a retry heals."""
+    return run["status"] in TERMINAL_RUN_STATUSES and run["error"] != ENQUEUE_FAILED_ERROR
+
+
 def launch_recorded_run(
     db: Session, launcher: RunLauncher, run_store: RunStore, tenant_id: str, run: dict[str, Any], created: bool
 ) -> dict[str, Any]:
@@ -229,6 +237,7 @@ def launch_recorded_run(
     and enqueues again. If DBOS did accept the enqueue that raised, the workflow runs anyway and
     its start step (mark_running) clears that error. A conversation turn is only re-queued while it
     is the latest turn: once a later turn has started, the retry is a `Conflict`.
+    A finished run is only answered (`finished_for_good`).
     """
     db.commit()  # the run is recorded: the row is visible to the worker, and its locks and connection are released
     run_id = uuid.UUID(str(run["id"]))
@@ -237,6 +246,8 @@ def launch_recorded_run(
         current = run_store.get_run(tenant_id, run_id) or run
         if current["status"] == "failed" and current["error"] == ENQUEUE_FAILED_ERROR:
             raise Conflict(TURN_SUPERSEDED)
+    if not owns_handoff and finished_for_good(run):
+        return run
     if run.get("draft_spec") is not None:
         # A draft test run: always its recorded snapshot, never the live draft (P0.8).
         spec, handoff_version = run["draft_spec"], DRAFT_HANDOFF_VERSION

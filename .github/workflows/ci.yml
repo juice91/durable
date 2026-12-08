@@ -159,6 +159,7 @@ jobs:
           packages/agent-runtime/runtime_tests
           packages/kb-sources/kb_sources_tests
           packages/inbound-auth/inbound_tests
+          packages/oauth-server/oauth_server_tests
           packages/connected-accounts/connected_accounts_tests
           packages/knowledge/knowledge_tests
           packages/observability/tests

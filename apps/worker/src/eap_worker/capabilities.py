@@ -26,6 +26,10 @@ it first runs the response's UNGATED tool calls as usual, then collects the gate
 them to `handle_deferred_tool_calls`; no gated call runs before every call of the batch is decided. That hook performs the durable wait inside
 the run (the DBOS workflow waits; the run is never ended and resumed):
 
+    eap.tool_approval_preflight        (behind the patch `approval-preflight`, only with an architect.* call) which
+                                       calls would be refused if they ran now (a dry run of the real operation):
+                                       those raise no card and are not waited for; the model reads the tool error
+                                       `would_be_refused` (eap_schemas.approvals.refused_tool_message)
     eap.tool_approval_begin            per gated call, in response order: the batch's one deadline
                                        (computed by the first call's step; a replay reuses it), the `tool_approval_waiting` event
                                        (`tool:{id}:approval:waiting`, data {tool_call_id, tool_name,
@@ -89,7 +93,14 @@ from eap_run_store import AgentSupervisionStore
 from eap_run_store.approvals import decision_event_key, tool_approval_topic
 from eap_schemas import settings as platform_settings
 from eap_schemas import AgentSpec, approval_required_tool_names
-from eap_schemas.approvals import DEFAULT_APPROVAL_TIMEOUT_HOURS, EVAL_DENIED_MESSAGE, TIMED_OUT_MESSAGE, denial_message
+from eap_schemas.approvals import (
+    DEFAULT_APPROVAL_TIMEOUT_HOURS,
+    EVAL_DENIED_MESSAGE,
+    TIMED_OUT_MESSAGE,
+    WOULD_BE_REFUSED,
+    denial_message,
+    refused_tool_message,
+)
 from eap_schemas.architect import CONTROL_TOOL_PREFIX
 from eap_schemas.http_request import http_request_secret_names
 from eap_schemas.supervision import WORKFLOW_MANAGEMENT_TOOL_PREFIX
@@ -97,11 +108,16 @@ from eap_worker.db_retry import DB_STEP_RETRY
 from eap_worker import run_queue
 from eap_worker.grants import denial_for_secrets
 from eap_worker.guarded_call import secrets_needing_approval
+from eap_worker.preflight import Preflight
 from eap_worker.workflow_management import assess_step, gated_action
 from eap_schemas.tools import HTTP_REQUEST_TOOL_ID, UNSAFE_TOOL_IDS, builtin_tool_name
 from eap_schemas.output import MAX_OUTPUT_ERROR_BYTES, MAX_OUTPUT_ERRORS, OUTPUT_TOOL_NAME
 from eap_worker.crash import crash_point
 from eap_worker.runtime import get_runtime
+
+ARCHITECT_TOOL_PREFIX = "architect."
+# Workflow patch marker: a run recorded before the preflight step raises its cards as it recorded.
+APPROVAL_PREFLIGHT_PATCH = "approval-preflight"
 
 # The first line of the retry message the model gets for a schema-invalid candidate.
 RETRY_HEADING = "The output does not match the required JSON schema. Fix these errors and answer again:"
@@ -425,6 +441,34 @@ def _approval_summary(call: ToolCallPart) -> str | None:
         return None
 
 
+def _preflight(tenant_id: str, data: dict[str, Any]) -> Preflight | None:
+    """The preflight of an Architect gated call (a dry run of the real operation, reading the database: call it
+    inside a step), or None for any other tool or when it cannot run at all."""
+    from eap_worker.runtime import get_runtime
+
+    rt = get_runtime()
+    tool_id = rt.registry.tool_id_for_name(str(data.get("tool_name", "")))
+    if tool_id is None or not tool_id.startswith(ARCHITECT_TOOL_PREFIX):
+        return None
+    try:
+        from eap_worker.architect_tools import approval_preflight
+
+        args = data.get("args")
+        return approval_preflight(rt.engine, tenant_id, tool_id, args if isinstance(args, dict) else {})
+    except Exception:  # noqa: BLE001 - a preflight that cannot run never fails the run: the card is raised
+        return None
+
+
+def _card_facts(tenant_id: str, data: dict[str, Any], run_id: str | None = None) -> dict[str, Any]:
+    """What the waiting event of a gated call adds to its payload: the facts-based `summary` and, for a card raised
+    for a call that would be refused (the draft changed since the preflight step, or a run recorded before it),
+    `refusal` `{code, message, fix}`."""
+    if (found := _preflight(tenant_id, data)) is not None:
+        return {"summary": found.summary, **({"refusal": found.refusal} if found.refusal else {})}
+    summary = _enriched_summary(tenant_id, data, run_id)
+    return {} if summary is None else {"summary": summary}
+
+
 def _enriched_summary(tenant_id: str, data: dict[str, Any], run_id: str | None = None) -> str | None:
     """The Architect's gated tools (and its control-plane run start) word their approval card with facts read from the database (publish
     warnings, versions, referencing workflows, schedules). The registry summariser is pure and has no
@@ -457,15 +501,42 @@ def _enriched_summary(tenant_id: str, data: dict[str, Any], run_id: str | None =
             return sync_summary_text(rt.engine, tenant_id, args if isinstance(args, dict) else {})
         except Exception:  # noqa: BLE001 - a summary is a courtesy, never a reason to fail the run
             return None
-    if tool_id is None or not tool_id.startswith("architect."):
-        return None
-    try:
-        from eap_worker.architect_tools import approval_summary_text
+    found = _preflight(tenant_id, data)
+    return None if found is None else found.summary
 
-        args = data.get("args")
-        return approval_summary_text(rt.engine, tenant_id, tool_id, args if isinstance(args, dict) else {})
-    except Exception:  # noqa: BLE001 - a summary is a courtesy, never a reason to fail the run
-        return None
+
+@DBOS.step(name="eap.tool_approval_preflight", **DB_STEP_RETRY)
+async def tool_approval_preflight_step(tenant_id: str, calls: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """`{tool_call_id: refusal}` of the batch's calls `{tool_call_id, tool_name, args}` that would be refused if
+    they ran now (`_preflight`); the others are not listed. It writes nothing."""
+
+    def work() -> dict[str, dict[str, str]]:
+        found = {call["tool_call_id"]: _preflight(tenant_id, call) for call in calls}
+        return {call_id: f.refusal for call_id, f in found.items() if f is not None and f.refusal is not None}
+
+    return await asyncio.to_thread(work)
+
+
+async def _without_refused(
+    tenant_id: str, waiting: list[ToolCallPart], decisions: dict[str, dict[str, Any]]
+) -> list[ToolCallPart]:
+    """The calls of `waiting` a person is to be asked about: those that would be refused anyway are settled in
+    `decisions` instead (no card, no inbox row), so the model reads why at once. Workflow code; a run recorded
+    before this check asks about all of them (the patch marker)."""
+    from eap_worker.runtime import get_runtime
+
+    registry = get_runtime().registry
+    checked = [
+        {"tool_call_id": c.tool_call_id, "tool_name": c.tool_name, "args": _call_args(c)}
+        for c in waiting
+        if str(registry.tool_id_for_name(c.tool_name) or "").startswith(ARCHITECT_TOOL_PREFIX)
+    ]
+    if not checked or not await DBOS.patch_async(APPROVAL_PREFLIGHT_PATCH):
+        return waiting
+    refusals = await tool_approval_preflight_step(tenant_id, checked)
+    for call_id, refusal in refusals.items():
+        decisions[call_id] = {"type": WOULD_BE_REFUSED, "data": refusal}
+    return [c for c in waiting if c.tool_call_id not in refusals]
 
 
 @DBOS.step(name="eap.tool_approval_begin", **DB_STEP_RETRY)
@@ -501,8 +572,7 @@ async def tool_approval_begin_step(
                 return {"deadline": None, "duplicate": True}
         deadline = batch_deadline if batch_deadline is not None else time.time() + timeout_seconds
         payload = {**data, "deadline": datetime.fromtimestamp(deadline, tz=timezone.utc).isoformat()}
-        if (facts := _enriched_summary(tenant_id, data, run_id)) is not None:
-            payload["summary"] = facts
+        payload.update(_card_facts(tenant_id, data, run_id))
         event, _created = rt.event_log.append_approval_waiting(tenant_id, run_id, "tool", tool_call_id, payload)
         crash_point("after_event_write", event_key=key)
         stored = event.data.get("deadline") if isinstance(event.data, dict) else None
@@ -571,6 +641,8 @@ def _result_for(decision: dict[str, Any] | None) -> ToolApproved | ToolDenied:
             return ToolDenied(DUPLICATE_ID_MESSAGE)
         comment = data.get("comment")
         return ToolDenied(denial_message(comment if isinstance(comment, str) else None))
+    if kind == WOULD_BE_REFUSED:  # no person was asked (a tool result cannot be "failed" for a deferred call)
+        return ToolDenied(refused_tool_message(data))
     return ToolDenied(TIMED_OUT_MESSAGE)
 
 
@@ -607,6 +679,8 @@ async def wait_for_tool_approvals(
         await tool_approval_deny_step(run_id, tenant_id, call.tool_call_id, data)
         decisions[call.tool_call_id] = {"type": "tool_denied", "data": data}
 
+    if waiting:
+        waiting = await _without_refused(tenant_id, waiting, decisions)
     if waiting:
         timeout_seconds = timeout_hours * settings.hour_seconds
         batch = [c.tool_call_id for c in waiting]
@@ -863,6 +937,7 @@ __all__ = [
     "tool_approval_begin_step",
     "tool_approval_decisions_step",
     "tool_approval_deny_step",
+    "tool_approval_preflight_step",
     "wait_for_tool_approvals",
     "error_paths",
     "output_type_for",

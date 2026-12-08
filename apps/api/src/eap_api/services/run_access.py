@@ -5,8 +5,11 @@ run; checking the parent directly is the same decision. Shared by the run, trace
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any
+
+from eap_schemas.tools import SHARED_MEMORY_SEARCH_TOOL_ID
 
 from eap_api.services.access import Access
 
@@ -15,8 +18,8 @@ def authorize_run(access: Access | None, run_store: Any, run: dict[str, Any], ac
     """Return when the caller may `action` the run, else NotFound / Forbidden (Access.require).
 
     A workflow run answers for its workflow, an agent (or eval) run for its agent, a child run for the top-level run it
-    belongs to; a knowledge-base run for its knowledge base. Any other run (a direct tool run) is tenant data: `read`
-    on the tenant."""
+    belongs to; a knowledge-base run for its knowledge base; a shared memory recall for its store. Any other run (a
+    direct tool run) is tenant data: `read` on the tenant."""
     if access is None:
         return
     for _ in range(3):  # runs nest two levels; the bound keeps a corrupt chain from looping
@@ -35,4 +38,15 @@ def authorize_run(access: Access | None, run_store: Any, run: dict[str, Any], ac
         return access.require(action, "agent", str(run["agent_id"]))
     if run.get("knowledge_base_id") is not None:
         return access.require("read" if action == "read" else "edit", "knowledge_base", str(run["knowledge_base_id"]))
+    if run.get("tool_id") == SHARED_MEMORY_SEARCH_TOOL_ID and (store_id := _searched_store(run)) is not None:
+        return access.require("read" if action == "read" else "edit", "memory_store", store_id)
     access.require("read", "tenant", None)
+
+
+def _searched_store(run: dict[str, Any]) -> str | None:
+    """The store a `memory.search` tool run recalls from (its recorded input)."""
+    try:
+        found = json.loads(run.get("input") or "")["store_id"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return found if isinstance(found, str) else None

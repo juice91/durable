@@ -109,6 +109,7 @@ generated:
   - kb.
   - knowledge.
   - knowledge_search
+  - memory.
   - platform.
   - process.
   - retrieve
@@ -218,9 +219,11 @@ generated:
     - loop
     - approval
     - input
+    - mcp_tool
     platform:
     - agent
     - tool
+    - mcp_tool
     - workflow
     - branch
     - parallel
@@ -422,6 +425,11 @@ generated:
     side_effect: true
     writable_by_architect: false
   - id: knowledge.search
+    requires_approval: false
+    scope: platform_only
+    side_effect: false
+    writable_by_architect: false
+  - id: memory.search
     requires_approval: false
     scope: platform_only
     side_effect: false

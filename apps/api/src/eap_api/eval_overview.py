@@ -1,4 +1,4 @@
-"""Tenant-wide eval overview queries (the Studio Datasets, Scorers and Experiments pages).
+"""Tenant-wide eval overview queries (the Studio Test suites, Scorers and Test runs pages).
 
 The agent-scoped eval routes (`eap_api.routes.evals`) list one agent's suites and runs. These read
 across every agent of the tenant, always filtered by `tenant_id`:

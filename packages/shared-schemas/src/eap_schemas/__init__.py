@@ -88,6 +88,7 @@ from eap_schemas.workflow_scope import (
 )
 from eap_schemas.tools import (
     RESERVED_TOOL_NAMES,
+    SHARED_MEMORY_TOOL_NAMES,
     RETRIEVE_TOOL_NAME,
     TOOL_DECLARATIONS,
     UPDATE_WORKING_MEMORY_TOOL_NAME,
@@ -123,6 +124,7 @@ __all__ = (
     "MemoryConfig",
     "ObservationalMemoryConfig",
     "RESERVED_TOOL_NAMES",
+    "SHARED_MEMORY_TOOL_NAMES",
     "SemanticRecallConfig",
     "WorkingMemoryConfig",
     "WorkingMemoryInvalid",
@@ -321,8 +323,8 @@ class AgentSpec(BaseModel):
     @model_validator(mode="after")
     def check_knowledge_and_memory(self):
         """Unique knowledge bases; no tool takes the name of a platform tool the spec turns on:
-        `retrieve` with knowledge bases, `update_working_memory` with memory, `final_result` with
-        `output`.
+        `retrieve` with knowledge bases, `update_working_memory` with memory, the shared memory
+        tools with `memory.shared`, `final_result` with `output`.
 
         Reserved per feature, so no stored spec can stop validating. Publish (RM.11) checks
         `reserved_tool_name_conflicts` (all three names) for every spec.
@@ -333,6 +335,8 @@ class AgentSpec(BaseModel):
             active.add(RETRIEVE_TOOL_NAME)
         if self.memory is not None:
             active.add(UPDATE_WORKING_MEMORY_TOOL_NAME)
+            if self.memory.shared:
+                active |= SHARED_MEMORY_TOOL_NAMES
         if self.output is not None:
             active.add(OUTPUT_TOOL_NAME)
         conflicts = [name for name in reserved_tool_name_conflicts(self) if name in active]

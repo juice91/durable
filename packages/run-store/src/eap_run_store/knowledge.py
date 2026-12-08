@@ -133,7 +133,8 @@ MIN_EF_SEARCH = 40
 # Iterative HNSW scans stop after this many visited tuples (pgvector's default, set explicitly so the
 # bound is ours). The index is shared by every tenant and knowledge base of a dimension, so a small
 # knowledge base whose chunks lie behind many nearer foreign rows can exhaust it with fewer than
-# top_k hits: the exact-search fallback below covers that case.
+# top_k hits: the exact-search fallback below covers that case. Semantic recall (memory.py) sets the
+# same bound.
 HNSW_MAX_SCAN_TUPLES = 20_000
 # Exact-search fallback: when the ANN query returns fewer than top_k rows and the attached knowledge
 # bases' active generations hold at most this many chunks (and more than were returned), the search
@@ -2745,10 +2746,12 @@ class KnowledgeStore:
         set for this transaction only.
 
         Exact-search fallback: the HNSW index is shared by every tenant, so a small knowledge base
-        behind many nearer foreign rows can exhaust the scan with fewer than top_k rows. Then, when
-        those knowledge bases' active chunks number at most EXACT_SEARCH_MAX_CHUNKS
-        (EAP_KB_EXACT_SEARCH_MAX_CHUNKS) and more than were returned, the same query runs again,
-        exactly (no index), in the same transaction. Larger knowledge bases keep the ANN result.
+        behind many nearer foreign rows can exhaust the scan with fewer than top_k rows, and chunks
+        behind many identical (or deleted, not yet vacuumed) vectors can be unreachable in the graph
+        at any scan limit. Then, when those knowledge bases' active chunks number at most
+        EXACT_SEARCH_MAX_CHUNKS (EAP_KB_EXACT_SEARCH_MAX_CHUNKS) and more than were returned, the
+        same query runs again, exactly (no index), in the same transaction. Larger knowledge bases
+        keep the ANN result.
 
         Knowledge bases of another tenant, deleted ones, and ones under another embedding model
         give no rows (use existing_knowledge_base_ids for the "no longer exists" error). Raises

@@ -40,6 +40,7 @@ This lists the settings declared in the registry. Variables the code reads that 
 | Variable | Read by | Default | Value | Purpose |
 | --- | --- | --- | --- | --- |
 | `EAP_MAX_HISTORY_BYTES` | worker | `1000000` | a whole number, 0 or more | Conversation history given to a turn; the oldest whole turns are left out beyond it. |
+| `EAP_WORKFLOW_HISTORY_SCRUB_TICK` | worker | `*/30 * * * * *` | a string | How often the recorded scrubs of forgotten text in the workflow history are carried out (a cron, seconds first); `off` stops them, and the rows wait. |
 
 ### Knowledge bases
 
@@ -53,6 +54,13 @@ This lists the settings declared in the registry. Variables the code reads that 
 | --- | --- | --- | --- | --- |
 | `EAP_MCP_IDLE_MINUTES` | API, worker | `30` | a whole number from 1 to 10080 | A managed server unused this long is stopped. The API reports it to Studio, so set it for both processes. |
 | `EAP_MCP_RUNTIME_SWEEP_SCHEDULE` | API, worker | `0 * * * * *` | a string | How often idle managed servers are stopped (a cron, seconds first); `off` turns idle stop off. Set it for both processes: the API tells Studio whether idle stop is on. |
+
+### Identity and access
+
+| Variable | Read by | Default | Value | Purpose |
+| --- | --- | --- | --- | --- |
+| `EAP_IAM_LINK_OUTBOX_TICK` | worker | `*/5 * * * * *` | a string | How often the links and unlinks the database recorded for created and deleted resources are delivered to the policy engine (a cron, seconds first); `off` turns delivery off, and the rows wait. Under a policy that keeps no links (`openaccess`) they are only removed. |
+| `EAP_IAM_LINK_RECONCILE_SCHEDULE` | worker | `0 40 * * * *` | a string | How often the links missing in the policy engine are added (a cron, seconds first; also once at worker start); `off` turns it off. No effect under a policy that keeps no links (`openaccess`). |
 
 ## Development and tests only
 

@@ -33,6 +33,11 @@
   `side_effects.complete` of the `{run_id}:{step_id}` reservation). Recovery then ends the run in
   `needs_attention` without calling the tool again; a read-only tool is simply called again.
   Filtered by `EAP_CRASH_EVENT_KEY` against `step:{step_id}:call`.
+- `before_mcp_tool_call` / `after_mcp_tool_call`: inside a workflow `mcp_tool` step's
+  `eap.workflow_mcp_call` step (eap_worker.workflow_mcp): after the side-effect reservation and before
+  the request / after the server answered and before the reservation is completed. Recovery ends the
+  run in `needs_attention` without calling the tool; a read-only tool (no reservation) is simply
+  called again. Filtered by `EAP_CRASH_EVENT_KEY` against `step:{step_id}:call`.
 - `after_child_run_insert`: inside a workflow agent step's `eap.workflow_resolve_agent` step,
   right after the child agent run row is inserted (naming the resolved agent version) and before
   the step's result is checkpointed. Recovery re-runs the step, finds the row and reuses ITS
@@ -195,6 +200,8 @@ CRASH_POINTS = frozenset(
         "after_event_write",
         "workflow_mid_step",
         "after_workflow_tool_call",
+        "before_mcp_tool_call",
+        "after_mcp_tool_call",
         "workflow_waiting",
         "foreach_refill",
         "after_child_run_insert",

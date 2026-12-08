@@ -132,7 +132,7 @@ def start_workflow_run(
     never the input), a non-finite number anywhere in the input (NaN, Infinity), input over 32 KiB as JSON, or the version points at something this tenant
     can no longer run (an agent gone, a tool no longer allowed); 409 `run_id` already used by a
     different request. A retry with the same `run_id`, input and version answers 202 again and
-    re-enqueues (DBOS attaches it to the existing workflow). A failed hand-off answers 503 and marks
+    re-enqueues (DBOS attaches it to the existing workflow; a finished run is only answered). A failed hand-off answers 503 and marks
     the run failed with ENQUEUE_FAILED_ERROR (if still queued); the same retry re-queues it.
     """
     started = service.start(

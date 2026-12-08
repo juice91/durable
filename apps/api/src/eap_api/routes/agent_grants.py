@@ -1,7 +1,8 @@
 """Agent-bound grants: the Access section of an agent and of a workflow (docs/iam.md, "Agent and workflow grants").
 
-- GET    /agents/{id}/access                    the MCP servers and secrets the agent may use (whoever may read it)
-- POST   /agents/{id}/grants                    body {kind: mcp_server|secret, name}: grant (admin only); 200 the grant
+- GET    /agents/{id}/access                    the MCP servers, secrets and memory stores the agent may use
+- POST   /agents/{id}/grants                    body {kind: mcp_server|secret|memory_store, name, access?}: grant
+                                                (admin only); 200 the grant. A memory store: access read|write
 - DELETE /agents/{id}/grants?kind=&name=        revoke (admin only); 204
 - GET    /agents/{id}/publish-grants            what publishing the draft would newly grant, and whether the caller may approve
 - the same four under /workflows/{id}
@@ -27,7 +28,7 @@ router = APIRouter(
     responses={401: {"model": ErrorDetail}, 403: {"model": ErrorDetail}, 404: {"model": ErrorDetail}, 409: {"model": ErrorDetail}, 503: {"model": ErrorDetail}},
 )
 PrincipalDep = Annotated[Principal, Depends(current_principal)]
-Kind = Literal["mcp_server", "secret"]
+Kind = Literal["mcp_server", "secret", "memory_store"]
 
 
 class GrantBody(BaseModel):
@@ -36,6 +37,8 @@ class GrantBody(BaseModel):
     kind: Kind
     name: str = Field(min_length=1, max_length=200)
     reason: str | None = Field(default=None, max_length=200)
+    # A memory store only: `read` (the default) or `write` (which includes reading). Agents only.
+    access: Literal["read", "write"] | None = None
 
 
 @router.get("/agents/{agent_id}/access")
@@ -46,7 +49,9 @@ def get_agent_access(agent_id: uuid.UUID, principal: PrincipalDep, service: Agen
 @router.post("/agents/{agent_id}/grants")
 def add_agent_grant(agent_id: uuid.UUID, body: GrantBody, principal: PrincipalDep, service: AgentServiceDep) -> dict:
     service.access_status(principal.tenant_id, agent_id)  # the agent must exist and be readable
-    return service.access_grants(principal.tenant_id).grant("agent", str(agent_id), body.kind, body.name, body.reason)
+    return service.access_grants(principal.tenant_id).grant(
+        "agent", str(agent_id), body.kind, body.name, body.reason, body.access
+    )
 
 
 @router.delete("/agents/{agent_id}/grants", status_code=status.HTTP_204_NO_CONTENT)
@@ -71,7 +76,7 @@ def get_workflow_access(workflow_id: uuid.UUID, principal: PrincipalDep, service
 @router.post("/workflows/{workflow_id}/grants")
 def add_workflow_grant(workflow_id: uuid.UUID, body: GrantBody, principal: PrincipalDep, service: WorkflowServiceDep) -> dict:
     service.access_status(principal.tenant_id, str(workflow_id))
-    return service.access_grants().grant("workflow", str(workflow_id), body.kind, body.name, body.reason)
+    return service.access_grants().grant("workflow", str(workflow_id), body.kind, body.name, body.reason, body.access)
 
 
 @router.delete("/workflows/{workflow_id}/grants", status_code=status.HTTP_204_NO_CONTENT)

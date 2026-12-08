@@ -676,8 +676,8 @@ def test_workflow_drafter_schema_and_filter_are_pure():
     assert schema == workflow_drafter_output_schema() and "pattern" not in json.dumps(schema)
     step = schema["properties"]["steps"]["items"]  # flat: the output subset has no unions
     assert step["properties"]["kind"]["enum"] == [
-        "agent", "parallel", "tool", "sleep", "foreach", "loop", "approval", "input", "todo"]
-    assert {"agent", "prompt", "tool", "params", "branches", "duration", "until"} <= set(step["properties"])
+        "agent", "parallel", "tool", "mcp_tool", "sleep", "foreach", "loop", "approval", "input", "todo"]
+    assert {"agent", "prompt", "tool", "server", "params", "branches", "duration", "until"} <= set(step["properties"])
     assert "anyOf" not in json.dumps(schema) and schema["properties"]["steps"]["maxItems"] == 8
     flat = {"name": "F", "assumptions": [], "steps": [
         {"kind": "agent", "id": "a", "agent": "xa", "prompt": "p", "tool": None, "params": {}, "branches": []},

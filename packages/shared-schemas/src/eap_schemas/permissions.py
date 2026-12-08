@@ -40,6 +40,11 @@ class WorkflowPermission(OmitNoneModel):
     version: int | None = Field(default=None, ge=1)
 
 
+class MemoryStorePermission(OmitNoneModel):
+    store_id: str = Field(min_length=1, max_length=64)
+    mode: Literal["read", "read_write"] = "read"
+
+
 class Permissions(OmitNoneModel):
     secrets: tuple[str, ...] = Field(default=(), max_length=MAX_ENTRIES)
     knowledge_bases: tuple[str, ...] = Field(default=(), max_length=MAX_ENTRIES)
@@ -48,6 +53,7 @@ class Permissions(OmitNoneModel):
     agents: tuple[AgentPermission, ...] = Field(default=(), max_length=MAX_ENTRIES)
     workflows: tuple[WorkflowPermission, ...] = Field(default=(), max_length=MAX_ENTRIES)
     tools: tuple[str, ...] = Field(default=(), max_length=MAX_ENTRIES)
+    memory_stores: tuple[MemoryStorePermission, ...] = Field(default=(), max_length=MAX_ENTRIES)
 
     @model_serializer(mode="wrap")
     def _omit_empty(self, handler):
@@ -118,6 +124,7 @@ def implied_permissions(spec: dict[str, Any], kind: Literal["agent", "workflow"]
     workflows: dict[tuple[str, int | None], None] = {}
     tools: list[str] = []
     dynamic: list[str] = []
+    stores: dict[str, str] = {}
 
     def add_tool(name: Any) -> None:
         if isinstance(name, str) and name not in tools:
@@ -138,6 +145,10 @@ def implied_permissions(spec: dict[str, Any], kind: Literal["agent", "workflow"]
             if isinstance(ref, dict) and isinstance(ref.get("agent_id"), str):
                 version = ref.get("version")
                 agents[(ref["agent_id"], version if isinstance(version, int) and not isinstance(version, bool) else None)] = None
+        memory = spec.get("memory")
+        for ref in (memory.get("shared") if isinstance(memory, dict) else None) or []:
+            if isinstance(ref, dict) and isinstance(ref.get("store_id"), str):
+                stores[ref["store_id"]] = "read_write" if ref.get("mode") == "read_write" else "read"
         for ref in spec.get("workflow_tools") or []:
             if isinstance(ref, dict) and isinstance(ref.get("workflow_id"), str):
                 version = ref.get("version")
@@ -152,6 +163,11 @@ def implied_permissions(spec: dict[str, Any], kind: Literal["agent", "workflow"]
                     agents[(agent_id, version if isinstance(version, int) and not isinstance(version, bool) else None)] = None
                 elif agent_id is not None:
                     dynamic.append(f"{path}.agent_id")
+            elif step_type == "mcp_tool":
+                if isinstance(step.get("server"), str):
+                    bucket = mcp.setdefault(step["server"], [])
+                    if isinstance(step.get("tool"), str) and step["tool"] not in bucket:
+                        bucket.append(step["tool"])
             elif step_type == "tool":
                 tool_id = step.get("tool_id")
                 add_tool(tool_id)
@@ -185,21 +201,24 @@ def implied_permissions(spec: dict[str, Any], kind: Literal["agent", "workflow"]
         agents=tuple(AgentPermission(agent_id=a, version=v) for a, v in agents),
         workflows=tuple(WorkflowPermission(workflow_id=w, version=v) for w, v in workflows),
         tools=tuple(tools),
+        memory_stores=tuple(MemoryStorePermission(store_id=s, mode=m) for s, m in sorted(stores.items())),
     )
     return ImpliedReport(permissions=permissions, dynamic=bool(dynamic), dynamic_paths=tuple(dynamic))
 
 
 @dataclass(frozen=True)
 class GrantUses:
-    """What a spec uses that an admin must authorise (agent-bound grants): MCP servers by name and literal `secret:`
-    names. `dynamic` is true when some reference is computed at run time (only the static part is listed)."""
+    """What a spec uses that an admin must authorise (agent-bound grants): MCP servers by name, literal `secret:`
+    names and an agent's shared memory stores as (store id, mode). `dynamic` is true when some reference is computed
+    at run time (only the static part is listed)."""
 
     mcp_servers: tuple[str, ...] = ()
     secrets: tuple[str, ...] = ()
     dynamic: bool = False
+    memory_stores: tuple[tuple[str, str], ...] = ()
 
     def __bool__(self) -> bool:
-        return bool(self.mcp_servers or self.secrets)
+        return bool(self.mcp_servers or self.secrets or self.memory_stores)
 
 
 def grant_uses(spec: dict[str, Any], kind: Literal["agent", "workflow"]) -> GrantUses:
@@ -210,10 +229,11 @@ def grant_uses(spec: dict[str, Any], kind: Literal["agent", "workflow"]) -> Gran
         mcp_servers=tuple(sorted({m.server for m in report.permissions.mcp})),
         secrets=tuple(report.permissions.secrets),
         dynamic=report.dynamic,
+        memory_stores=tuple((m.store_id, m.mode) for m in report.permissions.memory_stores),
     )
 
 
 __all__ = [
-    "AgentPermission", "GrantUses", "ImpliedReport", "McpPermission", "Permissions", "WorkflowPermission", "grant_uses",
+    "AgentPermission", "GrantUses", "ImpliedReport", "McpPermission", "MemoryStorePermission", "Permissions", "WorkflowPermission", "grant_uses",
     "implied_permissions",
 ]

@@ -17,6 +17,11 @@ from eap_iam.types import ACTION_INGEST_OTLP, ACTION_RUN_EXTERNAL, Principal
 # Deliberately named scopes, never implied by another one and never a default.
 PUBLISH_SCOPE = "publish"  # publish, restore and archive agents and workflows
 APPROVALS_OWN_SCOPE = "approvals:own"  # decide the approvals of runs the same key started
+# The scope of an MCP OAuth grant's backing key (docs/mcp-control.md): design with the built-in Architect and decide the
+# cards of the runs its own grant started, after the person confirms in the chat product. Only the platform mints such a
+# key, at consent; the routes that mint `pos_` keys never list it. The tool list that holds it (`mcp_control`) has no
+# publish, archive or schedule tool of its own: publish, archive and schedule changes happen only through an approved card.
+ARCHITECT_SCOPE = "architect"
 
 
 def _pairs(kinds: Iterable[str], *actions: str) -> frozenset[tuple[str, str]]:
@@ -25,7 +30,7 @@ def _pairs(kinds: Iterable[str], *actions: str) -> frozenset[tuple[str, str]]:
 
 _DEFINITIONS = ("agent", "workflow")
 _AUTHORED = ("agent", "workflow", "knowledge_base", "schedule")
-_READ = _pairs(("tenant", "agent", "workflow", "schedule", "knowledge_base", "mcp_server", "run"), "read")
+_READ = _pairs(("tenant", "agent", "workflow", "schedule", "knowledge_base", "memory_store", "mcp_server", "run"), "read")
 _SEE = _pairs(("tenant", "agent", "workflow", "run"), "read")
 
 # (action, resource kind) pairs per scope: everything a tenant key may do.
@@ -41,6 +46,14 @@ TENANT_KEY_ACTIONS: dict[str, frozenset[tuple[str, str]]] = {
     ),
     PUBLISH_SCOPE: _SEE | _pairs(_DEFINITIONS, "publish", "archive"),
     APPROVALS_OWN_SCOPE: _SEE | _pairs(_DEFINITIONS, "approve"),
+    # `approve` decides a card, and approving a publish card is publishing: the service also asks for the card's own right
+    # (`publish` or `archive` on the definition, `run` on a schedule's workflow), so those are listed. "Own runs only" is
+    # the approvals service's rule (`_require_person`), the same one `approvals:own` has.
+    ARCHITECT_SCOPE: (
+        _SEE
+        | _pairs(_DEFINITIONS, "create", "edit", "approve", "publish", "archive")
+        | _pairs(("agent", "workflow"), "run")
+    ),
     "otlp": _pairs(("tenant",), ACTION_INGEST_OTLP),
     "run": _pairs(("workflow",), ACTION_RUN_EXTERNAL),
 }
@@ -89,6 +102,7 @@ def owner_principal(principal: Principal) -> Principal:
 def key_principal(
     *, tenant_id: str, key_id: str, provider: str, scopes: Iterable[str], agent_ids: tuple[str, ...] | None,
     workflow_ids: tuple[str, ...] | None, owner: str | None = None, roles: Iterable[str] = (),
+    memory_store_ids: tuple[str, ...] | None = None,
 ) -> Principal:
     """The principal of a stored key, for code that holds the record and not the credential. A personal key's scopes
     are narrowed to what its owner's `roles` may carry (roles nobody recorded leave the stored scopes; the engine then
@@ -99,6 +113,6 @@ def key_principal(
         kept = tuple(s for s in kept if s in scopes_for_roles(held))
     return Principal(
         tenant_id=tenant_id, kind="api_key", subject=key_id, provider=provider, on_behalf_of=owner, roles=held,
-        scopes=frozenset(kept), agent_ids=agent_ids, workflow_ids=workflow_ids,
+        scopes=frozenset(kept), agent_ids=agent_ids, workflow_ids=workflow_ids, memory_store_ids=memory_store_ids,
         extra={} if owner is None else {"owner": owner},
     )

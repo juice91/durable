@@ -69,7 +69,7 @@ class MembershipDeclaration(BaseModel):
 class Principal(BaseModel):
     """Who a request acts as. Immutable; built once per request by the identity chain.
 
-    `kind="run"` is a run acting for another principal (the Architect's run token). `scopes` and the three
+    `kind="run"` is a run acting for another principal (the Architect's run token). `scopes` and the
     allowlists are constraints carried by API-key principals; user principals leave them empty / None."""
 
     model_config = ConfigDict(frozen=True)
@@ -83,6 +83,7 @@ class Principal(BaseModel):
     scopes: frozenset[str] = frozenset()
     agent_ids: tuple[str, ...] | None = None
     workflow_ids: tuple[str, ...] | None = None
+    memory_store_ids: tuple[str, ...] | None = None
     allowed_origins: tuple[str, ...] | None = None
     # What the identity provider that made it declares. The identity chain sets it; a principal built anywhere else
     # declares nothing.

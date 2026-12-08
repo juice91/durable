@@ -59,7 +59,7 @@ async def refusal(
     if key is not None:
         principals.insert(0, key_principal(
             tenant_id=tenant_id, key_id=key.id, provider=provider, scopes=key.scopes, agent_ids=key.agent_ids,
-            workflow_ids=key.workflow_ids, owner=key.owner_subject, roles=roles,
+            workflow_ids=key.workflow_ids, memory_store_ids=key.memory_store_ids, owner=key.owner_subject, roles=roles,
         ))
     for principal in principals:
         for action, kind, resource_id in needed:

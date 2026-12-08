@@ -199,7 +199,7 @@ def test_new_run_records_hands_off_and_streams(ag, tenant, worker):
     assert conv["resource_id"] == "alice" and conv["agent_id"] == agent_id
 
 
-def test_same_run_id_attaches_without_a_second_run_and_relaunches(ag, tenant, worker):
+def test_same_run_id_of_a_finished_run_attaches_without_a_second_run_or_handoff(ag, tenant, worker):
     client, app = ag
     h = get_auth_header(tenant, "alice")
     agent_id = make_agent(client, h)
@@ -211,7 +211,7 @@ def test_same_run_id_attaches_without_a_second_run_and_relaunches(ag, tenant, wo
     assert frames[2].data["messages"] == [{"id": "u1", "role": "user", "content": "hello"}]
     assert types(frames)[-1] == "RUN_FINISHED"
     assert len(runs_of(app, tenant)) == 1
-    assert len(worker.calls) == 2  # the hand-off is sent again (DBOS attaches the same workflow id)
+    assert len(worker.calls) == 1  # a finished run is not handed off again (services.runs.finished_for_good)
 
 
 def test_enqueue_failure_is_503_and_the_same_run_id_heals(ag, tenant, worker):

@@ -3,7 +3,10 @@ MCP server or a named secret. Pure data and the interface a grant-keeping policy
 plug-in imports.
 
 A grant is the stored tuple "agent/workflow S may use resource R". The platform asks the engine one question per run:
-which servers and secrets may S use (`used_by`), and stores the answer on the run as its start-time set."""
+which servers and secrets may S use (`used_by`), and stores the answer on the run as its start-time set.
+
+A shared memory store is granted to an agent for reading, or for reading and writing (`UseGrant.access`). It is not part
+of a run's start-time set: the worker asks `may_use` before every call, so a revoke acts at once."""
 
 from __future__ import annotations
 
@@ -19,7 +22,12 @@ from eap_iam.types import IamConfigError, ResourceRef
 
 FEATURE_AGENT_GRANTS = "agent_grants"
 USE_SUBJECT_KINDS: tuple[str, ...] = ("agent", "workflow")
-USE_RESOURCE_KINDS: tuple[str, ...] = ("mcp_server", "secret")
+MEMORY_STORE_KIND = "memory_store"
+USE_RESOURCE_KINDS: tuple[str, ...] = ("mcp_server", "secret", MEMORY_STORE_KIND)
+ACCESS_USE = "use"  # an MCP server or a secret has one grant
+ACCESS_READ = "read"  # a memory store: read
+ACCESS_WRITE = "write"  # a memory store: read and write
+MEMORY_ACCESS: tuple[str, ...] = (ACCESS_READ, ACCESS_WRITE)
 ENFORCE_ENV = "EAP_AGENT_GRANTS_ENFORCE"
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off"})
@@ -28,10 +36,12 @@ OPENACCESS_POLICY = "openaccess"
 
 @dataclass(frozen=True)
 class UseGrant:
-    """`subject` (an agent or a workflow) may use `resource` (an MCP server or a secret)."""
+    """`subject` (an agent or a workflow) may use `resource` (an MCP server or a secret), or the agent `subject` may
+    `read` or `write` (which includes reading) the memory store `resource`."""
 
     subject: ResourceRef
     resource: ResourceRef
+    access: str = ACCESS_USE
 
 
 @runtime_checkable
@@ -39,12 +49,21 @@ class AgentGrantEngine(PolicyEngine, Protocol):
     """A policy engine that stores agent-bound grants (features contains `agent_grants`). Raises `GrantError` for a
     malformed grant and `PolicyUnavailable` when the engine cannot answer."""
 
-    async def grant_use(self, grant: UseGrant) -> None: ...
+    async def grant_use(self, grant: UseGrant) -> None:
+        """Store the grant. For a memory store it replaces the other access: an agent holds read or write."""
+        ...
 
-    async def revoke_use(self, grant: UseGrant) -> None: ...
+    async def revoke_use(self, grant: UseGrant) -> None:
+        """Remove the subject's grant on the resource (a memory store: whichever access it holds)."""
+        ...
 
-    async def used_by(self, subject: ResourceRef, kind: str) -> list[str]:
-        """The ids of `kind` (`mcp_server`, `secret`) the subject may use."""
+    async def may_use(self, grant: UseGrant) -> bool:
+        """Whether the grant holds now (one live check)."""
+        ...
+
+    async def used_by(self, subject: ResourceRef, kind: str, access: str | None = None) -> list[str]:
+        """The ids of `kind` (`mcp_server`, `secret`, `memory_store`) the subject may use. For a memory store, `access`
+        is `read` (the default) or `write`."""
         ...
 
     async def grantees(self, resource: ResourceRef) -> list[ResourceRef]:

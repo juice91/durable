@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import create_engine, text
 
 from eap_db.testing import delete_tenant_rows
+from eap_run_store import platform_reads
 from eap_runtime import ToolRegistry
 from eap_schemas.architect import (
     ARCHITECT_GATED_TOOL_IDS,
@@ -23,6 +24,7 @@ from eap_schemas.architect import (
 from eap_worker.architect_tools import (
     GATED_TOOL_IDS,
     TOOL_IDS,
+    approval_preflight,
     approval_summary_text,
     archive_agent,
     archive_workflow,
@@ -281,6 +283,20 @@ def test_archive_workflow_not_found_points_at_the_workflow_page(engine, tenant):
 
 
 # --------------------------------------------------------------------------- schedules and summaries
+
+
+@pytest.mark.parametrize("masked", ["[REDACTED]", "<REDACTED>"])
+def test_a_schedule_is_not_made_from_a_masked_input(engine, tenant, masked):
+    draft_workflow(engine, tenant)
+    run(publish_workflow(engine, tenant, "daily"))
+    args = {"workflow_id": "daily", "action": "create", "name": "Morning", "cron": "30 9 * * *",
+            "input": {"input": f"log in with {masked}"}}
+    found = approval_preflight(engine, tenant, "architect.set_workflow_schedule", args)
+    assert found.refusal is not None and found.refusal["code"] == "mask_in_input"  # no card is raised
+    made = run(set_workflow_schedule(
+        engine, tenant, "daily", "create", name="Morning", cron="30 9 * * *", input=args["input"]))
+    assert made["error"]["code"] == "mask_in_input"
+    assert platform_reads.list_schedules(engine, tenant)["items"] == []
 
 
 def test_schedule_create_is_gated_and_names_the_cron_in_words(engine, tenant):

@@ -385,6 +385,7 @@ class MemoryService(AccessBound):
             tenant_id, user_id, resource_id, agent_id, include_conversations, "done",
             working_memories=result.working_memories,
             message_embeddings=result.message_embeddings,
+            shared_records=result.shared_records,
             conversations=len(result.conversations),
             busy=len(result.busy_conversations),
         )
@@ -393,6 +394,7 @@ class MemoryService(AccessBound):
             "agent_id": agent_id,
             "working_memories_deleted": result.working_memories,
             "message_embeddings_deleted": result.message_embeddings,
+            "shared_records_deleted": result.shared_records,
             "conversations_deleted": list(result.conversations),
             "busy_conversations": list(result.busy_conversations),
         }

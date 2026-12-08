@@ -20,11 +20,73 @@ row, `created_via` naming the workflow), in one transaction: if one fails, nothi
 has a published version is never published this way; a newer draft of it stays a draft. Without the option the publish
 is refused and the refusal's `agents` names the drafts.
 
+## MCP tool steps
+
+An `mcp_tool` step calls one tool of a registered [MCP server](../mcp-servers.md) with fixed arguments. No model decides
+whether or how to call it. Use a `tool` step for a platform tool, and an agent step when a model should choose.
+
+```json
+{"id": "create_issue", "type": "mcp_tool", "server": "tracker", "tool": "create_issue",
+ "input": {"title": {"$ref": "input.title"}}, "on_error": "fail", "next": "report"}
+```
+
+| Field | Meaning |
+|---|---|
+| `server` | the name or the id of an MCP server of the tenant; a draft may leave it out and then cannot be published |
+| `tool` | the tool's name on that server |
+| `input` | the tool's arguments, with `$ref` and `$template` as in a `tool` step |
+| `on_error`, `next` | as in a `tool` step; the step may sit in loop and `foreach` bodies and in parallel branches |
+| `pin` | written by publish, never by you: the server's id, a hash of the tool's schema and whether the tool is read-only |
+
+The step's output is the tool's structured content when the server sends it, else its text as one string.
+
+**Publishing** lists the server's tools at that moment and refuses when the server is missing, disabled or cannot be
+listed, when it has no such tool, or when a literal argument does not fit the tool's input schema. A value that comes
+from `$ref` or `$template` is checked when the step runs. Restoring a version lists again. When a server changes a
+tool, publish the unchanged draft again: that makes a new version built for the new schema.
+
+**Permissions.** The workflow needs the server's [grant](../iam.md#agent-and-workflow-grants): a publish that newly
+uses a server names it on the publish card, and an admin approves it. A `secret:<name>` written in `input` needs that
+secret's grant. The grant is checked again before every call.
+
+**Approval.** The step runs as published, without asking each time. Publish warns (`mcp_side_effect_tool`) for a tool
+the server does not declare read-only (`readOnlyHint: true`). Put an `approval` step before it when a person should
+decide each time.
+
+**Calling once.** A call of a tool that is not read-only is recorded on the
+[side-effect ledger](../tools/guarded-tool-calls.md#the-side-effect-ledger) before it is sent. If the worker stops, or
+the connection fails, after the request may have reached the server, the run ends `needs_attention` and does not call
+again. A read-only tool is not recorded: a recovered run calls it again, and a failed call is `mcp_call_failed`.
+
+| Error code | Means |
+|---|---|
+| `mcp_server_not_found`, `mcp_server_disabled` | the server was removed or switched off |
+| `permission_denied`, `secret_not_found`, `secret_unreadable` | a missing grant or secret; nothing was sent |
+| `mcp_server_unavailable` | the server could not be reached or listed |
+| `mcp_tool_not_found` | the server no longer has the tool |
+| `mcp_tool_changed` | the tool's schema or read-only hint differs from what the version was published for; publish again |
+| `mcp_tool_not_pinned` | the version records no tool schema; publish again |
+| `tool_input_invalid` | an argument known only at run time does not fit the tool's schema |
+| `mcp_call_rejected` | the server refused the request |
+| `mcp_tool_error` | the tool answered with an error; the server's own text is not kept |
+| `mcp_call_failed` | a read-only call failed |
+
+`on_error: "continue"` keeps any of these as the step's output, `{"error": {"code", "message"}}`. It never keeps
+`needs_attention`.
+
 ## Secrets in a step
 
 Write a secret reference (`secret:<name>`) in the step's `input` itself. A reference that arrives through `$ref` or a
 `$template` placeholder (run input, a step's output, a loop item) is passed on as text and never replaced by the
 secret. See [How a tool call is guarded](../tools/guarded-tool-calls.md#where-a-reference-resolves).
+
+## Changing an AT Protocol record
+
+`com.atproto.repo.putRecord` replaces the whole record. To change one that exists (a profile, for example), read it
+with `com.atproto.repo.getRecord`, keep every field of its `value`, change only what was asked (`json.query`'s
+`merge()` does that) and send `swapRecord` with the `cid` just read; a new post is `createRecord`. Publishing warns
+(`atproto_put_without_read`) about an `http.request` step that calls `putRecord` with no earlier `getRecord` or no
+`swapRecord` in its body.
 
 ## Step naming
 

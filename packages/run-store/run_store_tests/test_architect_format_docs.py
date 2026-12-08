@@ -16,6 +16,7 @@ from eap_schemas.architect import (
     TODO_REASONS,
     Allowlist,
     AllowlistAgent,
+    AllowlistMcpServer,
     AllowlistModel,
     AllowlistTool,
     AllowlistWorkflow,
@@ -50,6 +51,7 @@ ALLOWLIST = Allowlist(
     agents=(AllowlistAgent(id="writer", name="Writer", row_id="11111111-1111-4111-8111-111111111111"),),
     workflows=(AllowlistWorkflow(id="notify", name="Notify", published_version=1,
                                  row_id="33333333-3333-4333-8333-333333333333"),),
+    mcp_servers=(AllowlistMcpServer(id="tracker", name="tracker", tools=("create_issue",)),),
     default_model="test:echo",
 )
 KINDS = {cls.model_fields["kind"].default: cls for cls in ArchitectStep.__origin__.__args__}

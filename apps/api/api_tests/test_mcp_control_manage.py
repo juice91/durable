@@ -101,6 +101,23 @@ def test_a_created_agent_appears_in_studios_list_and_publishes_with_the_studio_c
     assert world.call(key, "agent.archive", {"agent_id": agent_id, "archived": False}).data["archived"] is False
 
 
+def test_a_saved_draft_warns_about_what_publishing_would_refuse(world, monkeypatch):
+    """The generic save (the Architect reaches it as control__agent_save_draft) saves the draft and says, with the
+    fix, that publishing it would be refused."""
+    monkeypatch.setenv("EAP_ALLOWED_MODELS", "test:*,anthropic:*")
+    _, h = world.tenant_of()
+    key = manage_key(world, h)
+    refused = {**SPEC, "model": {"provider": "anthropic", "name": "claude-sonnet-5-5"},
+               "model_settings": {"temperature": 0.5}}
+    saved = world.call(key, "agent.save_draft", {"spec": refused})
+    assert not saved.is_error, saved.data
+    (warning,) = saved.data["warnings"]
+    assert warning.startswith("Publishing would be refused: model 'anthropic:claude-sonnet-5-5' does not accept")
+    assert "remove model_settings.temperature" in warning
+    fixed = world.call(key, "agent.save_draft", {"agent_id": saved.data["id"], "spec": SPEC})
+    assert not fixed.is_error and "warnings" not in fixed.data, fixed.data
+
+
 def test_workflow_save_publish_run_cancel_and_schedule(world):
     _, h = world.tenant_of()
     key = manage_key(world, h)

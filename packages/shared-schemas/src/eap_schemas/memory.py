@@ -39,9 +39,10 @@ from __future__ import annotations
 import copy
 import math
 import re
+import uuid
 from typing import Any, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from eap_schemas._omit import OmitNoneModel
 from eap_schemas.embedding_policy import parse_embedding_model_id
@@ -69,6 +70,15 @@ MAX_WORKING_MEMORY_BYTES = 16 * 1024
 DEFAULT_WORKING_MEMORY_TEMPLATE = "# User\n- Name:\n- Preferences:\n- Goals:"
 # Upper bound of the "Related earlier conversations" block.
 MAX_RECALL_BLOCK_BYTES = 8 * 1024
+
+# Shared memory stores (docs/memory/shared-memory.md): how many one agent may attach, and the bounds of what its tools
+# write and ask for.
+MAX_SHARED_MEMORY_STORES = 5
+MAX_SHARED_RECORD_BYTES = 4 * 1024
+DEFAULT_SHARED_RECALL_K = 5
+MAX_SHARED_RECALL_K = 20
+
+SharedMemoryMode = Literal["read", "read_write"]
 
 WorkingMemoryScope = Literal["conversation", "resource"]
 WorkingMemoryFormat = Literal["markdown", "json"]
@@ -332,6 +342,23 @@ class SemanticRecallConfig(OmitNoneModel):
         return v
 
 
+class SharedMemoryRef(BaseModel):
+    """One shared memory store an agent attaches. `read_write` also offers the tools that write to it."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    store_id: str = Field(description="The memory store's id")
+    mode: SharedMemoryMode = "read"
+
+    @field_validator("store_id")
+    @classmethod
+    def _uuid(cls, v: str) -> str:
+        try:
+            return str(uuid.UUID(v))
+        except ValueError:
+            raise ValueError("store_id must be a UUID") from None
+
+
 class MemoryConfig(OmitNoneModel):
     """Agent memory. Every sub-config is dropped from dumps while None."""
 
@@ -339,9 +366,20 @@ class MemoryConfig(OmitNoneModel):
     working: WorkingMemoryConfig | None = None
     observational: ObservationalMemoryConfig | None = None
     semantic_recall: SemanticRecallConfig | None = None
+    # Shared memory stores the agent may recall from and, in mode `read_write`, write to. None while empty.
+    shared: tuple[SharedMemoryRef, ...] | None = Field(default=None, max_length=MAX_SHARED_MEMORY_STORES)
     # PII redaction applied to every memory write. None = the agent's input pii_redact processor
     # config if it has one, otherwise no redaction (see effective_redact).
     redact: PiiRedactConfig | None = None
+
+    @field_validator("shared")
+    @classmethod
+    def _stores_once(cls, v: tuple[SharedMemoryRef, ...] | None) -> tuple[SharedMemoryRef, ...] | None:
+        if not v:
+            return None
+        if len({ref.store_id for ref in v}) != len(v):
+            raise ValueError("a shared memory store is attached more than once")
+        return v
 
     @field_validator("redact")
     @classmethod
@@ -427,6 +465,12 @@ __all__ = [
     "MAX_SCHEMA_DEPTH",
     "MAX_SCHEMA_ENUM_VALUES",
     "MAX_SCHEMA_PROPERTIES",
+    "DEFAULT_SHARED_RECALL_K",
+    "MAX_SHARED_MEMORY_STORES",
+    "MAX_SHARED_RECALL_K",
+    "MAX_SHARED_RECORD_BYTES",
+    "SharedMemoryMode",
+    "SharedMemoryRef",
     "MAX_TEMPLATE_BYTES",
     "MAX_WORKING_MEMORY_BYTES",
     "MemoryConfig",

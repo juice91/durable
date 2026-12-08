@@ -748,6 +748,7 @@ class ForgetResourceResponse(BaseModel):
     agent_id: str | None
     working_memories_deleted: int
     message_embeddings_deleted: int
+    shared_records_deleted: int  # records of shared memory stores from the resource's conversations, or about it
     conversations_deleted: list[str]
     busy_conversations: list[str]
 

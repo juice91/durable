@@ -9,6 +9,8 @@ data:
   # Inbound webhooks (docs/webhooks.md): off, so every hook URL answers 404. Enable them once the hooks path is reachable
   # through your Ingress or reverse proxy (docs/expose.md).
   EAP_WEBHOOKS_ENABLED: "false"
+  # Then also set the public https origin senders use, without a trailing path: no trigger can be enabled without it.
+  # EAP_WEBHOOK_BASE_URL: https://studio.example.com
   # External agents (docs/external-access.md): off, so /api/v1/external/ answers 404. Switching it on needs
   # EAP_AUTH_MODE=production.
   EAP_EXTERNAL_ACCESS_ENABLED: "false"
@@ -66,6 +68,15 @@ data:
   # Where people reach Studio, for the links the API writes into answers (a Bot hand-off's next step, for example). Unset,
   # they are bare paths such as /workflows/<id>. Set it to your published origin, without a trailing path.
   # EAP_STUDIO_URL: https://studio.example.com
+  # MCP OAuth (docs/mcp-control.md, "Connect an OAuth client"): off. To let a chat product sign in to the MCP endpoint,
+  # switch to EAP_AUTH_MODE=production, publish the API (docs/expose.md) and set these.
+  # EAP_EXTERNAL_BASE_URL: https://studio.example.com
+  # EAP_MCP_OAUTH_ENABLED: "true"
+  # EAP_MCP_OAUTH_CLIENT_ADMINS: "<subjects of the people who may register OAuth clients, space separated>"
+  # Durable workflow history (docs/configuration.md, "Workflow history"). History is kept until you set a number of days.
+  # EAP_DBOS_HISTORY_RETENTION_DAYS: "90"
+  # Forgetting memory also scrubs it from workflow history; "0" turns that off.
+  # EAP_FORGET_SCRUBS_WORKFLOW_HISTORY: "1"
   # audit_log keeps 400 days (eap_worker.audit_retention prunes older rows daily); `off` keeps everything.
   EAP_AUDIT_RETENTION_DAYS: "400"
   # Studio over the SSH tunnel (http://127.0.0.1:13000) calls the API's own port-forward (http://127.0.0.1:18000)

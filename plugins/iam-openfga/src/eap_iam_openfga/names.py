@@ -20,7 +20,7 @@ from eap_iam_openfga.model import model_json, model_relations
 KIND_TENANT = "tenant"
 KIND_RUN = "run"
 # Kinds a service registers with the engine (a run is registered with its parent; it has no owner).
-REGISTERED_KINDS = ("agent", "workflow", "knowledge_base", "secret", "schedule", "mcp_server", "api_key")
+REGISTERED_KINDS = ("agent", "workflow", "knowledge_base", "memory_store", "secret", "schedule", "mcp_server", "api_key")
 ROLE_RELATIONS = ("admin", "editor", "viewer")  # tenant roles; they arrive as contextual tuples
 _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # The server's limits (v1.23.0): `type:id` of an object in characters, of a user in bytes.

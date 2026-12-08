@@ -1,6 +1,7 @@
 // What the agent capabilities milestone adds to one chat turn (AC.14), read from its run events:
 // structured output (AC.4), fallback models and usage limits (AC.5), and tool approvals (AC.6).
 // Events carry structured fields only (codes, ids, paths, counts), never provider error text.
+import { parseRefusal, type ApprovalRefusal } from "@/lib/approvalRefusal";
 import type { AgentSpec } from "@/lib/api";
 import type { RunEvent, RunStatus } from "@/lib/runs";
 
@@ -211,6 +212,8 @@ export interface ToolApprovalState {
   deadline: string | null;
   /** The registry's words for what the call would do; absent for tools without a summariser. */
   summary?: string | null;
+  /** Why the call could not succeed if it were approved. */
+  refusal?: ApprovalRefusal | null;
   /** Null while the call waits. */
   decision: ToolDecision | null;
 }
@@ -253,6 +256,7 @@ export function toolApprovals(events: readonly RunEvent[]): ToolApprovalState[] 
       args: event.data.args ?? {},
       deadline: typeof event.data.deadline === "string" ? event.data.deadline : null,
       summary: typeof event.data.summary === "string" && event.data.summary ? event.data.summary : null,
+      refusal: parseRefusal(event.data.refusal),
       decision: decisions.get(id) ?? null,
     });
   }

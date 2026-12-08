@@ -122,11 +122,15 @@ __all__ = (
     "SleepStep",
     "Step",
     "SubWorkflowStep",
+    "McpToolPin",
+    "McpToolStep",
     "ToolStep",
     "WorkflowLimits",
     "WorkflowSpec",
     "body_reads",
     "canonical_workflow_hash",
+    "drop_pins",
+    "mcp_tool_steps",
     "iter_refs",
     "loop_exit_refs",
     "nesting_depth",
@@ -170,7 +174,7 @@ MAX_CONDITION_OPERANDS = 8  # per all/any
 MAX_CONDITION_DEPTH = 4  # nesting levels of all/any/not
 MAX_EVALUATE_EVALUATORS = 8
 LOOP_KINDS = ("foreach", "loop")
-BODY_STEP_KINDS = ("agent", "tool", "workflow", "branch", "evaluate", "sleep", "foreach", "loop")
+BODY_STEP_KINDS = ("agent", "tool", "mcp_tool", "workflow", "branch", "evaluate", "sleep", "foreach", "loop")
 
 
 def _ref_path(value: Any) -> str | None:
@@ -496,7 +500,7 @@ def _check_step_id(value: str, what: str = "step id") -> str:
 
 
 _STEP_TAGS = frozenset(
-    {"agent", "tool", "workflow", "branch", "parallel", "approval", "input", "foreach", "loop", "evaluate", "sleep"}
+    {"agent", "tool", "mcp_tool", "workflow", "branch", "parallel", "approval", "input", "foreach", "loop", "evaluate", "sleep"}
 )
 
 
@@ -531,7 +535,7 @@ class _StepBase(BaseModel):
     @classmethod
     def _on_error_only_on_tool_steps(cls, data: Any) -> Any:
         kind = cls.model_fields["type"].default if "type" in cls.model_fields else None
-        if isinstance(data, dict) and "on_error" in data and kind not in ("tool", "workflow"):
+        if isinstance(data, dict) and "on_error" in data and kind not in ("tool", "mcp_tool", "workflow"):
             raise ValueError(f"on_error is only allowed on tool steps and workflow steps, not on a step of type {kind}")
         return data
 
@@ -613,6 +617,30 @@ class ToolStep(_OnError):
 
 def _is_none(value: Any) -> bool:
     return value is None
+
+
+class McpToolPin(BaseModel):
+    """What publish read from the server for an `mcp_tool` step: which server row `server` named, the hash of the tool
+    as it was listed (`eap_schemas.mcp.mcp_tool_schema_hash`) and whether it declared itself read-only."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    server_id: UUID
+    schema_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    read_only: bool
+
+
+class McpToolStep(_OnError):
+    """Call one tool of a registered MCP server with fixed arguments; no model decides anything.
+
+    `server` is the server's name or id; a draft may leave it out (an imported step nobody has bound yet), and such a
+    draft is never published. `pin` is written by publish and replaced at every publish: the run refuses the call when
+    the server lists the tool differently. It is left out of `canonical_workflow_hash`."""
+
+    type: Literal["mcp_tool"] = "mcp_tool"
+    server: str | None = Field(default=None, min_length=1, max_length=100, exclude_if=_is_none)
+    tool: str = Field(min_length=1, max_length=128)
+    pin: McpToolPin | None = Field(default=None, exclude_if=_is_none)
 
 
 def _check_wait_value(value: Any, field: str, parse: Any) -> Any:
@@ -1061,7 +1089,7 @@ class SleepStep(_Sequential):
 
 Step = Annotated[
     Union[
-        AgentStep, ToolStep, SubWorkflowStep, BranchStep, ParallelStep, ApprovalStep, InputStep, ForeachStep,
+        AgentStep, ToolStep, McpToolStep, SubWorkflowStep, BranchStep, ParallelStep, ApprovalStep, InputStep, ForeachStep,
         LoopStep, EvaluateStep, SleepStep,
     ],
     Field(discriminator="type"),
@@ -1113,7 +1141,7 @@ def iter_refs(step: Step) -> list[str]:
     if isinstance(step, SubWorkflowStep):
         wait = step.wait_value()
         return _template_refs(step.input) + (_template_refs(dict([wait])) if wait is not None else [])
-    if isinstance(step, (AgentStep, ToolStep)):
+    if isinstance(step, (AgentStep, ToolStep, McpToolStep)):
         return _template_refs(step.input)
     if isinstance(step, SleepStep):
         kind, value = step.sleep_value()
@@ -1796,9 +1824,27 @@ class WorkflowSpec(BaseModel):
         return self
 
 
+def drop_pins(steps: list[dict[str, Any]]) -> None:
+    """Remove, in place, what publish stamped on the `mcp_tool` steps of dumped steps, at every depth."""
+    for step in steps:
+        if step["type"] == "mcp_tool":
+            step.pop("pin", None)
+        body = step.get("body")
+        if body:
+            drop_pins(body["steps"])
+
+
+def mcp_tool_steps(spec: WorkflowSpec) -> list[McpToolStep]:
+    """The spec's `mcp_tool` steps at every depth, in spec order."""
+    return [step for _, step in walk_steps(spec.steps) if isinstance(step, McpToolStep)]
+
+
 def canonical_workflow_hash(spec: WorkflowSpec) -> str:
-    """SHA-256 of the spec's JSON with sorted keys: equal specs hash equal, any change changes it."""
-    payload = json.dumps(spec.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    """SHA-256 of the spec's JSON with sorted keys: equal specs hash equal, any change changes it. The `pin` of an
+    `mcp_tool` step is not part of it (publish writes it), so a draft and the version made from it hash alike."""
+    data = spec.model_dump(mode="json")
+    drop_pins(data["steps"])
+    payload = json.dumps(data, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
 
 

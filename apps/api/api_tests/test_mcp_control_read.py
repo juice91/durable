@@ -19,7 +19,7 @@ READ_TOOLS = {
     "agent.list", "agent.get", "agent.versions", "workflow.list", "workflow.get", "workflow.versions",
     "workflow.run.get", "workflow.run.wait", "workflow.run.result", "workflow.schedule.list", "kb.list", "kb.get",
     "kb.source.list", "kb.source.get", "kb.source.syncs", "settings.connection.list", "settings.connection.check",
-    "mcp.server.list", "mcp.catalog.search", "approvals.list",
+    "mcp.server.list", "mcp.catalog.search", "approvals.list", "run.list", "run.events", "run.logs",
 }
 
 

@@ -284,7 +284,8 @@ function applyStepEvent(
       if ("input" in data) d.input = data.input;
       d.childRunId = str(data.child_run_id) ?? d.childRunId;
       d.agentId = str(data.agent_id) ?? d.agentId;
-      d.toolId = str(data.tool_id) ?? d.toolId;
+      // An MCP tool step names its server and tool instead of a platform tool id.
+      d.toolId = str(data.tool_id) ?? (d.stepType === "mcp_tool" && str(data.tool) ? `${str(data.server) ?? "?"}/${str(data.tool)}` : d.toolId);
       d.startedAt = event.ts ?? d.startedAt;
       break;
     }

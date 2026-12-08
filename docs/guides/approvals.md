@@ -30,6 +30,10 @@ denied, the model is told, with the approver's comment when there is one.
 
 Some actions always need a person, for example publishing something the Architect drafted.
 
+An Architect call that would be refused anyway (a publish of a draft that fails the publish checks, say) raises no card:
+the Architect reads why and fixes it first. See [No card for a call that cannot
+succeed](../architect.md#no-card-for-a-call-that-cannot-succeed).
+
 ## Deciding
 
 - **Studio:** the **Approvals** inbox lists what is waiting, and the run page shows the same card.
@@ -38,6 +42,11 @@ Some actions always need a person, for example publishing something the Architec
   `POST /api/v1/runs/{run_id}/tool-approvals/{tool_call_id}/approve` or `/deny` for a tool call.
 - **MCP:** a client of the [control endpoint](../mcp-control.md) can list and decide approvals with a key that allows
   changes.
+
+A card says when the wait ends, in your local time, and what happens then. When a call could not succeed even if it were
+approved, the card says why above its buttons and offers **Deny and ask to fix**, which denies it with a comment that
+tells the agent what to change. In an agent's chat, a line by the message box says how many cards wait for your decision
+and takes you to the first one.
 
 ## Questions from child runs
 

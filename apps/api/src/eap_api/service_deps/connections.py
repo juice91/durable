@@ -17,13 +17,22 @@ from eap_run_store.kb_sources import ConnectionStore
 from eap_run_store.mcp_catalog import CatalogStore
 from eap_run_store.secret_usages import SecretUsageStore
 from eap_run_store.secrets import SecretStore
+from eap_run_store.shared_memory import SharedMemoryStore
 from eap_run_store.webhooks import WebhookStore
 from eap_secrets.outbound import OutboundPolicy
 from fastapi import Depends
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from eap_api.deps import ApiKeyStoreDep, EngineDep, SessionDep, SpanStoreDep, StoresDep, WebhookStoreDep
+from eap_api.deps import (
+    ApiKeyStoreDep,
+    EngineDep,
+    McpOAuthStoreDep,
+    SessionDep,
+    SpanStoreDep,
+    StoresDep,
+    WebhookStoreDep,
+)
 from eap_api.mcp_servers.managed import get_mcp_runtime
 from eap_api.service_deps.iam import AccessDep, KeyAccessDep
 from eap_api.services.access import Access
@@ -139,8 +148,10 @@ def get_secret_usage_service(
     return build_secret_usage_service(db, engine, webhooks, access)
 
 
-def get_api_key_service(store: ApiKeyStoreDep, db: SessionDep, access: AccessDep) -> ApiKeyService:
-    return ApiKeyService(store, db, access)
+def get_api_key_service(
+    store: ApiKeyStoreDep, db: SessionDep, engine: EngineDep, access: AccessDep, oauth_grants: McpOAuthStoreDep
+) -> ApiKeyService:
+    return ApiKeyService(store, db, access, SharedMemoryStore(engine), oauth_grants)
 
 
 def get_otlp_ingest_service(spans: SpanStoreDep, access: KeyAccessDep) -> OtlpIngestService:

@@ -5,7 +5,8 @@
   API's connection test returns. A server that echoes a header value into a tool name, description, schema or
   result never gets it past any of them.
 - Stored run values read back (`mask_stored_value`): hidden by field name (`eap_secrets.sensitive`) and by
-  secret-reference syntax."""
+  secret-reference syntax.
+- The way back (`mask_in_input`): a write refuses a value that still holds the mark of a masked read."""
 
 from __future__ import annotations
 
@@ -15,20 +16,23 @@ import bisect
 import functools
 import json
 import re
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 
 from eap_secrets.sensitive import is_sensitive_key
 
 __all__ = [
+    "MASK_IN_INPUT",
     "MAX_RESULT_CHARS",
     "MIN_FRAGMENT",
     "REDACTED",
+    "RUN_READ_REDACTED",
     "SECRET_REFERENCE",
     "SecretVariants",
     "cut_redacted",
     "leaves_with_kind",
+    "mask_in_input",
     "mask_split_secrets",
     "mask_stored_value",
     "redact",
@@ -38,6 +42,10 @@ __all__ = [
 ]
 
 REDACTED = "[REDACTED]"
+# The mark of the Architect's `platform.*` run reads.
+RUN_READ_REDACTED = "<REDACTED>"
+# The code of a write refused because its value holds one of the marks (`mask_in_input`).
+MASK_IN_INPUT = "mask_in_input"
 # An MCP result as stored (side_effects, the DBOS checkpoint, a run's output); keeps each well under 2 MB.
 MAX_RESULT_CHARS = 100_000
 # `secret:<name>` inside a string; the name syntax is eap_schemas.secrets.SECRET_NAME_PATTERN (parity tested there).
@@ -292,6 +300,27 @@ def result_content(result: Any, variants: Sequence[str]) -> Any:
     if len(encoded) > MAX_RESULT_CHARS:
         return {"truncated": True, "text": cut_redacted(encoded, variants, MAX_RESULT_CHARS)}
     return redact(content, variants)
+
+
+def mask_in_input(value: Any, field: str) -> str | None:
+    """Why `value` (JSON-like), given as `field`, is not to be written, or None. A string or key holding a mask came
+    from a masked read: stored, it would take the place of the real value."""
+    stack = [value]
+    while stack:  # no recursion: the value is a caller's
+        item = stack.pop()
+        if isinstance(item, str):
+            for mark in (REDACTED, RUN_READ_REDACTED):
+                if mark in item:
+                    return (
+                        f"{field} contains {mark}, which a read puts where it hid a secret; written back, it would "
+                        "replace the real value. To keep what is stored, leave the field out; otherwise give the real value."
+                    )
+        elif isinstance(item, Mapping):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return None
 
 
 def mask_stored_value(value: Any, mask: str = REDACTED) -> Any:

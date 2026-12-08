@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from eap_schemas.tools import TOOL_DECLARATIONS
-from eap_schemas.workflows import AgentStep, ApprovalStep, InputStep, ToolStep, WorkflowSpec, walk_steps
+from eap_schemas.workflows import AgentStep, ApprovalStep, InputStep, McpToolStep, ToolStep, WorkflowSpec, walk_steps
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
@@ -120,6 +120,9 @@ def workflow_effects(conn: Connection, tenant_id: str, spec: WorkflowSpec) -> Wo
             declared = TOOL_DECLARATIONS.get(step.tool_id)
             if declared is not None and declared.side_effect:
                 side_effects.add(f"tool:{step.tool_id}")
+        elif isinstance(step, McpToolStep):
+            if step.pin is None or not step.pin.read_only:
+                side_effects.add(f"mcp:{step.server}/{step.tool}")
         elif isinstance(step, AgentStep):
             side_effects.update(_agent_side_effects(conn, tenant_id, str(step.agent_id), step.version))
             if "input." in json.dumps(step.input):

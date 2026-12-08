@@ -143,21 +143,17 @@ class McpConnectionService(AccessBound):
             server.last_error_code = code
             db.commit()
 
-    async def test(self, tenant_id: str, server_id: uuid.UUID) -> dict[str, Any]:
-        """Connect over Streamable HTTP, initialize and list tools, within a bounded time. Answers
-        {status: "ok", tools: [...]} or {status: "error", error_code, tools: []}; the outcome is stored as
-        last_status/last_error_code. A managed server whose runtime is stopped is started first and waited for
-        (EAP_MCP_TEST_START_TIMEOUT_SECONDS); the answer then carries `runtime: {state (before), started,
-        waited_ms, idle_minutes}`; a start still going when the time is up answers `runtime_starting` (not
-        stored), a `failed` runtime `runtime_not_running` with `runtime.last_error`."""
-        await anyio.to_thread.run_sync(acl.require, self._access, "edit", "mcp_server", str(server_id))
+    async def _reach(
+        self, tenant_id: str, server_id: uuid.UUID
+    ) -> tuple[str | None, OutboundPolicy, OpenedHeaders, str | None, dict[str, Any]]:
+        """How to connect to the server now: (url, outbound policy, opened headers, the stable code that says why it
+        cannot be, what a managed server's start reported). A stopped managed server is started and waited for."""
         policy = self._policy
         target, secrets = await anyio.to_thread.run_sync(self._load_for_test, tenant_id, server_id)
 
         opened, code = OpenedHeaders({}), None
         if secrets:
             opened, code = await anyio.to_thread.run_sync(self._open_headers, tenant_id, str(server_id), secrets)
-        headers = opened.headers
 
         url: str | None = None
         info: dict[str, Any] = {}
@@ -172,6 +168,37 @@ class McpConnectionService(AccessBound):
                     policy = managed_policy
         elif code is None:
             url, policy, code = await self._runtime.resolve_target(tenant_id, str(server_id), target, policy)
+        return url, policy, opened, code, info
+
+    async def listed_tools(
+        self, tenant_id: str, server_id: uuid.UUID
+    ) -> tuple[dict[str, tuple[dict[str, Any], bool]] | None, str | None]:
+        """The server's tools as publish pins them (`ProbeResult.schemas`), else `(None, code)`. The platform's own
+        read (the caller's right to publish is checked where they publish): nothing is stored."""
+        url, policy, opened, code, _info = await self._reach(tenant_id, server_id)
+        if code is not None:
+            return None, code
+        assert url is not None
+        result = await list_server_tools(url, opened.headers, policy, connection_timeout_s(), opened.secret_values)
+        opened.headers.clear()
+        if result.status == "ok":
+            return result.schemas, None
+        code = result.error_code or "connection_failed"
+        assert result.error is not None
+        self._runtime.log_failure(log, "mcp server tools could not be listed for a publish", result.error, code=code,
+                                  tenant_id=tenant_id, server_id=str(server_id))
+        return None, code
+
+    async def test(self, tenant_id: str, server_id: uuid.UUID) -> dict[str, Any]:
+        """Connect over Streamable HTTP, initialize and list tools, within a bounded time. Answers
+        {status: "ok", tools: [...]} or {status: "error", error_code, tools: []}; the outcome is stored as
+        last_status/last_error_code. A managed server whose runtime is stopped is started first and waited for
+        (EAP_MCP_TEST_START_TIMEOUT_SECONDS); the answer then carries `runtime: {state (before), started,
+        waited_ms, idle_minutes}`; a start still going when the time is up answers `runtime_starting` (not
+        stored), a `failed` runtime `runtime_not_running` with `runtime.last_error`."""
+        await anyio.to_thread.run_sync(acl.require, self._access, "edit", "mcp_server", str(server_id))
+        url, policy, opened, code, info = await self._reach(tenant_id, server_id)
+        headers = opened.headers
         runtime_info = (
             {"state": info.get("state"), "started": bool(info.get("started")), "waited_ms": info.get("waited_ms", 0),
              "idle_minutes": info.get("idle_minutes"), **({"last_error": info["last_error"]} if "last_error" in info else {})}

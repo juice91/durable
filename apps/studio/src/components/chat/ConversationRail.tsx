@@ -346,7 +346,7 @@ export function ConversationRail({
           No conversations yet. Send a message to start one.
         </p>
       ) : (
-        <ul ref={listRef} className="min-h-0 flex-1 space-y-0.5 overflow-y-auto">
+        <ul ref={listRef} className="relative min-h-0 flex-1 space-y-0.5 overflow-y-auto">
           {items.map((conversation) => {
             const selected = conversation.id === selectedId;
             const label = conversationLabel(conversation);

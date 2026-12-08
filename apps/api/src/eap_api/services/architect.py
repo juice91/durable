@@ -32,6 +32,7 @@ from typing import Any
 
 import anyio
 import anyio.to_thread
+from eap_iam import ResourceRef
 from pydantic import ValidationError
 from sqlalchemy import false, func, insert, select, text, update
 from sqlalchemy.engine import Connection, Engine
@@ -47,9 +48,11 @@ from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.agent_grants import PublishGrants
 from eap_api.services.agents import AgentService
+from eap_api.services.authz import AuthzService
 from eap_api.services.drafter_start import start_in_turn
 from eap_api.services.errors import Conflict, InvalidInput, NotFound
 from eap_api.services.mcp_connection import McpConnectionService
+from eap_api.services.mcp_publish import McpPublishListing
 from eap_api.services.model_catalog import model_items
 from eap_api.services.workflow_tool_access import require_workflow_tool_run
 from eap_run_store import definitions
@@ -57,6 +60,7 @@ from eap_run_store.agent_checks import draft_hash
 from eap_run_store.definition_tables import BY_KIND
 from eap_run_store.definition_errors import DefinitionError, refuse
 from eap_run_store.knowledge import KnowledgeStore
+from eap_run_store.mcp_publish import McpListings
 from eap_run_store import architect_reads
 from eap_run_store.seed_lock import seed_reconcile_lock
 from eap_run_store.sub_workflows import callable_workflows, referenced_workflow_ids
@@ -72,12 +76,14 @@ from eap_schemas.architect import (
     AllowlistModel,
     AllowlistWorkflow,
     ArchitectAgentSpec,
+    ArchitectMcpToolStep,
     ArchitectWorkflowSpec,
     as_uuid,
     compile_agent,
     compile_workflow,
     offer_tool,
     slugify,
+    walk_architect_steps,
 )
 from eap_schemas.architect_restate import restate_workflow
 from eap_schemas.architect_seed import (
@@ -235,9 +241,12 @@ def _write_repair(
         )
 
 
-def ensure_seed(engine: Engine, tenant_id: str, user_id: str) -> tuple[dict[str, Any], bool]:
+def ensure_seed(
+    engine: Engine, tenant_id: str, user_id: str, new_ids: list[str] | None = None
+) -> tuple[dict[str, Any], bool]:
     """The tenant's built-in agents, created when missing. `({architect_agent_id, drafter_agent_id,
-    workflow_drafter_agent_id, model}, created)`; raises the 409 `choose_model` refusal when a row is missing and no model exists."""
+    workflow_drafter_agent_id, model}, created)`; raises the 409 `choose_model` refusal when a row is missing and no model exists.
+    `new_ids` collects the ids of the rows this call created (committed), which the caller links in the policy engine."""
     chosen: list[str] = []
     with engine.begin() as conn:
         architect, made_a = _seed_one(conn, tenant_id, user_id, ARCHITECT_SLUG, "Architect", architect_agent_spec, chosen)
@@ -245,6 +254,8 @@ def ensure_seed(engine: Engine, tenant_id: str, user_id: str) -> tuple[dict[str,
         wdrafter, made_w = _seed_one(
             conn, tenant_id, user_id, WORKFLOW_DRAFTER_SLUG, "Architect workflow drafter", workflow_drafter_agent_spec, chosen
         )
+    if new_ids is not None:
+        new_ids += [str(row.id) for row, made in ((architect, made_a), (drafter, made_d), (wdrafter, made_w)) if made]
     return {
         "architect_agent_id": str(architect.id),
         "drafter_agent_id": str(drafter.id),
@@ -302,29 +313,36 @@ def _republish_seed(conn: Connection, tenant_id: str, slug: str, build: Any) -> 
     return True
 
 
-def reconcile_all_seeds(engine: Engine) -> int:
+def reconcile_all_seeds(engine: Engine, new_rows: list[tuple[str, str]] | None = None) -> int:
     """At startup: run `ensure_seed` for every tenant that already has an Architect row (new built-in tool
     ids reach existing tenants), then republish each seeded agent whose latest version differs from the
     current seed text (model and tenant-added tools kept; agents with unpublished draft edits skipped).
     A tenant that fails is logged and skipped. Returns the number of tenants reconciled; the log line also counts
     the republished agents.
 
+    `new_rows` collects `(tenant, agent id)` of the rows it created, for `link_seeded`.
+
     Every API process calls this when it starts: it runs under one database lock, so one process does the work and the
     others, in turn, find it done (raises when the lock cannot be taken in time)."""
     with seed_reconcile_lock(engine):
-        return _reconcile_all_seeds(engine)
+        return _reconcile_all_seeds(engine, new_rows)
 
 
-def _reconcile_all_seeds(engine: Engine) -> int:
+def _reconcile_all_seeds(engine: Engine, new_rows: list[tuple[str, str]] | None) -> int:
     with engine.connect() as conn:
         tenants = [r.tenant_id for r in conn.execute(text("SELECT DISTINCT tenant_id FROM agents WHERE slug = :s AND builtin"), {"s": ARCHITECT_SLUG})]
     done = 0
     republished = 0
     for tenant in tenants:
         try:
-            ensure_seed(engine, tenant, "system:seed")
+            made: list[str] = []
+            ensure_seed(engine, tenant, "system:seed", made)
             with engine.begin() as conn:  # the workflow explainer: a tenant seeded before it existed gets it here
-                _seed_one(conn, tenant, "system:seed", EXPLAINER_SLUG, EXPLAINER_NAME, explainer_agent_spec, [])
+                row, new = _seed_one(conn, tenant, "system:seed", EXPLAINER_SLUG, EXPLAINER_NAME, explainer_agent_spec, [])
+            if new:
+                made.append(str(row.id))
+            if new_rows is not None:
+                new_rows += [(tenant, agent_id) for agent_id in made]
             done += 1
         except Exception:
             log.warning("architect seed: startup reconcile failed tenant=%s", tenant, exc_info=True)
@@ -337,6 +355,12 @@ def _reconcile_all_seeds(engine: Engine) -> int:
                 log.warning("architect seed: republish failed tenant=%s slug=%s", tenant, slug, exc_info=True)
     log.info("architect seed: reconciled %d tenants, republished %d seeded agents", done, republished)
     return done
+
+
+async def link_seeded(authz: AuthzService, new_rows: Sequence[tuple[str, str]]) -> None:
+    """Link the built-in agents the startup reconcile created (nobody owns them); never raises for the engine."""
+    for tenant_id, agent_id in new_rows:
+        await authz.register_or_log(ResourceRef("agent", agent_id, tenant_id), None)
 
 
 # ---------------------------------------------------------------------------------- state lists
@@ -406,12 +430,19 @@ def drafter_input(description: str, current: ArchitectAgentSpec | None, allowlis
     return "\n".join(lines)
 
 
+def _step_servers(spec: ArchitectWorkflowSpec) -> set[str]:
+    """The MCP servers the definition's `mcp_tool` steps name, at every depth."""
+    return {s.server for s in walk_architect_steps(spec.steps) if isinstance(s, ArchitectMcpToolStep) and s.server}
+
+
 def workflow_drafter_input(description: str, current: ArchitectWorkflowSpec | None, allowlist: Allowlist) -> str:
     """The workflow drafter's prompt: the description as written, then the agents and tools the steps
     may use, then the current definition when the person is editing one."""
     lines = [description.strip(), "", "--- Available to use in steps (only these) ---"]
     lines.append("Agents (id): " + ("; ".join(f"{a.id} ({a.name})" for a in allowlist.agents) or "none"))
     lines.append("Tools (id): " + ("; ".join(f"{t.id} ({t.title})" for t in allowlist.tools) or "none"))
+    mcp = [f"{s.id}/{t}" for s in allowlist.mcp_servers for t in s.tools]
+    lines.append("MCP tools (server/tool): " + ("; ".join(mcp) or "none"))
     if current is not None:
         lines += ["", "--- Current definition (change only what the description asks for) ---",
                   current.model_dump_json(exclude_none=True)]
@@ -605,7 +636,16 @@ class ArchitectService(AccessBound):
     def ensure_seed(self, tenant_id: str, user_id: str) -> tuple[dict[str, Any], bool]:
         """The tenant's built-in agents (see the module function `ensure_seed`)."""
         acl.require(self._access, "create", "agent", None)
-        return ensure_seed(self.engine, tenant_id, user_id)
+        made: list[str] = []
+        result = ensure_seed(self.engine, tenant_id, user_id, made)
+        self._link_seeded(made)
+        return result
+
+    def _link_seeded(self, agent_ids: Sequence[str]) -> None:
+        """Link built-in agents just seeded. Nobody owns them: whoever's request caused the seed gets no right to them."""
+        if self._access is not None:
+            for agent_id in agent_ids:
+                self._access.link("agent", agent_id)
 
     def seed_model(self) -> str | None:
         return seed_model()
@@ -614,18 +654,20 @@ class ArchitectService(AccessBound):
         """`(the tenant's scorer-suggester agent id, its model id)`, seeding the agent when missing. Raises
         the `choose_model` DefinitionError when a row is missing and no model exists."""
         with self.engine.begin() as conn:
-            row, _ = _seed_one(conn, tenant_id, user_id, SUGGESTER_SLUG, SUGGESTER_NAME, suggester_agent_spec, [])
+            row, new = _seed_one(conn, tenant_id, user_id, SUGGESTER_SLUG, SUGGESTER_NAME, suggester_agent_spec, [])
+        self._link_seeded([str(row.id)] if new else [])
         return str(row.id), _spec_model(row.draft_spec) or seed_model()
 
     def ensure_explainer(self, tenant_id: str, user_id: str) -> str:
         """The tenant's workflow-explainer agent id (seeded when missing); 409 `no_model` without a model."""
         try:
             with self.engine.begin() as conn:
-                row, _ = _seed_one(conn, tenant_id, user_id, EXPLAINER_SLUG, EXPLAINER_NAME, explainer_agent_spec, [])
+                row, new = _seed_one(conn, tenant_id, user_id, EXPLAINER_SLUG, EXPLAINER_NAME, explainer_agent_spec, [])
         except DefinitionError as exc:
             if exc.code == "choose_model":
                 raise refuse(409, "No model is available for the workflow explainer.", code="no_model", **exc.extra) from None
             raise
+        self._link_seeded([str(row.id)] if new else [])
         if _spec_model(row.draft_spec) is None and seed_model() is None:
             raise refuse(409, "No model is available for the workflow explainer.", code="no_model")
         return str(row.id)
@@ -819,7 +861,7 @@ class ArchitectService(AccessBound):
         self, tenant_id: str, user_id: str, description: str, current: ArchitectWorkflowSpec | None
     ) -> dict[str, Any]:
         """`draft_agent` for a workflow (the built-in workflow drafter)."""
-        ids, allowlist = await anyio.to_thread.run_sync(self._prepare_draft, tenant_id, user_id, "workflow", set())
+        ids, allowlist = await anyio.to_thread.run_sync(self._prepare_draft, tenant_id, user_id, "workflow", None)
         parsed, assumptions, raw, run_id, model = await self.run_drafter(
             tenant_id, ids["workflow_drafter_agent_id"], workflow_drafter_input(description, current, allowlist),
             "workflow",
@@ -891,7 +933,12 @@ class ArchitectService(AccessBound):
         """`save_agent` for a workflow: the restricted format compiles to a full workflow spec. What the format has no
         field for in the stored draft is kept (see `compile_workflow`). `expected_revision`: the revision of the draft
         the caller read; another one is 409 `revision_mismatch`."""
-        allowlist = self.build_allowlist(tenant_id, mcp_servers=set())
+        servers = _step_servers(spec)
+        allowlist = self.build_allowlist(tenant_id, mcp_servers=servers)
+        # Before the transaction: what a publish pins its `mcp_tool` steps to.
+        listings: McpListings = {}
+        if publish and servers and self.mcp is not None:
+            listings = McpPublishListing(self.engine, self.mcp).servers(tenant_id, sorted(servers))
 
         def build(draft: dict[str, Any] | None) -> dict[str, Any]:
             try:
@@ -902,7 +949,7 @@ class ArchitectService(AccessBound):
         return self._save(
             tenant_id, user_id, WORKFLOWS, slug=spec.id, name=spec.name, build=build,
             expected_version=expected_version, publish=publish, publish_agents=publish and publish_agents,
-            expected_revision=expected_revision,
+            expected_revision=expected_revision, mcp_listings=listings,
         )
 
     def create_drafts(
@@ -917,7 +964,8 @@ class ArchitectService(AccessBound):
         if workflows:
             acl.require(self._access, "create", "workflow", None)
         # Before the transaction: nothing is asked of anyone while rows are being written.
-        allowlist = self.build_allowlist(tenant_id, mcp_servers={r.server for a in agents for r in a.mcp_tools})
+        allowlist = self.build_allowlist(
+            tenant_id, mcp_servers={r.server for a in agents for r in a.mcp_tools}.union(*map(_step_servers, workflows)))
         made_agents: list[CreatedDraft] = []
         made_workflows: list[CreatedDraft] = []
         with self.engine.begin() as conn:
@@ -957,7 +1005,7 @@ class ArchitectService(AccessBound):
     def _save(
         self, tenant_id: str, user_id: str, kind: _Kind, *, slug: str | None, name: str,
         build: Callable[[dict[str, Any] | None], dict[str, Any]], expected_version: int | None, publish: bool,
-        publish_agents: bool = False, expected_revision: int | None = None,
+        publish_agents: bool = False, expected_revision: int | None = None, mcp_listings: McpListings | None = None,
     ) -> dict[str, Any]:
         """Write the draft of one Architect definition by slug (a new row, or the Architect-made row that has
         the slug) and optionally publish it, in one transaction. `build` makes the spec to write from the row's
@@ -1027,7 +1075,7 @@ class ArchitectService(AccessBound):
                 if kind is AGENTS:
                     require_workflow_tool_run(self._access, spec_json)
                 op = (functools.partial(definitions.publish_agent, tool_calling=tool_calling) if kind is AGENTS
-                      else functools.partial(definitions.publish_workflow,
+                      else functools.partial(definitions.publish_workflow, mcp_listings=mcp_listings,
                                              publish_agent=with_agent if publish_agents else None))
                 result = op(conn, tenant_id, row_id, created_by=user_id, created_via=PAGE_MARKER)
                 warnings = result.warnings
