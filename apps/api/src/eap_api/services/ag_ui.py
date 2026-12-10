@@ -27,19 +27,21 @@ from eap_api import model_discovery
 from eap_api.models import AgentModel
 from eap_api.ports import RunLauncher
 from eap_api.services.access import Access
+from eap_api.services.agent_archive import refuse_if_archived
 from eap_api.services.converse import require_own_conversation
 from eap_api.services.conversations import ConversationService
 from eap_api.services.errors import Conflict, InvalidInput, NotFound, ServiceError
 from eap_api.services.model_probes import IMAGE
 from eap_api.services.run_filters import plain_refusals
 from eap_api.services.request_context import RequestContextService
-from eap_api.services.run_options import RunOptions, client_context_max_bytes
+from eap_api.services.run_options import RunOptions, client_context_max_bytes, resolve_version
 from eap_api.services.runs import launch_recorded_run, lock_agent
 from eap_run_store import (
     AgUiRunModel,
     AgUiRunRecord,
     AgUiRunWrite,
     AgUiScopeMismatch,
+    ConversationNotFound,
     DerivedRunMismatch,
     require_derived_run,
     AgUiStore,
@@ -48,9 +50,18 @@ from eap_run_store import (
     ConversationResourceConflict,
     EventLog,
     ModelProbeStore,
+    RunIdConflict,
     RunNotFound,
     RunStore,
     TurnInProgress,
+)
+from eap_run_store.appends import (
+    AppendedMessage,
+    AppendedToolResult,
+    AppendIdConflict,
+    AppendWrite,
+    ClientToolCallsPending,
+    ClientToolResultNotPending,
 )
 from eap_run_store.chat_attachments import (
     ATTACHMENT_CAPABILITIES_KEY,
@@ -67,6 +78,7 @@ log = logging.getLogger("eap_api")
 AGENT_NOT_FOUND = "Agent not found"
 UNKNOWN_RUN_DETAIL = "Unknown runId"
 FINGERPRINT_CONFLICT_DETAIL = "runId was already used with a different input"
+APPEND_ID_CONFLICT_DETAIL = "appendId was already used with a different request"
 MAX_MSG_CHARS = 200  # the cap of the compact detail the AG-UI input errors use (eap_api.ag_ui.input)
 MAX_REMEDY_CHARS = 600  # the unsupported-image refusal says how to enable the model, which takes more
 
@@ -537,6 +549,85 @@ class AgUiService:
             "acceptClientContext": spec.accept_client_context,
             "clientContextMaxBytes": client_context_max_bytes() if spec.accept_client_context else None,
         }
+
+    # -- messages added without a run ----------------------------------------------------------------
+
+    def appended_inputs(self, tenant_id: str, conversation_id: str) -> tuple[set[str], set[str]]:
+        """The user message ids and answered tool call ids the thread got by an append."""
+        return self.run_store.appended_inputs(tenant_id, conversation_id)
+
+    def append_messages(
+        self,
+        tenant_id: str,
+        agent_id: str,
+        *,
+        conversation_id: str,
+        exists: bool,
+        external_thread_id: str | None,
+        resource_id: str | None,
+        run_id: str,
+        append_id: str,
+        source: str,
+        fingerprint: str,
+        messages: Sequence[tuple[str, str, str]],
+        tool_results: Sequence[Any] = (),
+    ) -> bool:
+        """Add messages to the thread without running the agent (nothing is enqueued). True when added; False for a
+        retry of the same request, which is answered whatever has happened to the agent or thread since. A thread
+        without a conversation gets one, as with its first run.
+
+        Conflict: the appendId used with another request, an archived agent, no published version, client tool calls
+        that wait for results. InvalidInput: a result for a call that does not wait. TurnBusy while the latest turn
+        runs."""
+        write = AppendWrite(
+            run_id=run_id, append_id=append_id, source=source, fingerprint=fingerprint,
+            messages=tuple(AppendedMessage(*m) for m in messages),
+            tool_results=tuple(AppendedToolResult(r.tool_call_id, r.content, r.error) for r in tool_results),
+        )
+        existing = self.run_store.get_run(tenant_id, uuid.UUID(write.run_id))
+        if existing is not None:
+            marker = existing.get("appended") or {}
+            if marker.get("fingerprint") != write.fingerprint or existing["conversation_id"] != conversation_id:
+                raise self._append_id_conflict()
+            return False
+        with self.locked_agent(tenant_id, agent_id) as locked:
+            refuse_if_archived(locked.agent)
+            db = locked.conversations.db
+            version = resolve_version(db, agent_id, None)  # the turn names the version the next run would use
+            if not exists:
+                if write.tool_results:
+                    raise self._result_not_pending()  # before anything is created
+                self.ensure_conversation(tenant_id, agent_id, conversation_id, external_thread_id, resource_id)
+            try:
+                return self.run_store.within(db).append_messages(tenant_id, conversation_id, version, write)
+            except TurnInProgress as busy:
+                raise TurnBusy(busy.run_id) from None
+            except (AppendIdConflict, RunIdConflict):
+                raise self._append_id_conflict() from None
+            except ConversationNotFound:
+                raise NotFound("Thread not found") from None
+            except ClientToolResultNotPending:
+                raise self._result_not_pending() from None
+            except ClientToolCallsPending as pending:
+                msg = "the thread waits for client tool results; send them as tool messages before the other messages"
+                raise Conflict(
+                    msg,
+                    detail_object=compact_error(
+                        "client_tool_pending", ["messages"], msg, toolCallIds=list(pending.tool_call_ids)
+                    ),
+                ) from None
+
+    @staticmethod
+    def _append_id_conflict() -> Conflict:
+        return Conflict(
+            APPEND_ID_CONFLICT_DETAIL,
+            detail_object=compact_error("append_id_conflict", ["appendId"], APPEND_ID_CONFLICT_DETAIL),
+        )
+
+    @staticmethod
+    def _result_not_pending() -> InvalidInput:
+        msg = "a tool message answers a call that does not wait for a result"
+        return InvalidInput(msg, detail_object=compact_error("client_tool_result_not_pending", ["messages"], msg))
 
     # -- recording a new turn ------------------------------------------------------------------------
 

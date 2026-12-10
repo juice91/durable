@@ -319,6 +319,10 @@ def create_app(database_url: str | None = None) -> FastAPI:
 
     app.include_router(agent_workflows_router, prefix="/api/v1")
 
+    from eap_api.routes.agent_operations import router as agent_operations_router  # an agent's run proposing operation cards
+
+    app.include_router(agent_operations_router, prefix="/api/v1")
+
     # A malformed workflow loop cap (EAP_WORKFLOW_MAX_*, LP.5) fails startup here.
     # Schedules first: `/workflows/schedules` must not be read as a workflow id.
     from eap_api.routes.schedules import router as schedules_router

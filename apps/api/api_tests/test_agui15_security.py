@@ -44,6 +44,7 @@ ROUTES = {
     ("GET", "/api/v1/ag-ui/agents/{agent_id}"),
     ("GET", "/api/v1/ag-ui/agents/{agent_id}/threads/{thread_id}"),
     ("GET", "/api/v1/ag-ui/agents/{agent_id}/threads/{thread_id}/runs/{run_id}/stream"),
+    ("POST", "/api/v1/ag-ui/agents/{agent_id}/threads/{thread_id}/messages"),
     ("POST", "/api/v1/ag-ui/workflows/{workflow_id}"),
     ("GET", "/api/v1/ag-ui/workflows/{workflow_id}/threads/{thread_id}"),
     ("GET", "/api/v1/ag-ui/workflows/{workflow_id}/threads/{thread_id}/runs/{run_id}/stream"),
@@ -102,6 +103,10 @@ def call(client, route: tuple[str, str], ids: dict[str, str], headers: dict[str,
          payload: dict[str, Any] | None = None) -> tuple[int, Any]:
     method, path = route
     url = path.format(**ids)
+    if path.endswith("/messages"):  # the one POST that takes no RunAgentInput and answers JSON
+        message = {"id": "m9", "role": "user", "content": "sweep"}
+        r = client.post(url, json={"appendId": "sweep", "source": "voice", "messages": [message]}, headers=headers)
+        return r.status_code, r.json()
     if method == "POST":
         status, detail, _ = post(client, url, payload or body(ids["thread_id"], "fresh-run", messages=[user_msg("u9")]),
                                  headers)
@@ -171,7 +176,7 @@ def test_every_foreign_credential_gets_the_same_answer_on_every_route_and_record
         for headers in refused:
             assert call(client, route, ids, headers) == (404, not_found(route)), (route, headers)
             # A resume cursor or a resume[] from a foreign credential is refused the same way.
-            if route[0] == "POST":
+            if route[0] == "POST" and not route[1].endswith("/messages"):
                 assert call(client, route, ids, {**headers, "Last-Event-ID": f"{ids['run_id']}:0"}) == (
                     404, not_found(route))
                 forged = body(ids["thread_id"], "fresh-run", resume=approve([w["iid"]]))

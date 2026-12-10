@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "the supervision-facts block is model input appended to instructions at run time and stripped from stored history: two sentences are reworded (a Bot is told it cannot cancel a run without the operations.propose tool, and that operations__find says which operations it may propose); no step is added, removed or reordered"
+}

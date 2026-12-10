@@ -100,23 +100,52 @@ class RunCancelService:
             _cancel_child_syncs(self._runs, self._events, self._launcher, tenant_id, run_id, requested_by)
         return _finish_cancel(self._runs, tenant_id, run_id)  # step 3
 
-    def cancel(self, tenant_id: str, user_id: str, run_id: uuid.UUID) -> dict[str, Any]:
-        """Cancel a run and its whole tree; the 202 body.
-
-        The run ends `failed` (or `needs_attention` when a side effect was still reserved) with
-        `run_cancelled`; idempotent, so a retry answers the same status (a run that ended by itself
-        between the request and the terminal write keeps its own outcome, `cancelled` false)."""
+    def _find(self, tenant_id: str, run_id: uuid.UUID, *, may_cancel: bool) -> dict[str, Any]:
+        """The run, when it exists, is of a kind that can be cancelled and is not a child cancelled with its parent.
+        `may_cancel` checks the caller's right to cancel it; without, the right to read it (the card of a proposal)."""
         run = self._runs.get_run(tenant_id, run_id)
         if run is None:
             raise refuse(404, "Run not found")
         kind = run.get("kind")
         if kind not in CANCELLABLE_KINDS:
             raise refuse(409, CANCEL_NOT_SUPPORTED_DETAIL, code=CANCEL_NOT_SUPPORTED)
-        self._authorize(tenant_id, run)
+        if may_cancel:
+            self._authorize(tenant_id, run)
+        else:
+            authorize_run(self._access, self._runs, run, "read")
         if kind in ROOT_ONLY_KINDS and run.get("parent_run_id") and not (
             AgentMessageStore(self._runs.engine).is_background_child(tenant_id, str(run_id))
         ):
             raise refuse(409, CHILD_RUN_DETAIL, code=CANCEL_NOT_SUPPORTED)
+        return run
+
+    def check(self, tenant_id: str, run_id: uuid.UUID) -> dict[str, Any]:
+        """The run the caller may cancel, or the refusal `cancel` would answer (404, `cancel_not_supported`, 403).
+        Nothing is changed."""
+        return self._find(tenant_id, run_id, may_cancel=True)
+
+    def inspect(self, tenant_id: str, run_id: uuid.UUID) -> dict[str, Any]:
+        """The run as the card of a proposal to cancel it shows it: readable by the caller and cancellable at all."""
+        return self._find(tenant_id, run_id, may_cancel=False)
+
+    def lineage(self, tenant_id: str, run_id: uuid.UUID) -> list[str]:
+        """The run and its parents, nearest first (runs nest two levels; the bound keeps a corrupt chain finite)."""
+        chain: list[str] = []
+        current: dict[str, Any] | None = self._runs.get_run(tenant_id, run_id)
+        while current is not None and len(chain) < 4:
+            chain.append(str(current["id"]))
+            parent = current.get("parent_run_id")
+            current = self._runs.get_run(tenant_id, uuid.UUID(str(parent))) if parent else None
+        return chain
+
+    def cancel(self, tenant_id: str, user_id: str, run_id: uuid.UUID) -> dict[str, Any]:
+        """Cancel a run and its whole tree; the 202 body.
+
+        The run ends `failed` (or `needs_attention` when a side effect was still reserved) with
+        `run_cancelled`; idempotent, so a retry answers the same status (a run that ended by itself
+        between the request and the terminal write keeps its own outcome, `cancelled` false)."""
+        run = self.check(tenant_id, run_id)
+        kind = run.get("kind")
         # Step 1, its own transaction (EventLog.append commits before returning): under the run-row
         # lock, an existing `cancel` is returned as it is, and after `end` a new key is dropped.
         requested = self._events.append(

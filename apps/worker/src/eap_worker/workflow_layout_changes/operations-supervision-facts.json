@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "the supervision-facts block is model input appended to instructions at run time and stripped from stored history; no step is added, removed or reordered; an agent that lists operations.propose now gets the block too, and no agent had that tool before this release"
+}

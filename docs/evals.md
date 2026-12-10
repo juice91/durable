@@ -97,7 +97,7 @@ of the run's own tokens, cost, trace, budget or `max_cost` checks.
 # Suggested rules
 
 After an agent or a workflow exists, Studio can propose rules for it: **Suggest rules** on the
-agent's Tests tab and in the Scorers section of its Editor tab, and on the workflow's Tests tab. Nothing is
+agent's Tests tab and in the **Scorers** step of its editor, and on the workflow's Tests tab. Nothing is
 added until someone clicks.
 
 ## What a suggestion is

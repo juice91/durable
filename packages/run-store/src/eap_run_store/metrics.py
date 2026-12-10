@@ -244,6 +244,7 @@ def run_model_condition(
 def _run_where(q: MetricsQuery, r: Any) -> list[Any]:
     conds = [
         r.tenant_id == q.tenant_id,
+        r.appended.is_(None),  # messages added without a run (eap_run_store.appends)
         r.parent_run_id.is_(None),
         r.created_at >= q.start,
         r.created_at < q.end,

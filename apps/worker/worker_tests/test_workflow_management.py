@@ -27,6 +27,7 @@ from eap_worker import workflow_management as management
 from eap_worker.platform_tools import register_platform_tools
 from worker_tests.conftest import APP_VERSION, enqueue_run, event_rows, wait_terminal
 from worker_tests.test_tool_approval import decide, wait_waiting
+from worker_tests.workflow_run_helpers import enqueue_workflow_run
 
 ALICE = RunActor(kind="user", subject="alice", on_behalf_of="alice", roles=("admin",))
 
@@ -100,6 +101,8 @@ async def test_the_toolset_offers_one_tool_per_reserved_name(seam):
     assert set(tools) | {"workflows__manage"} == set(WORKFLOW_MANAGEMENT_TOOL_NAMES)
     schema = tools["workflows__save_draft"].tool_def.parameters_json_schema
     assert {"spec", "workflow_id", "confirm"} <= set(schema["properties"])
+    publish = tools["workflows__publish"].tool_def.parameters_json_schema
+    assert publish["properties"]["publish_agents"]["default"] is False and publish["required"] == ["workflow_id"]
     assert all(t.tool_def.kind == "function" for t in tools.values())  # the gate is per call, not per tool
 
 
@@ -326,3 +329,36 @@ def test_deleting_a_schedule_does_not_interrupt(seam, durable, worker, client):
     run_id = durable("schedule_delete", {"schedule_id": sid})
     finish(seam, worker, run_id)
     assert asked(worker, run_id) == [] and schedules_of(seam) == []
+
+
+def test_publish_with_draft_agents_interrupts_and_a_run_uses_the_published_agent(seam, durable, worker, client):
+    """`publish_agents` through a durable run: the card names the agent; after the approval the agent and the workflow
+    are published, and a run of that version runs the agent's new version."""
+    with seam.world.rest() as c:
+        agent = {"name": "Writer", "instructions": "Write.", "model": {"provider": "test", "name": "echo"}}
+        made = c.post("/agents", json={"spec": agent}, headers=seam.headers)
+        assert made.status_code == 201, made.text
+        writer = made.json()["id"]
+        spec = {"name": "Digest", "input_schema": {"type": "object", "properties": {}}, "start": "write",
+                "steps": [{"id": "write", "type": "agent", "agent_id": writer, "input": {"p": "write"}}]}
+        made = c.post("/workflows", json={"spec": spec}, headers=seam.headers)
+        assert made.status_code == 201, made.text
+        wid = made.json()["id"]
+    args = {"workflow_id": wid, "publish_agents": True}
+    run_id = durable("publish", args)
+    (card,) = wait_waiting(worker, run_id)
+    assert card["args"] == args
+    assert "publishes a draft agent: 'Writer'" in card["summary"] and "model test:echo" in card["summary"]
+    assert versions(seam, wid) == 0
+    assert decide(worker, client, seam.tenant, run_id, card["tool_call_id"]) == "created"
+    run = finish(seam, worker, run_id)
+    assert "outcome=success" in run["output"] and "published_agents" in run["output"], run["output"]
+    assert versions(seam, wid) == 1
+
+    version_id = str(seam.world.sql("SELECT id FROM workflow_versions WHERE workflow_id = :w", w=wid)[0][0])
+    started = enqueue_workflow_run(
+        client, worker.run_store, tenant_id=seam.tenant, workflow_id=wid, version_id=version_id, input_value={},
+        app_version=APP_VERSION)
+    finish(seam, worker, started)
+    used = seam.world.sql("SELECT agent_id, agent_version FROM runs WHERE parent_run_id = :r", r=str(started))
+    assert [(str(r[0]), r[1]) for r in used] == [(writer, 1)]

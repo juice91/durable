@@ -45,8 +45,9 @@ from eap_api.services.approvals import (  # noqa: F401 - re-exported: the API's 
 )
 
 # The comment a person may add to a tool decision; a denial's comment reaches the model.
-# The body is {"comment"?}: 2000 characters of at most 12 bytes each as escaped JSON, plus slack.
-MAX_DECISION_BODY_BYTES = 32 * 1024
+# The body is {"comment"?, "card_hash"?, "inputs"?}: 2000 characters of at most 12 bytes each as escaped JSON, and up to 8
+# input values of 8192 characters the same way (an approver may type a credential or paste a long token), plus slack.
+MAX_DECISION_BODY_BYTES = 128 * 1024
 MAX_DECISION_BODY_DEPTH = 8
 # A tool call id is chosen by the model provider (`call_…`, `toolu_…`, `pyd_ai_…`): printable ASCII
 # without spaces, at most 256 characters, checked before any query or event key.
@@ -151,7 +152,8 @@ def approve_tool_call(
     waiting (the run ended); 422 a comment over 2000 characters or a malformed tool call id. The
     "already decided" 409 also gives the recorded `decision` (approved | denied | timed_out),
     `decided_by` (null for a timeout) and `decided_at`."""
-    result = service.decide_tool(principal.tenant_id, principal.user_id, run_id, tool_call_id, "approved", body.comment)
+    result = service.decide_tool(principal.tenant_id, principal.user_id, run_id, tool_call_id, "approved", body.comment,
+                                 body.card_hash, inputs=body.inputs, inputs_accepted=True)
     return JSONResponse(content=result)
 
 
@@ -168,6 +170,8 @@ def deny_tool_call(
     service: ApprovalServiceDep,
 ) -> JSONResponse:
     """Deny a gated tool call: the tool never runs, the model sees the denial (with the comment)
-    and the run continues. Same answers as approve, with decision "denied"."""
-    result = service.decide_tool(principal.tenant_id, principal.user_id, run_id, tool_call_id, "denied", body.comment)
+    and the run continues. Same answers as approve, with decision "denied". A denial takes no `inputs`: 422
+    `inputs_on_denial`."""
+    result = service.decide_tool(principal.tenant_id, principal.user_id, run_id, tool_call_id, "denied", body.comment,
+                                 inputs=body.inputs, inputs_accepted=True)  # the service refuses `inputs` on a denial
     return JSONResponse(content=result)

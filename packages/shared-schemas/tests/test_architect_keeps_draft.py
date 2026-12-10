@@ -66,6 +66,8 @@ RICH: dict[str, Any] = {
     "workflow_tools": [{"workflow_id": WF, "name": "digest", "timeout_seconds": 60, "max_calls_per_run": 2}],
     "permissions": {"secrets": ["feed-token"]},
     "supervision": {"change_approval": "first_publish", "digest": {"time": "08:30", "timezone": "Asia/Taipei"}},
+    # which operations a Bot may propose: a person's setting, which the Architect may neither write nor drop.
+    "operations": {"allow": ["agent.*", "run.cancel"]},
     "bot": {"template_id": "daily-news", "icon": "\U0001f4f0", "summary": "News."},
 }
 

@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "workflows__publish takes publish_agents (a new optional tool argument), with new tool descriptions and one line of supervision facts: no step is added, removed or reordered; tool definitions and instruction text are model input, not recorded operations; a recorded call without the argument means what it meant, and the API keeps its argument hash so an open card still matches"
+}

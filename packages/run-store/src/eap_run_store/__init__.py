@@ -21,6 +21,13 @@ from eap_run_store.provenance import CapabilitySnapshotModel, DefinitionProvenan
 from eap_run_store.executors import ExecutorClaim, ExecutorStore, WorkerExecutorModel  # noqa: F401  0045
 from eap_run_store.link_outbox import AuthzLinkOutboxModel, LinkOutboxStore  # noqa: F401  0063: registers the table
 from eap_run_store.history_scrubs import HistoryScrubStore, WorkflowHistoryScrubModel  # noqa: F401  0065: registers the table
+from eap_run_store.operations import (  # noqa: F401  0070: registers the table
+    NewProposal,
+    OpenCounts,
+    OperationProposalModel,
+    OperationProposalStore,
+    Proposal,
+)
 from eap_run_store.limits import (  # noqa: F401  0046: registers the shared limit tables
     ConcurrencyLeaseStore,
     Lease,

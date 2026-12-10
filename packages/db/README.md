@@ -95,6 +95,10 @@ DBOS's own system database (`eap_dbos`) is managed by DBOS and is not covered he
   forgotten and every client connects again; a backing key stays and reaches nothing it did not before (revoke it).
   `0068_oauth_client_delete.py` adds the nullable `mcp_oauth_clients.deleted_at`. Downgrade drops it: a deleted client
   comes back disabled, its connections still ended.
+  `0069_appended_messages.py` adds the nullable `runs.appended` (a conversation turn of messages added without running
+  the agent). Downgrade drops it: those turns then count as completed runs without usage.
+  `0070_operation_proposals.py` adds `operation_proposals` (the proposals of operation cards: the card, its hash and
+  the claim and result of the change; no foreign key). Downgrade drops the table: open proposals are lost.
 - `src/eap_db/metadata.py` — the target metadata: the union of `eap_api.models.Base.metadata` (which
   also holds `eap_api.mcp_servers.models` and `eap_api.workflows.models`),
   `eap_run_store.Base.metadata` and `eap_worker.tickets.metadata`. Tables are defined only in those

@@ -9,11 +9,12 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from eap_schemas.run_ids import ClientRunId
 
 from eap_api.services.approvals import MAX_DECISION_COMMENT_CHARS
+from eap_api.services.operations.inputs import check_inputs
 from eap_api.services.scorer_suggestions import DEFAULT_SUGGESTIONS, MAX_SUGGESTIONS
 from eap_api.services.scorers import SCORER_DESCRIPTION_MAX_CHARS, SCORER_NAME_MAX_CHARS
 
@@ -87,6 +88,17 @@ class ToolApprovalDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     comment: str | None = Field(default=None, max_length=MAX_COMMENT_CHARS)
+    # The hash of the card the approver was shown: an operation card is approved with it, and without it is refused.
+    card_hash: str | None = Field(default=None, max_length=64)
+    # What the approver typed or picked on the card's input fields, by field name (docs/agents/operations.md): the
+    # approve route only. A value is a credential, a name or a file id: it is checked for shape here, handed to the one
+    # operation that needs it and never stored, logged or answered. Its errors never repeat a name or a value.
+    inputs: dict[str, str] | None = Field(default=None, json_schema_extra={"writeOnly": True})
+
+    @field_validator("inputs", mode="before")
+    @classmethod
+    def _inputs_shape(cls, value: Any) -> Any:
+        return None if value is None else check_inputs(value)
 
 
 

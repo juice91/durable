@@ -268,7 +268,7 @@ masked JSON text is written out again, so its spacing can differ.
 | `workflow.run.result`, `pydanticos://runs/{run_id}/report` | the run's input, output (`output_json` too) and error, cut at 32 KiB |
 | `workflow.run.get`, `workflow.run.wait` | the error |
 | `agent.chat` | the reply, the error, and the pending cards' arguments |
-| `approvals.list` | `args`, `prompt`, `summary`, `comment`, `resume_data`, and the asking agent's `reason` and `task` |
+| `approvals.list` | `args`, `prompt`, `summary`, `comment`, `resume_data`, the asking agent's `reason` and `task`, and every string in an operation card (`card`; its `card_hash` is not masked) |
 | `run.messages` | `body`, `reason` |
 | `eval.run.get` | the run's error, and each case's output, assertions, scores, labels and failures |
 | `workflow.schedule.list` | `input`, `last_error`, `last_run_detail` (leave `input` out of `workflow.schedule.set` to keep the stored one) |
@@ -318,11 +318,11 @@ offered to the built-in Architect.
 | Tool | Input | Does |
 | --- | --- | --- |
 | `agent.save_draft` | `spec`, `agent_id?` | create an agent, or replace its draft; `warnings` when publishing it would be refused |
-| `agent.publish` | `agent_id` | publish the draft with Studio's checks (`warnings` returned) |
+| `agent.publish` | `agent_id`, `approved_draft_hash?` | publish the draft with Studio's checks (`warnings` returned); with the hash of the draft a card showed, a draft changed since is refused (`changed_since_approval`) |
 | `agent.archive` | `agent_id`, `archived?`, `force?` | archive or unarchive |
 | `agent.chat` | `agent_id`, `message`, `conversation_id?`, `wait_seconds?` (≤ 300) | one turn: `{text, run_id, conversation_id, status, done, pending_approvals}` |
 | `workflow.save_draft` | `spec`, `workflow_id?` | create a workflow, or replace its draft |
-| `workflow.publish` | `workflow_id` | publish the draft as the next version |
+| `workflow.publish` | `workflow_id`, `approved_draft_hash?` | publish the draft as the next version; same hash rule as `agent.publish` |
 | `workflow.archive` | `workflow_id`, `archived?`, `force?` | archive or unarchive any workflow; pauses its schedules, refused (`runs_active`) while runs are queued or running unless `force` |
 | `workflow.run.start` | `workflow_id`, `input`, `version?`, `run_id?` | start a run (`run_id`, a version 4 UUID, makes a retry idempotent) |
 | `workflow.run.cancel` | `run_id` | cancel the run and its tree |
@@ -340,7 +340,7 @@ offered to the built-in Architect.
 | `mcp.server.install` | `catalog_name`, `package_index?`, `remote_index?`, `name?`, `env?` | install a catalog entry |
 | `mcp.server.runtime` | `server_id`, `action` (`start` / `stop` / `restart`) | control a managed server's pod |
 | `mcp.server.connect`, `mcp.server.set_enabled` | `name`, `url`, `headers?` / `server_id`, `enabled` | the [built-in Architect's](architect.md#mcp-servers) own (a key gets `architect_only`) |
-| `approvals.decide` | `run_id`, `kind` (`tool` / `step`), `key`, `decision` (`approve` / `deny`), `comment?`, `resume_data?` | decide an approval of a run this key started (scope `approvals:own`) |
+| `approvals.decide` | `run_id`, `kind` (`tool` / `step`), `key`, `decision` (`approve` / `deny`), `comment?`, `resume_data?`, `card_hash?` | decide an approval of a run this key started (scope `approvals:own` or `architect`). An operation card (its item in `approvals.list` has `card` and `card_hash`) is approved with its `card_hash`: without it, or with another, the answer is `card_required` and nothing is decided; a denial needs none. The answer of an approved operation card has `operation`: what the change came to (`status`, `code`, `message`, `ids`). A card that asks the person for input is not approved here (409 `approve_in_studio`, with the Studio link), a tier 3 card needs the person signed in (403 `tier3_needs_person`), and the tool takes no `inputs` (`inputs_not_accepted`) |
 | `webhook.trigger.create` | `name`, `workflow_id`, `version`, `preset`, `secrets`, `actions`, `description?`, `preset_config?`, `tolerance_seconds?`, `limits?` | create a **disabled** trigger; `secrets` are existing `secret:<name>` references, never values (`generate` is Studio-only); a restricted key cannot |
 | `webhook.trigger.update` | `trigger_id`, `changes`, `if_revision?` | change a trigger; a grant change returns it to `disabled` |
 | `webhook.trigger.request_enable` | `trigger_id` | ask for the trigger to be enabled (`pending_enable`); a person enables it in Studio. There is no tool that enables, and `approvals.decide` does not take this kind |

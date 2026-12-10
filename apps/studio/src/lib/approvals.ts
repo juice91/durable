@@ -6,6 +6,7 @@
 // lib/workflows); a gated tool call through `POST /runs/{run_id}/tool-approvals/{id}/approve|deny`.
 import { useSyncExternalStore } from "react";
 import { apiErrorFromResponse, apiHeaders, BASE_URL } from "./api";
+import { uploadAttachment } from "./attachments";
 import { routes } from "./routes";
 import type { JsonSchema } from "./tools";
 
@@ -77,6 +78,131 @@ export interface Approval {
   resume_data?: unknown;
   /** A pending publish that newly uses an ungranted MCP server or secret: the card's line (approving grants them). */
   grants?: import("./agentGrants").PublishGrants | null;
+  /** An operation call (`operations__propose`): the platform-written card, and the hash an approval sends back. */
+  card?: unknown;
+  card_hash?: string | null;
+}
+
+/** What an operation card shows of its target. */
+export interface OperationCardTarget {
+  kind: string;
+  id: string;
+  name: string;
+  studio_url?: string | null;
+}
+
+/** One before/after line of an operation card. */
+export interface OperationCardChange {
+  path: string;
+  kind: "added" | "removed" | "changed";
+  before?: unknown;
+  after?: unknown;
+}
+
+/** Something the approver supplies on the card itself (never the model): a credential, a name to type, a pick or a file. */
+export interface OperationInputField {
+  name: string;
+  kind: "secret" | "text" | "choice" | "file" | "confirm_name";
+  label: string;
+  required: boolean;
+  choices: string[];
+  max_chars: number | null;
+  max_bytes: number | null;
+  accept: string[];
+  /** A `choice` whose options are the names of the tenant's stored secrets. */
+  source: "secrets" | null;
+}
+
+/** The most input fields a card has (the API's limit). */
+export const MAX_CARD_INPUTS = 8;
+const INPUT_KINDS: readonly string[] = ["secret", "text", "choice", "file", "confirm_name"];
+
+/** An operation card as the API serves it on an inbox item (`card`): written by the platform, never by the model. Every
+ *  string is plain text, already bounded; it is drawn as text only. */
+export interface OperationCardData {
+  operation: string;
+  title: string;
+  target: OperationCardTarget;
+  changes: OperationCardChange[];
+  changes_truncated?: boolean;
+  effects: string[];
+  /** The publish card's grant structure: `message` and `can_approve` (what differs per viewer) beside what is newly used. */
+  grants?: { message?: string | null; can_approve?: boolean | null; [key: string]: unknown } | null;
+  widens: string[];
+  warnings: string[];
+  undo: string;
+  needs: string[];
+  requested_by: { agent_id: string; agent_name: string; conversation_id?: string | null; run_id: string; subject: string };
+  why: string;
+  tier: number;
+  expires_at: string;
+  /** What the approver supplies on the card; empty for a card that asks for nothing. */
+  inputs?: OperationInputField[];
+}
+
+const asLines = (value: unknown): string[] => (Array.isArray(value) ? value.filter((line): line is string => typeof line === "string") : []);
+
+function parseInputField(value: unknown): OperationInputField | null {
+  if (typeof value !== "object" || value === null) return null;
+  const field = value as Record<string, unknown>;
+  if (typeof field.name !== "string" || !field.name || typeof field.kind !== "string" || !INPUT_KINDS.includes(field.kind)) return null;
+  const count = (n: unknown): number | null => (typeof n === "number" && Number.isFinite(n) && n > 0 ? n : null);
+  return {
+    name: field.name,
+    kind: field.kind as OperationInputField["kind"],
+    label: typeof field.label === "string" && field.label ? field.label : field.name,
+    required: field.required !== false,
+    choices: asLines(field.choices),
+    max_chars: count(field.max_chars),
+    max_bytes: count(field.max_bytes),
+    accept: asLines(field.accept),
+    source: field.source === "secrets" ? "secrets" : null,
+  };
+}
+
+/** The card of an inbox item, or null when it has none or it is not a card this client can draw (then the item's own
+ *  summary, which holds the whole card as text, is shown). */
+export function parseOperationCard(value: unknown): OperationCardData | null {
+  if (typeof value !== "object" || value === null) return null;
+  const card = value as Record<string, unknown>;
+  const target = card.target as Record<string, unknown> | null | undefined;
+  const requested = card.requested_by as Record<string, unknown> | null | undefined;
+  if (typeof card.operation !== "string" || typeof card.title !== "string" || typeof card.why !== "string") return null;
+  if (!target || typeof target.kind !== "string" || typeof target.name !== "string") return null;
+  if (!requested || typeof requested.agent_name !== "string" || typeof requested.subject !== "string") return null;
+  return {
+    operation: card.operation,
+    title: card.title,
+    target: { kind: target.kind, id: String(target.id ?? ""), name: target.name, studio_url: typeof target.studio_url === "string" ? target.studio_url : null },
+    changes: Array.isArray(card.changes)
+      ? card.changes.filter((c): c is OperationCardChange => typeof c === "object" && c !== null && typeof (c as { path?: unknown }).path === "string")
+      : [],
+    changes_truncated: card.changes_truncated === true,
+    effects: asLines(card.effects),
+    grants: typeof card.grants === "object" && card.grants !== null ? (card.grants as OperationCardData["grants"]) : null,
+    widens: asLines(card.widens),
+    warnings: asLines(card.warnings),
+    undo: typeof card.undo === "string" ? card.undo : "",
+    needs: asLines(card.needs),
+    requested_by: {
+      agent_id: String(requested.agent_id ?? ""),
+      agent_name: requested.agent_name,
+      conversation_id: typeof requested.conversation_id === "string" ? requested.conversation_id : null,
+      run_id: String(requested.run_id ?? ""),
+      subject: requested.subject,
+    },
+    why: card.why,
+    tier: typeof card.tier === "number" ? card.tier : 2,
+    expires_at: typeof card.expires_at === "string" ? card.expires_at : "",
+    inputs: Array.isArray(card.inputs)
+      ? card.inputs.map(parseInputField).filter((f): f is OperationInputField => f !== null).slice(0, MAX_CARD_INPUTS)
+      : [],
+  };
+}
+
+/** The tool a Bot proposes an operation with, in either spelling. */
+export function isOperationTool(toolName: string | null | undefined): boolean {
+  return toolName === "operations__propose" || toolName === "operations.propose";
 }
 
 export interface ApprovalPage {
@@ -228,6 +354,32 @@ export interface ToolApprovalDecisionResult {
   notified: boolean;
 }
 
+/** An upload for a card's `file` field: the same route as a chat attachment, and the card carries only the id. */
+export async function uploadCardFile(file: File): Promise<{ id: string }> {
+  const { id } = await uploadAttachment(file);
+  return { id };
+}
+
+/** What the API's refusal of an approve with inputs means, in words; null for any other code. The card stays either way. */
+export function cardRefusalMessage(code: string | undefined): string | null {
+  switch (code) {
+    case "tier3_needs_person":
+      return "Only the signed-in person this Bot acts for can approve this. Sign in as that person to answer it.";
+    case "approve_in_studio":
+      return "This card asks for something only you can give here. Open it in Approvals in Studio to answer it.";
+    case "input_required":
+      return "A required field is empty. Fill it in and approve again.";
+    case "input_unknown":
+      return "The card has changed and no longer takes one of these fields. It was refreshed.";
+    case "input_invalid":
+      return "One of the values is not accepted. Check what you typed or picked and approve again.";
+    case "card_not_open":
+      return "This card is no longer open: it was decided, it expired or the run ended.";
+    default:
+      return null;
+  }
+}
+
 /**
  * Approve or deny a gated tool call. 404: unknown run or a call that never waited; 409: already
  * decided (the body then names the recorded decision) or the run no longer waits; 422: comment
@@ -238,6 +390,8 @@ export async function decideToolApproval(
   toolCallId: string,
   decision: "approve" | "deny",
   comment?: string,
+  cardHash?: string | null,
+  inputs?: Record<string, string>,
 ): Promise<ToolApprovalDecisionResult> {
   const trimmed = comment?.trim();
   const response = await fetch(
@@ -245,7 +399,9 @@ export async function decideToolApproval(
     {
       method: "POST",
       headers: { "Content-Type": "application/json", ...apiHeaders() },
-      body: JSON.stringify(trimmed ? { comment: trimmed } : {}),
+      body: JSON.stringify({ ...(trimmed ? { comment: trimmed } : {}), ...(cardHash ? { card_hash: cardHash } : {}),
+        ...(inputs && Object.keys(inputs).length > 0 ? { inputs } : {}),
+      }),
     },
   );
   if (!response.ok) throw await apiErrorFromResponse(response);

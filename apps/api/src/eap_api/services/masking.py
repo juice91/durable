@@ -40,9 +40,25 @@ def mask_run_values(run: Mapping[str, Any]) -> dict[str, Any]:
     return mask_fields(run, "input", "output", "output_json", "error", "request_context")
 
 
+def _mask_strings(value: Any) -> Any:
+    """Every string inside `value` masked (the shape and the keys stay): a card is text the model wrote around facts the
+    platform read, and a name or a reason may carry a credential."""
+    if isinstance(value, str):
+        return mask_value(value)
+    if isinstance(value, dict):
+        return {k: _mask_strings(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_mask_strings(v) for v in value]
+    return value
+
+
 def mask_approval(item: Mapping[str, Any]) -> dict[str, Any]:
-    """An inbox item (`ApprovalService.list`). `resume_schema` and `grants` name fields and resources, no values."""
+    """An inbox item (`ApprovalService.list`). `resume_schema` and `grants` name fields and resources, no values. An
+    operation call's `card` has every string in it masked; its `card_hash` (the stored card's, which the approver sends
+    back) stays as it is."""
     out = mask_fields(item, "args", "prompt", "summary", "comment", "resume_data")
+    if isinstance(out.get("card"), dict):
+        out["card"] = _mask_strings(out["card"])
     if out.get("asked_by"):
         out["asked_by"] = mask_fields(out["asked_by"], "reason", "task")
     return out

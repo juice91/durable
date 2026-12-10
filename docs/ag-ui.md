@@ -23,7 +23,7 @@ built on it. Two things follow:
 
 ## Endpoints
 
-All paths are under `/api/v1/ag-ui`. Each POST takes an AG-UI `RunAgentInput` and answers an SSE
+All paths are under `/api/v1/ag-ui`. Each run POST takes an AG-UI `RunAgentInput` and answers an SSE
 stream of AG-UI events (`Content-Type: text/event-stream`).
 
 | Method and path | What it does |
@@ -31,6 +31,7 @@ stream of AG-UI events (`Content-Type: text/event-stream`).
 | `POST /agents/{agentId}` | Run one chat turn on a published agent |
 | `GET /agents/{agentId}` | What to send: the published version's context fields and whether it accepts other [page context](#page-context-context) (`?version=n` for an older version) |
 | `GET /agents/{agentId}/threads/{threadId}` | The thread's history: `{threadId, conversationId, messages, runs, activeRunId}` |
+| `POST /agents/{agentId}/threads/{threadId}/messages` | [Add messages without running the agent](#adding-messages-without-a-run) (JSON, no stream) |
 | `GET /agents/{agentId}/threads/{threadId}/runs/{runId}/stream` | Attach to a run, or resume it (`Last-Event-ID` or `?after=<seq>`) |
 | `POST /workflows/{workflowId}` | Start a workflow run, or answer its approvals |
 | `GET /workflows/{workflowId}/threads/{threadId}` | The workflow thread's run and messages |
@@ -208,12 +209,83 @@ The server keeps the conversation. From your `messages` it reads only the **tail
 - `tool` messages: results of the frontend tool calls the previous turn left pending.
 
 Everything before the tail, and `assistant`, `system`, `developer` and `reasoning` messages in it,
-are ignored (logged by count only). A client cannot forge an assistant turn, a tool result or a
-system prompt. You may send the whole history (what `HttpAgent` does) or only the new messages.
+are ignored (logged by count only). A run request cannot forge an assistant turn, a tool result or a
+system prompt; assistant text enters a thread without the model only through
+[the append route](#adding-messages-without-a-run). You may send the whole history (what `HttpAgent` does)
+or only the new messages.
 
 A user message the server already recorded for this thread (a plain client re-sends it after a lost
 stream) is not run twice. Re-sending the latest recorded user message alone under a new `runId` is a
 **regenerate**: the turn runs again, and snapshots then show the new answer in place of the old one.
+
+### Adding messages without a run
+
+`POST /agents/{agentId}/threads/{threadId}/messages` adds an exchange that happened somewhere else (a voice
+call, for example) to the thread, so that the agent knows it on its next turn. No model, tool, processor or
+workflow runs, and nothing is billed.
+
+```json
+{
+  "appendId": "call-7f3a-12",
+  "source": "voice",
+  "messages": [
+    {"id": "v-1", "role": "user", "content": "What did we decide about Friday?"},
+    {"id": "v-2", "role": "assistant", "content": "You moved the review to Friday at ten."}
+  ]
+}
+```
+
+| Field | Rule |
+|---|---|
+| `appendId` | Idempotency key of this thread: 1–256 printable ASCII characters |
+| `source` | Where the messages come from: `^[a-z][a-z0-9_-]{0,31}$` |
+| `messages` | 1–100, oldest first, 64 KiB of content in all. Each `{id, role, content}`; `role` is `user` or `assistant` in any order; `content` is text (a string or `text` parts), not blank. Ids are unique in the thread (yours to keep so) |
+| `resourceId` | Optional, as `forwardedProps.pydanticos.resourceId` on a run |
+
+Any other key is 422. The answer is `201 {"appendId": "call-7f3a-12", "messages": 2}` (the number of messages
+in the request), or `200` with the same body when this `appendId` with this body was already added.
+Authentication, permissions and the thread are those of a run on the same agent and thread; a thread with no
+conversation yet gets one.
+
+What happens to the messages:
+
+- The next turn's history holds them in order with their roles, under the same limits as earlier turns
+  (`EAP_MAX_HISTORY_BYTES`, `memory.history`). One request counts as one turn.
+- `GET .../threads/{threadId}` and `MESSAGES_SNAPSHOT` return each with your `id`, the content as sent and an
+  extra field `source`.
+- They are not a run: they are absent from run lists, `runs` of the thread, metrics, usage and cost. The
+  conversation's `turn_count` includes them.
+- They are deleted with the conversation and copied when it is cloned.
+- A later run that re-sends them (a client that sends its whole history) does not run them again; if nothing
+  else in its tail is new, it is 422 `no_new_input`.
+- Input processors do not run on them, and semantic recall does not index them.
+
+**While a turn is open.** 409 `turn_in_progress` with `Retry-After` while the latest turn is queued, running or
+waiting for an approval: send the same request again later.
+
+**While frontend tool calls are pending.** When the latest completed turn left [frontend tool
+calls](#frontend-tools) unanswered, the append must answer every one of them first, or it is 409
+`client_tool_pending` (`toolCallIds` names them). Answer with `tool` messages before the other messages:
+
+```json
+{"id": "t-1", "role": "tool", "toolCallId": "call_abc", "content": "{\"status\":\"rendered\"}"}
+```
+
+`error` (text) in place of a result tells the model the call failed. The result becomes part of the turn that
+made the call; the thread shows it as any other tool result, without `source`. A `tool` message for a call that
+does not wait is 422 `client_tool_result_not_pending`. A later run that sends the same result again has it
+dropped.
+
+| Status | `type` or `detail` | When |
+|---|---|---|
+| 403 | `resource_not_allowed` | `resourceId` is not one you may use |
+| 404 | | The agent is unknown, another tenant's or outside the key's allowlist |
+| 409 | `turn_in_progress`, `client_tool_pending` | See above |
+| 409 | `append_id_conflict` | The `appendId` was used with another body, or its conversation was deleted |
+| 409 | `resource_mismatch` | The thread belongs to another resource |
+| 409 | `Agent is archived; …`, `Agent has no published version` | As the text of `detail` |
+| 413 | `input_too_large` | More than 64 KiB of content |
+| 422 | `client_tool_result_not_pending` and input codes | The body breaks a rule above |
 
 ### Attachments and feedback
 
@@ -429,7 +501,9 @@ message, responseSchema, expiresAt}`. Before a tool-call interrupt you always ge
   answer an interrupt** unless it has the `approvals:own` scope (off by default), and then only for runs it started
   itself: use it when your frontend's own user is the one who decides. A refused resume is 403 before the stream
   (`approval_needs_person`, `grant_approval_required`, or `forbidden`) and records nothing. The interrupt stays open
-  for someone who may decide it; once decided, any caller that may run the thread can resume it to read the
+  for someone who may decide it; a resume entry cannot approve an [operation card](agents/operations.md) that asks the
+  person for input (409 `approve_in_studio`, with the Studio link) or a tier 3 card (403 `tier3_needs_person`), which need
+  Studio or the REST approve route and a signed-in person; once decided, any caller that may run the thread can resume it to read the
   continuation.
 - Every open interrupt of the thread must be answered (`resume_missing_interrupt`), and a run that
   carries `resume` may not carry a new user message or tool results (`resume_with_input`); the other
@@ -479,6 +553,7 @@ message, responseSchema, expiresAt}`. Before a tool-call interrupt you always ge
 | New user input per run | 32 KiB |
 | Frontend tools | 32, schemas 64 KiB in total; each result 32 KiB |
 | Resume entries | 64 |
+| [Added messages](#adding-messages-without-a-run) | 100 and 64 KiB of content per request |
 | Free-form page context | 8 KiB per run (`EAP_AGUI_CLIENT_CONTEXT_MAX_BYTES`) |
 | Concurrent runs | The platform's run limiter: 429 with `Retry-After` |
 

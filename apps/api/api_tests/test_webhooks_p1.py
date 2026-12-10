@@ -817,8 +817,12 @@ PUBLIC_ROUTES = {
 def test_the_route_table_allowlist_of_routes_without_a_principal(world):
     from eap_api import auth
     from eap_api.service_deps.agent_workflows import agent_run_principal
+    from eap_api.service_deps.operations import operation_run_principal
 
-    principals = {auth.current_principal, auth.agui_principal, auth.otlp_principal, auth.iam_principal, agent_run_principal}
+    principals = {
+        auth.current_principal, auth.agui_principal, auth.otlp_principal, auth.iam_principal, agent_run_principal,
+        operation_run_principal,
+    }
     unguarded = {path for path, _m, route in flat_routes(world.app) if not dependency_calls(route) & principals}
     assert "/api/v1/hooks/{trigger_id}" in unguarded
     assert not any(p.startswith("/api/v1/webhook-") for p in unguarded)

@@ -482,11 +482,11 @@ describe("lists load lazily", () => {
   });
 });
 
-describe("Config panel Edit links open steps 6 and 7", () => {
+describe("Config panel Edit links open steps 7 and 8", () => {
   const stepOf = (href: string) => new URL(href, "http://localhost").searchParams.get("step");
   it.each([
-    ["Edit knowledge", "knowledge", "Knowledge", "6"],
-    ["Edit memory", "memory", "Memory", "7"],
+    ["Edit knowledge", "knowledge", "Knowledge", "7"],
+    ["Edit memory", "memory", "Memory", "8"],
   ])("%s links to ?step=%s and the editor opens %s as step %s", async (name, id, label, position) => {
     const config = render(<ConfigPanel agent={agentWith(FULL) as never} versions={[version(1, FULL)] as never} />);
     const href = screen.getByRole("link", { name }).getAttribute("href")!;
@@ -618,15 +618,15 @@ describe("phone width (by classes)", () => {
     await waitFor(() => expect(optionsOf(byId("memory-observational-provider")).length).toBeGreaterThan(1));
   }
 
-  it("the step select lists steps 6 and 7 and there is no nav column", async () => {
+  it("the step select lists steps 7 and 8 and there is no nav column", async () => {
     await atPhone("memory");
     expect(screen.getByTestId("agent-stepper")).toHaveAttribute("data-layout", "compact");
     expect(screen.queryByRole("navigation", { name: "Editor steps" })).toBeNull();
     const options = optionsOf(screen.getByTestId("stepper-select")).map((o) => o.textContent);
     // AC.13 added step 8 (Output) after Memory.
-    expect(options.slice(-3, -1)).toEqual(["6. Knowledge — 2 knowledge bases", "7. Memory — History 12 · Working · Observational · Recall"]);
+    expect(options.slice(-3, -1)).toEqual(["7. Knowledge — 2 knowledge bases", "8. Memory — History 12 · Working · Observational · Recall"]);
     fireEvent.change(screen.getByTestId("stepper-select"), { target: { value: "knowledge" } });
-    expect(screen.getByText("Step 6 of 8")).toBeInTheDocument();
+    expect(screen.getByText("Step 7 of 9")).toBeInTheDocument();
     expect(region("Knowledge")).toBeVisible();
   });
 

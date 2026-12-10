@@ -30,16 +30,17 @@ no person. A new identity provider therefore needs no change in the core or the 
 | `display_name`, `sign_in_label` | how the sign-in reads to people (`ZITADEL`, `ZITADEL single sign-on`) | none |
 | `account_url` | the person's self-service account page at the identity provider | none |
 | `subject_label` | for subjects nobody can read: how to introduce one whose owner is unknown (`ZITADEL user`, then the start of the id) | none (the subject is shown as it is) |
+| `interactive` | the sign-in is a person at a screen who has just proved who they are, not a key or a token a program holds. [Tier 3 operation cards](agents/operations.md) are approved only by such a person (`eap_iam.interactive_person`, the only reader of the flag; a personal API key, a grant token, a run token and a webhook are never one, even when their owner is) | `False` |
 
 Only a principal of kind `user` counts as a person, whatever is declared. The shipped plug-ins:
 
-| Provider | Personal API keys | Connected accounts |
-|---|---|---|
-| `zitadel` | yes | yes |
-| `localadmin` | yes | yes |
-| `cfaccess` | no | no (the subject is an e-mail address) |
-| `devloopback` | no | no; in dev mode only, through `EXTRA_DEV_BEARER` |
-| `apikey`, `webhook` | no | no |
+| Provider | Personal API keys | Connected accounts | Interactive |
+|---|---|---|---|
+| `zitadel` | yes | yes | yes |
+| `localadmin` | yes | yes | yes |
+| `cfaccess` | no | no (the subject is an e-mail address) | no |
+| `devloopback` | no | no; in dev mode only, through `EXTRA_DEV_BEARER` | yes (the developer is the person) |
+| `apikey`, `oauthgrant`, `webhook` | no | no | no |
 
 A membership source may add a `membership_declaration` (`eap_iam.MembershipDeclaration`): `display_name`,
 `subject_prefix` (a member id plus it is the member's subject), `about` (a sentence about where members are managed) and
@@ -295,7 +296,7 @@ Architect's drafter runs); the HTTP, MCP and AG-UI entry points always pass one.
 | `GET /agents`, `/workflows` | `read` list filter |
 | `GET` an agent / workflow, its versions, compare | `read` |
 | `PATCH` an agent / workflow draft | `edit` |
-| publish a version, restore a version | `publish`; a workflow publish with [`publish_agents`](workflows/authoring.md#publishing-with-draft-agents) (also on the Architect's page and its publish card) needs `publish` on each agent it publishes too |
+| publish a version, restore a version | `publish`; a workflow publish with [`publish_agents`](workflows/authoring.md#publishing-with-draft-agents) (also on the Architect's page and its publish card, and an agent's [`workflows__publish`](agents/supervision.md#publishing-the-workflows-draft-agents)) needs `publish` on each agent it publishes too |
 | `GET /workflows/{id}/publish-check` | `publish` |
 | archive, unarchive | `archive` |
 | `POST /agents/{id}/runs`, conversations and turns, AG-UI run | `run` on the agent |
@@ -450,11 +451,22 @@ knowledge-base runs in lists, and the access check for the personal keys' scopes
 
 A run of an agent with the `workflows.manage` tool calls `/api/v1/agent-workflows` with a run token
 ([Supervision](agents/supervision.md#who-the-tools-act-as)). The identity plug-in answers it for that route only (action
-`agent.workflows`); the MCP control endpoint keeps accepting run tokens of the built-in Architect alone. A run a key
+`agent.workflows`; the `operations.propose` tool's `/api/v1/agent-operations` route is answered as `agent.operations`, and the change a card asks for is made in the approver's own request, [as them](agents/operations.md#the-card-and-its-approval)); the MCP control endpoint keeps accepting run tokens of the built-in Architect alone. A run a key
 started acts with that key's rights ([API keys in the policy path](#api-keys-in-the-policy-path)); any other acts for
 the person who started the run at the top of its chain, with their current roles. Every operation is then decided by the
 same rules as a call of that key or person. A run nobody started may only read, and an eval changes nothing. The
 approvals these tools ask for are decided like every other ([Approvals](#approvals)).
+
+### Agents that propose operations as cards
+
+A run of an agent whose spec lists `operations.propose` calls `/api/v1/agent-operations` (`find`, `assess`, `result`) with
+a run token. The identity plug-in answers it for that route only (action `agent.operations`), and only for a run of an
+agent that lists the tool. Who the run acts for is decided in one place (`services/agent_run_access.py`, shared with the
+`agent-workflows` routes), so the same rules hold: a run a key started acts with that key's rights and needs the
+`manage` scope, any other acts for the person who started the run at the top of its chain, a run nobody started proposes
+nothing, and an eval run proposes nothing. Proposing changes nothing: the platform writes a card from facts it reads
+with the proposer's rights, and the change is made later by an approver, in the approver's own request, with the
+approver's rights.
 
 ## The Access tab and explain
 
@@ -970,11 +982,36 @@ checks, before anything is written:
    restore cards, `archive` for archive cards, `run` on the workflow for a schedule or `run_now` card (a target that
    cannot be told takes an admin). The cards of the Architect, the control tools and the
    [workflow management tools](#agents-that-manage-workflows) are all covered. A publish also needs `run` on every workflow the definition runs, and an admin when it newly uses a
-   server or a secret (403 `grant_approval_required`); the admin's approval writes the grant. A denial needs only 1 and 2.
+   server or a secret (403 `grant_approval_required`); the admin's approval writes the grant. A publish that takes the
+   workflow's draft agents with it (`publish_agents`) needs all of this for each of those agents too. A denial needs
+   only 1 and 2.
+4. **For an approval of an [operation card](#agents-that-propose-operations-as-cards)**, the rules of that card, in this
+   order, after 1 and 2: a **tier 3** card is approved only by an interactive person (`eap_iam.interactive_person`: a
+   `user` whose sign-in declares `interactive`, see [What a plug-in declares](#what-a-plug-in-declares)) who is the person
+   the run acts for, within the hour the card lives (403 `tier3_needs_person` for a key, a grant token, a run, a service, a
+   webhook or another person; a positive check, so a kind of caller added later is refused until its plug-in says it is a
+   person; it runs before every rule below); the approver sends the `card_hash` of the card they were shown (409
+   `card_required` without it or with another, nothing written); a card that asks for input is approved over REST only (409
+   `approve_in_studio` for `approvals.decide` and AG-UI); an operation marked `self_only` is approved by the person the run acts for (403
+   `self_only_needs_the_person`); the approver has the operation's own right on its target, and, for a card that
+   grants access, the right to approve that (an admin; 403, nothing written, audited); and what the card depends on is
+   what it was when the card was written (409 `changed_since_card`: the proposal is closed `stale` and the run is told
+   why). The change is then made once, in the approver's own request and with the approver's rights, and the run is
+   woken after it with a minimal result (`operation.<id>` audit row). The inputs the approver typed on the card are
+   checked against the card's fields before anything is claimed (422 `input_required`, `input_unknown`, `input_invalid`,
+   naming the field and never the value), reach the one service that needs them in the approver's own request, and are
+   never stored, logged or answered. A key with `approvals:own` or `architect` approves a card of tier 1 or 2 of a run it
+   started with the same rules, with its own rights.
 
 Each recorded decision writes an `approval_decision` audit row in the same transaction as the decision event, and a
 refused one a `denied` row: who (a personal key's owner, with `via_api_key`), the run, the approval and the decision,
 never the comment or submitted data. A comment is at most 2000 characters through every entry point.
+
+Every surface shows an operation card the same way: the inbox item (REST `GET /approvals`, MCP `approvals.list`) has `card`,
+`card_hash` and a `summary` that says all of it, `card.grants.can_approve` and `card.grants.message` are added for the
+viewer (they are no part of what the hash covers), and approving sends the hash (`card_hash` in the REST body and the
+`approvals.decide` tool, `payload.card_hash` in an AG-UI `resume[]` entry; the interrupt's `message` is the `summary` and
+`metadata.pydanticos.card_hash` the hash). A client that knows no cards shows the `summary` and cannot approve.
 
 An AG-UI `resume[]` entry whose approval is already decided (or whose run has ended) decides nothing and needs none of
 the above. All open entries of a resume are checked before the first is recorded.

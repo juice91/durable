@@ -152,6 +152,50 @@ async def test_the_architect_resolves_a_studio_link_and_finds_datasets_by_that_w
 
 
 @pytest.mark.asyncio
+async def test_a_control_publish_is_held_to_the_draft_its_card_showed(seam, monkeypatch):
+    """Through the real control plane: the model never sees `approved_draft_hash`, the bridge sets it from the card
+    (the waiting event's `binding`), and a draft edited since is refused with nothing published (gap G1)."""
+    from eap_run_store.definitions import binding_hash
+    from eap_worker import runtime
+
+    toolset = bridge.ControlToolset()
+    tools = await toolset.get_tools(ctx_for(seam))
+    publish = tools["control__agent_publish"]
+    assert "approved_draft_hash" not in publish.tool_def.parameters_json_schema["properties"]
+    assert publish.tool_def.metadata["binds_draft"] is True
+    headers = get_auth_header(seam.tenant, "alice")
+    with seam.world.rest() as c:
+        agent_id = c.post("/agents", json={"spec": AGENT_SPEC}, headers=headers).json()["id"]
+        shown = binding_hash(c.get(f"/agents/{agent_id}", headers=headers).json()["draft_spec"])
+    waiting = {"tool:call_1:approval:waiting": {"binding": {agent_id: shown}}}
+    events = SimpleNamespace(get_event=lambda t, r, key: SimpleNamespace(data=waiting[key]) if key in waiting else None)
+    monkeypatch.setattr(runtime, "get_runtime", lambda: SimpleNamespace(event_log=events))
+
+    with seam.world.rest() as c:  # an edit after the card was shown
+        edited = c.patch(f"/agents/{agent_id}", json={"spec": {**AGENT_SPEC, "instructions": "Changed."}}, headers=headers)
+        assert edited.status_code == 200, edited.text
+    args = {"agent_id": agent_id, "approved_draft_hash": "the model cannot choose this"}
+    refused = await toolset.call_tool(publish.tool_def.name, args, ctx_for(seam, "call_1"), publish)
+    assert refused["error"]["code"] == "changed_since_approval", refused
+    with seam.world.rest() as c:
+        assert c.get(f"/agents/{agent_id}/versions", headers=headers).json() == []
+
+    waiting["tool:call_2:approval:waiting"] = {"binding": {agent_id: binding_hash(_draft(seam, agent_id, headers))}}
+    try:
+        ok = await toolset.call_tool(publish.tool_def.name, {"agent_id": agent_id}, ctx_for(seam, "call_2"), publish)
+        assert ok["version"] == 1, ok
+        none = await toolset.call_tool(publish.tool_def.name, {"agent_id": agent_id}, ctx_for(seam, "call_3"), publish)
+        assert none["error"]["code"] == "changed_since_approval" and "did not record" in none["error"]["message"]
+    finally:
+        seam.world.sql("DELETE FROM agent_versions WHERE tenant_id = :t", t=seam.tenant)  # the fixture deletes the agents
+
+
+def _draft(seam, agent_id: str, headers: dict) -> Any:
+    with seam.world.rest() as c:
+        return c.get(f"/agents/{agent_id}", headers=headers).json()["draft_spec"]
+
+
+@pytest.mark.asyncio
 async def test_a_refused_control_call_surfaces_the_error_code_and_message(seam):
     toolset = bridge.ControlToolset()
     tools = await toolset.get_tools(ctx_for(seam))

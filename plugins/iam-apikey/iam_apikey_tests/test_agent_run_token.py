@@ -111,3 +111,36 @@ def test_another_action_takes_the_architects_path_which_refuses_this_run(ask, mo
     monkeypatch.setattr(module.ApiKeyIdentityProvider, "_architect_run", lambda self, credential: None)
     with pytest.raises(AuthError):
         ask(managing(), action=ACTION_MCP_READ)
+
+
+# ------------------------------------------------------------------------------ agent.operations (operation cards)
+
+
+def test_the_run_token_is_accepted_for_agent_operations_only(ask):
+    from eap_iam import ACTION_AGENT_OPERATIONS
+
+    proposer = managing(tools=("operations.propose",))
+    principal = ask(proposer, action=ACTION_AGENT_OPERATIONS)
+    assert (principal.kind, principal.subject, principal.on_behalf_of) == ("run", f"agent-run:{RUN}", "ann")
+    assert principal.roles == {"editor"} and principal.extra["run_id"] == RUN
+    # The capability is its own: workflow management does not open it, and it does not open workflow management.
+    with pytest.raises(AuthError) as exc:
+        ask(managing(tools=("workflows.manage",)), action=ACTION_AGENT_OPERATIONS)
+    assert exc.value.status == 401
+    with pytest.raises(AuthError):
+        ask(proposer, action=ACTION_AGENT_WORKFLOWS)
+    both = managing(tools=("workflows.manage", "operations.propose"))
+    assert ask(both, action=ACTION_AGENT_OPERATIONS) and ask(both, action=ACTION_AGENT_WORKFLOWS)
+
+
+def test_agent_operations_refuses_an_ended_run_a_forged_token_and_follows_a_keys_rights(ask):
+    from eap_iam import ACTION_AGENT_OPERATIONS
+
+    with pytest.raises(AuthError):
+        ask(None, action=ACTION_AGENT_OPERATIONS)
+    with pytest.raises(AuthError):
+        ask(managing(tools=("operations.propose",)), action=ACTION_AGENT_OPERATIONS,
+            token=mint_run_token(signing_key("another-key"), "t1", RUN))
+    found = managing(tools=("operations.propose",), started_by="api_key", principal="api_key:k1", on_behalf_of="ann", key_id="k1")
+    principal = ask(found, action=ACTION_AGENT_OPERATIONS, keys=Keys(key_record()))
+    assert principal.on_behalf_of is None and principal.scopes == {"manage"}

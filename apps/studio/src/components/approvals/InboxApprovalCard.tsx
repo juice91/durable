@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useRef } from "react";
-import type { Approval } from "@/lib/approvals";
+import { parseOperationCard, type Approval } from "@/lib/approvals";
 import Link from "next/link";
 import { routes } from "@/lib/routes";
 import { ApprovalCard } from "./ApprovalCard";
@@ -59,6 +59,8 @@ export function InboxApprovalCard({ approval, onConflict, onDecided }: InboxAppr
           deadline: approval.deadline,
           summary: approval.summary ?? null,
           askedBy: approval.asked_by ?? null,
+          card: parseOperationCard(approval.card),
+          cardHash: approval.card_hash ?? null,
         }
       : {
           kind: "step" as const,

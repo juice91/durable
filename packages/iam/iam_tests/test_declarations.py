@@ -10,6 +10,7 @@ from eap_iam import (
     RequestView,
     SignInDeclaration,
     account_subject_prefixes,
+    interactive_person,
     membership_declaration,
     sign_in_declaration,
 )
@@ -79,3 +80,39 @@ def test_a_membership_source_declares_how_it_reads():
     assert membership_declaration(Source()).display_name == "Acme"
     assert membership_declaration(object()) == MembershipDeclaration()
     assert membership_declaration(None) == MembershipDeclaration()
+
+
+def test_interactive_defaults_to_false():
+    assert SignInDeclaration().interactive is False
+    assert Principal(tenant_id="t", kind="user", subject="s", provider="p").sign_in.interactive is False
+
+
+def test_interactive_person_truth_table():
+    kinds = ("user", "api_key", "service", "run", "webhook")
+    for kind in kinds:
+        for flag in (True, False):
+            principal = Principal(
+                tenant_id="t", kind=kind, subject="s", provider="p", sign_in=SignInDeclaration(interactive=flag)
+            )
+            assert interactive_person(principal) is (kind == "user" and flag), (kind, flag)
+
+
+def test_the_chain_puts_the_interactive_declaration_on_the_principal():
+    class Browser(Silent):
+        name = "browser"
+        sign_in_declaration = SignInDeclaration(interactive=True)
+
+    assert interactive_person(authenticate(Browser()))
+    assert not interactive_person(authenticate(Silent()))
+
+
+def test_a_principal_built_outside_the_chain_is_not_interactive():
+    # A principal a provider (or any code) builds with its own claim is overwritten by the chain, and one made by
+    # `owner_principal` declares nothing: the owner of a personal key is not a person at a screen.
+    from eap_iam import owner_principal
+
+    key = Principal(
+        tenant_id="t", kind="api_key", subject="k", provider="api-key", extra={"owner": "someone"},
+        sign_in=SignInDeclaration(interactive=True),
+    )
+    assert not interactive_person(owner_principal(key))

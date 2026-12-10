@@ -12,7 +12,7 @@ from eap_schemas.tools import ClockNowInput, TOOL_DECLARATIONS, ToolDeclaration
 WORKER_BOUND_TOOL_IDS = frozenset({
     "secrets.request", "http.request", "http.request_unsafe", "kb.source.get", "settings.connection.check", "kb.source.sync", "workflow.run.wait",
     "workflow.run.result", "feed.parse", "json.query", "html.extract", "text.check", "atproto.richtext", "workflow.history",
-    "workflows.manage", "ui.suggest_replies",
+    "workflows.manage", "ui.suggest_replies", "operations.propose",
 })
 
 

@@ -15,6 +15,7 @@ import { processorsStep } from "./ProcessorsStep";
 import { knowledgeStep } from "./KnowledgeStep";
 import { memoryStep } from "./MemoryStep";
 import { outputStep } from "./OutputStep";
+import { scorersStep } from "./ScorersStep";
 
 /**
  * The top-level spec keys each built-in step owns, for routing a 422 by its first `detail[].loc`
@@ -39,6 +40,8 @@ export const EDITOR_STEPS: readonly EditorStepDefinition[] = [
   withSpecKeys(identityStep),
   withSpecKeys(instructionsStep),
   withSpecKeys(toolsStep),
+  // Not part of the draft: attached scorers are stored apart and apply at once.
+  scorersStep,
   withSpecKeys(requestContextStep),
   withSpecKeys(processorsStep),
   // RM.17: steps 6 and 7.

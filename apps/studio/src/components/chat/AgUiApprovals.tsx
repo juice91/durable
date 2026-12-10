@@ -28,9 +28,9 @@ export interface AgUiApprovalLookups {
 }
 
 /** The resume entry for a decision (`reason` is the comment, capped like every decision comment). */
-export function resumeEntry(interruptId: string, approved: boolean, comment = ""): AgUiResumeEntry {
+export function resumeEntry(interruptId: string, approved: boolean, comment = "", cardHash: string | null = null): AgUiResumeEntry {
   const reason = comment.trim();
-  return { interruptId, status: "resolved", payload: reason ? { approved, reason } : { approved } };
+  return { interruptId, status: "resolved", payload: { approved, ...(reason ? { reason } : {}), ...(cardHash ? { card_hash: cardHash } : {}) } };
 }
 
 /** Whether an interrupt's `expiresAt` (the approval deadline, D15) has passed. */
@@ -138,9 +138,9 @@ export function AgUiApprovals({ lookups, onCount, onRefreshRun }: { lookups: AgU
     });
   }, [ids, interrupts, submitResponses]);
 
-  const decide = useCallback((interruptId: string, approved: boolean, comment: string) => {
+  const decide = useCallback((interruptId: string, approved: boolean, comment: string, cardHash: string | null = null) => {
     setError(null);
-    setDecided((current) => new Map(current).set(interruptId, resumeEntry(interruptId, approved, comment)));
+    setDecided((current) => new Map(current).set(interruptId, resumeEntry(interruptId, approved, comment, cardHash)));
   }, []);
 
   if (interrupts.length === 0) return null;
@@ -179,7 +179,7 @@ export function AgUiApprovals({ lookups, onCount, onRefreshRun }: { lookups: AgU
                 summary: details?.summary ?? null,
                 refusal: details?.refusal ?? null,
               }}
-              submit={async (decision, comment) => decide(interrupt.id, decision === "approve", comment)}
+              submit={async (decision, comment, cardHash) => decide(interrupt.id, decision === "approve", comment, cardHash ?? null)}
               onRefresh={() => onRefreshRun?.(target.runId)}
             />
           </WaitingCard>

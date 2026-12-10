@@ -184,6 +184,19 @@ describe("Tools step sections", () => {
     expect(saved[0]).not.toHaveProperty("approvals");
   });
 
+  it("operations.propose asks a person and is not read-only, though it declares no side effect", async () => {
+    // The call writes only a proposal, but an approved card changes the platform.
+    vi.mocked(listTools).mockResolvedValue([
+      ...TOOLS,
+      tool("operations.propose", "Propose an operation", "Proposes a change to the platform as a card."),
+    ]);
+    await setup({ ...PLAIN, tools: ["operations.propose"] } as unknown as AgentSpec);
+    const row = (id: string) => within(document.querySelector(`[data-tool-id="${id}"]`) as HTMLElement);
+    expect(row("operations.propose").getByText("needs approval")).toBeInTheDocument();
+    expect(row("operations.propose").queryByText("read-only")).toBeNull();
+    expect(row("clock.now").getByText("read-only")).toBeInTheDocument(); // a genuinely read-only tool still is
+  });
+
   it("one row per tool: name, one-line summary and risk badges; the full description only behind Details", async () => {
     await setup({ ...PLAIN, tools: ["clock.now"], approvals: { tools: ["clock.now"] } } as unknown as AgentSpec);
     const row = (id: string) => within(document.querySelector(`[data-tool-id="${id}"]`) as HTMLElement);

@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from eap_iam import (
+    ACTION_AGENT_OPERATIONS,
     ACTION_AGENT_WORKFLOWS,
     ACTION_SCOPES,
     AuthError,
@@ -114,6 +115,8 @@ class ApiKeyIdentityProvider:
         if "run" in request.accepts and looks_like_run_token(credential):
             if request.action == ACTION_AGENT_WORKFLOWS:
                 return await self._agent_run_token(credential)
+            if request.action == ACTION_AGENT_OPERATIONS:
+                return await self._agent_run_token(credential, operations=True)
             return await self._run_token(credential)
         if looks_like_api_key(credential):
             return await self._api_key(request, credential)
@@ -211,13 +214,14 @@ class ApiKeyIdentityProvider:
         )
         return key.model_copy(update={"kind": "run", "subject": subject, "extra": {**key.extra, "key_id": record.id}})
 
-    async def _agent_run_token(self, credential: str) -> Principal:
-        """A live run of any agent that has the workflow management capability, for `ACTION_AGENT_WORKFLOWS` only: the
+    async def _agent_run_token(self, credential: str, *, operations: bool = False) -> Principal:
+        """A live run of any agent that has the workflow management capability (or, with `operations`, the
+        `operations.propose` capability), for `ACTION_AGENT_WORKFLOWS` (`ACTION_AGENT_OPERATIONS`) only: the
         same signed token, a run of the tenant that has not ended and whose spec lists the capability. A run an API key
         started (itself or through a run it started) acts with that key's rights as they are now (`_key_run`);
         any other acts for the person who started the run at the top of its chain, if a person did. What a run a
         schedule or a webhook started may do is decided by the service."""
-        run = await asyncio.to_thread(self._managing_run, credential)
+        run = await asyncio.to_thread(self._managing_run, credential, operations)
         if run is None:
             raise AuthError(INVALID_API_KEY_DETAIL)
         tenant_id, run_id, found = run
@@ -240,12 +244,12 @@ class ApiKeyIdentityProvider:
             extra={"run_id": run_id},
         )
 
-    def _managing_run(self, credential: str) -> tuple[str, str, Any] | None:
+    def _managing_run(self, credential: str, operations: bool = False) -> tuple[str, str, Any] | None:
         token = _verified(credential)
         if token is None:
             return None
         found = AgentSupervisionStore(self._engine).managing_run(token.tenant_id, token.run_id)
-        if found is None or not found.manages_workflows:
+        if found is None or not (found.proposes_operations if operations else found.manages_workflows):
             return None
         return token.tenant_id, token.run_id, found
 

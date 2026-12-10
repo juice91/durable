@@ -487,6 +487,14 @@ def get_blob_store(request: Request) -> BlobStore:
 BlobStoreDep = Annotated[BlobStore, Depends(get_blob_store)]
 
 
+def get_optional_blob_store(request: Request) -> BlobStore | None:
+    """The app's BlobStore, None for an app assembled without one (an operation that needs a file then fails by itself)."""
+    return blob_store_of(request.app)
+
+
+OptionalBlobStoreDep = Annotated[BlobStore | None, Depends(get_optional_blob_store)]
+
+
 def get_otlp_limiter(request: Request) -> TokenBucketLimiter:
     return otlp_limiter_of(request.app)
 

@@ -52,6 +52,14 @@ leads with a sentence saying what the call does (the tool's description and the 
 the arguments as a block you can copy. Nothing is sent until the person approves; a denial reaches the Architect as the
 tool result. Read tools run without a card.
 
+**A publish card is bound to the draft it showed.** The card of `architect__publish_agent`, `architect__publish_workflow`
+(with `publish_agents`, every agent draft it publishes with the workflow) and the control tools `agent.publish` and
+`workflow.publish` records a hash of each draft it shows. The approved call publishes only when the drafts are still
+those, checked inside the publish transaction; otherwise nothing is published and the call answers
+`changed_since_approval`, and the Architect asks again with a new card. A card written without the hashes (before this
+rule) approves no publish. The control tools take the hash as `approved_draft_hash`; the platform sets it from the
+card, the model never sees it.
+
 Three control tools are never available to the Architect, because they would let it approve its own cards or drive
 itself: `approvals.decide`, `agent.chat` and `workflow.import.resolve`.
 
@@ -174,6 +182,10 @@ Architect can do and when to hand it a problem ([What a Bot is told](agents/supe
 agent can also
 [hand a workflow's problem to the Architect](agents/supervision.md#handing-a-problem-to-the-architect): the Architect then
 runs as its child run with read tools and a save of that one workflow, and publishes nothing.
+
+An agent with the `operations.propose` tool reads the hand-off's next step as a proposal: a revised published agent is
+[proposed as an `agent.publish` card](agents/operations.md#handing-work-to-the-architect), and a missing Architect as `architect.set_up`.
+The Architect cannot grant that tool either.
 
 A person (or a key with `manage`) can also ask it to
 [resolve an import's open items](workflows/import.md#ask-the-architect): it runs on its published version narrowed to

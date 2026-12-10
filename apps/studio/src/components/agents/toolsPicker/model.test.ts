@@ -87,6 +87,7 @@ describe("what a workflow or agent may do", () => {
     expect(agentWaits({ tools: ["clock.now"], approvals: { tools: ["clock.now"] } } as never)).toBe(true);
     expect(agentWaits({ tools: ["secrets.request"] } as never)).toBe(true);
     expect(agentWaits({ tools: ["workflows.manage"] } as never)).toBe(true);
+    expect(agentWaits({ tools: ["operations.propose"] } as never)).toBe(true);
   });
 });
 

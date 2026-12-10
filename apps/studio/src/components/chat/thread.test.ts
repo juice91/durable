@@ -288,6 +288,27 @@ describe("runToThread", () => {
 });
 
 describe("conversationToThread", () => {
+  it("shows the messages of an appended turn under the caller's ids, in order", () => {
+    const { messages } = conversationToThread([
+      {
+        runId: "voice-turn",
+        input: "hello",
+        events: [],
+        appended: {
+          source: "voice",
+          messages: [
+            { id: "a1", role: "assistant", content: "hi, I am listening" },
+            { id: "u1", role: "user", content: "hello" },
+          ],
+        },
+      },
+    ]);
+    expect(messages.map((m) => [m.id, m.role, (m.content[0] as { text: string }).text])).toEqual([
+      ["a1", "assistant", "hi, I am listening"],
+      ["u1", "user", "hello"],
+    ]);
+  });
+
   const turn = (runId: string, input: string, answer?: string) => ({
     runId,
     input,

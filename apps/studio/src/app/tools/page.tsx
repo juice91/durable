@@ -12,6 +12,7 @@ import { useUrlSheet, withSearchParams } from "@/components/ui/useUrlSheet";
 import { describeUsage, usageCountLabel, useAgentLatestSpecs, type AgentUsage } from "@/lib/agentUsage";
 import { navCrumb } from "@/lib/nav";
 import type { ToolTab } from "@/lib/routes/tools";
+import { CHANGES_VIA_APPROVAL } from "@/lib/toolEffects";
 import { listTools, type ToolDefinition } from "@/lib/tools";
 
 // DataList renders this on each row as data-testid (named `testId` so the test-id inventory sees it).
@@ -88,7 +89,13 @@ function ToolsPageContent() {
           {row.title !== row.name ? <span className="truncate font-mono text-caption font-normal text-muted-foreground">{row.name}</span> : null}
           {row.definition ? (
             <span className="mt-1 flex flex-wrap gap-1 font-normal">
-              {row.definition.side_effect ? <Badge variant="warning">Side effect</Badge> : <Badge>Read only</Badge>}
+              {row.definition.side_effect ? (
+                <Badge variant="warning">Side effect</Badge>
+              ) : CHANGES_VIA_APPROVAL.has(row.definition.id) ? (
+                <Badge variant="warning">Asks a person</Badge>
+              ) : (
+                <Badge>Read only</Badge>
+              )}
               {row.definition.allowed ? <Badge variant="success">Allowed</Badge> : <Badge variant="destructive">Disallowed</Badge>}
             </span>
           ) : null}

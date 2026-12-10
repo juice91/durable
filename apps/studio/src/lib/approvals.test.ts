@@ -9,6 +9,8 @@ import {
   findApproval,
   getApproval,
   isDecidable,
+  isOperationTool,
+  parseOperationCard,
   EMPTY_APPROVAL_FILTERS,
   listApprovals,
   parseApprovalFilters,
@@ -200,6 +202,50 @@ describe("approval API calls", () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ detail: "tool call is not waiting for approval" }, 409));
     await expect(decideToolApproval(RUN, "c1", "approve")).rejects.toMatchObject({ status: 409 });
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({});
+  });
+});
+
+describe("operation cards", () => {
+  const fetchMock = vi.fn();
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+  const CARD = {
+    operation: "run.cancel", title: "Cancel run", target: { kind: "run", id: "r1", name: "Digest", studio_url: "/traces/r1" },
+    changes: [{ path: "status", kind: "changed", before: "running", after: "cancelled" }], effects: ["it stops"], widens: [], warnings: [],
+    undo: "cannot be undone", needs: [], requested_by: { agent_id: "a", agent_name: "Bot", run_id: "r", subject: "alice" },
+    why: "It is stuck.", tier: 2, expires_at: "2099-01-01T00:00:00+00:00",
+  };
+
+  it("sends card_hash with the decision, beside the trimmed comment", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ run_id: RUN, tool_call_id: "c1", decision: "approved", decided_by: "u", comment: "ok", notified: true }));
+    await decideToolApproval(RUN, "c1", "approve", " ok ", "h".repeat(64));
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ comment: "ok", card_hash: "h".repeat(64) });
+    fetchMock.mockResolvedValueOnce(jsonResponse({ run_id: RUN, tool_call_id: "c1", decision: "approved", decided_by: "u", comment: null, notified: true }));
+    await decideToolApproval(RUN, "c1", "approve", undefined, "h".repeat(64));
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ card_hash: "h".repeat(64) });
+  });
+
+  it("reads the machine code of an error body", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: "The workflow changed.", code: "changed_since_card" }, 409));
+    await expect(decideToolApproval(RUN, "c1", "approve", "", "h".repeat(64))).rejects.toMatchObject({ status: 409, apiCode: "changed_since_card" });
+  });
+
+  it("parses a card, and refuses what is not one", () => {
+    expect(parseOperationCard(CARD)).toMatchObject({ operation: "run.cancel", title: "Cancel run", effects: ["it stops"], tier: 2 });
+    expect(parseOperationCard(null)).toBeNull();
+    expect(parseOperationCard({ ...CARD, target: null })).toBeNull();
+    expect(parseOperationCard({ ...CARD, why: 4 })).toBeNull();
+    expect(parseOperationCard({ ...CARD, effects: ["ok", 3, null] })?.effects).toEqual(["ok"]);
+  });
+
+  it("knows the tool in either spelling", () => {
+    expect(isOperationTool("operations__propose")).toBe(true);
+    expect(isOperationTool("operations.propose")).toBe(true);
+    expect(isOperationTool("operations__find")).toBe(false);
+    expect(isOperationTool(null)).toBe(false);
   });
 });
 

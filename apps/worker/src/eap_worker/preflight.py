@@ -12,6 +12,9 @@ from dataclasses import dataclass
 class Preflight:
     summary: str
     refusal: dict[str, str] | None = None
+    # A publish card: `{definition id: hash of its draft}` of what approving it publishes, read with the facts the
+    # summary words (`eap_run_store.definitions.draft_binding`). The approved call publishes only these drafts.
+    binding: dict[str, str] | None = None
 
 
 _FIX_ARGUMENT = "Pass the argument the reason names and call again."

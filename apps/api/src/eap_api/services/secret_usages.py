@@ -21,7 +21,7 @@ from eap_api.mcp_servers import managed
 from eap_api.mcp_servers.models import McpServerModel, McpServerSecretModel
 from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
-from eap_api.services.errors import NotFound
+from eap_api.services.errors import InvalidInput, NotFound
 from eap_run_store.connected_accounts import ConnectedAccountStore
 from eap_run_store.kb_sources import ConnectionStore
 from eap_run_store.mcp_headers import referenced_names
@@ -29,7 +29,7 @@ from eap_run_store.secret_usages import PublishedWorkflow, SecretUsageStore, Sto
 from eap_run_store.secrets import SecretStore
 from eap_run_store.webhooks import WebhookStore
 from eap_schemas.permissions import grant_uses
-from eap_schemas.secrets import is_secret_ref
+from eap_schemas.secrets import is_secret_name, is_secret_ref
 from eap_schemas.workflows import WorkflowSpec, sub_workflow_refs
 from eap_secrets import Keyring, SecretsError, load_keyring
 
@@ -146,6 +146,34 @@ class SecretUsageService(AccessBound):
         if all(row["name"] != name for row in self._secrets.names(tenant_id)):
             raise NotFound("secret not found", code="secret_not_found")
         return {"name": name, **self.summaries(tenant_id, [name])[name]}
+
+    def all_uses(self, tenant_id: str, name: str) -> list[tuple[str, str, bool]]:
+        """`(kind, id, archived)` of every use of `name`, sorted, whoever asks. For a caller that hashes or counts the uses
+        and shows only what `facts` lets the person see; no right is checked here."""
+        return sorted((use.kind, use.id, use.archived) for use in self._index(tenant_id).uses.get(name, []))
+
+    def facts(self, tenant_id: str, name: str, *, check_read: bool = True) -> dict[str, Any]:
+        """What a person needs before storing a value under `name`: `{name, exists, created_at, updated_at, used_by,
+        incomplete}`. `used_by` is `[{kind, id, name, archived}]`, the agents, workflows, MCP servers, connections and
+        other things that refer to `secret:<name>`, as the caller may read them (names only: never a value); empty
+        for a name that is free. No NotFound for a free name: that is the answer. `check_read` False (a card that
+        must say the secret exists whoever reads it) skips the right on the secret; what is listed is filtered
+        the same."""
+        if not is_secret_name(name):
+            raise InvalidInput("secret name must match ^[a-z][a-z0-9_.-]{0,63}$", code="secret_name_invalid")
+        meta = self._secrets.meta(tenant_id, name)
+        if meta is None:
+            return {"name": name, "exists": False, "created_at": None, "updated_at": None, "used_by": [],
+                    "incomplete": False}
+        if check_read:
+            acl.require(self._access, "read", "secret", name)
+        found = self.summaries(tenant_id, [name])[name]
+        return {
+            "name": name, "exists": True, "created_at": meta["created_at"].isoformat(),
+            "updated_at": meta["updated_at"].isoformat(),
+            "used_by": [{k: use[k] for k in ("kind", "id", "name", "archived")} for use in found["usages"]],
+            "incomplete": found["incomplete"],
+        }
 
     def summaries(self, tenant_id: str, names: Iterable[str]) -> dict[str, dict[str, Any]]:
         """`{name: {unused, incomplete, usages}}` for secrets the caller may already read."""

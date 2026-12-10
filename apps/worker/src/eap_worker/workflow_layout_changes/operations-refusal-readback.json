@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "no step is added, removed or reordered: a proposal whose assess answer was a refusal now returns that recorded answer from the tool body instead of reading it from the API again; the call's result is recorded by the same side-effect key, so a run that already recorded it replays it, and the operations tool shipped one deploy ago so no in-flight run has a refusal pending"
+}

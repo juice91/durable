@@ -905,6 +905,7 @@ class RunToolset(AbstractToolset[Any]):
         agent_tools: Any | None = None,  # eap_worker.agent_tools.AgentToolsToolset (agents as tools)
         workflow_tools: Any | None = None,  # eap_worker.workflow_tools.WorkflowToolsToolset (workflows as tools)
         management: Any | None = None,  # eap_worker.workflow_management.WorkflowManagementToolset (`workflows__*`)
+        operations: Any | None = None,  # eap_worker.operations_tools.OperationsToolset (`operations__find`)
     ) -> None:
         self.builtin = builtin
         self.mcp = mcp
@@ -914,6 +915,7 @@ class RunToolset(AbstractToolset[Any]):
         self.agent_tools = agent_tools
         self.workflow_tools = workflow_tools
         self.management = management
+        self.operations = operations
 
     @property
     def id(self) -> str | None:
@@ -923,7 +925,7 @@ class RunToolset(AbstractToolset[Any]):
         return [
             t for t in (
                 self.builtin, self.mcp, self.platform, self.client, self.control, self.agent_tools, self.workflow_tools,
-                self.management,
+                self.management, self.operations,
             )
             if t is not None
         ]
@@ -958,6 +960,8 @@ class RunToolset(AbstractToolset[Any]):
             return await self.agent_tools.get_tool_for_tool_def(tool_def, ctx)
         if self.management is not None and self.management.owns(tool_def.name):
             return await self.management.get_tool_for_tool_def(tool_def, ctx)
+        if self.operations is not None and self.operations.owns(tool_def.name):
+            return await self.operations.get_tool_for_tool_def(tool_def, ctx)
         if self.workflow_tools is not None and self.workflow_tools.owns(tool_def):
             return await self.workflow_tools.get_tool_for_tool_def(tool_def, ctx)
         return await self.builtin.get_tool_for_tool_def(tool_def, ctx)

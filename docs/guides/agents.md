@@ -15,6 +15,7 @@ calls the agent in one of them.
 | Workflows | `workflow_tools` | Published workflows the model may call ([workflows as tools](../agents/workflow-tools.md)) |
 | Approvals | `approvals` | Tools that need a person's decision before each call ([Approvals](approvals.md)) |
 | Workflow management | `tools: ["workflows.manage"]`, `supervision` | The agent drafts, publishes, schedules and runs workflows, and when a person is asked ([Supervision](../agents/supervision.md)) |
+| Operations as cards | `tools: ["operations.propose"]`, `operations` | The agent proposes a change a person would make in Studio; a person approves it on a card ([Operations as cards](../agents/operations.md)) |
 | Bot | `bot` | Marks the agent as a [Bot](#bots), with an optional template id, icon and summary |
 | Request context | `context_fields` | Typed values a caller supplies with each run |
 | Page context | `accept_client_context` | Off by default. On: AG-UI `context` entries that name no context field reach the model with the turn ([page context](#context-from-a-web-page)) |
@@ -150,7 +151,8 @@ In the list and in `GET /api/v1/agents/{id}`:
 
 Open **Agents**, then **New agent**, or describe what you want in the [Architect](../architect.md) and review the draft
 it writes. The editor walks through the parts above; the **Bot** toggle is on its **Identity and model** step, and
-the list's **Bots only** filter shows the Bots. **Test draft** opens a chat on the unpublished draft. While the draft is not published, the agent page says so under
+the list's **Bots only** filter shows the Bots. The **Scorers** step, after **Tools**, attaches reusable scorers to the saved agent and suggests rules; unlike the other steps it
+is not part of the draft: a change applies at once and is not part of a publish (a new agent is asked to save first). **Test draft** opens a chat on the unpublished draft. While the draft is not published, the agent page says so under
 its header on every tab, and **Publish vN** there creates the version after a confirmation. A workflow that runs
 draft agents can [publish them with it](../workflows/authoring.md#publishing-with-draft-agents).
 

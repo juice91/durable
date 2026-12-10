@@ -25,9 +25,10 @@ Contract of every function:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -60,6 +61,7 @@ from eap_run_store.definition_errors import (
 )
 from eap_run_store.mcp_publish import McpListings, listing_problems, pins_of, with_pins, without_pins
 from eap_run_store.schedules import WorkflowScheduleModel
+from eap_run_store.sub_workflows import referenced_workflow_ids
 from eap_run_store.workflow_checks import (
     agent_step_cost_cap_warnings,
     agent_step_ids,
@@ -80,6 +82,11 @@ from eap_schemas import AgentSpec, canonical_spec_hash
 from eap_schemas.workflows import WorkflowSpec, canonical_workflow_hash
 
 AGENT_NOT_PUBLISHED = "agent_not_published"
+# A publish an approval card was shown for (`expected_drafts`): the draft it published is not the one the card showed.
+CHANGED_SINCE_APPROVAL = "changed_since_approval"
+CHANGED_SINCE_APPROVAL_MESSAGE = (
+    "what was approved changed after the approval card was shown; call again to ask for the new one"
+)
 WORKFLOW_ARCHIVED = "Workflow is archived; unarchive it to publish or restore versions"
 
 
@@ -141,6 +148,69 @@ def _bump(conn: Connection, table: TableClause, tenant_id: str, row_id: str) -> 
     ).scalar_one())
 
 
+# ---------------------------------------------------------------------------------- the draft a card showed
+
+
+def binding_hash(draft_spec: Any) -> str:
+    """The hash of a stored draft exactly as it is (every field, in canonical JSON): what an approval card of a
+    publish binds to. Not `agent_checks.draft_hash`: that one normalises, and is None for a draft that no longer
+    validates."""
+    return hashlib.sha256(
+        json.dumps(draft_spec, sort_keys=True, separators=(",", ":"), default=str).encode()
+    ).hexdigest()
+
+
+def draft_binding(
+    conn: Connection, tenant_id: str, kind: str, definition_id: str, *, with_agents: bool = False, lock: bool = False
+) -> dict[str, str]:
+    """`{definition id: binding_hash(draft)}` of what publishing the draft of `kind` ("agent" | "workflow") publishes
+    now: the definition itself and, with `with_agents`, every agent draft the workflow's publish publishes with it.
+    Empty when the definition or its draft is not there. `lock`: hold the rows (FOR NO KEY UPDATE, the workflow
+    first and its agents in id order, as a publish takes them) until the caller's transaction ends, so a card's
+    facts, read in that transaction next, come from the state the binding hashes."""
+    if kind == "agent":
+        one = (
+            "SELECT draft_spec FROM agents WHERE id = :id AND tenant_id = :t FOR NO KEY UPDATE" if lock
+            else "SELECT draft_spec FROM agents WHERE id = :id AND tenant_id = :t"
+        )
+    else:
+        one = (
+            "SELECT draft_spec FROM workflows WHERE id = :id AND tenant_id = :t FOR NO KEY UPDATE" if lock
+            else "SELECT draft_spec FROM workflows WHERE id = :id AND tenant_id = :t"
+        )
+    draft = conn.execute(text(one), {"id": str(definition_id), "t": tenant_id}).scalar()
+    if draft is None:
+        return {}
+    bound = {str(definition_id): binding_hash(draft)}
+    if kind == "workflow" and with_agents:
+        try:
+            spec = WorkflowSpec.model_validate(draft)
+        except ValidationError:
+            return bound  # the publish is refused
+        ids = sorted(a["agent_id"] for a in agents_to_publish(conn, spec, tenant_id))
+        if ids:
+            many = (
+                "SELECT id, draft_spec FROM agents WHERE id = ANY(:ids) AND tenant_id = :t ORDER BY id FOR NO KEY UPDATE"
+                if lock else "SELECT id, draft_spec FROM agents WHERE id = ANY(:ids) AND tenant_id = :t ORDER BY id"
+            )
+            rows = conn.execute(text(many), {"ids": ids, "t": tenant_id}).all()
+            bound.update({str(row.id): binding_hash(row.draft_spec) for row in rows if row.draft_spec is not None})
+    return bound
+
+
+def _require_unchanged(
+    expected: Mapping[str, str] | None, definition_id: str, draft_spec: Any, label: str, name: str
+) -> None:
+    """Refuse (409 `changed_since_approval`) a publish whose draft is not the one the card showed. `expected` None:
+    nothing was shown (no card), so nothing to hold it to. A draft the card did not list was never shown either."""
+    if expected is None:
+        return
+    if expected.get(str(definition_id)) != binding_hash(draft_spec):
+        raise DefinitionConflict(
+            f"the draft of {label} {name!r}: {CHANGED_SINCE_APPROVAL_MESSAGE}", code=CHANGED_SINCE_APPROVAL
+        )
+
+
 # ---------------------------------------------------------------------------------------- agents
 
 
@@ -199,12 +269,14 @@ def _insert_agent_version(
 def publish_agent(
     conn: Connection, tenant_id: str, agent_id: str, *, created_by: str, created_via: str | None = None,
     after_lock: Callable[[], None] | None = None, tool_calling: ToolCallingReport | None = None,
+    expected_drafts: Mapping[str, str] | None = None,
 ) -> Published:
     """Publish the agent's draft as the next version (the checks and warnings of
     agent_checks.check_publishable and publish_warnings). 404 unknown, 409 archived, 400 no draft,
     422 a draft that no longer validates or the platform refuses, 409 when the draft equals the
     latest version or a concurrent publish won the number. `tool_calling` is what the providers report
-    about their models, for the warnings; the caller fetches it before this takes its lock."""
+    about their models, for the warnings; the caller fetches it before this takes its lock. `expected_drafts`
+    (`draft_binding`): the draft an approval card showed; a different draft is refused, 409 `changed_since_approval`."""
     # Lock the agent row before reading the draft and the latest version, like restore does: a
     # publish and a restore (which may discard the draft) then run one after the other, so a draft a
     # restore discarded can never be published, and "no changes since latest" is judged on the state
@@ -215,6 +287,7 @@ def publish_agent(
         after_lock()
     if agent.draft_spec is None:
         raise DefinitionBadRequest("Agent has no draft spec")
+    _require_unchanged(expected_drafts, str(agent_id), agent.draft_spec, "agent", agent.name)
 
     latest_version = latest_agent_version(conn, agent_id)
     latest = latest_version.version if latest_version is not None else None
@@ -446,7 +519,7 @@ def _workflow_problems_and_warnings(
 
 def _publish_step_agents(
     conn: Connection, tenant_id: str, workflow_id: str, spec: WorkflowSpec, publisher: AgentPublisher,
-    created_via: str | None,
+    created_via: str | None, expected_drafts: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Publish the draft of every agent a step runs that has no published version; a published agent is never
     touched. A refused agent publish is raised naming the agent (`agent`), so nothing of this publish stays."""
@@ -460,6 +533,12 @@ def _publish_step_agents(
         ).all()
     done: list[dict[str, Any]] = []
     for agent in agents_to_publish(conn, spec, tenant_id):
+        if expected_drafts is not None:  # each agent draft the card listed, as it was shown (rows locked above)
+            drafted = conn.execute(
+                text("SELECT draft_spec FROM agents WHERE id = :id AND tenant_id = :t"),
+                {"id": agent["agent_id"], "t": tenant_id},
+            ).scalar()
+            _require_unchanged(expected_drafts, agent["agent_id"], drafted, "agent", agent["name"])
         try:
             result = publisher(conn, agent["agent_id"], with_workflow_marker(created_via, str(workflow_id)))
         except DefinitionError as exc:
@@ -471,7 +550,7 @@ def _publish_step_agents(
 def publish_workflow(
     conn: Connection, tenant_id: str, workflow_id: str, *, created_by: str, created_via: str | None = None,
     after_lock: Callable[[], None] | None = None, publish_agent: AgentPublisher | None = None,
-    mcp_listings: McpListings | None = None,
+    mcp_listings: McpListings | None = None, expected_drafts: Mapping[str, str] | None = None,
 ) -> Published:
     """Publish the draft as the next immutable version (409 when it equals the latest one; 409 for an
     archived workflow). The warnings are AC.9 (refs into unpinned or text agents' output), LP.5
@@ -481,7 +560,10 @@ def publish_workflow(
     that has no published version; the caller's rollback takes them all back when anything is refused.
 
     `mcp_listings`: what each server an `mcp_tool` step names listed just before this transaction (see
-    `mcp_publish`); the version pins its steps to it."""
+    `mcp_publish`); the version pins its steps to it.
+
+    `expected_drafts` (`draft_binding`): the drafts an approval card showed, the workflow's and every agent's that
+    `publish_agent` publishes with it; any other draft is refused, 409 `changed_since_approval`, and nothing stays."""
     workflow = lock_workflow(conn, tenant_id, workflow_id)
     if workflow.archived:
         raise DefinitionConflict(WORKFLOW_ARCHIVED)
@@ -489,6 +571,7 @@ def publish_workflow(
         after_lock()
     if workflow.draft_spec is None:
         raise DefinitionBadRequest("Workflow has no draft spec")
+    _require_unchanged(expected_drafts, str(workflow_id), workflow.draft_spec, "workflow", workflow.name)
     try:
         spec = WorkflowSpec.model_validate(workflow.draft_spec)
     except ValidationError as exc:
@@ -499,7 +582,8 @@ def publish_workflow(
     try:
         if publish_agent is not None:
             agent_drafts = unpublished_agent_drafts(conn, spec, tenant_id)
-            published_agents = _publish_step_agents(conn, tenant_id, workflow_id, spec, publish_agent, created_via)
+            published_agents = _publish_step_agents(
+                conn, tenant_id, workflow_id, spec, publish_agent, created_via, expected_drafts)
     except OperationalError as exc:
         if getattr(exc.orig, "sqlstate", None) != _DEADLOCK:
             raise
@@ -611,6 +695,58 @@ def pause_workflow_schedules(conn: Connection, tenant_id: str, workflow_id: str)
     return sorted(str(r.id) for r in rows)
 
 
+@dataclass(frozen=True)
+class WorkflowArchiveFacts:
+    """What archiving a workflow would touch, read together (no lock): its name, flag and revision, the active schedules
+    it would pause (`(id, name)`, by id), the queued or running runs that would refuse it, and the names of the other
+    non-archived workflows whose newest published version runs it as a `workflow` step."""
+
+    name: str
+    archived: bool
+    revision: int
+    schedules: tuple[tuple[str, str], ...]
+    active_runs: int
+    callers: tuple[str, ...]
+
+
+MAX_CALLER_SCAN = 500
+
+
+def workflow_archive_facts(conn: Connection, tenant_id: str, workflow_id: str) -> WorkflowArchiveFacts | None:
+    """The facts an archive card needs; None when the tenant has no such workflow (another tenant's reads the same)."""
+    row = conn.execute(
+        text("SELECT name, archived, revision FROM workflows WHERE id = :id AND tenant_id = :t"),
+        {"id": str(workflow_id), "t": tenant_id},
+    ).first()
+    if row is None:
+        return None
+    schedules = conn.execute(
+        text("SELECT id, name FROM workflow_schedules WHERE tenant_id = :t AND workflow_id = :id AND active ORDER BY id"),
+        {"id": str(workflow_id), "t": tenant_id},
+    ).all()
+    active = conn.execute(
+        text(
+            "SELECT count(*) FROM runs WHERE tenant_id = :t AND workflow_id = :id"
+            " AND kind = 'workflow' AND status IN ('queued', 'running')"
+        ),
+        {"id": str(workflow_id), "t": tenant_id},
+    ).scalar_one()
+    others = conn.execute(
+        text(
+            "SELECT DISTINCT ON (w.id) w.name, v.spec FROM workflows w"
+            " JOIN workflow_versions v ON v.workflow_id = w.id AND v.tenant_id = w.tenant_id"
+            " WHERE w.tenant_id = :t AND w.archived IS NOT TRUE AND w.id <> :id"
+            " ORDER BY w.id, v.version DESC LIMIT :n"
+        ),
+        {"id": str(workflow_id), "t": tenant_id, "n": MAX_CALLER_SCAN},
+    ).all()
+    callers = sorted({o.name for o in others if str(workflow_id) in referenced_workflow_ids(o.spec)})
+    return WorkflowArchiveFacts(
+        name=row.name, archived=bool(row.archived), revision=int(row.revision),
+        schedules=tuple((str(r.id), r.name) for r in schedules), active_runs=int(active), callers=tuple(callers),
+    )
+
+
 def set_workflow_archived(
     conn: Connection, tenant_id: str, workflow_id: str, archived: bool, *, force: bool = False
 ) -> ArchiveResult:
@@ -654,8 +790,12 @@ def set_workflow_archived(
 __all__ = [
     "AgentPublisher",
     "ArchiveResult",
+    "CHANGED_SINCE_APPROVAL",
     "Published",
     "WORKFLOW_ARCHIVED",
+    "WorkflowArchiveFacts",
+    "binding_hash",
+    "draft_binding",
     "latest_agent_version",
     "latest_workflow_version",
     "lock_agent",
@@ -666,6 +806,7 @@ __all__ = [
     "referencing_workflows",
     "restore_agent_version",
     "restore_workflow_version",
+    "workflow_archive_facts",
     "set_agent_archived",
     "set_workflow_archived",
     "with_workflow_marker",

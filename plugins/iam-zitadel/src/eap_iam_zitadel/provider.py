@@ -110,6 +110,7 @@ class ZitadelProvider:
     sign_in_declaration = SignInDeclaration(
         personal_api_keys=True, connected_accounts=True, subject_prefix=SUBJECT_PREFIX, display_name="ZITADEL",
         sign_in_label="ZITADEL single sign-on", subject_label="ZITADEL user",
+        interactive=True,  # a browser sign-in at the issuer
     )
 
     def __init__(

@@ -26,6 +26,10 @@ export interface StepServices {
   instructionsRef: React.RefObject<HTMLTextAreaElement | null>;
   /** Inserts `{{context.<name>}}` at the instructions caret. */
   insertPlaceholder: (fieldName: string) => void;
+  /** The saved agent's id; absent while the agent is being created. */
+  agentId?: string;
+  /** The caller may not change the agent. */
+  readOnly?: boolean;
 }
 
 /**

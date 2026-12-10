@@ -28,6 +28,10 @@ curl -X POST "$API/api/v1/knowledge-bases/$KB_ID/search" -H "Authorization: Bear
 PDF content goes in `content_base64`. To upload a whole directory, use the
 [import script](../knowledge-import.md).
 
+A Bot with the `operations.propose` tool can propose `kb.document_upload` as a card. It never sends the content: you upload
+the file in Studio, pick it on the card (PDF, plain text, Markdown or JSON, within the knowledge base's limit) and approve,
+and the platform reads it once and discards the upload. See [Operations as cards](../agents/operations.md).
+
 ## Attach it to an agent
 
 Add the knowledge base in the agent editor's knowledge step. Each reference has `top_k` (1 to 20, default 8) and may set

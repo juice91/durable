@@ -42,7 +42,7 @@ workflow may use and brings these tools:
 | `workflows__ask_architect` | [Hand a problem in a workflow's definition to the Architect](#handing-a-problem-to-the-architect), which saves a fixed draft, with any agent the fix needs | no |
 | `workflows__save_draft` | Create a draft, or replace one | no |
 | `workflows__validate` | The checks and warnings of a publish, publishing nothing, and whether it would ask | no |
-| `workflows__publish` | Publish the draft | yes |
+| `workflows__publish` | Publish the draft; with `publish_agents: true` also [the draft agents it runs](#publishing-the-workflows-draft-agents) | yes |
 | `workflows__schedule_list` | Schedules | no |
 | `workflows__schedule_create`, `workflows__schedule_resume` | Activate a schedule | yes |
 | `workflows__schedule_pause`, `workflows__schedule_delete` | Stop a schedule | no |
@@ -64,9 +64,15 @@ version id (the first 12 characters of the SHA-256 of its text), and it says:
 
 - **What the Bot can do:** read (`workflows__list`, `get`, `runs`, `run_detail`, `schedule_list`) and change
   (`save_draft`, `validate`, `run_now`, `ask_architect`, `schedule_pause`, `schedule_delete`); publishing and activating
-  a schedule wait for a person when the platform asks.
-- **What it cannot do:** create or change agents, decide an approval, see a running step's output before the step ends,
-  cancel a run.
+  a schedule wait for a person when the platform asks; `workflows__publish` with `publish_agents: true`
+  [publishes the workflow's draft agents](#publishing-the-workflows-draft-agents) with it, always behind a card.
+- **What it cannot do:** create or change agents, decide an approval, see a running step's output before the step ends, cancel a run (without the `operations.propose` tool).
+- **Proposing** (only with the `operations.propose` tool): that `operations__find` lists what it may
+  [propose as a card](operations.md), with each operation's tier (the block names no operation itself, so the list can grow
+  without the text changing); that nothing changes until a person approves; that a card may ask the person for a value, a
+  pick of a stored secret or a file, which the Bot never sees or sends (a value in its arguments is refused); that a tier 3
+  proposal needs the person it acts for, signed in, within an hour; and not to propose the same change again at once after a
+  denial. An agent with that tool and not `workflows.manage` gets the block too.
 - **What the Architect can do:** draft and publish workflows and agents (a publish waits for a person) and test
   expressions in the platform's JMESPath dialect; a workflow definition problem, a new agent or an unproven expression
   goes to it with `workflows__ask_architect`, which saves drafts only.
@@ -186,14 +192,43 @@ removed and changed against the published version). When agents are involved:
 | `next_step` | What a person has to do, in words the Bot passes on, with Studio links (absolute when `EAP_STUDIO_URL` is set) |
 
 `publish_card` is the `workflows__publish` call that opens the ordinary [approval card](#when-a-person-is-asked), with
-its reasons. The next publish after a hand-off **always asks a person**, under `first_publish` too. There is **no card**
-when the draft runs an agent that is not published, or one whose new draft the hand-off saved: `workflows__publish`
-would be refused (`agent_not_published`) or would run the old agent. A person then publishes in Studio: the workflow
-with **Publish these agents too** (it publishes the never-published agents with it), and a published agent's new draft
-on that agent's page. A child that failed answers `architect_failed` with what the drafts are now.
+its `args` and reasons. The next publish after a hand-off **always asks a person**, under `first_publish` too. When the
+draft runs agents that have no published version, the card's `args` say `publish_agents: true` and approving it
+[publishes them with the workflow](#publishing-the-workflows-draft-agents). There is **no card**, and a person publishes
+in Studio instead, when:
+
+- the hand-off saved a new draft of an agent that **already has a published version**: publishing the workflow would run
+  the old one, and `publish_agents` never touches a published agent. A person publishes that draft on the agent's page,
+  then publishes the workflow (in Studio, or on the card of a `workflows__publish` the Bot makes after that);
+- the person or key the run acts for may not publish one of the unpublished agents: someone who may publishes the
+  workflow in Studio with **Publish these agents too**.
+
+A child that failed answers `architect_failed` with what the drafts are now.
 
 An [import's open items](../workflows/import.md) are resolved by a narrower run: it saves the one workflow and no agent,
 since it reads text from a third-party file.
+
+## Publishing the workflow's draft agents
+
+A workflow goes live only when every agent its steps run has a published version
+([Publishing with draft agents](../workflows/authoring.md#publishing-with-draft-agents)). `workflows__publish` takes
+`publish_agents` (default `false`). Without it, a draft that runs an unpublished agent is refused with
+`agent_not_published`, and the message says to call again with `publish_agents: true`. With it, the call publishes, in
+one transaction, the drafts of the agents the steps run that have no published version (the set Studio's **Publish these
+agents too** publishes), then the workflow. If anything is refused, nothing is published. A newer draft of an already
+published agent stays a draft. The result adds `published_agents` (`agent_id`, `slug`, `name`, `version`).
+
+- **A person always decides.** With at least one agent to publish there is an [approval card](#when-a-person-is-asked),
+  whatever `change_approval` says.
+- **The card** names each agent (name and slug) with its model, built-in tools, MCP servers and secrets, and what the
+  approval would newly [grant](../iam.md#agent-and-workflow-grants) to it. The card's `grants` line sums that up; when
+  there is something to grant, only an admin can approve.
+- **What the approval covers:** the workflow draft and each of those agent drafts. When any of them changes after the
+  card was shown, the call is refused with `changed_since_approval` and has to be asked again.
+- **Who may:** the run's person or key, and the person who approves, each need `publish` on every one of the agents (and
+  `run` on the workflows an agent may call), as for a publish of that agent in Studio.
+- **Records:** each agent version has `created_via` `agent:<bot>:<run>:workflow:<id>` and its own `publish_version` audit
+  row, beside the workflow's `agent_workflow.publish` row; both name the run and the approved tool call.
 
 ## When a person is asked
 
@@ -206,7 +241,8 @@ holds the card's right on the workflow (`publish`, or `run` for a schedule or a 
 `approvals:own`, only for a run that same key started. The agent's run can never answer its own card.
 
 The API decides, not the prompt: it is asked before the card is opened, and checks again when the call runs, against
-the recorded decision and the exact draft (or published version and schedule) the card showed. A draft that changed
+the recorded decision and the exact draft (or published version and schedule) the card showed; with `publish_agents`,
+each agent draft too. A draft that changed
 after the card was shown is refused (`changed_since_approval`) and has to be asked again.
 
 | `change_approval` | Publishing or activating asks |
@@ -220,7 +256,8 @@ the agent saved it. A draft test run of the agent always asks.
 
 ### Always asked: a change that widens what runs can use
 
-Whatever `change_approval` says, a person decides when the version that would go live (with the workflows it runs as
+Whatever `change_approval` says, a person decides a publish that
+[publishes draft agents](#publishing-the-workflows-draft-agents). A person also decides when the version that would go live (with the workflows it runs as
 sub-workflows) has any of these that the latest published version does not:
 
 - a secret, an MCP server or a built-in tool (`workflow.return` uses nothing and does not count);

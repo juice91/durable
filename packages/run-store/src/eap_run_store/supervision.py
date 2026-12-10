@@ -14,6 +14,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Mapped, mapped_column, sessionmaker
 
 from eap_run_store.store import TERMINAL_RUN_STATUSES, Base, starting_key
+from eap_schemas.operations import OPERATIONS_TOOL_ID
 from eap_schemas.supervision import WORKFLOW_MANAGEMENT_TOOL_ID
 
 # A run's chain of parents is short (delegation depth is bounded); this only stops a corrupt cycle.
@@ -79,11 +80,18 @@ class ManagingRun:
     # The API key that started the run or the one at the top of its chain (`runs.started_by_key`); None: no key. Such a
     # run acts with that key's rights.
     key_id: str | None = None
+    # The conversation the run belongs to (None: it has none, e.g. a child run).
+    conversation_id: str | None = None
 
     @property
     def manages_workflows(self) -> bool:
         """Whether the spec has the workflow management capability."""
         return WORKFLOW_MANAGEMENT_TOOL_ID in (self.spec.get("tools") or ())
+
+    @property
+    def proposes_operations(self) -> bool:
+        """Whether the spec has the `operations.propose` capability (operation cards)."""
+        return OPERATIONS_TOOL_ID in (self.spec.get("tools") or ())
 
 
 @dataclass(frozen=True)
@@ -105,7 +113,7 @@ class Assessment:
 
 _RUN = text(
     "SELECT r.id, r.kind, r.status, r.agent_id, r.parent_run_id, r.draft_spec, v.spec AS version_spec,"
-    " r.started_by_kind, r.principal, r.on_behalf_of, r.actor_roles, r.started_by_key"
+    " r.started_by_kind, r.principal, r.on_behalf_of, r.actor_roles, r.started_by_key, r.conversation_id"
     " FROM runs r LEFT JOIN agent_versions v"
     " ON v.agent_id = r.agent_id AND v.tenant_id = r.tenant_id AND v.version = r.agent_version"
     " WHERE r.id = :r AND r.tenant_id = :t"
@@ -148,6 +156,7 @@ class AgentSupervisionStore:
                 None if roles is None else tuple(roles),
             ),
             key_id,
+            None if run["conversation_id"] is None else str(run["conversation_id"]),
         )
 
     # -- the workflows an agent manages ---------------------------------------------------------------------------
@@ -217,6 +226,14 @@ class AgentSupervisionStore:
         kept = self.assessment(tenant_id, run_id, tool_call_id)
         assert kept is not None
         return kept
+
+    def void_assessment(self, tenant_id: str, run_id: str, tool_call_id: str) -> None:
+        """What the card showed is not what its approval was checked against: no content matches it any more, so the
+        approved call is refused as changed since the approval."""
+        with self.Session() as session, session.begin():
+            row = session.get(AgentActionAssessmentModel, (tenant_id, str(run_id), tool_call_id))
+            if row is not None:
+                row.subject_hash = "void"
 
     def assessment(self, tenant_id: str, run_id: str, tool_call_id: str) -> Assessment | None:
         with self.Session() as session:

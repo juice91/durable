@@ -29,6 +29,8 @@ export interface ConversationPage {
 export interface ConversationRun extends Run {
   conversation_id: string | null;
   turn: number | null;
+  /** Set on a turn of messages added without a run (the AG-UI append). */
+  appended?: { source: string; messages: { id: string; role: "user" | "assistant"; content: string }[] };
 }
 
 export interface ConversationDetail extends Conversation {

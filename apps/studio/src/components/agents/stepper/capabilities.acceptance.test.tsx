@@ -100,7 +100,7 @@ describe("spec stability", () => {
 
 describe("step order and deep link", () => {
   it("identity … memory, output; output is last", () => {
-    expect(EDITOR_STEPS.map((step) => step.id)).toEqual(["identity", "instructions", "tools", "request-context", "processors", "knowledge", "memory", "output"]);
+    expect(EDITOR_STEPS.map((step) => step.id)).toEqual(["identity", "instructions", "tools", "scorers", "request-context", "processors", "knowledge", "memory", "output"]);
   });
 
   it("?step=output opens Output; Previous is Memory and there is no Next", async () => {
@@ -222,10 +222,10 @@ describe("phone width (375 px)", () => {
     await renderEditor();
     const select = screen.getByTestId("stepper-select") as HTMLSelectElement;
     expect(optionsOf(select).map((option) => option.value).at(-1)).toBe("output");
-    expect(screen.getByText("Step 1 of 8")).toBeInTheDocument();
-    expect(optionsOf(select)[7].textContent).toContain("Tool mode");
+    expect(screen.getByText("Step 1 of 9")).toBeInTheDocument();
+    expect(optionsOf(select)[8].textContent).toContain("Tool mode");
     fireEvent.change(select, { target: { value: "output" } });
-    expect(screen.getByText("Step 8 of 8")).toBeInTheDocument();
+    expect(screen.getByText("Step 9 of 9")).toBeInTheDocument();
     const surfaces = document.querySelectorAll('[data-testid="limits-fallback-group"] *, [data-testid="approval-toggle"] *, [data-testid="approval-settings"] *, section[data-step="output"] *');
     expect(surfaces.length).toBeGreaterThan(0);
     const offenders = Array.from(surfaces)

@@ -65,15 +65,23 @@ describe("the publish card's grant line", () => {
     expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
   });
 
+  it("shows the line on an agent's workflow publish, which may publish its draft agents", async () => {
+    mocks.getApproval.mockResolvedValue({ grants: grants(false) });
+    render(card("workflows__publish"));
+    expect(await screen.findByTestId("approval-grants-call-1")).toHaveTextContent("Approving grants them.");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled());
+  });
+
   it("does not ask for another tool", () => {
     render(card("http__request"));
     expect(mocks.getApproval).not.toHaveBeenCalled();
   });
 
   it("knows the publishing tools by either spelling", () => {
-    for (const name of ["architect.publish_agent", "architect__publish_workflow", "control__agent_publish", "control.workflow_publish", "architect__restore_workflow_version"]) {
+    for (const name of ["architect.publish_agent", "architect__publish_workflow", "control__agent_publish", "control.workflow_publish", "architect__restore_workflow_version", "workflows__publish"]) {
       expect(isPublishTool(name), name).toBe(true);
     }
     expect(isPublishTool("architect__archive_agent")).toBe(false);
+    expect(isPublishTool("workflows__run_now")).toBe(false);
   });
 });

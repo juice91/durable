@@ -35,6 +35,12 @@ does everywhere.
 This mirrors publishing a definition that newly uses a `secret:` reference: an editor prepares it, an admin approves it.
 A trigger stays enabled when the person who enabled it loses their role; disable or archive it.
 
+## A Bot can propose enabling or changing a trigger
+
+A Bot with the `operations.propose` tool can propose `webhook.enable` or `webhook.update` as a card (tier 3). The person it
+acts for, signed in, approves within an hour and types the trigger's name; the rules above for who may approve (the
+`grant_use` on each referenced secret) apply to them as they do in Studio. See [Operations as cards](agents/operations.md).
+
 ## The identity of a webhook run
 
 The run acts as the trigger and nobody else: `principal = webhook:<trigger id>`, `started_by_kind = webhook`,

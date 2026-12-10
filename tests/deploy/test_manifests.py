@@ -340,6 +340,21 @@ def test_allowed_tools_name_the_kb_source_tools_and_spell_tickets_correctly():
     assert {"kb.source.get", "settings.connection.check", "kb.source.sync", "workflow.run.wait",
             "workflow.run.result"} <= allowed
 
+def test_every_declared_agent_tool_is_in_the_production_allowlist():
+    """A tool a feature ships to agents is useless in production while EAP_ALLOWED_TOOLS leaves it out: Studio shows
+    "Disabled by platform policy" and no agent can be given it (operations.propose, 2026-12-10). A tool kept off on
+    purpose goes into NOT_IN_PRODUCTION with the reason."""
+    from eap_schemas.tools import TOOL_DECLARATIONS
+
+    NOT_IN_PRODUCTION: dict[str, str] = {}
+    config = next(d for d in kustomize_docs() if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "pydanticos-config")
+    allowed = set(config["data"]["EAP_ALLOWED_TOOLS"].split(","))
+    assert "operations.propose" in allowed
+    missing = set(TOOL_DECLARATIONS) - allowed - set(NOT_IN_PRODUCTION)
+    assert not missing, f"declared tools missing from EAP_ALLOWED_TOOLS in deploy/k8s/configmap.yaml: {sorted(missing)}"
+    assert not (allowed - set(TOOL_DECLARATIONS)), "EAP_ALLOWED_TOOLS names a tool that is not declared (a typo?)"
+
+
 def test_api_can_reach_managed_mcp_servers_like_the_worker() -> None:
     """The API's connection test and start path talk to the per-tenant proxy Services on 8080, so the API
     needs the same egress rule as the worker (deploy-host 2026-11-18: tests reported connect_failed)."""

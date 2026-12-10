@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "eap-oauth-server"
-version = "0.7.0"
+version = "0.8.0"
 description = "MCP OAuth authorization-server protocol rules (PKCE S256, token and user-code shapes, metadata documents, authorize validation): pure, no I/O"
 readme = "README.md"
 requires-python = ">=3.13"

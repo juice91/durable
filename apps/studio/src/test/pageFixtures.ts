@@ -260,6 +260,23 @@ export function respond(url: URL): unknown {
         run_id: "r1", kind: "tool", approval_key: "call_1", tool_call_id: "call_1", step_id: null, root_run_id: "r1", agent_id: "a1",
         workflow_id: null, tool_name: "send_email", args: { to: "a@example.test" }, prompt: null, status: "pending", requested_at: T0,
         deadline: T1, decided_at: null, decision: null, decided_by: null, run_status: "running",
+      }, {
+        run_id: "r2", kind: "tool", approval_key: "call_2", tool_call_id: "call_2", step_id: null, root_run_id: "r2", agent_id: "a1",
+        workflow_id: null, tool_name: "operations__propose", args: {}, prompt: null, status: "pending", requested_at: T0,
+        deadline: T1, decided_at: null, decision: null, decided_by: null, run_status: "running",
+        summary: "Archive workflow 'Nightly digest'", card_hash: "h".repeat(64),
+        card: {
+          operation: "workflow.archive", title: "Archive workflow 'Nightly digest'",
+          target: { kind: "workflow", id: "w1", name: "Nightly digest", studio_url: "/workflows/w1" },
+          changes: [{ path: "archived", kind: "changed", before: false, after: true }], changes_truncated: false,
+          effects: ["pauses 1 schedule"], widens: [], warnings: [], undo: "unarchive it in Studio", needs: ["archive on the workflow"],
+          requested_by: { agent_id: "a1", agent_name: "Ops bot", conversation_id: null, run_id: "r2", subject: "alice" },
+          why: "Nobody uses it any more.", tier: 3, expires_at: T1,
+          inputs: [
+            { name: "api_key", kind: "secret", label: "API key", required: true, choices: [], max_chars: null, max_bytes: null, accept: [], source: null },
+            { name: "confirm", kind: "confirm_name", label: "Workflow name", required: true, choices: [], max_chars: null, max_bytes: null, accept: [], source: null },
+          ],
+        },
       }],
       next_cursor: null,
     };

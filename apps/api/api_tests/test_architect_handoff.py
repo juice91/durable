@@ -9,6 +9,8 @@ import uuid
 from typing import Any
 
 from eap_api.services import architect as architect_service
+from eap_api.services.access import Access
+from eap_api.services.errors import Forbidden
 from eap_run_store import AgentSupervisionStore, EventLog, RunStore
 from eap_schemas.agent_tools import agent_tool_child_run_id
 
@@ -227,7 +229,8 @@ def test_an_agent_with_someones_unpublished_changes_is_not_the_hand_offs_to_edit
     assert briefed["agent_scope"] == {"create": True, "edit": []}
 
 
-def test_the_report_lists_the_drafted_agents_and_what_a_person_does(trusted, monkeypatch):  # noqa: F811
+def drafted_writer(trusted: Bot, monkeypatch) -> tuple[str, str, dict[str, Any]]:  # noqa: F811
+    """A hand-off that drafted a new agent and made the workflow run it: (workflow, agent, report baseline)."""
     seeded(trusted, monkeypatch)
     monkeypatch.setenv("EAP_STUDIO_URL", "https://studio.example.test/")
     borrowed = architects_agent(trusted, "persona", publish=True)
@@ -237,7 +240,11 @@ def test_the_report_lists_the_drafted_agents_and_what_a_person_does(trusted, mon
     writer = architects_agent(trusted, "writer", name="Reply writer")
     redraft(trusted, wid, agent_step(writer))
     architect_saved(trusted, "h1", {"error": {"code": "invalid_spec", "message": "no"}}, saved("writer"), saved("writer", 2))
+    return wid, writer, base
 
+
+def test_the_report_lists_the_drafted_agents_and_offers_the_publish_card(trusted, monkeypatch):  # noqa: F811
+    wid, writer, base = drafted_writer(trusted, monkeypatch)
     report = trusted.ok("architect_report", base, call="h1")
     assert report["changed"] is True
     assert report["agents"] == [{
@@ -246,15 +253,54 @@ def test_the_report_lists_the_drafted_agents_and_what_a_person_does(trusted, mon
         "studio_url": f"https://studio.example.test/agents/{writer}/editor",
     }]
     assert report["unpublished_agents"] == [{"id": writer, "slug": "writer", "name": "Reply writer"}]
-    assert "publish_card" not in report  # workflows__publish would be refused: agent_not_published
+    card = report["publish_card"]
+    assert card["args"] == {"workflow_id": wid, "publish_agents": True} and card["needs_approval"]
+    assert "'Reply writer' (writer)" in card["summary"]
     todo = report["next_step"]
-    assert f"https://studio.example.test/workflows/{wid}" in todo and "Reply writer" in todo
-    assert "A person" in todo and "Publish these agents too" in todo and "workflows__publish" in todo
+    assert "workflows__publish with publish_agents: true" in todo and "Reply writer" in todo
+    assert "a person approves" in todo and "Studio" not in todo and "Nothing has been published." in todo
 
-    with trusted.world.rest() as c:  # what the person does: the publish_agents path
-        r = c.post(f"/workflows/{wid}/versions", json={"publish_agents": True}, headers=trusted.headers)
-    assert r.status_code == 201, r.text
-    assert [a["agent_id"] for a in r.json()["published_agents"]] == [writer]
+    done = trusted.approved(card["tool"].removeprefix("workflows__"), card["args"])  # what the Bot does next
+    assert [a["agent_id"] for a in done["published_agents"]] == [writer] and done["version"] == 2
+
+
+def test_agents_the_runs_person_may_not_publish_are_published_in_studio(trusted, monkeypatch):  # noqa: F811
+    wid, writer, base = drafted_writer(trusted, monkeypatch)
+    real = Access.require
+
+    def require(self, action, kind, resource_id):
+        if (action, kind, resource_id) == ("publish", "agent", writer):
+            raise Forbidden("not allowed", code="forbidden")
+        real(self, action, kind, resource_id)
+
+    monkeypatch.setattr(Access, "require", require)
+    report = trusted.ok("architect_report", base, call="h1")
+    assert "publish_card" not in report
+    todo = report["next_step"]
+    assert f"https://studio.example.test/workflows/{wid}" in todo and "Publish these agents too" in todo
+
+
+def test_a_revised_published_agent_beside_a_new_one_is_still_published_by_hand_first(trusted, monkeypatch):  # noqa: F811
+    seeded(trusted, monkeypatch)
+    monkeypatch.delenv("EAP_STUDIO_URL", raising=False)
+    borrowed = architects_agent(trusted, "persona", publish=True)
+    wid = trusted.create(agent_step(borrowed))
+    publish_by_person(trusted, wid)
+    _briefed, base = handed(trusted, wid)
+    writer = architects_agent(trusted, "writer", name="Reply writer")
+    redraft(trusted, wid, routine(
+        {"id": "write", "type": "agent", "agent_id": writer, "input": {"p": "write"}},
+        {"id": "check", "type": "agent", "agent_id": borrowed, "input": {"p": "check"}}, step("done")))
+    with trusted.world.rest() as c:
+        spec = {"name": "persona", "instructions": "Shorter.", "model": {"provider": "test", "name": "echo"}}
+        assert c.patch(f"/agents/{borrowed}", json={"spec": spec}, headers=trusted.headers).status_code == 200
+    architect_saved(trusted, "h1", saved("writer"), saved("persona", 3))
+
+    report = trusted.ok("architect_report", base, call="h1")
+    assert "publish_card" not in report  # publishing now would run the persona's old version
+    todo = report["next_step"]
+    assert f"/agents/{borrowed}/editor" in todo
+    assert "Then call workflows__publish with publish_agents: true" in todo and "Reply writer" in todo
 
 
 def test_a_changed_published_agent_is_published_on_its_own_page(trusted, monkeypatch):  # noqa: F811

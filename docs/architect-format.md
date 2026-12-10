@@ -34,7 +34,7 @@ A definition never holds a database id. It names things by what the **allowlist*
 - Anything outside the allowlist is refused. Whatever the tool registry holds, a created agent or workflow is never
   offered a tool whose id starts with `architect.`, `platform.`, `knowledge.`, `kb.`, `settings.`, `workflow.`,
   `workflows.`, `webhook.`, `knowledge_search`, `retrieve`, `update_working_memory`, `final_result`, `file.`, `files.`,
-  `fs.`, `shell.`, `bash.`, `exec.`, `process.`, `host.`, `sandbox.`, `admin.`, `import.` or `memory.`. The exceptions are the
+  `fs.`, `shell.`, `bash.`, `exec.`, `process.`, `host.`, `sandbox.`, `admin.`, `import.`, `memory.` or `operations.`. The exceptions are the
   workflow step tools `workflow.return` and `workflow.history`; `workflow.history` is for workflow steps only.
 
 ## The agent format

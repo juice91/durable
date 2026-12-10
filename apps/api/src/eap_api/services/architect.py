@@ -264,6 +264,14 @@ def ensure_seed(
     }, made_a or made_d or made_w
 
 
+def _built_seeds(conn: Connection, tenant_id: str) -> dict[str, Any]:
+    """The tenant's Architect, drafter and workflow-drafter agents by slug (those that exist)."""
+    return {r.slug: r for r in conn.execute(
+        text("SELECT id, slug, draft_spec FROM agents WHERE tenant_id = :t AND builtin AND slug IN (:a, :d, :w)"),
+        {"t": tenant_id, "a": ARCHITECT_SLUG, "d": DRAFTER_SLUG, "w": WORKFLOW_DRAFTER_SLUG},
+    )}
+
+
 _SEEDED = (
     (ARCHITECT_SLUG, architect_agent_spec),
     (DRAFTER_SLUG, drafter_agent_spec),
@@ -703,14 +711,20 @@ class ArchitectService(AccessBound):
 
     # ------------------------------------------------------------------------------------ state
 
+    def seed_status(self, tenant_id: str) -> tuple[bool, str | None]:
+        """`(seeded, the model a seed would use)`: what a card about setting the Architect up depends on (`read` on the
+        tenant). A seeded tenant has no model to choose; an unseeded one with no model available gets None."""
+        acl.require(self._access, "read", "tenant", None)
+        with self.engine.connect() as conn:
+            built = _built_seeds(conn, tenant_id)
+        seeded = ARCHITECT_SLUG in built and DRAFTER_SLUG in built
+        return seeded, None if seeded else seed_model()
+
     def state(self, tenant_id: str) -> dict[str, Any]:
         """Seed state plus the agents and workflows the Architect made (see the route's docstring)."""
         acl.require(self._access, "read", "tenant", None)
         with self.engine.connect() as conn:
-            built = {r.slug: r for r in conn.execute(
-                text("SELECT id, slug, draft_spec FROM agents WHERE tenant_id = :t AND builtin AND slug IN (:a, :d, :w)"),
-                {"t": tenant_id, "a": ARCHITECT_SLUG, "d": DRAFTER_SLUG, "w": WORKFLOW_DRAFTER_SLUG},
-            )}
+            built = _built_seeds(conn, tenant_id)
             agents = _listing(conn, tenant_id, _AGENT_LIST, draft_hash, "agent_id")
             workflows = _listing(conn, tenant_id, _WORKFLOW_LIST, _workflow_draft_hash, "workflow_id")
         seeded = ARCHITECT_SLUG in built and DRAFTER_SLUG in built

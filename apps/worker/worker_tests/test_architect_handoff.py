@@ -157,11 +157,11 @@ def test_the_hand_off_drafts_the_agent_a_fix_needs(seam, durable, worker, archit
     assert agent.versions == 0 and versions(seam, wid) == 1  # drafts only: nothing was published
     draft = seam.world.sql("SELECT draft_spec FROM workflows WHERE id = :w", w=wid)[0][0]
     assert draft["steps"][0]["agent_id"] == str(agent.id)
-    for part in ("drafted", "Reply writer", f"/agents/{agent.id}/editor", f"/workflows/{wid}", "Publish these agents too"):
+    for part in ("drafted", "Reply writer", f"/agents/{agent.id}/editor", "publish_card", "publish_agents"):
         assert part in output, (part, output)
-    assert "publish_card" not in output
-    assert "tool_approval_waiting" not in [t for _s, _k, t, _d in event_rows(worker.engine, run_id)]
-    with seam.world.rest() as c:  # a person publishes both
+    assert "Publish these agents too" not in output  # no trip to Studio: the card publishes the agent with the workflow
+    assert "tool_approval_waiting" not in [t for _s, _k, t, _d in event_rows(worker.engine, run_id)]  # the hand-off itself
+    with seam.world.rest() as c:  # what the card's approval does, here by hand
         r = c.post(f"/workflows/{wid}/versions", json={"publish_agents": True}, headers=seam.headers)
     assert r.status_code == 201, r.text
     assert agent_rows(seam, "reply-writer")[0].versions == 1

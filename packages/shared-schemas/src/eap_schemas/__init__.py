@@ -50,6 +50,7 @@ from eap_schemas.memory import (
     validate_working_memory_schema,
 )
 from eap_schemas.model_ref import ModelRef
+from eap_schemas.operations import FIND_TOOL, OPERATIONS_TOOL_ID, PROPOSE_TOOL, OperationsSpec
 from eap_schemas.permissions import Permissions
 from eap_schemas.supervision import (
     WORKFLOW_MANAGEMENT_TOOL_ID,
@@ -288,6 +289,9 @@ class AgentSpec(BaseModel):
     # Supervision of a Bot (eap_schemas.supervision): when a person is asked before the agent changes workflows and
     # schedules, and what is notified. A section of defaults is the same as none, and none is left out of the dump.
     supervision: SupervisionSpec | None = None
+    # Which operations a Bot with `operations.propose` may propose (eap_schemas.operations.OperationsSpec). Same rule: a
+    # section of defaults is the same as none, and none is left out of the dump.
+    operations: OperationsSpec | None = None
     # Marks the agent as a Bot (eap_schemas.bot). Left out of the dump while absent; an empty section is kept, because
     # the section itself is the mark.
     bot: BotSpec | None = None
@@ -358,6 +362,21 @@ class AgentSpec(BaseModel):
             if ref.name in WORKFLOW_MANAGEMENT_TOOL_NAMES:
                 raise ValueError(f"tool name {ref.name!r} is used by the workflow management capability")
         return self
+
+    @model_validator(mode="after")
+    def check_operations_names(self):
+        """With the operations capability no agent or workflow tool may take one of its two tool names."""
+        if OPERATIONS_TOOL_ID not in self.tools:
+            return self
+        for ref in (*self.agent_tools, *self.workflow_tools):
+            if ref.name in (FIND_TOOL, PROPOSE_TOOL):
+                raise ValueError(f"tool name {ref.name!r} is used by the operations capability")
+        return self
+
+    @field_validator("operations")
+    @classmethod
+    def drop_default_operations(cls, v):
+        return None if v is not None and v.is_default() else v
 
     @field_validator("limits")
     @classmethod
@@ -516,6 +535,7 @@ class AgentSpec(BaseModel):
 _OMIT_WHEN_EMPTY = (
     "permissions",
     "supervision",
+    "operations",
     "bot",
     "mcp_tools",
     "input_processors",

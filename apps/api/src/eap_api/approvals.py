@@ -21,6 +21,7 @@ False) and the waiting worker picks it up at its next poll.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import UUID
@@ -64,6 +65,7 @@ class DecisionResult:
     waiting: bool = False
     notified: bool = False
     event: RunEvent | None = None
+    operation: dict[str, Any] | None = None  # an operation card carried out with the approval: {status, code, message, ids}
 
     def recorded_decision(self) -> dict[str, Any] | None:
         """Who decided and when, from `event`: {decision: approved | denied | timed_out,
@@ -92,10 +94,17 @@ def decide(
     comment: str | None,
     resume_data: Any = None,
     audit: AuditEntry | None = None,
+    notify: bool = True,
+    in_transaction: Callable[[Any], None] | None = None,
 ) -> DecisionResult:
     """Record `decision` on the approval (`kind`, `key`) of the tenant's run (with the `audit` row, in the
     same transaction), then wake the waiting workflow. Never raises for an ordinary outcome; see DecisionResult. A failed wake-up is logged
-    (code `approval_notify_failed`) and leaves `notified` False."""
+    (code `approval_notify_failed`) and leaves `notified` False.
+
+    `notify=False` records the decision and sends no wake-up: the caller sends it with `wake` once it has done what the
+    decision means (an operation card is carried out in the approver's request first, so the run wakes to the result).
+    `in_transaction(session)` (a tool call's decision only) runs in the decision's own transaction when this call
+    records it; if it raises, nothing is recorded and the error propagates."""
     try:
         event_type = _EVENT_TYPES[(kind, decision)]
     except KeyError:
@@ -113,17 +122,45 @@ def decide(
             return DecisionResult("no_data_expected", waiting=True)
     if resume_data is not None:
         data["resume_data"] = resume_data
-    append = event_log.append_tool_decision if kind == "tool" else event_log.append_step_decision
+    if in_transaction is not None and kind != "tool":
+        raise ValueError("only a tool call's decision takes an in_transaction hook")
     try:
-        outcome, event = append(tenant_id, run_id, key, event_type, data, audit=audit)
+        if kind == "tool":
+            outcome, event = event_log.append_tool_decision(
+                tenant_id, run_id, key, event_type, data, audit=audit, in_transaction=in_transaction
+            )
+        else:
+            outcome, event = event_log.append_step_decision(tenant_id, run_id, key, event_type, data, audit=audit)
     except RunNotFound:
         return DecisionResult("run_not_found")
     waiting = event_log.get_event(tenant_id, run_id, waiting_event_key(kind, key))
     if outcome != "created":
         return DecisionResult(outcome, waiting=waiting is not None, event=event)
+    notified = wake(
+        launcher, event_log, tenant_id=tenant_id, run_id=run_id, kind=kind, key=key, decision=decision, waiting=waiting
+    ) if notify else False
+    log.info("run %s %s approval %s %s by %s", run_id, kind, key, decision, decided_by)
+    return DecisionResult("created", waiting=True, notified=notified, event=event)
+
+
+def wake(
+    launcher: RunLauncher,
+    event_log: EventLog,
+    *,
+    tenant_id: str,
+    run_id: UUID | str,
+    kind: ApprovalKind,
+    key: str,
+    decision: Decision,
+    waiting: RunEvent | None = None,
+) -> bool:
+    """Send the wake-up of a recorded decision to the workflow that waits for it; True when it was sent. A failed
+    send is logged (code `approval_notify_failed`) and answers False: the decision is durable and the waiting worker
+    picks it up at its next poll. `waiting` is the waiting event when the caller has it."""
+    if waiting is None:
+        waiting = event_log.get_event(tenant_id, run_id, waiting_event_key(kind, key))
     waiting_data = waiting.data if waiting is not None and isinstance(waiting.data, dict) else {}
     target = str(waiting_data.get("workflow_id") or run_id)
-    notified = True
     try:
         if kind == "tool":
             launcher.notify_tool_approval(
@@ -132,13 +169,12 @@ def decide(
         else:
             launcher.notify_approval(workflow_id=target, step_id=key, decision=decision)
     except Exception as exc:  # noqa: BLE001 - the decision is durable; the worker polls for it
-        notified = False
         log_failure(
             log, "approval wake-up failed", exc, code="approval_notify_failed", level=logging.ERROR,
             run_id=str(run_id), tenant_id=tenant_id,
         )
-    log.info("run %s %s approval %s %s by %s", run_id, kind, key, decision, decided_by)
-    return DecisionResult("created", waiting=True, notified=notified, event=event)
+        return False
+    return True
 
 
-__all__ = ["ApprovalKind", "Decision", "DecisionResult", "decide"]
+__all__ = ["ApprovalKind", "Decision", "DecisionResult", "decide", "wake"]

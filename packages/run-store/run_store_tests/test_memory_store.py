@@ -77,6 +77,7 @@ def _cleanup(engine, tenant):
 def cleanup_tenant(engine, tenant: str) -> None:
     with engine.begin() as conn:
         for sql in (
+            "DELETE FROM operation_proposals WHERE tenant_id = :t",
             "DELETE FROM memory_records WHERE tenant_id = :t",
             "DELETE FROM memory_stores WHERE tenant_id = :t",
             "DELETE FROM side_effects WHERE tenant_id = :t",
@@ -433,6 +434,33 @@ def test_delete_conversation(store, runs, engine, tenant, agent):
     assert (run["input"], run["output"], run["conversation_id"], run["turn"]) == (None, None, None, None)
     assert count(engine, "SELECT count(*) FROM runs WHERE id = :r AND messages IS NULL", r=run1) == 1
     assert store.delete_conversation(tenant, conv) is False  # idempotent
+
+
+def test_delete_conversation_deletes_its_operation_proposals(store, runs, engine, tenant, agent):
+    """A proposal holds the Bot's reason and the card's text: it goes with the conversation it was made in."""
+    from datetime import datetime, timezone
+
+    from eap_run_store import NewProposal, OperationProposalStore
+
+    conv, other = conversation(runs, tenant, agent), conversation(runs, tenant, agent)
+    proposals = OperationProposalStore(engine)
+    now = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+
+    def propose(tenant_id: str, conversation_id: str) -> str:
+        run_id = f"run-{uuid.uuid4().hex[:8]}"
+        proposals.record(NewProposal(
+            tenant_id=tenant_id, run_id=run_id, tool_call_id="call-1", conversation_id=conversation_id, agent_id=agent,
+            acts_for="person:alice", operation="run.cancel", args={"run_id": "r"}, args_hash="h" * 64,
+            subject_hash="s" * 64, card={"why": "private reason"}, card_hash="c" * 64, summary="private reason", tier=2,
+            status="open", code=None, message=None, created_at=now, expires_at=now.replace(day=10),
+        ))
+        return run_id
+
+    gone, kept, elsewhere = propose(tenant, conv), propose(tenant, other), propose(tenant + "_b", conv)
+    assert store.delete_conversation(tenant, conv) is True
+    assert proposals.get(tenant, gone, "call-1") is None
+    assert proposals.get(tenant, kept, "call-1") is not None
+    assert proposals.get(tenant + "_b", elsewhere, "call-1") is not None
 
 
 def test_delete_conversation_refuses_a_running_turn(store, runs, engine, tenant, agent):

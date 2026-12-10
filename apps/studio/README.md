@@ -37,7 +37,7 @@ components never write paths by hand. Query parameters below are part of the URL
 | `/agents/:id/chat/:conversationId` | Agent page, Chat tab, one conversation. |
 | `…/chat[/:conversationId]?version=&model=&context=` | `version`: a version number or `draft` (absent: latest). `model`: model override. `context=preset` applies the newest saved request-context preset; `context=open` opens the request-context popover. `context` is read once and removed from the URL. |
 | `/agents/:id/traces` | Agent page, Traces tab (the agent's runs). Hosts the trace Sheet: `?trace=<runId>&tab=events\|logs`. |
-| `/agents/:id/editor?step=&compare=` | Agent page, Editor tab. `step`: `identity`, `instructions`, `tools`, `request-context` or `processors`. `compare=a..b`: a version compare, each side a version number or `draft` (`3..draft`, `1..3`). |
+| `/agents/:id/editor?step=&compare=` | Agent page, Editor tab. `step`: `identity`, `instructions`, `tools`, `scorers`, `request-context`, `processors`, `knowledge`, `memory` or `output`. `compare=a..b`: a version compare, each side a version number or `draft` (`3..draft`, `1..3`). |
 | `/agents/:id/memory[?resource=<user id>]` | Agent page, Memory tab (only for an agent with memory; otherwise it opens Chat): the users with memory or conversations, one user's working memory (view, edit, clear) and Forget user. |
 | `/workflows` | Workflows list. |
 | `/workflows/:id[?tab=runs]` | Workflow page: Graph tab (default), or Runs with `tab=runs`. |

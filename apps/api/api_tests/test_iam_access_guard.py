@@ -33,6 +33,9 @@ from .test_iam_p2b_wave1 import PG_URL
 ACCESS_FREE_SERVICES: dict[str, str] = {
     "AgentWorkflowService": "an agent run's workflow management: it builds the Access of the run's root principal itself "
                             "(a person's current rights, or the starting API key's limits) and binds it to every service it calls",
+    "OperationService": "an agent run's operation cards: it builds the Access of the run's root principal itself (a "
+                        "person's current rights, or the starting API key's limits) and binds it to every service it calls; "
+                        "it changes nothing, the approver's own request does",
     "AuthzService": "the policy interface itself (capabilities ask what the caller may do; it decides nothing)",
     "IamCapabilitiesService": "reports the caller's own capabilities (`me`), computed through the policy engine",
     "PersonalApiKeyService": "person-only keys of the caller; checks the tenant membership through AuthzService itself",

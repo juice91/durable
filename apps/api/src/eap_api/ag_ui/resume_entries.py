@@ -14,7 +14,11 @@ The payload rules (`resume_decisions`, all 422 before the stream):
 - `status: "resolved"`: the payload must be an object (Pydantic AI's `{approved, reason?}`);
   `editedArgs` is 422 `edited_args_unsupported` (Q8: no override path in v1); `approved` must
   be a JSON boolean; `reason`, when present, a string within the decision comment limit, stored as the
-  decision's comment. Other keys are ignored (the schema does not forbid them).
+  decision's comment; `card_hash`, when present, a string of at most 64 characters: the hash of the operation card the
+  person was shown, which approving that card needs (the approval service refuses it with 409 `card_required` without
+  it; the hash is no secret); `inputs` is 422 `resume_payload_invalid`: what an approver types on a card never travels
+  here (a card with input fields is approved in Studio or the Bot app). Other keys are ignored (the schema does not forbid
+  them).
 
 `apply_decisions` records the decisions through the approval service (`eap_api.services.approvals`),
 with the preconditions every entry point has; all are checked before the first is recorded. A
@@ -56,6 +60,8 @@ log = logging.getLogger("eap_api")
 
 CANCELLED_COMMENT = "Cancelled by user."
 TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "needs_attention", "skipped"})
+
+MAX_CARD_HASH_CHARS = 64  # a SHA-256 in hex (`eap_api.bodies.ToolApprovalDecision.card_hash`)
 
 EDITED_ARGS_UNSUPPORTED = "edited_args_unsupported"
 RESUME_PAYLOAD_INVALID = "resume_payload_invalid"
@@ -103,6 +109,7 @@ class ResumeDecision:
     ref: InterruptRef
     approved: bool
     comment: str | None
+    card_hash: str | None = None  # an operation card's hash, as shown (the approval service checks it)
 
     def decision(self) -> Literal["approved", "rejected", "denied"]:
         if self.approved:
@@ -135,6 +142,10 @@ def resume_decisions(entries: Sequence[ResumeEntry]) -> list[ResumeDecision]:
             raise _invalid(RESUME_PAYLOAD_INVALID, i, None, "a resolved entry needs a payload object with 'approved'")
         if "editedArgs" in payload:
             raise _invalid(EDITED_ARGS_UNSUPPORTED, i, "editedArgs", "editedArgs is not supported; approve or deny the call")
+        if "inputs" in payload:
+            # A value (a credential, a name, a file) is typed on the card in Studio or the Bot app and sent in the one
+            # REST approve request: never in an AG-UI payload, which the thread's history may keep.
+            raise _invalid(RESUME_PAYLOAD_INVALID, i, "inputs", "inputs are not accepted here; approve a card that asks for input in Studio")
         approved = payload.get("approved")
         if not isinstance(approved, bool):
             raise _invalid(RESUME_PAYLOAD_INVALID, i, "approved", "approved must be a boolean")
@@ -143,7 +154,12 @@ def resume_decisions(entries: Sequence[ResumeEntry]) -> list[ResumeDecision]:
             raise _invalid(
                 RESUME_PAYLOAD_INVALID, i, "reason", f"reason must be a string of at most {MAX_DECISION_COMMENT_CHARS} characters"
             )
-        out.append(ResumeDecision(ref, approved, reason or None))
+        card_hash = payload.get("card_hash")
+        if card_hash is not None and (not isinstance(card_hash, str) or len(card_hash) > MAX_CARD_HASH_CHARS):
+            raise _invalid(
+                RESUME_PAYLOAD_INVALID, i, "card_hash", f"card_hash must be a string of at most {MAX_CARD_HASH_CHARS} characters"
+            )
+        out.append(ResumeDecision(ref, approved, reason or None, card_hash or None))
     return out
 
 
@@ -154,7 +170,7 @@ def apply_decisions(approvals: Any, tenant_id: str, decisions: Iterable[ResumeDe
     wanted = list(decisions)
     results = approvals.decide_batch(
         tenant_id, decided_by,
-        [PendingDecision(d.ref.run_id, d.ref.kind, d.ref.key, d.decision(), d.comment) for d in wanted],
+        [PendingDecision(d.ref.run_id, d.ref.kind, d.ref.key, d.decision(), d.comment, d.card_hash) for d in wanted],
     )
     for d, result in zip(wanted, results, strict=True):
         if result.outcome not in ("created", "exists"):

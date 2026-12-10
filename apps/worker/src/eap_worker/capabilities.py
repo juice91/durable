@@ -109,6 +109,9 @@ from eap_worker import run_queue
 from eap_worker.grants import denial_for_secrets
 from eap_worker.guarded_call import secrets_needing_approval
 from eap_worker.preflight import Preflight
+from eap_worker.operations_tools import (
+    card_expiry, is_proposal, operation_assess_step, remember_expiry, remember_refusal,
+)
 from eap_worker.workflow_management import assess_step, gated_action
 from eap_schemas.tools import HTTP_REQUEST_TOOL_ID, UNSAFE_TOOL_IDS, builtin_tool_name
 from eap_schemas.output import MAX_OUTPUT_ERROR_BYTES, MAX_OUTPUT_ERRORS, OUTPUT_TOOL_NAME
@@ -462,11 +465,72 @@ def _preflight(tenant_id: str, data: dict[str, Any]) -> Preflight | None:
 def _card_facts(tenant_id: str, data: dict[str, Any], run_id: str | None = None) -> dict[str, Any]:
     """What the waiting event of a gated call adds to its payload: the facts-based `summary` and, for a card raised
     for a call that would be refused (the draft changed since the preflight step, or a run recorded before it),
-    `refusal` `{code, message, fix}`."""
+    `refusal` `{code, message, fix}`; for a publish, `binding`: the drafts the card shows
+    (eap_worker.card_binding), which the approved call must find unchanged."""
     if (found := _preflight(tenant_id, data)) is not None:
-        return {"summary": found.summary, **({"refusal": found.refusal} if found.refusal else {})}
+        return {
+            "summary": found.summary,
+            **({"refusal": found.refusal} if found.refusal else {}),
+            **({"binding": found.binding} if found.binding else {}),
+        }
+    if (card := _secrets_request_card(tenant_id, data)) is not None:
+        return card
+    if (card := _operation_card(tenant_id, data, run_id)) is not None:
+        return card
     summary = _enriched_summary(tenant_id, data, run_id)
-    return {} if summary is None else {"summary": summary}
+    facts: dict[str, Any] = {} if summary is None else {"summary": summary}
+    if (binding := _control_binding(tenant_id, data)) is not None:
+        facts["binding"] = binding
+    return facts
+
+
+def _secrets_request_card(tenant_id: str, data: dict[str, Any]) -> dict[str, Any] | None:
+    """The card facts of a `secrets.request` call: whether the name is taken (then the card says it replaces that
+    secret) and the fact the approval is bound to. None for any other call, or when it cannot be read (the registry's
+    summary then stands)."""
+    from eap_schemas.tools import SECRETS_REQUEST_TOOL_ID
+
+    rt = get_runtime()
+    if rt.registry.tool_id_for_name(str(data.get("tool_name", ""))) != SECRETS_REQUEST_TOOL_ID:
+        return None
+    try:
+        from eap_worker.platform_tools import secrets_request_card
+
+        args = data.get("args")
+        return secrets_request_card(rt.engine, tenant_id, args if isinstance(args, dict) else {})
+    except Exception:  # noqa: BLE001 - a summary is a courtesy, never a reason to fail the run
+        return None
+
+
+def _operation_card(tenant_id: str, data: dict[str, Any], run_id: str | None) -> dict[str, Any] | None:
+    """The card facts of an `operations__propose` call: the platform-written `summary` (the complete plain text of the
+    card, for a client that knows no cards) and the `card_hash` an approval must send back. The card itself is the
+    proposal's, read by the API when the item is shown. None for any other call, or when the proposal is not open."""
+    from eap_schemas.operations import PROPOSE_TOOL
+
+    if run_id is None or data.get("tool_name") != PROPOSE_TOOL:
+        return None
+    try:
+        from eap_run_store import OperationProposalStore
+
+        proposal = OperationProposalStore(get_runtime().engine).get(tenant_id, run_id, str(data.get("tool_call_id")))
+    except Exception:  # noqa: BLE001 - a summary is a courtesy, never a reason to fail the run
+        return None
+    if proposal is None or proposal.status != "open" or not proposal.summary or not proposal.card_hash:
+        return None
+    return {"summary": proposal.summary, "card_hash": proposal.card_hash}
+
+
+def _control_binding(tenant_id: str, data: dict[str, Any]) -> dict[str, str] | None:
+    """The drafts a `control__agent_publish` or `control__workflow_publish` card shows (None for any other call, or
+    when they cannot be read: the call then publishes as it did before cards were bound)."""
+    from eap_worker.card_binding import control_binding
+
+    args = data.get("args")
+    try:
+        return control_binding(get_runtime().engine, tenant_id, str(data.get("tool_name", "")), args if isinstance(args, dict) else {})
+    except Exception:  # noqa: BLE001 - a binding that cannot be read never fails the run: the card is raised
+        return None
 
 
 def _enriched_summary(tenant_id: str, data: dict[str, Any], run_id: str | None = None) -> str | None:
@@ -547,6 +611,7 @@ async def tool_approval_begin_step(
     data: dict[str, Any],
     timeout_seconds: float,
     batch_deadline: float | None = None,
+    not_after: float | None = None,
 ) -> dict[str, Any]:
     """Compute the deadline ONCE (now + timeout_seconds, epoch seconds; or `batch_deadline`, the
     batch's deadline recorded by its first call's step, so every call of a batch shows and times out
@@ -554,6 +619,9 @@ async def tool_approval_begin_step(
     pending_approvals row in one transaction (EventLog.append_approval_waiting), and return
     `{"deadline": <epoch>, "duplicate": False}`. A re-executed step finds the first event and
     returns ITS deadline (a repeated write adds nothing).
+
+    `not_after` (epoch seconds): the earliest expiry of a card in the batch, which the wait never outlasts (the API
+    refuses an answer to a card past it). An older recorded call has none: its deadline is as it was.
 
     Reused ids (security): `data["model_request"]` names the model response the call came from.
     When the call's waiting event already exists for ANOTHER model request of this run (a provider
@@ -571,6 +639,8 @@ async def tool_approval_begin_step(
             if earlier is not None and earlier != data.get("model_request"):
                 return {"deadline": None, "duplicate": True}
         deadline = batch_deadline if batch_deadline is not None else time.time() + timeout_seconds
+        if not_after is not None:
+            deadline = min(deadline, not_after)
         payload = {**data, "deadline": datetime.fromtimestamp(deadline, tz=timezone.utc).isoformat()}
         payload.update(_card_facts(tenant_id, data, run_id))
         event, _created = rt.event_log.append_approval_waiting(tenant_id, run_id, "tool", tool_call_id, payload)
@@ -685,6 +755,10 @@ async def wait_for_tool_approvals(
         timeout_seconds = timeout_hours * settings.hour_seconds
         batch = [c.tool_call_id for c in waiting]
         deadline: float | None = None
+        # A card that expires sooner than the agent's timeout ends the whole batch's wait then, so that every call of the
+        # batch still shows and times out at one instant.
+        expiries = [e for c in waiting if (e := card_expiry(run_id, c.tool_call_id)) is not None]
+        not_after = min(expiries) if expiries else None
         begun: list[str] = []
         for call in waiting:
             payload: dict[str, Any] = {
@@ -708,6 +782,7 @@ async def wait_for_tool_approvals(
                 },
                 timeout_seconds,
                 deadline,  # None for the first call; then the batch's recorded deadline
+                not_after,
             )
             # A checkpoint recorded before reuse detection holds the bare deadline.
             info = recorded if isinstance(recorded, dict) else {"deadline": recorded, "duplicate": False}
@@ -781,6 +856,20 @@ class SpecCapability(AbstractCapability[Any]):
                 raise ApprovalRequired()
         elif not ctx.tool_call_approved and tool_def.name in UNSAFE_TOOL_NAMES:
             raise ApprovalRequired()
+        if not ctx.tool_call_approved and is_proposal(getattr(ctx.deps, "spec", None), tool_def.name):
+            # Every proposal waits for a person, whatever the spec's `approvals` say (an unattended or eval run asks no
+            # one: the wait denies it). The platform writes the card first (recorded, once per call); a refusal asks no
+            # one either, and the call then runs only to read that refusal back.
+            if current_approval_settings().mode == "deny":
+                raise ApprovalRequired()
+            if approvable_tool_call_id(call.tool_call_id):
+                answer = await operation_assess_step(
+                    ctx.deps.tenant_id, str(ctx.deps.run_id), args if isinstance(args, dict) else _call_args(call),
+                    call.tool_call_id)
+                if answer.get("status") == "card":
+                    remember_expiry(str(ctx.deps.run_id), call.tool_call_id, answer)
+                    raise ApprovalRequired()
+                remember_refusal(str(ctx.deps.run_id), call.tool_call_id, answer)
         if not ctx.tool_call_approved and (action := gated_action(getattr(ctx.deps, "spec", None), tool_def.name)):
             # The API decides whether this publish or activation waits for a person (eap_worker.workflow_management); it
             # checks again when the call runs. A call id the card could not address is left for it to refuse.
@@ -802,7 +891,8 @@ class SpecCapability(AbstractCapability[Any]):
                  if c.tool_name in gated or c.tool_name.startswith(CONTROL_TOOL_PREFIX)
                  or _secrets_to_approve(ctx.deps, c.tool_name, _call_args(c))
                  or c.tool_name in UNSAFE_TOOL_NAMES
-                 or gated_action(spec, c.tool_name)]  # deferred by after_tool_validate on the API's answer
+                 or gated_action(spec, c.tool_name)  # deferred by after_tool_validate on the API's answer
+                 or is_proposal(spec, c.tool_name)]  # a proposal: a card, or the deny of an unattended run
         if not calls:
             return None
         approvals = getattr(spec, "approvals", None)

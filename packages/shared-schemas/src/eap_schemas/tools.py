@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal, get_args
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from eap_schemas import settings as platform_settings
+from eap_schemas.operations import MAX_WHY_CHARS, OPERATIONS_TOOL_ID
 from eap_schemas.memory import DEFAULT_SHARED_RECALL_K, MAX_SHARED_RECALL_K
 from eap_schemas.http_request import HTTP_REQUEST_SECRET_ARGS, HTTP_REQUEST_TOOL_ID, HTTP_REQUEST_UNSAFE_TOOL_ID
 from eap_schemas.secrets import SecretArguments
@@ -156,6 +157,17 @@ class WorkflowsManageInput(BaseModel):
     """Input for ``workflows.manage``: none."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class OperationsProposeInput(BaseModel):
+    """Input for ``operations.propose``: the operation, its arguments (the operation's own, from ``operations__find``) and
+    why: the one thing the model writes on the card the person decides."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    operation: str = Field(min_length=1, max_length=100)
+    args: dict[str, Any]
+    why: str = Field(max_length=MAX_WHY_CHARS)
 
 
 class SecretsRequestInput(BaseModel):
@@ -1005,6 +1017,27 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         example={"replies": ["Publish it", "Add an approval step first"]},
         result_example={"shown": 2},
         result_schema={"type": "object", "properties": {"shown": {"type": "integer"}}, "required": ["shown"]},
+    ),
+    OPERATIONS_TOOL_ID: ToolDeclaration(
+        id=OPERATIONS_TOOL_ID,
+        title="Propose operations",
+        summary="Lets the agent propose a change to the platform as a card; a person decides, and nothing happens before.",
+        category="workflow",
+        usable_in="agent",
+        description=(
+            "Propose a change to the platform, such as publishing an agent's draft. You only propose: the platform writes "
+            "a card from what it reads, shows it to a person with your reason, and nothing changes unless they approve it. "
+            "Call operations__find to see which operations you may propose and their arguments, then operations__propose "
+            "with operation (an id from operations__find, such as agent.publish), args (that operation's arguments) and "
+            "why (one or two plain sentences, at most 500 characters, on why it should happen now). Never ask for a "
+            "secret or a value through it"
+        ),
+        side_effect=False,
+        external_idempotent=False,
+        input_model=OperationsProposeInput,
+        example={"operation": "agent.publish", "args": {"agent_id": "00000000-0000-0000-0000-000000000000"},
+                 "why": "The new instructions are tested and ready."},
+        result_example={"status": "succeeded", "code": None, "message": "version 2 is live", "ids": {"version": 2}},
     ),
 }
 

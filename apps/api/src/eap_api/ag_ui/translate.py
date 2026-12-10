@@ -172,13 +172,22 @@ def tool_interrupt_id(run_id: str, tool_call_id: str) -> str:
 def tool_interrupt(native_run_id: str, call_id: str, data: Mapping[str, Any]) -> Interrupt:
     """The interrupt of a gated tool call (D15) from its `tool_approval_waiting` data."""
     name = str(data.get("tool_name") or "")
+    metadata: dict[str, Any] = {"run_id": native_run_id, "tool_name": name}
+    message = f"Approve {name}({args_json(data.get('args'))})?"
+    # An operation card: the message says all of the card (a client that draws no card still shows every fact), and the
+    # hash is what the client sends back in `payload.card_hash` to approve it.
+    card_hash = data.get("card_hash")
+    if isinstance(card_hash, str) and card_hash:
+        metadata["card_hash"] = card_hash
+        if isinstance(data.get("summary"), str) and data["summary"]:
+            message = data["summary"]
     fields: dict[str, Any] = {
         "id": tool_interrupt_id(native_run_id, call_id),
         "reason": "tool_call",
         "tool_call_id": call_id,
-        "message": f"Approve {name}({args_json(data.get('args'))})?",
+        "message": message,
         "response_schema": json.loads(json.dumps(RESPONSE_SCHEMA)),
-        "metadata": {"pydanticos": {"run_id": native_run_id, "tool_name": name}},
+        "metadata": {"pydanticos": metadata},
     }
     if isinstance(data.get("deadline"), str):
         fields["expires_at"] = data["deadline"]

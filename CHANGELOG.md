@@ -6,6 +6,43 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-10
+
+### Features
+
+- **ag-ui:** Append messages to a thread without running the agent
+- **agent-workflows:** workflows__publish can publish the workflow's draft agents behind the approval card
+- **approvals:** Bind publish cards to the draft they showed; secret cards say when they replace
+- **operations:** Card contracts and the proposal store
+- **operations:** registry, find, assess and result, with run.cancel
+- **approvals:** Approving an operation card
+- **operations:** agent.publish
+- **operations:** workflow.archive and architect.set_up
+- **operations:** The operations.propose tool, gated behind its card
+- **operations:** Proposal hints in the hand-off report and the Bot's facts
+- **studio:** Draw operation cards in the inbox and chat
+- **operations:** Input fields, person-only tier 3 and the refusals that keep a value out of every record
+- **studio:** Scorers as a step of the agent editor
+- **worker:** A card's expiry is the call's deadline
+- **operations:** secret.set_tags and secret.delete
+- **operations:** webhook.enable and webhook.update
+- **operations:** mcp_server.connect and mcp_server.install
+- **operations:** kb.document_upload
+- **studio:** Draw the input fields of an operation card
+- **supervision:** A Bot is told about input cards
+
+### Fixes
+
+- **studio:** operations.propose is not read-only
+
+### Documentation
+
+- Operations as cards phase 2, input cards and the Scorers step
+
+### Infrastructure
+
+- Allow the operations.propose tool
+
 ## [0.7.0] - 2026-12-08
 
 ### Features
@@ -364,7 +401,8 @@ All notable changes to this project are documented here. The format follows
 - Fix k3s-secrets-encryption.sh: server port and status wait
 - Stop Studio vitest shard timeouts: cap workers per CI shard
 
-[Unreleased]: https://github.com/juice91/durable/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/juice91/durable/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/juice91/durable/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/juice91/durable/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/juice91/durable/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/juice91/durable/compare/v0.3.0...v0.5.0
