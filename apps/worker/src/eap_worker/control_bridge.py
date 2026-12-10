@@ -50,9 +50,11 @@ from sqlalchemy.engine import Engine
 
 from eap_observability import log_failure
 from eap_run_store import platform_reads
+from eap_run_store.definitions import CHANGED_SINCE_APPROVAL
 from eap_run_store.run_tokens import mint_run_token, signing_key
 from eap_runtime import RunDeps, run_side_effect
 from eap_schemas.secrets import SecretArguments
+from eap_worker.card_binding import APPROVED_DRAFT_ARGUMENT, CONTROL_PUBLISH_TOOLS, UNBOUND_CARD_MESSAGE, approved_binding
 from eap_worker.guarded_call import agent_call_key
 from eap_schemas.architect import CONTROL_TOOL_PREFIX, control_tool_name
 from eap_worker.read_only import is_read_only, refusal
@@ -78,6 +80,9 @@ class ControlTool:
     description: str
     kind: str  # read | manage
     input_schema: dict[str, Any]
+    # The control plane takes `approved_draft_hash` (a publish held to the draft its card showed). An older one does not
+    # know it, and a publish through it could not be held to the card.
+    binds_draft: bool = False
 
     @property
     def tool_name(self) -> str:
@@ -221,8 +226,22 @@ def _from_listed(tool: Any) -> ControlTool | None:
         name=tool.name,
         description=(tool.description or "").strip(),
         kind=MANAGE if "manage" in tags else READ,
-        input_schema=schema if isinstance(schema, dict) and schema else {"type": "object", "properties": {}},
+        input_schema=_model_facing(schema) if isinstance(schema, dict) and schema else {"type": "object", "properties": {}},
+        binds_draft=isinstance(schema, dict) and APPROVED_DRAFT_ARGUMENT in (schema.get("properties") or {}),
     )
+
+
+def _model_facing(schema: dict[str, Any]) -> dict[str, Any]:
+    """The tool's input schema without the argument the platform sets itself (the hash of the draft a publish card
+    showed): the model never passes it."""
+    properties = schema.get("properties")
+    if not isinstance(properties, dict) or APPROVED_DRAFT_ARGUMENT not in properties:
+        return schema
+    return {
+        **schema,
+        "properties": {k: v for k, v in properties.items() if k != APPROVED_DRAFT_ARGUMENT},
+        "required": [r for r in schema.get("required", []) if r != APPROVED_DRAFT_ARGUMENT],
+    }
 
 
 async def fetch_catalog(tenant_id: str, run_id: str, *, refresh: bool = False) -> list[ControlTool] | dict[str, Any]:
@@ -372,7 +391,7 @@ class ControlToolset(AbstractToolset[Any]):
                 description=tool.description + note,
                 parameters_json_schema=tool.input_schema,
                 kind="unapproved" if tool.gated else "function",
-                metadata={"control": tool.name, "control_kind": tool.kind},
+                metadata={"control": tool.name, "control_kind": tool.kind, "binds_draft": tool.binds_draft},
             ))
         return out
 
@@ -395,12 +414,31 @@ class ControlToolset(AbstractToolset[Any]):
             raise ValueError("tool_call_id is required for a gated control call")
         key = agent_call_key(ctx, f"control:{run_id}:{ctx.tool_call_id}", "control")
         loop = asyncio.get_running_loop()
+        sent = {k: v for k, v in tool_args.items() if k != APPROVED_DRAFT_ARGUMENT}  # only the platform sets it
+        if name in CONTROL_PUBLISH_TOOLS:
+            # A publish publishes the draft its card showed (eap_worker.card_binding); the control plane compares.
+            from eap_worker.runtime import get_runtime
+
+            if meta.get("binds_draft") is not True:
+                return error("control_unavailable", "the control plane cannot hold a publish to the draft its card showed yet; nothing was published, try again shortly")
+            bound = await asyncio.to_thread(approved_binding, get_runtime().event_log, tenant_id, run_id, ctx.tool_call_id)
+            shown = None if bound is None else bound.get(_definition_id(sent.get(CONTROL_PUBLISH_TOOLS[name][1])) or "")
+            if shown is None:
+                return error(CHANGED_SINCE_APPROVAL, UNBOUND_CARD_MESSAGE)
+            sent[APPROVED_DRAFT_ARGUMENT] = shown
 
         def call() -> dict[str, Any]:
-            return asyncio.run_coroutine_threadsafe(call_control(tenant_id, run_id, control_name, tool_args), loop).result()
+            return asyncio.run_coroutine_threadsafe(call_control(tenant_id, run_id, control_name, sent), loop).result()
 
         result, _performed = await asyncio.to_thread(run_side_effect, ctx.deps.side_effects, key, call)
         return result
+
+
+def _definition_id(value: Any) -> str | None:
+    try:
+        return str(uuid.UUID(str(value)))
+    except ValueError:
+        return None
 
 
 def control_toolset_for_run(spec: Any) -> ControlToolset | None:

@@ -6,8 +6,9 @@
  */
 import type { AgentSpec } from "@/lib/api";
 
-/** The capability's tool id: an agent that lists it can manage workflows and schedules. */
-export const WORKFLOW_MANAGEMENT_TOOL = "workflows.manage";
+import { WORKFLOW_MANAGEMENT_TOOL } from "@/lib/toolEffects";
+
+export { WORKFLOW_MANAGEMENT_TOOL };
 
 export const NOTIFY_EVENTS = ["attention", "failure", "approval_needed"] as const;
 export type NotifyEvent = (typeof NOTIFY_EVENTS)[number];

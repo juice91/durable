@@ -787,6 +787,7 @@ export function ChatTab({ agentId, conversationId: routeConversationId = null, s
               version: run.version,
               row,
               liveText: null,
+              appended: run.appended ?? null,
             };
           }),
         );

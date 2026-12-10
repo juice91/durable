@@ -85,6 +85,7 @@ from eap_schemas.knowledge import (
     EXTRACTION_ERROR_MESSAGES,
     IMAGE_SHA256_PATTERN,
     INGEST_FAILURE_CODES,
+    MAX_DOCUMENTS_PER_KNOWLEDGE_BASE,
     MAX_IMAGE_BYTES,
     ChunkingConfig,
     ExtractConfig,
@@ -993,6 +994,29 @@ class KnowledgeService(AccessBound):
         if spec is not None and extractor_for(spec.mime_type, kb_extract_config(kb)) is not None:
             extraction = store.latest_extraction(tenant_id, kb["id"], document["id"])
         return document_view(document, extraction)
+
+    def upload_preview(self, tenant_id: str, kb_id: str, document_key: str, mime_type: str) -> dict[str, Any]:
+        """What `put_document` would do with a document of this key and type, without a body and without the right to
+        edit (a card is written for the proposer, who may read the knowledge base): the knowledge base's name, the format
+        (`mime_type` canonical, `binary`), the decoded-size cap of its class, the document's latest version when the key
+        exists, and whether the knowledge base is at its document cap. The refusals are `put_document`'s for the key and
+        the type; `unsupported_mime` for a type the registry does not know."""
+        self._require("read", kb_id)
+        _check_document_key(document_key)
+        try:
+            spec = format_for_mime(mime_type)
+        except UnsupportedMimeType as exc:
+            raise refusal(422, str(exc), code="unsupported_mime") from None
+        kb = _kb_or_404(self.store, tenant_id, kb_id)
+        existing = self.store.get_document(tenant_id, kb["id"], document_key)
+        limits = _limits_or_503()
+        return {
+            "kb_name": kb["name"], "mime_type": spec.mime_type, "binary": spec.binary,
+            "max_bytes": limits.max_bytes_for(spec.cap_class, max_document_bytes()),
+            "latest_version": existing["latest_version"] if existing is not None else None,
+            "at_document_cap": existing is None and int(kb.get("document_count") or 0) >= MAX_DOCUMENTS_PER_KNOWLEDGE_BASE,
+            "max_documents": MAX_DOCUMENTS_PER_KNOWLEDGE_BASE,
+        }
 
     def put_document(
         self, tenant_id: str, kb_id: str, document_key: str, body: DocumentPut, body_size: int

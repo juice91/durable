@@ -66,6 +66,9 @@ class SecretPut(BaseModel):
 
     value: Annotated[str, Field(min_length=1, max_length=SECRET_VALUE_MAX_CHARS)]
     tags: Any = None  # None keeps the secret's tags; checked by normalize_secret_tags, never by pydantic (no echo)
+    # True: store only when the name is free (409 `secret_name_taken` otherwise, nothing written). A client that showed
+    # "new secret" sends it, so a secret created in the meantime is never replaced by a card that said it was new.
+    create_only: bool = False
 
 
 class SecretTagsPut(BaseModel):
@@ -135,11 +138,38 @@ class SecretService(AccessBound):
                 self._access.require("edit", "secret", name)
             else:
                 self._access.require("create", "secret", None)
-        before, after = self._keyed_store(self._engine).put(tenant_id, name, body.value, user_id, tags)
+        store = self._keyed_store(self._engine)
+        if body.create_only:
+            self._create_only(store, tenant_id, name, body.value, user_id, tags)
+            before, after, exists = [], tags or [], False
+        else:
+            before, after = store.put(tenant_id, name, body.value, user_id, tags)
         if not exists:
             acl.register(self._access, "secret", name)  # before the response: the creator owns it
         self._record_tags(tenant_id, name, before, after)
         return {"restarted": self._restart_users(tenant_id, name)}
+
+    def _create_only(
+        self, store: SecretStore, tenant_id: str, name: str, value: str, user_id: str | None, tags: list[str] | None
+    ) -> None:
+        """Store a NEW secret in one transaction, or `secret_name_taken` (409) without touching the one there."""
+        with self._engine.begin() as conn:
+            if not store.add_in(conn, tenant_id, name, value, user_id or ""):
+                raise _name_taken()
+            if tags:
+                store.set_tags_in(conn, tenant_id, [name], tags)
+
+    def get(self, tenant_id: str, name: str) -> dict[str, Any]:
+        """`{name, tags, created_at, updated_at}` of one secret (never a value). `read` on it; `secret_not_found` for a
+        name this tenant has not stored (or one that is no name)."""
+        acl.require(self._access, "read", "secret", name)
+        meta = SecretStore(self._engine, None).meta(tenant_id, name) if is_secret_name(name) else None
+        if meta is None:
+            raise NotFound("secret not found", code=SECRET_NOT_FOUND)
+        return {
+            "name": name, "tags": meta["tags"], "created_at": meta["created_at"].isoformat(),
+            "updated_at": meta["updated_at"].isoformat(),
+        }
 
     def set_tags(self, tenant_id: str, name: str, payload: Any) -> dict[str, Any]:
         """Replace the secret's tags (`edit`). The value is not read and no server restarts."""

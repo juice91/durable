@@ -5,6 +5,7 @@ memory and the import resolution are covered beside their own tests."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -371,3 +372,25 @@ def test_a_test_case_is_not_made_from_a_masked_value(world, setup, field, value)
     args = {"suite_id": suite["id"], "name": "c1", "input": "hello"}
     refused_mask(world, setup.manage, "eval.case.add", {**args, field: value}, field)
     assert call(world, setup.key, "eval.suite.get", {"suite_id": suite["id"]})["case_count"] == 0
+
+
+def test_appended_messages_are_masked_in_the_run_report_and_not_listed(world, setup):  # noqa: F811
+    """An AG-UI append is a turn like any other to a reader of its text, and not a run to a reader of lists."""
+    messages = [{"id": "m1", "role": "user", "content": LEAKY_TEXT}, {"id": "m2", "role": "assistant", "content": LEAKY_JSON}]
+    with world.rest() as c:
+        r = c.post(
+            f"/ag-ui/agents/{setup.agent_id}/threads/voice/messages",
+            json={"appendId": "a1", "source": "voice", "messages": messages}, headers=setup.headers,
+        )
+        assert r.status_code == 201, r.text
+    (run_id,) = [row[0] for row in world.sql("SELECT id FROM runs WHERE tenant_id = :t", t=setup.tenant)]
+
+    async def report(key: str):
+        async with world.session(key) as client:
+            return json.loads((await client.read_resource(f"pydanticos://runs/{run_id}/report"))[0].text)
+
+    for key in (setup.key, setup.connected):
+        said = asyncio.run(report(key))
+        assert said["input"] and said["output"]
+        assert_masked(said)
+        assert call(world, key, "run.list")["items"] == []

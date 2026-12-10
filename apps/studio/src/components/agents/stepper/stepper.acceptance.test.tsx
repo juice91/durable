@@ -154,7 +154,7 @@ describe("deep links and reload", () => {
     fireEvent.click(screen.getByTestId("stepper-next"));
     const { path, params } = lastReplace();
     expect(path).toBe(routes.agentEditor("a1"));
-    expect(params.get("step")).toBe("request-context");
+    expect(params.get("step")).toBe("scorers");
     expect(params.get("foo")).toBe("1");
     expect(nav.push).not.toHaveBeenCalled();
     window.history.replaceState(null, "", "/");
@@ -175,10 +175,10 @@ describe("deep links and reload", () => {
 });
 
 describe("step navigation", () => {
-  it("Previous and Next walk all eight steps in order with matching names and headings", async () => {
+  it("Previous and Next walk all nine steps in order with matching names and headings", async () => {
     await renderEditor();
-    // AC.13: Output is step 8.
-    const labels = ["Identity and model", "Instructions", "Tools", "Request context", "Processors", "Knowledge", "Memory", "Output"];
+    // AC.13: Output is the last step.
+    const labels = ["Identity and model", "Instructions", "Tools", "Scorers", "Request context", "Processors", "Knowledge", "Memory", "Output"];
     for (let index = 0; index < labels.length; index++) {
       expect(region(labels[index])).toBeVisible();
       expect(navButton(new RegExp(`^${labels[index]}`))).toHaveAttribute("aria-current", "step");
@@ -237,7 +237,7 @@ describe("step navigation", () => {
     await renderEditor();
     const select = screen.getByTestId("stepper-select") as HTMLSelectElement;
     expect(select.value).toBe("tools");
-    expect(screen.getByText("Step 3 of 8")).toBeInTheDocument();
+    expect(screen.getByText("Step 3 of 9")).toBeInTheDocument();
     expect(optionsOf(select).map((option) => option.value)).toEqual(EDITOR_STEPS.map((step) => step.id));
     expect(optionsOf(select)[0].textContent).toContain("test:echo");
     fireEvent.change(screen.getByRole("textbox", { name: "Instructions", hidden: true }), { target: { value: "" } });
@@ -245,7 +245,7 @@ describe("step navigation", () => {
     fireEvent.change(select, { target: { value: "processors" } });
     expect(region("Processors")).toBeVisible();
     expect(lastReplace().params.get("step")).toBe("processors");
-    expect(screen.getByText("Step 5 of 8")).toBeInTheDocument();
+    expect(screen.getByText("Step 6 of 9")).toBeInTheDocument();
   });
 });
 

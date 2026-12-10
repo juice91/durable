@@ -192,12 +192,32 @@ class ConversationService(AccessBound):
         return {"items": [conversation_json(c) for c in conversations], "next_before": next_before}
 
     def get(self, tenant_id: str, conversation_id: uuid.UUID) -> dict[str, Any]:
-        """The conversation with its runs in turn order."""
+        """The conversation with its runs in turn order. A turn of messages added without a run (the AG-UI append)
+        also has `appended: {source, messages: [{id, role, content}]}`."""
         conv = self.require_conversation(tenant_id, conversation_id)
         self._agent("read", conv["agent_id"])
         runs = self.run_store.list_turns(tenant_id, conversation_id)
         chat = self.run_store.chat_usage(tenant_id, [r["id"] for r in runs])
-        return {**conversation_json(conv), "runs": [run_json(r, chat.get(str(r["id"]))) for r in runs]}
+        items = [run_json(r, chat.get(str(r["id"]))) for r in runs]
+        appended = {str(r["id"]): r["appended"] for r in runs if r.get("appended")}
+        if appended:
+            stored = self.run_store.completed_turns_before(tenant_id, conversation_id, runs[-1]["turn"] + 1)
+            messages = {str(t["run_id"]): t["messages"] or [] for t in stored}
+            for item in items:
+                marker = appended.get(item["run_id"])
+                if marker:
+                    item["appended"] = {
+                        "source": marker["source"],
+                        "messages": [
+                            {
+                                "id": message_id,
+                                "role": "user" if m["kind"] == "request" else "assistant",
+                                "content": m["parts"][0]["content"],
+                            }
+                            for message_id, m in zip(marker["message_ids"], messages.get(item["run_id"], []))
+                        ],
+                    }
+        return {**conversation_json(conv), "runs": items}
 
     def owner_of(self, tenant_id: str, conversation_id: uuid.UUID | str) -> tuple[str, str | None]:
         """`(agent id, OAuth grant id or None)` of a conversation the caller may read: whom a chat product connected by

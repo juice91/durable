@@ -87,6 +87,7 @@ ARCHITECT_DENIED_TOOL_PREFIXES: tuple[str, ...] = (
     "settings.",
     "workflow.",
     "workflows.",  # the workflow management capability: a person grants it, never a created definition
+    "operations.",  # the operations capability (proposing platform changes as cards): the same, a person grants it
     "webhook.",
     "knowledge_search",
     "memory.",  # shared memory is attached to an agent by a person (memory.shared), never offered as a tool

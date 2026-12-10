@@ -52,8 +52,7 @@ export function AttachedScorers({ agentId, mayEdit = true }: { agentId: string; 
   const attachedIds = new Set((attached ?? []).map((s) => s.id));
   const options = available.filter((s) => !attachedIds.has(s.id));
 
-  const attach = async (event: React.FormEvent) => {
-    event.preventDefault();
+  const attach = async () => {
     const percent = Number(rate);
     if (!choice) return setError("Choose a scorer.");
     if (!(percent > 0 && percent <= 100)) return setError("The sampling rate is a percentage above 0 and up to 100.");
@@ -94,7 +93,18 @@ export function AttachedScorers({ agentId, mayEdit = true }: { agentId: string; 
         </ul>
       ) : null}
       {!mayEdit ? null : options.length > 0 ? (
-        <form onSubmit={attach} aria-label="Attach a scorer" className="flex flex-wrap items-end gap-2">
+        // Not a <form>: the list also sits in the agent editor's own form (the Scorers step), where a nested
+        // form would submit the draft too. Enter in the rate field attaches, and stops there.
+        <div
+          role="group"
+          aria-label="Attach a scorer"
+          className="flex flex-wrap items-end gap-2"
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" || !(event.target instanceof HTMLInputElement)) return;
+            event.preventDefault();
+            void attach();
+          }}
+        >
           <label className="flex min-w-0 flex-col gap-1 text-caption text-muted-foreground">
             Scorer
             <Select value={choice} onValueChange={(v) => setChoice(v)} className="rounded-md border border-input bg-surface px-2 py-1 text-caption text-foreground">
@@ -106,8 +116,8 @@ export function AttachedScorers({ agentId, mayEdit = true }: { agentId: string; 
             Sample %
             <input value={rate} onChange={(e) => setRate(e.target.value)} inputMode="decimal" className="rounded-md border border-input bg-surface px-2 py-1 text-caption text-foreground" />
           </label>
-          <Button type="submit" size="sm">Attach</Button>
-        </form>
+          <Button size="sm" onClick={() => void attach()}>Attach</Button>
+        </div>
       ) : attached && available.length === 0 ? (
         <p className="text-caption text-muted-foreground">
           Create scorers on the <Link href={routes.scorers()} className="underline underline-offset-4">Scorers page</Link>.

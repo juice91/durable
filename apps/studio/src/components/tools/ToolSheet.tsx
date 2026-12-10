@@ -11,6 +11,7 @@ import { Sheet, SheetBody, SheetContent, SheetHeader } from "@/components/ui/She
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/Tabs";
 import type { AgentSpecsStatus, AgentUsage } from "@/lib/agentUsage";
 import { routes } from "@/lib/routes";
+import { CHANGES_VIA_APPROVAL } from "@/lib/toolEffects";
 import type { ToolTab } from "@/lib/routes/tools";
 import { RunsStartedElsewhere } from "./RunsStartedElsewhere";
 import { ToolOverview } from "./ToolOverview";
@@ -93,7 +94,7 @@ export function ToolSheet({ name, server, row, loading, tab, onTabChange, onOpen
                         </>
                       ) : undefined
                     }
-                    policy={runnable ? { sideEffect: runnable.side_effect, allowed: runnable.allowed } : null}
+                    policy={runnable ? { sideEffect: runnable.side_effect, viaApproval: CHANGES_VIA_APPROVAL.has(runnable.id), allowed: runnable.allowed } : null}
                     usedBy={usedBy}
                     usageStatus={usageStatus}
                     usagePartial={usagePartial}

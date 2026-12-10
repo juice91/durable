@@ -1,6 +1,6 @@
 """Postgres store for durable runs and event logging."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -43,6 +43,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql.elements import Null
 
+from eap_run_store import appends
 from eap_run_store.actor import RunActor, current_actor
 from eap_run_store.cursor import ConversationCursor, RunCursor
 from eap_run_store.statement_timeout import set_local_statement_timeout
@@ -295,6 +296,9 @@ class RunModel(Base):
     # calls (a JSON array of ClientToolResult dumps). NULL for every other run.
     client_tools: Mapped[list | None] = mapped_column("client_tools", JSONB, nullable=True)
     client_tool_results: Mapped[list | None] = mapped_column("client_tool_results", JSONB, nullable=True)
+    # 0069_appended_messages: set on a turn that holds messages added without running the agent (eap_run_store.appends);
+    # NULL on every run. Whatever lists or counts runs leaves such a turn out.
+    appended: Mapped[dict | None] = mapped_column("appended", JSONB(none_as_null=True), nullable=True)
     # 0016_ag_ui: the next `root_order` of the events of this run and its children (on a root run).
     event_order_next: Mapped[int] = mapped_column(
         "event_order_next", BigInteger, nullable=False, server_default=text("0")
@@ -830,7 +834,7 @@ def run_filter_conditions(
     runs histogram, as SQL conditions on `RunModel` (tenant, top-level unless
     `parent_run_id` is given), and whether the query should run under the metrics statement timeout
     (`model`, `provider` and `text_query` walk far back in history)."""
-    conds: list[Any] = [RunModel.tenant_id == tenant_id]
+    conds: list[Any] = [RunModel.tenant_id == tenant_id, RunModel.appended.is_(None)]
     conds.append(RunModel.parent_run_id == str(parent_run_id) if parent_run_id is not None
                  else RunModel.parent_run_id.is_(None))
     for tag in tags or ():
@@ -929,6 +933,7 @@ def _run_dict(run: RunModel, waiting_approval: bool = False, wake_at: datetime |
         "pause_after_each_step": run.pause_after_each_step,
         "client_tools": run.client_tools,
         "client_tool_results": run.client_tool_results,
+        "appended": run.appended,
     }
 
 
@@ -2682,6 +2687,7 @@ class RunStore:
             .where(
                 RunModel.tenant_id == tenant_id,
                 RunModel.agent_id == str(agent_id),
+                RunModel.appended.is_(None),  # appended messages are no run: nothing logged
                 RunModel.created_at <= end,
                 or_(RunModel.finished_at.is_(None), RunModel.finished_at >= start),
             )
@@ -2999,6 +3005,111 @@ class RunStore:
             session.commit()
             return run_id, True
 
+    def append_messages(
+        self,
+        tenant_id: str,
+        conversation_id: UUID | str,
+        agent_version: int,
+        write: appends.AppendWrite,
+        *,
+        actor: RunActor | None = None,
+    ) -> bool:
+        """Add messages to the conversation without running the agent: one completed turn marked `appended`
+        (eap_run_store.appends), nothing enqueued, no event, no usage. True when added; False for a retry of the same
+        request (same `write.run_id` and fingerprint).
+
+        Under the conversation's row lock, like create_turn: the latest turn must be terminal (else TurnInProgress), so
+        order never changes under a running turn. When the latest completed turn (the end of the history) left client
+        tool calls pending, `write.tool_results` must answer exactly those (else ClientToolCallsPending /
+        ClientToolResultNotPending) and their returns are added to that turn's messages. Raises ConversationNotFound,
+        RunIdConflict (another tenant's run id) and AppendIdConflict (the id is used with another request)."""
+        from eap_run_store.ag_ui import pending_calls_in_session
+
+        conv_id = str(conversation_id)
+        with self.Session() as session:
+            conv = session.execute(
+                select(ConversationModel)
+                .where(ConversationModel.id == conv_id, ConversationModel.tenant_id == tenant_id)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if conv is None:
+                session.rollback()
+                raise ConversationNotFound(tenant_id, conv_id)
+            existing = session.get(RunModel, str(write.run_id))
+            if existing is not None:
+                stored, owner = existing.appended, existing.tenant_id
+                session.rollback()
+                if owner != tenant_id:
+                    raise RunIdConflict(write.run_id)
+                # A deleted conversation's turn is detached: the id stays used.
+                if stored is None or stored.get("fingerprint") != write.fingerprint or existing.conversation_id != conv_id:
+                    raise appends.AppendIdConflict()
+                return False
+            turns = select(RunModel).where(RunModel.tenant_id == tenant_id, RunModel.conversation_id == conv_id)
+            latest = session.execute(turns.order_by(RunModel.turn.desc()).limit(1)).scalar_one_or_none()
+            if latest is not None and latest.status not in TERMINAL_RUN_STATUSES:
+                session.rollback()
+                raise TurnInProgress(conv_id, latest.id, latest.status)
+            now = datetime.now(timezone.utc)
+            tail = session.execute(
+                turns.where(RunModel.status == "completed").order_by(RunModel.turn.desc()).limit(1)
+            ).scalar_one_or_none()
+            pending = {}
+            if tail is not None and tail.appended is None and tail.messages:
+                pending = dict(pending_calls_in_session(session, tenant_id, tail.id))
+            answered = {r.tool_call_id for r in write.tool_results}
+            if answered - set(pending):
+                session.rollback()
+                raise appends.ClientToolResultNotPending()
+            if set(pending) - answered:
+                session.rollback()
+                raise appends.ClientToolCallsPending([i for i in pending if i not in answered])
+            if pending:
+                tool_names = {i: call.get("tool_name") for i, call in pending.items()}
+                tail.messages = [*tail.messages, appends.tool_return_request(write.tool_results, tool_names, now)]
+            text_in = appends.input_text(write)
+            session.add(
+                RunModel(
+                    id=str(write.run_id),
+                    tenant_id=tenant_id,
+                    kind="agent",
+                    agent_id=conv.agent_id,
+                    agent_version=agent_version,
+                    status="completed",
+                    input=text_in,
+                    output=appends.output_text(write),
+                    messages=appends.model_messages(write.messages, now),
+                    appended=appends.marker(write),
+                    conversation_id=conv_id,
+                    turn=(latest.turn if latest is not None else 0) + 1,
+                    created_at=now,
+                    updated_at=now,
+                    finished_at=now,
+                    **_actor_values(actor),
+                )
+            )
+            conv.updated_at = now
+            if latest is None and conv.title is None:
+                conv.title = auto_title(text_in or appends.output_text(write))
+            session.commit()
+            return True
+
+    def appended_inputs(self, tenant_id: str, conversation_id: UUID | str) -> tuple[set[str], set[str]]:
+        """The user message ids and the answered tool call ids of the conversation's appends: what a client that
+        re-sends its history already gave the conversation."""
+        with self.Session() as session:
+            markers = session.execute(
+                select(RunModel.appended).where(
+                    RunModel.tenant_id == tenant_id,
+                    RunModel.conversation_id == str(conversation_id),
+                    RunModel.appended.is_not(None),
+                )
+            ).scalars().all()
+        return (
+            {i for m in markers for i in m.get("user_message_ids", ())},
+            {i for m in markers for i in m.get("tool_call_ids", ())},
+        )
+
     def completed_turns_before(self, tenant_id: str, conversation_id: UUID | str, turn: int) -> list[dict[str, Any]]:
         """The COMPLETED turns numbered below `turn`, in order: what a turn's message history is built from.
 
@@ -3089,6 +3200,7 @@ class RunStore:
                         output_format=run.output_format, client_tools=_sql_null_if_none(run.client_tools),
                         client_tool_results=_sql_null_if_none(run.client_tool_results),
                         event_order_next=run.event_order_next,
+                        appended=run.appended,
                     )
                 )
                 session.flush()
@@ -3537,7 +3649,7 @@ class EventLog:
 
     def append_tool_decision(
         self, tenant_id: str, run_id: UUID | str, tool_call_id: str, type: RunEventType, data: dict | None = None,
-        *, audit: Any = None,
+        *, audit: Any = None, in_transaction: Callable[[Session], None] | None = None,
     ) -> tuple[str, RunEvent | None]:
         """Record the one decision of a gated tool call, atomically under the run-row lock.
 
@@ -3548,16 +3660,21 @@ class EventLog:
         terminal (no `end` event); ("created", event) | ("exists", the earlier decision) |
         ("not_waiting", None). The call's pending_approvals row is closed in the same transaction, and
         `audit` is added to it, as for a step. Raises RunNotFound for an unknown run or another tenant's run.
+
+        `in_transaction(session)` runs under the run-row lock after the decision row is added and before the commit,
+        and only when this call records the decision (`created`): what must happen exactly when the decision does
+        (an operation proposal's claim) is atomic with it. When it raises, nothing is committed and the error
+        propagates.
         """
         from eap_run_store import approvals
 
         if type not in approvals.TOOL_DECISION_TYPES:
             raise ValueError(f"a tool decision is one of {approvals.TOOL_DECISION_TYPES}")
-        return self._append_decision(tenant_id, run_id, "tool", tool_call_id, type, data, audit)
+        return self._append_decision(tenant_id, run_id, "tool", tool_call_id, type, data, audit, in_transaction)
 
     def _append_decision(
         self, tenant_id: str, run_id: UUID | str, kind: str, approval_key: str, type: str, data: dict | None,
-        audit: Any = None,
+        audit: Any = None, in_transaction: Callable[[Session], None] | None = None,
     ) -> tuple[str, RunEvent | None]:
         from eap_run_store import approvals
 
@@ -3620,6 +3737,8 @@ class EventLog:
                     from eap_run_store.audit import add_in_session
 
                     add_in_session(session, audit)
+                if in_transaction is not None:
+                    in_transaction(session)
                 event = _run_event_from_model(event_model)
             except BaseException:
                 session.rollback()

@@ -9,7 +9,7 @@ API has always answered.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from pydantic import ValidationError
@@ -23,16 +23,19 @@ from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.agent_grants import AgentGrantService, PublishGrants
 from eap_api.services.agents import AgentService
-from eap_api.services.errors import Conflict
+from eap_api.services.errors import Conflict, NotFound
+from eap_api.services.publish_agents import content_hash
 from eap_api.workflows.models import WorkflowModel, WorkflowVersionModel
 from eap_run_store import AuditStore
 from eap_run_store.mcp_publish import McpListings
 from eap_run_store.definition_errors import refuse
 from eap_run_store.definitions import (
     Published,
+    WorkflowArchiveFacts,
     publish_workflow,
     restore_workflow_version,
     set_workflow_archived,
+    workflow_archive_facts,
 )
 from eap_run_store.revisions import RevisionMismatch, bump_row
 from eap_run_store.sub_workflows import referenced_workflow_ids
@@ -290,17 +293,24 @@ class WorkflowService(AccessBound):
     def publish(
         self, tenant_id: str, user_id: str, workflow_id: str, *, expected_revision: int | None = None,
         created_via: str | None = None, publish_agents: bool = False,
+        expected_agents: Mapping[str, str] | None = None, run_id: str | None = None, reason: str | None = None,
+        expected_draft_hash: str | None = None,
     ) -> Versioned:
         """Publish the draft. `expected_revision`: only the draft at that revision (a person approved exactly it);
         `created_via`: who made the version beyond `user_id` (an agent's run). `publish_agents`: publish, in the same
         transaction, the draft of every agent a step runs that has no published version, each as the caller's own
-        agent publish (AgentService.publish_in)."""
+        agent publish (AgentService.publish_in). `expected_agents`: `{agent_id: content_hash(draft)}`, exactly the
+        agents and drafts to publish (an approval named them); anything else publishes nothing. `run_id` and `reason`
+        go on each agent's audit row. `expected_draft_hash` (`definitions.binding_hash`): only the workflow draft an
+        approval card showed; another is refused, 409 `changed_since_approval`."""
         self._require("publish", workflow_id)
         draft = self._get(tenant_id, workflow_id).draft_spec
         self._require_children(draft)
         grants = self._grants()
         plan = grants.plan("workflow", str(workflow_id), draft)
         grants.require_approvable(plan)  # newly used secrets: an admin approves, and approving grants them
+
+        changed = Conflict("an agent draft changed while it was being published", code="changed_since_approval")
 
         def unchanged(conn: Any) -> None:
             if expected_revision is None:
@@ -318,15 +328,29 @@ class WorkflowService(AccessBound):
         listings = self.mcp_listings(tenant_id, draft)
 
         def with_agent(conn: Any, agent_id: str, marker: str) -> Published:
+            if expected_agents is not None:  # the row is locked: this is the draft that would be published
+                locked = conn.execute(select(AgentModel.draft_spec).where(
+                    AgentModel.id == agent_id, AgentModel.tenant_id == tenant_id)).scalar_one_or_none()
+                if expected_agents.get(agent_id) != content_hash(locked):
+                    raise changed
             published, agent_plan = agents.publish_in(
-                conn, tenant_id, user_id, agent_id, created_via=marker, tool_calling=tool_calling)
+                conn, tenant_id, user_id, agent_id, created_via=marker, tool_calling=tool_calling, run_id=run_id,
+                reason=reason)
             agent_grants.append((agent_plan, published.version["version"]))
             return published
 
-        result = self._run_op(lambda conn: publish_workflow(
-            conn, tenant_id, str(workflow_id), created_by=user_id, created_via=created_via,
-            after_lock=lambda: unchanged(conn), publish_agent=with_agent if publish_agents else None,
-            mcp_listings=listings))
+        def op(conn: Any) -> Published:
+            done = publish_workflow(
+                conn, tenant_id, str(workflow_id), created_by=user_id, created_via=created_via,
+                after_lock=lambda: unchanged(conn), publish_agent=with_agent if publish_agents else None,
+                mcp_listings=listings,
+                expected_drafts=None if expected_draft_hash is None else {str(workflow_id): expected_draft_hash})
+            # an expected agent that someone else published meanwhile was not published as approved either
+            if expected_agents is not None and {a["agent_id"] for a in done.published_agents} != set(expected_agents):
+                raise changed
+            return done
+
+        result = self._run_op(op)
         for agent_plan, version in agent_grants:
             grants.apply(agent_plan, f"published version {version}")
         grants.apply(plan, f"published version {result.version['version']}")
@@ -371,6 +395,15 @@ class WorkflowService(AccessBound):
         self._db.refresh(workflow)
         body = {**workflow_json(workflow, self._latest_version(workflow)), "paused_schedules": list(result.paused_schedules)}
         return body, workflow.revision
+
+    def archive_view(self, tenant_id: str, workflow_id: str) -> WorkflowArchiveFacts:
+        """What archiving the workflow would touch, for a card about it (`read`; 404 unknown): the schedules it would
+        pause, the runs that would refuse it and the workflows that call it."""
+        self._require("read", workflow_id)
+        facts = workflow_archive_facts(self._db.connection(), tenant_id, str(workflow_id))
+        if facts is None:
+            raise NotFound("Workflow not found")
+        return facts
 
     def list_versions(self, tenant_id: str, workflow_id: str) -> list[dict[str, Any]]:
         """Published versions, newest first."""

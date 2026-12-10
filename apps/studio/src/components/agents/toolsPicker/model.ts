@@ -7,11 +7,11 @@ import type { AgentSpec } from "@/lib/api";
 import type { McpToolAnnotations } from "@/lib/mcpServers";
 import type { WorkflowSpec, WorkflowStep } from "@/lib/workflows";
 import { approvalsOf } from "../agentCapabilities";
-import { WORKFLOW_MANAGEMENT_TOOL } from "../supervision";
+import { CHANGES_VIA_APPROVAL } from "@/lib/toolEffects";
 
 export const MAX_SUMMARY_CHARS = 120;
 /** Tools that ask a person whatever the approval settings say. */
-export const ASKS_A_PERSON: ReadonlySet<string> = new Set(["secrets.request", WORKFLOW_MANAGEMENT_TOOL]);
+export const ASKS_A_PERSON: ReadonlySet<string> = new Set(["secrets.request", ...CHANGES_VIA_APPROVAL]);
 
 /** One selectable row. */
 export interface PickerItem {

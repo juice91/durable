@@ -86,8 +86,8 @@ describe("editor draft", () => {
 
 describe("step registry", () => {
   it("has the five built-in steps in order, then Knowledge and Memory (RM.17) and Output (AC.13), with the ids the Config panel links to", () => {
-    expect(EDITOR_STEPS.map((step) => step.id)).toEqual([...CORE_STEP_IDS, "knowledge", "memory", "output"]);
-    expect(EDITOR_STEPS.map((step) => step.label)).toEqual(["Identity and model", "Instructions", "Tools", "Request context", "Processors", "Knowledge", "Memory", "Output"]);
+    expect(EDITOR_STEPS.map((step) => step.id)).toEqual([...CORE_STEP_IDS.slice(0, 3), "scorers", ...CORE_STEP_IDS.slice(3), "knowledge", "memory", "output"]);
+    expect(EDITOR_STEPS.map((step) => step.label)).toEqual(["Identity and model", "Instructions", "Tools", "Scorers", "Request context", "Processors", "Knowledge", "Memory", "Output"]);
     expect(FIRST_STEP_ID).toBe("identity");
     expect(editorStep("request-context")?.label).toBe("Request context");
   });
@@ -101,7 +101,8 @@ describe("step registry", () => {
   it("names the neighbours for Previous and Next", () => {
     expect(neighbourSteps("identity")).toEqual({ previous: null, next: EDITOR_STEPS[1] });
     expect(neighbourSteps("tools").previous?.label).toBe("Instructions");
-    expect(neighbourSteps("tools").next?.label).toBe("Request context");
+    expect(neighbourSteps("tools").next?.label).toBe("Scorers");
+    expect(neighbourSteps("scorers").next?.label).toBe("Request context");
     expect(neighbourSteps("processors").next?.label).toBe("Knowledge");
     expect(neighbourSteps("memory").next?.label).toBe("Output");
     expect(neighbourSteps("output").next).toBeNull();

@@ -12,7 +12,7 @@ In Studio, **Settings → Secrets** takes the name and a masked value. An agent 
 
 | Call | What it does |
 |---|---|
-| `PUT /api/v1/secrets/{name}` `{"value": "...", "tags": [...]}` | Create or replace the value. `tags` left out are kept |
+| `PUT /api/v1/secrets/{name}` `{"value": "...", "tags": [...], "create_only": false}` | Create or replace the value. `tags` left out are kept. With `create_only: true` it only creates: a name that exists is `409 secret_name_taken` and nothing is written |
 | `PUT /api/v1/secrets/{name}/tags` `{"tags": [...]}` | Replace the tags only |
 | `GET /api/v1/secrets` | Names, tags and dates, never a value |
 | `DELETE /api/v1/secrets/{name}` | Delete; refused while a managed MCP server or a webhook trigger uses it |
@@ -93,3 +93,21 @@ the workflow page and on the agent's Access tab.
 Each entry says whether it is in the `draft`, in the `published` version (`latest_version`), and through which child
 workflows (`via`). `exists` is false when no secret of that name is stored, and null when the caller may not read the
 secret. A child workflow the caller may not read contributes nothing.
+
+## A card that replaces a secret
+
+A `secrets.request` card is raised when the Bot asks for a value. When the name already exists the card says so
+("This replaces the existing secret 'x'") and its inbox item carries `secret: {name, replaces, used_by}`, where
+`used_by` lists the agents, workflows, MCP servers and connections that refer to `secret:<name>`, by name, as the
+approver may read them (never a value). The approval is bound to what the card said: when it said the name was new and
+someone else stored a secret under it before the approval, the approval is refused (`409 secret_changed_since_card`),
+the card is closed with a denial that tells the Bot why, and the new card says it replaces the secret. A client that
+shows its own masked field reads `GET /secrets/{name}/usages` (404 `secret_not_found`: the name is free) before it
+stores, and sends `create_only: true` when it showed "new".
+
+## A Bot can propose a tag change or a delete
+
+A Bot with the `operations.propose` tool can propose `secret.set_tags` (tier 1) or `secret.delete` (tier 3) as a card; the
+person approves it, and a delete also needs them to type the secret's name. The card never shows a value, and the Bot can
+never store one: a value enters only through the masked field of a `secrets.request` card or Studio's form. See
+[Operations as cards](agents/operations.md).

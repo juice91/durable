@@ -403,10 +403,10 @@ describe("phone width and accessibility", () => {
     const select = screen.getByTestId("stepper-select") as HTMLSelectElement;
     // AC.13 added step 8 (Output) after Memory.
     expect(optionsOf(select).slice(-3, -1).map((o) => o.textContent)).toEqual([
-      "6. Knowledge — 1 knowledge base",
-      "7. Memory — History 12 · Working · Observational · Recall",
+      "7. Knowledge — 1 knowledge base",
+      "8. Memory — History 12 · Working · Observational · Recall",
     ]);
-    expect(screen.getByText("Step 7 of 8")).toBeInTheDocument();
+    expect(screen.getByText("Step 8 of 9")).toBeInTheDocument();
     const offenders: string[] = [];
     for (const step of ["knowledge", "memory"]) {
       container.querySelector(`section[data-step="${step}"]`)!.querySelectorAll("*").forEach((element) => {

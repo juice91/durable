@@ -50,6 +50,7 @@ class LocalAdminProvider:
     sign_in_declaration = SignInDeclaration(
         personal_api_keys=True, connected_accounts=True, subject_prefix=SUBJECT_PREFIX, display_name="Built-in admin",
         sign_in_label="Built-in admin account",
+        interactive=True,  # a person typing their password at the sign-in page
     )
 
     def __init__(self, settings: Settings, store: AdminStore | None, passwords: Passwords, clock: Callable[[], datetime]) -> None:

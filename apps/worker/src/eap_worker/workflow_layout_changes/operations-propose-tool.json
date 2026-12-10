@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "a new capability: agents without operations.propose reach none of the new code paths; the new recorded step eap.operation_assess runs only for a call to operations__propose, which no existing run has made; the waiting event gains optional fields older code does not read"
+}

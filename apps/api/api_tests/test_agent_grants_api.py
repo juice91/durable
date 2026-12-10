@@ -214,7 +214,7 @@ def _approval_service(world: World, user: str, monkeypatch, outcome: str = "reco
     def fake_decide(*a, **k):
         tuples = [t for t in world.server.tuples if t[1] == "granted_to"]
         seen.append(bool(tuples))
-        return SimpleNamespace(outcome=outcome, notified=True, waiting=True, recorded_decision=lambda: None)
+        return SimpleNamespace(outcome=outcome, notified=True, waiting=True, operation=None, recorded_decision=lambda: None)
 
     monkeypatch.setattr(module, "decide_approval", fake_decide)
     principal = Principal(tenant_id=world.tenant, kind="user", subject=user, provider="t", roles=frozenset({"admin"} if user == "ann" else {"editor"}))

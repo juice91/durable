@@ -58,6 +58,8 @@ GRANT_FIELDS = ("workflow_id", "workflow_version", "preset", "preset_config", "a
 _FORBIDDEN_SCHEMA_KEYS = frozenset({"$ref", "$dynamicRef", "$recursiveRef", "pattern", "patternProperties"})
 _POINTER = re.compile(r"^(?:/(?:[^/~]|~[01])*)*$")
 
+_UNSEEN: Any = object()  # `check_enable` was given no hash to compare
+
 NOT_FOUND = "webhook trigger not found"
 DELIVERY_NOT_FOUND = "delivery not found"
 APPROVAL_REQUIRED = "grant_approval_required"
@@ -324,6 +326,10 @@ class WebhookTriggerService(AccessBound):
             )})
         return out
 
+    def workflow_name(self, tenant_id: str, workflow_id: str) -> str:
+        """The name of the trigger's workflow (the caller has read the trigger, which is decided by the workflow)."""
+        return self._workflow(tenant_id, workflow_id).name
+
     def _spec(self, tenant_id: str, workflow_id: str, version: int | None) -> WorkflowSpec | None:
         query = self._db.query(WorkflowVersionModel).filter(
             WorkflowVersionModel.tenant_id == tenant_id, WorkflowVersionModel.workflow_id == workflow_id
@@ -472,8 +478,12 @@ class WebhookTriggerService(AccessBound):
 
     # ------------------------------------------------------------------------------------------ update
 
-    def update(self, tenant_id: str, actor: str, trigger_id: Any, payload: Any, expected_revision: int | None) -> dict[str, Any]:
-        """Change a trigger. A change to anything in the grant returns it to `disabled` and clears the approval."""
+    def preview_update(
+        self, tenant_id: str, trigger_id: Any, payload: Any, expected_revision: int | None = None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """What `update` would do, without writing: `(row, changes)`, the trigger as it is and the column changes (the
+        new `config_hash` among them). Every refusal of `update` is raised here, in the same order. A change to the grant
+        is `changes["config_hash"] != row["config_hash"]`."""
         if not isinstance(payload, dict) or not payload:
             raise InvalidInput("body must be a non-empty JSON object", code="body_invalid")
         allowed = {"name", "description", "version", "preset_config", "tolerance_seconds", "actions", "limits"}
@@ -509,11 +519,14 @@ class WebhookTriggerService(AccessBound):
             changes["actions"] = normalize_actions(payload["actions"])
         if "limits" in payload:
             changes["limits"] = normalize_limits(payload["limits"])
-        merged = {**row, **changes}
-        new_hash = config_hash(merged)
-        changes["config_hash"] = new_hash
+        changes["config_hash"] = config_hash({**row, **changes})
+        return row, changes
+
+    def update(self, tenant_id: str, actor: str, trigger_id: Any, payload: Any, expected_revision: int | None) -> dict[str, Any]:
+        """Change a trigger. A change to anything in the grant returns it to `disabled` and clears the approval."""
+        row, changes = self.preview_update(tenant_id, trigger_id, payload, expected_revision)
         state: dict[str, Any] = {}
-        grant_changed = new_hash != row["config_hash"]
+        grant_changed = changes["config_hash"] != row["config_hash"]
         if grant_changed and row["status"] != "disabled":
             state.update(status="disabled", approved_config_hash=None, enable_requested_by=None, enable_requested_at=None,
                          enabled_by=None, enabled_at=None)
@@ -555,14 +568,28 @@ class WebhookTriggerService(AccessBound):
             raise NotFound(NOT_FOUND, code="webhook_trigger_not_found")
         return updated
 
-    def request_enable(self, tenant_id: str, actor: str, trigger_id: Any) -> dict[str, Any]:
-        """A non-human principal (or a person who wants a second look) asks for the trigger to be enabled: it moves to
-        `pending_enable` and shows as a card in Studio. It does not open the door."""
+    def check_enable(
+        self, tenant_id: str, trigger_id: Any, *, config_hash_seen: Any = _UNSEEN, for_request: bool = False
+    ) -> dict[str, Any]:
+        """Everything `enable` checks before its write, in its order, and the row it would enable: the `edit` right on the
+        workflow, a `disabled` or `pending_enable` trigger, the hash the person saw (when one is given), the public base
+        URL, a ready workflow version and secrets, and the right to approve those secrets (not for a request to enable,
+        which opens nothing). Writes nothing."""
         row = self._row(tenant_id, trigger_id, "edit")
         if row["status"] not in ("disabled", "pending_enable"):
             raise Conflict(f"a {row['status']} trigger cannot be enabled", code="webhook_trigger_state")
+        if config_hash_seen is not _UNSEEN and config_hash_seen != row["config_hash"]:
+            raise Conflict("the trigger changed since you read it; review it again", code="config_hash_mismatch")
         self._require_base_url()
         self._check_ready(tenant_id, row)
+        if not for_request:
+            self._require_secret_approval([s["ref"] for s in row["secrets"]])
+        return row
+
+    def request_enable(self, tenant_id: str, actor: str, trigger_id: Any) -> dict[str, Any]:
+        """A non-human principal (or a person who wants a second look) asks for the trigger to be enabled: it moves to
+        `pending_enable` and shows as a card in Studio. It does not open the door."""
+        row = self.check_enable(tenant_id, trigger_id, for_request=True)
         updated = self._transition(tenant_id, row, {
             "status": "pending_enable", "enable_requested_by": actor, "enable_requested_at": datetime.now(timezone.utc),
         })
@@ -576,14 +603,7 @@ class WebhookTriggerService(AccessBound):
             raise Forbidden("only a person can enable a webhook trigger", code="human_required")
         if confirm is not True:
             raise InvalidInput("confirm must be true", code="confirm_required")
-        row = self._row(tenant_id, trigger_id, "edit")
-        if row["status"] not in ("disabled", "pending_enable"):
-            raise Conflict(f"a {row['status']} trigger cannot be enabled", code="webhook_trigger_state")
-        if config_hash_seen != row["config_hash"]:
-            raise Conflict("the trigger changed since you read it; review it again", code="config_hash_mismatch")
-        self._require_base_url()
-        self._check_ready(tenant_id, row)
-        self._require_secret_approval([s["ref"] for s in row["secrets"]])
+        row = self.check_enable(tenant_id, trigger_id, config_hash_seen=config_hash_seen)
         # Guarded by the revision read above: a change that lands in between is never approved unseen.
         updated = self._transition(tenant_id, row, {
             "status": "enabled", "approved_config_hash": row["config_hash"], "enabled_by": actor,

@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -44,6 +45,7 @@ from eap_run_store.definition_errors import (
 from eap_run_store.mcp_catalog import CatalogStore
 from eap_run_store.revisions import RevisionMismatch, bump_row
 from eap_run_store.secrets import SecretStore
+from eap_schemas import CatalogEntry, CatalogPackage
 from eap_schemas.secrets import SECRET_NAME_PATTERN, SECRET_REF_PREFIX
 from eap_secrets import Keyring, SecretsError, load_keyring, mcp_header_context
 from eap_secrets.outbound import OutboundBlocked, OutboundPolicy
@@ -118,6 +120,23 @@ class _EnvChange(BaseModel):
     @property
     def names(self) -> set[str]:
         return set(self.plain) | set(self.secret) | set(self.refs)
+
+
+@dataclass
+class _CatalogPlan:
+    """A catalog install, checked and not yet written: what `install_from_catalog` stores."""
+
+    entry: CatalogEntry
+    name: str
+    index: int
+    url: str | None = None  # a remote
+    headers: dict[str, str] = field(default_factory=dict)  # a remote
+    package: CatalogPackage | None = None  # a managed server
+    image: str | None = None
+    document: dict[str, Any] | None = None
+    plain: dict[str, str] = field(default_factory=dict)
+    secret: dict[str, str] = field(default_factory=dict)
+    refs: dict[str, str] = field(default_factory=dict)
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -392,6 +411,16 @@ class McpServerService(AccessBound):
             ) from None
         return self.create(tenant_id, {"name": body.name, "url": body.url, "headers": headers})
 
+    def connect_preview(self, tenant_id: str, payload: Any) -> dict[str, Any]:
+        """What `connect_remote` checks before it writes, without the right to create or any secret existing yet (a card is
+        written for the proposer, and the person picks the secrets when they approve): `{name, url, host, headers}` (the
+        header names, lowercased). A URL or header the registration would refuse is refused here the same way."""
+        body = parse(McpServerConnect, payload)
+        check_remote_url(body.url)
+        headers = validate_headers(body.headers) if body.headers is not None else {}
+        check_url_sync(self._policy, body.url)
+        return {"name": body.name, "url": body.url, "host": urlsplit(body.url).hostname, "headers": sorted(headers)}
+
     def _plan_env_change(self, tenant_id: str, server: McpServerModel, env: Any) -> _EnvChange:
         if not isinstance(env, dict):
             raise unprocessable("env must be an object of variable name to string value")
@@ -509,12 +538,15 @@ class McpServerService(AccessBound):
 
     # --- the catalog: install a registry entry -----------------------------------------------------
 
-    def install_from_catalog(self, tenant_id: str, payload: Any) -> dict[str, Any]:
-        """Install a mirrored registry entry. A package becomes a managed server (the pod is started at once);
-        a remote registers as an external server with the remote's URL and optional `headers`."""
-        db = self._db
-        acl.require(self._access, "create", "mcp_server", None)
-        body = parse(FromCatalog, payload)
+    def name_taken(self, tenant_id: str, name: str) -> bool:
+        """Whether a server of the tenant has this name (whoever may see it): a card says so before it is written."""
+        return self._db.scalar(
+            select(McpServerModel.id).where(McpServerModel.tenant_id == tenant_id, McpServerModel.name == name)
+        ) is not None
+
+    def _plan_catalog(self, tenant_id: str, body: FromCatalog, *, partial: bool) -> _CatalogPlan:
+        """Everything `install_from_catalog` checks before it writes, without writing. `partial` leaves the required
+        variables out of the check (a card asks the person for the secret ones when it is approved)."""
         entry = self._catalog.get(body.catalog_name)
         if entry is None:
             raise DefinitionNotFound("catalog entry not found")
@@ -524,7 +556,6 @@ class McpServerService(AccessBound):
             raise unprocessable("give package_index or remote_index, not both")
         as_remote = body.remote_index is not None or (body.package_index is None and not entry.packages)
         name = body.name or _default_name(entry.name)
-        server_id = str(uuid.uuid4())
 
         if as_remote:
             index = body.remote_index or 0
@@ -538,15 +569,7 @@ class McpServerService(AccessBound):
                 raise unprocessable("env: a remote entry takes headers, not environment variables")
             headers = validate_headers(body.headers) if body.headers is not None else {}
             check_url_sync(self._policy, url)
-            ring = keyring() if headers else None
-            db.add(McpServerModel(id=server_id, tenant_id=tenant_id, name=name, url=url,
-                                  transport=TRANSPORT_STREAMABLE_HTTP, enabled=True))
-            self._flush_or_409()
-            if ring is not None:
-                db.add_all(seal(ring, tenant_id, server_id, headers))
-            self._commit_or_409()
-            acl.register(self._access, "mcp_server", server_id)
-            return self._json_of(tenant_id, get_server_or_404(db, tenant_id, server_id))
+            return _CatalogPlan(entry=entry, name=name, index=index, url=url, headers=headers)
 
         index = body.package_index or 0
         if index >= len(entry.packages):
@@ -558,15 +581,68 @@ class McpServerService(AccessBound):
         if not isinstance(env, dict):
             raise unprocessable("env must be an object of variable name to string value")
         try:
-            plain, secret, refs = managed.check_env(package, env)
+            plain, secret, refs = managed.check_env(package, env, partial=partial)
             managed.require_refs(SecretStore(self._engine, None), tenant_id, refs)
             image, document = managed.package_document(package, getattr(entry, "meta", None))
         except ValueError as exc:  # check_env messages and UnsupportedPackage (a ValueError) carry no values
             raise unprocessable(str(exc)) from None
-        document["env"] = {**document["env"], **plain}
-        if refs:
-            document["secret_refs"] = dict(refs)  # {VARIABLE: secret name}
-        sealed = {**secret, **managed.ref_secrets(refs)}
+        return _CatalogPlan(
+            entry=entry, name=name, index=index, package=package, image=image, document=document,
+            plain=plain, secret=secret, refs=refs,
+        )
+
+    def catalog_preview(self, tenant_id: str, payload: Any) -> dict[str, Any]:
+        """What `install_from_catalog` would do with `payload`, without writing or starting anything and without the
+        right to create (a card is written for the proposer): the entry, the package or remote, the variables it
+        declares with their `required` and `secret` flags, and the plain values given. A value given for a variable is
+        never returned, but a plain one (they are not credentials) and the names of the secret ones. The same checks, so
+        a refusal here is the refusal the install would make, except that required variables may still be missing."""
+        plan = self._plan_catalog(tenant_id, parse(FromCatalog, payload), partial=True)
+        entry = plan.entry
+        preview: dict[str, Any] = {
+            "entry": entry.name, "entry_version": entry.version, "title": entry.title, "name": plan.name,
+            "kind": "package" if plan.package is not None else "remote", "index": plan.index,
+        }
+        if plan.package is not None:
+            preview.update(
+                image=plan.image, identifier=plan.package.identifier, registry_type=plan.package.registry_type,
+                variables=[
+                    {"name": v.name, "required": v.required, "secret": v.secret, "description": v.description}
+                    for v in plan.package.environment_variables
+                ],
+                plain=dict(plan.plain), secret_names=sorted(plan.secret), ref_names=sorted(plan.refs),
+            )
+        else:
+            preview.update(url=plan.url)
+        return preview
+
+    def install_from_catalog(self, tenant_id: str, payload: Any) -> dict[str, Any]:
+        """Install a mirrored registry entry. A package becomes a managed server (the pod is started at once);
+        a remote registers as an external server with the remote's URL and optional `headers`."""
+        db = self._db
+        acl.require(self._access, "create", "mcp_server", None)
+        plan = self._plan_catalog(tenant_id, parse(FromCatalog, payload), partial=False)
+        server_id = str(uuid.uuid4())
+        name = plan.name
+
+        if plan.package is None:
+            headers = plan.headers
+            ring = keyring() if headers else None
+            db.add(McpServerModel(id=server_id, tenant_id=tenant_id, name=name, url=plan.url,
+                                  transport=TRANSPORT_STREAMABLE_HTTP, enabled=True))
+            self._flush_or_409()
+            if ring is not None:
+                db.add_all(seal(ring, tenant_id, server_id, headers))
+            self._commit_or_409()
+            acl.register(self._access, "mcp_server", server_id)
+            return self._json_of(tenant_id, get_server_or_404(db, tenant_id, server_id))
+
+        assert plan.document is not None and plan.image is not None
+        document = plan.document
+        document["env"] = {**document["env"], **plan.plain}
+        if plan.refs:
+            document["secret_refs"] = dict(plan.refs)  # {VARIABLE: secret name}
+        sealed = {**plan.secret, **managed.ref_secrets(plan.refs)}
         ring = keyring() if sealed else None
         handle = handle_for(tenant_id, server_id)
         db.add(McpServerModel(id=server_id, tenant_id=tenant_id, name=name, url=None, runtime="managed",
@@ -575,8 +651,8 @@ class McpServerService(AccessBound):
         if ring is not None:
             db.add_all(managed.seal_env(ring, tenant_id, server_id, sealed))
         row = McpRuntimeModel(
-            id=uuid.uuid4(), tenant_id=tenant_id, server_id=server_id, catalog_name=entry.name, package=document,
-            image=image, namespace=handle.namespace, cr_name=handle.cr_name, state="pending",
+            id=uuid.uuid4(), tenant_id=tenant_id, server_id=server_id, catalog_name=plan.entry.name, package=document,
+            image=plan.image, namespace=handle.namespace, cr_name=handle.cr_name, state="pending",
         )
         db.add(row)
         self._commit_or_409()

@@ -172,8 +172,8 @@ describe("problems", () => {
 });
 
 describe("steps, status lines and error routing", () => {
-  it("Output is step 8, after Memory", () => {
-    expect(EDITOR_STEPS.map((s) => s.id)).toEqual(["identity", "instructions", "tools", "request-context", "processors", "knowledge", "memory", "output"]);
+  it("Output is the last step, after Memory; Scorers follows Tools", () => {
+    expect(EDITOR_STEPS.map((s) => s.id)).toEqual(["identity", "instructions", "tools", "scorers", "request-context", "processors", "knowledge", "memory", "output"]);
   });
 
   it("status lines", () => {

@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "the deadline of a call to operations__propose is read from the recorded eap.operation_assess answer, which gains an optional field; an answer recorded without it keeps the agent's timeout, so no recorded run replays differently"
+}

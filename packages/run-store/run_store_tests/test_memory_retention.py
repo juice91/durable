@@ -545,7 +545,10 @@ AUDIT_KEPT = {"runs", "audit_log",  # audit_log: the platform audit trail (IAM P
               # The resource link outbox (0063): platform resource ids, delivered and removed within seconds; no text.
               "authz_link_outbox",
               # Shared memory stores (0064): the resource itself (name, description, model); its records are covered.
-              "memory_stores"}
+              "memory_stores",
+              # Operation card proposals (0070): the Bot's reason and the card's text, tied to a conversation. Like the
+              # runs they stay when only the memory is forgotten; `delete_conversation` deletes them with it.
+              "operation_proposals"}
 
 _MEMORY_TABLES_SQL = """
 SELECT t.table_name FROM information_schema.tables t

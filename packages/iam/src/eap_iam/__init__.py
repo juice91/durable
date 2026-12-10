@@ -44,6 +44,7 @@ from eap_iam.types import (
     ACTION_INGEST_OTLP,
     ACTION_INGEST_WEBHOOK,
     ACTION_MCP_MANAGE,
+    ACTION_AGENT_OPERATIONS,
     ACTION_AGENT_WORKFLOWS,
     ACTION_MCP_READ,
     ACTION_RUN_AGUI,
@@ -81,6 +82,7 @@ from eap_iam.types import (
     SignInDeclaration,
     SignInError,
     SignInResult,
+    interactive_person,
 )
 from eap_iam.use_grants import (
     ACCESS_READ,

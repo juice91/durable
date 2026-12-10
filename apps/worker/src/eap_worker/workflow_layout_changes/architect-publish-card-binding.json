@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "A publish card now records the drafts it shows and the approved publish compares them (no operation is added, removed or reordered: the call is the same recorded side-effect step). Only a call that has not run yet is affected: one waiting on a card written before this build has no binding, so it answers changed_since_approval instead of publishing, and the model asks again; a call already recorded replays from its record."
+}

@@ -26,6 +26,9 @@ ACTION_RUN_EXTERNAL = "run.external"
 # A live agent run with the workflow management capability calling `/api/v1/agent-workflows` (docs/agents/supervision.md):
 # the only action for which the run-token identity answers for a run of an agent other than the built-in Architect.
 ACTION_AGENT_WORKFLOWS = "agent.workflows"
+# A live agent run with the `operations.propose` capability calling `/api/v1/agent-operations` (operation cards): the
+# same run token, for that route only.
+ACTION_AGENT_OPERATIONS = "agent.operations"
 
 
 # `Principal.extra` key a development identity provider sets (True) on the users it makes: the loopback dev bearer and
@@ -53,6 +56,11 @@ class SignInDeclaration(BaseModel):
     # For a plug-in whose subjects are ids nobody can read: how to introduce one whose owner is not known ("ZITADEL
     # user", followed by the start of the id). None: the subject is shown as it is.
     subject_label: str | None = None
+    # The sign-in is a person at a screen who has just proved who they are (a browser sign-in, not a key, a token a
+    # program holds or a script's bearer). Tier 3 operation cards (docs/agents/operations.md, rule 3) are approved only
+    # by such a person; `interactive_person` below is the only reader. Declare it only for a sign-in a person completes
+    # themselves; a plug-in that says nothing is never one.
+    interactive: bool = False
 
 
 class MembershipDeclaration(BaseModel):
@@ -90,6 +98,12 @@ class Principal(BaseModel):
     sign_in: SignInDeclaration = SignInDeclaration()
     # Provider-specific extras a compatibility adapter may need; never logged, never in API answers.
     extra: Mapping[str, Any] = Field(default_factory=dict)
+
+
+def interactive_person(principal: Principal) -> bool:
+    """True for a `user` principal whose identity provider declares an interactive sign-in. A positive check: a kind
+    of caller added later (a key, a run, a webhook, a grant token) is not a person until its plug-in says so."""
+    return principal.kind == "user" and principal.sign_in.interactive
 
 
 @dataclass(frozen=True)

@@ -74,6 +74,28 @@ describe("ToolsPage", () => {
     expect(within(catalog).getByText("Current time")).toBeInTheDocument();
   });
 
+  it("does not call a tool that changes the platform through an approval read-only", async () => {
+    vi.mocked(listTools).mockResolvedValue([
+      ...tools,
+      {
+        id: "operations.propose",
+        title: "Propose an operation",
+        description: "Proposes a change to the platform as a card",
+        side_effect: false,
+        external_idempotent: false,
+        input_schema: { type: "object" as const, properties: {} },
+        allowed: true,
+      },
+    ]);
+    toolsNavigation.reset(routes.tool("operations.propose"));
+    render(<ToolsPage />);
+    await screen.findByRole("heading", { name: "Propose an operation" });
+    const catalog = screen.getByLabelText("Tool catalog");
+    expect(within(catalog).getAllByText("Asks a person")).toHaveLength(1);
+    expect(within(catalog).getAllByText("Read only")).toHaveLength(1); // clock.now only
+    expect(screen.getByTestId("tool-policy")).toHaveTextContent("Proposes changes; a person approves each one");
+  });
+
   it("keeps form and raw JSON modes in sync", async () => {
     render(<ToolsPage />);
     await screen.findByRole("heading", { name: "Create ticket" });

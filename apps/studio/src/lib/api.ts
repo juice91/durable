@@ -96,6 +96,8 @@ export interface ApiErrorDetail {
 export class ApiError extends Error {
   /** A 422's `detail` items, in order (empty for other errors). `message` joins their `msg`s. */
   public details: ApiErrorDetail[];
+  /** The body's machine `code` when it names one (a 409 such as `changed_since_card`), else undefined. */
+  public apiCode?: string;
 
   constructor(public status: number, message: string, details: ApiErrorDetail[] = []) {
     super(message);
@@ -115,8 +117,10 @@ export function apiHeaders(extra: HeadersInit = {}): HeadersInit {
 export async function apiErrorFromResponse(response: Response): Promise<ApiError> {
   let message = `HTTP ${response.status}`;
   let details: ApiErrorDetail[] = [];
+  let code: string | undefined;
   try {
     const data = await response.json();
+    if (typeof data?.code === "string") code = data.code;
     reportFromBody(response.status, data); // "why can't I?": a refusal of the policy engine
     if (response.status === 412 && data?.code === "revision_mismatch" && typeof data.current_revision === "number") {
       return new ConflictError(typeof data.detail === "string" ? data.detail : "This content was changed by someone else", data.current_revision, data.current);
@@ -136,7 +140,9 @@ export async function apiErrorFromResponse(response: Response): Promise<ApiError
   } catch {
     // Keep the HTTP status fallback when the response is not JSON.
   }
-  return new ApiError(response.status, message, details);
+  const error = new ApiError(response.status, message, details);
+  if (code) error.apiCode = code;
+  return error;
 }
 
 /**

@@ -126,7 +126,7 @@ def test_conversations_revision_keeps_existing_runs_as_standalone():
 
 
 def test_single_head_is_the_iam_actor_audit_migration():
-    assert head_revisions() == {"0068_oauth_client_delete"}
+    assert head_revisions() == {"0070_operation_proposals"}
 
 
 def test_revisions_after_api_keys_form_one_chain():

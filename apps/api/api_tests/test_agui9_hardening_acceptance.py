@@ -66,8 +66,9 @@ HOOKS_PREFIX = "/api/v1/hooks/"
 LOCAL_AUTH_PATH = "/api/v1/auth/local"
 # The worker's check before a run subscription delivery takes only the worker's own token, in every mode: swept below.
 WORKER_PATH = "/api/v1/internal/"
-# An agent's workflow management takes a live run's token and nothing else; swept separately below.
+# An agent's workflow management and operation cards take a live run's token and nothing else; swept separately below.
 RUN_TOKEN_PREFIX = "/api/v1/agent-workflows/"
+RUN_TOKEN_PREFIXES = (RUN_TOKEN_PREFIX, "/api/v1/agent-operations/")
 # An identity provider's redirect reads no credential (swept by test_agui9_hardening.test_the_provider_redirect_takes_no_key).
 OAUTH_CALLBACK_PATH = "/api/v1/oauth/callback"
 
@@ -78,7 +79,7 @@ def _outside(app):
     return [
         (m, p) for m, p in _routes(app)
         if p != "/healthz" and not is_agui_path(p)
-        and not p.startswith((HOOKS_PREFIX, LOCAL_AUTH_PATH, WORKER_PATH, RUN_TOKEN_PREFIX, OAUTH_CALLBACK_PATH))
+        and not p.startswith((HOOKS_PREFIX, LOCAL_AUTH_PATH, WORKER_PATH, *RUN_TOKEN_PREFIXES, OAUTH_CALLBACK_PATH))
     ]
 
 
@@ -119,10 +120,10 @@ def test_sweep_outside_ag_ui_no_key_is_ever_accepted(c, world, monkeypatch, mode
 @pytest.mark.parametrize("mode", ["dev", "api_key"])
 def test_the_run_token_routes_accept_no_key_and_no_bearer(c, world, monkeypatch, mode):
     monkeypatch.setenv("EAP_AUTH_MODE", mode)
-    routes = [(m, p) for m, p in _routes(c.app) if p.startswith(RUN_TOKEN_PREFIX)]
-    assert [m for m, _p in routes] == ["POST", "POST"]
+    routes = [(m, p) for m, p in _routes(c.app) if p.startswith(RUN_TOKEN_PREFIXES)]
+    assert [m for m, _p in routes] == ["POST"] * 5  # two of workflow management, three of operation cards
     for headers in ({}, _bearer(world["valid"]), _bearer(world["revoked"]), _bearer(world["foreign"]), _dev(world["tenant"])):
-        assert [c.request(m, p, headers=headers, json={"args": {}}).status_code for m, p in routes] == [401, 401], headers
+        assert [c.request(m, p, headers=headers, json={"args": {}}).status_code for m, p in routes] == [401] * 5, headers
 
 
 @pytest.mark.parametrize("mode", ["dev", "api_key"])

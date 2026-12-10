@@ -132,7 +132,7 @@ def test_approving_a_publish_card_needs_run_on_the_child(world: World, monkeypat
            "workflow_id": parent, "tool_name": "architect__publish_workflow", "args": {"id": parent}, "status": "pending"}
     woken: list[str] = []
     monkeypatch.setattr(module, "decide_approval", lambda *a, **k: woken.append(k["decision"]) or SimpleNamespace(
-        outcome="created", notified=True, waiting=True, recorded_decision=lambda: None))
+        outcome="created", notified=True, waiting=True, operation=None, recorded_decision=lambda: None))
     store = SimpleNamespace(get=lambda *a: row, run_target=lambda *a: (None, parent))
     principal = Principal(tenant_id=world.tenant, kind="user", subject="vic", provider="t", roles=frozenset())
     with Session(world.app.state.database_engine) as session:

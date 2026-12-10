@@ -12,16 +12,17 @@ verified); this service decides what that run may do:
 * **when a person is asked**: publishing and activating need an approved tool call unless the agent's
   `change_approval` is `first_publish` and the agent's own first publish of the workflow was approved. A change that
   widens what runs can use always needs one (`eap_schemas.supervision.widening_reasons`, and what an approval would
-  newly grant). `assess` tells the worker whether to open an approval card; the action checks again here, against the
-  recorded decision and the exact draft or version the card was for, so nothing in a prompt or a worker can skip it.
+  newly grant). A publish that takes draft agents with it (`publish_agents`) always needs one: publishing an agent is
+  a person's decision. `assess` tells the worker whether to open an approval card; the action checks again here, against
+  the recorded decision and the exact draft or version the card was for (with `publish_agents`, each agent draft too), so
+  nothing in a prompt or a worker can skip it.
 
 Every change, and every refused one, leaves an audit row naming the run.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
-import hashlib
+from collections.abc import Callable, Sequence
 import json
 import uuid
 from dataclasses import dataclass
@@ -31,7 +32,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.orm import Session
 
-from eap_iam import Principal, acting_key, key_owner
+from eap_iam import Principal, acting_key
 from eap_observability.redaction import redact
 from eap_run_store import (
     AgentSupervisionStore,
@@ -47,7 +48,7 @@ from eap_run_store.mcp_publish import McpListings
 from eap_run_store.actor import RunActor
 from eap_run_store.approvals import decision_event_key
 from eap_run_store.definition_errors import DefinitionError
-from eap_run_store.definitions import publish_workflow
+from eap_run_store.definitions import AGENT_NOT_PUBLISHED, publish_workflow
 from eap_run_store.handoff_agents import agent_states
 from eap_run_store.sub_workflows import referenced_specs
 from eap_run_store.workflow_checks import agent_step_ids, agents_to_publish
@@ -56,6 +57,8 @@ from eap_schemas.agent_tools import agent_tool_child_run_id
 from eap_schemas.architect import added_todos
 from eap_schemas.failures import INFRASTRUCTURE_CLASSES
 from eap_schemas.import_resolution import data_block
+from eap_schemas.operations import one_line
+from eap_schemas.permissions import implied_permissions
 from eap_schemas.secrets import secret_names
 from eap_schemas.supervision import (
     WORKFLOW_MANAGEMENT_ACTIONS,
@@ -67,15 +70,18 @@ from eap_schemas.supervision import (
 from eap_schemas.workflows import WorkflowSpec
 
 from eap_api.ports import RunLauncher
-from eap_api.services.access import Access
+from eap_api.services.agent_run_access import RunCall, acting_user_id, managing_run, resolve_run_call
 from eap_api.services.architect import require_architect
+from eap_api.services.operations.service import offers
 from eap_api.services.agent_grants import AgentGrantService
 from eap_api.services.authz import AuthzService
 from eap_api.services.errors import Conflict, Forbidden, InvalidInput, NotFound, ServiceError
+from eap_api.services.publish_agents import AgentDraft, agent_drafts_to_publish, content_hash, publish_subject
 from eap_api.services.run_failures import RunFailureReader
 from eap_api.services.runs import RUN_NOT_FOUND
 from eap_api.services.schedules import ScheduleService
 from eap_api.services.workflow_runs import WorkflowRunService
+from eap_api.services.workflow_tool_access import require_workflow_tool_run
 from eap_api.services.workflows import WorkflowService
 from eap_api.text_checks import unstorable_strings
 from eap_api.workflows.models import WorkflowModel, WorkflowVersionModel
@@ -88,6 +94,10 @@ _READS = frozenset({"list", "get", "runs", "run_detail", "validate", "schedule_l
 _MAX_SUMMARY = 1800
 _MAX_BRIEF_DRAFT = 24 * 1024
 _SAVE_AGENT_TOOL = "architect__save_agent"
+SET_UP_HINT = ", or call operations__propose with operation architect.set_up; a person approves it on a card"
+_AGENT_NOT_PUBLISHED_HINT = (
+    "call workflows__publish again with publish_agents: true to publish the draft agents with the workflow (a person "
+    "approves it): ")
 
 
 class _Args(BaseModel):
@@ -100,6 +110,10 @@ class NoArgs(_Args):
 
 class WorkflowRef(_Args):
     workflow_id: str = Field(min_length=1, max_length=64)
+
+
+class Publish(WorkflowRef):
+    publish_agents: bool = False
 
 
 class WorkflowRuns(WorkflowRef):
@@ -154,7 +168,7 @@ class ScheduleRef(_Args):
 _ARGS: dict[str, type[_Args]] = {
     "list": NoArgs, "get": WorkflowRef, "runs": WorkflowRuns, "run_detail": RunRef, "ask_architect": AskArchitect,
     # not a tool: the worker's own call when a hand-off's Architect run ended
-    "architect_report": ArchitectReport, "save_draft": SaveDraft, "validate": WorkflowRef, "publish": WorkflowRef,
+    "architect_report": ArchitectReport, "save_draft": SaveDraft, "validate": WorkflowRef, "publish": Publish,
     "run_now": RunNow, "schedule_list": ScheduleList, "schedule_create": ScheduleCreate,
     "schedule_pause": ScheduleRef, "schedule_resume": ScheduleRef, "schedule_delete": ScheduleRef,
 }
@@ -168,23 +182,18 @@ class Decision:
     subject_hash: str
     summary: str
     revision: int | None = None  # the draft revision a publish was decided on
+    agents: tuple[AgentDraft, ...] = ()  # the draft agents a publish takes with it
 
     @property
     def needs_approval(self) -> bool:
         return bool(self.reasons)
 
 
-@dataclass
-class _Call:
-    run: ManagingRun
-    tenant: str
-    principal: Principal
-    access: Access
-    tool_call_id: str | None
-
-
-def _hash(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+def _args_hash(args: _Args) -> str:
+    value = args.model_dump(mode="json")
+    if value.get("publish_agents") is False:
+        del value["publish_agents"]  # the default is not part of the call: a card assessed without the field still matches
+    return content_hash(value)
 
 
 class AgentWorkflowService:
@@ -212,10 +221,10 @@ class AgentWorkflowService:
         if not tool_call_id:
             raise InvalidInput("assess needs the tool call id", code="invalid_tool_call_id")
         parsed = self._parse(action, args)
-        call = self._call(caller, run_id, tool_call_id, write=True)
+        call = resolve_run_call(self._authz, self._store, caller, run_id, tool_call_id, write=True)
         decision = self._decide(call, action, parsed)
         self._store.record_assessment(call.tenant, call.run.run_id, tool_call_id, Assessment(
-            action, _hash(parsed.model_dump(mode="json")), decision.subject_hash, decision.needs_approval,
+            action, _args_hash(parsed), decision.subject_hash, decision.needs_approval,
             decision.reasons, decision.summary,
         ))
         return {"needs_approval": decision.needs_approval, "reasons": list(decision.reasons), "summary": decision.summary}
@@ -226,17 +235,17 @@ class AgentWorkflowService:
             raise NotFound("no such action")
         parsed = self._parse(action, args)
         write = action not in _READS
-        run = self._managing_run(caller, run_id)
+        run = managing_run(self._store, caller, run_id)
         target = _Target(getattr(parsed, "workflow_id", None), getattr(parsed, "schedule_id", None))
         try:
-            call = self._call(caller, run_id, tool_call_id, write=write, run=run)
+            call = resolve_run_call(self._authz, self._store, caller, run_id, tool_call_id, write=write, run=run)
             result = getattr(self, f"_{action}")(call, parsed, target)
         except (ServiceError, DefinitionError) as exc:
             if write:
                 self._record(caller, run, action, target, _outcome(exc), _code(exc))
             raise
         if write and result.get("status") != "needs_confirmation":
-            self._record(caller, run, action, target, "success", None)
+            self._record(caller, run, action, target, "success", target.approval)
         return result
 
     # ------------------------------------------------------------------------------------- who
@@ -253,45 +262,6 @@ class AgentWorkflowService:
                 for e in exc.errors(include_input=False, include_url=False)[:6]
             )
             raise InvalidInput(problems, code="invalid_arguments") from None
-
-    def _managing_run(self, caller: Principal, run_id: str) -> ManagingRun:
-        run = self._store.managing_run(caller.tenant_id, run_id)
-        if run is None:  # it ended since the identity step
-            raise Forbidden("the run is not live", code="run_not_live")
-        return run
-
-    def _call(
-        self, caller: Principal, run_id: str, tool_call_id: str | None, *, write: bool, run: ManagingRun | None = None
-    ) -> _Call:
-        run = run or self._managing_run(caller, run_id)
-        principal = self._principal(caller, run, write)
-        access = Access(self._authz, principal)
-        if write:
-            if not access.allowed("write", "tenant", None):
-                raise Forbidden("the person this run acts for may only read", code="forbidden")
-        return _Call(run, caller.tenant_id, principal, access, tool_call_id)
-
-    @staticmethod
-    def _principal(caller: Principal, run: ManagingRun, write: bool) -> Principal:
-        """The principal the services decide for: the identity plug-in's, once the run may do this kind of thing."""
-        if write and run.root.run_kind == "eval":
-            raise Forbidden("an eval run changes nothing", code="eval_run")
-        if acting_key(caller) is not None:
-            # The scopes the control plane asks of a key (the engine and the allowlists decide the rest).
-            needed = "manage" if write else "mcp"
-            if not caller.scopes & ({"manage"} if write else {"mcp", "manage"}):
-                raise Forbidden(f"the API key that started this run lacks the {needed} scope", code="scope_required")
-        elif write and caller.on_behalf_of is None:
-            raise Forbidden("this run was not started by a person or an API key, so it may not change anything", code="no_actor")
-        return caller
-
-    @staticmethod
-    def _user_id(principal: Principal) -> str:
-        """Who a change is recorded as made by: the person, or the tenant key."""
-        key = acting_key(principal)
-        if key is not None and key_owner(principal) is None:
-            return f"apikey:{key}"
-        return str(principal.on_behalf_of or principal.subject)
 
     def _record(
         self, caller: Principal, run: ManagingRun, action: str, target: _Target, outcome: str, reason: str | None
@@ -313,13 +283,13 @@ class AgentWorkflowService:
 
     # ------------------------------------------------------------------------------------- services
 
-    def _workflows(self, call: _Call) -> WorkflowService:
+    def _workflows(self, call: RunCall) -> WorkflowService:
         return WorkflowService(self._db, call.access, self._mcp_listing)
 
-    def _schedule_service(self, call: _Call) -> ScheduleService:
+    def _schedule_service(self, call: RunCall) -> ScheduleService:
         return ScheduleService(self._db, self._schedules, call.access)
 
-    def _workflow(self, call: _Call, ref: str) -> tuple[dict[str, Any], int]:
+    def _workflow(self, call: RunCall, ref: str) -> tuple[dict[str, Any], int]:
         """The workflow `ref` (its id, or the slug the Architect gave it) the caller may read, and its revision."""
         try:
             uuid.UUID(ref)
@@ -343,7 +313,7 @@ class AgentWorkflowService:
 
     # ------------------------------------------------------------------------------------- the policy
 
-    def _decide(self, call: _Call, action: str, args: Any) -> Decision:
+    def _decide(self, call: RunCall, action: str, args: Any) -> Decision:
         if action == "publish":
             return self._decide_publish(call, args)
         if action == "schedule_resume":
@@ -354,7 +324,7 @@ class AgentWorkflowService:
             return self._decide_activation(call, action, workflow["id"], args.input, None, name=args.name)
         return self._decide_run_now(call, args)
 
-    def _standing_reason(self, call: _Call, workflow_id: str) -> str | None:
+    def _standing_reason(self, call: RunCall, workflow_id: str) -> str | None:
         """Why the agent's settings alone ask for approval, or None when `first_publish` lets this workflow through."""
         mode = "every_change" if call.run.is_draft else effective_supervision(call.run.spec).change_approval
         if mode == "every_change":
@@ -366,11 +336,50 @@ class AgentWorkflowService:
             return "this is the first publish of the workflow by this agent"
         return None
 
-    def _grant_reasons(self, call: _Call, workflow_id: str, spec: dict[str, Any]) -> list[str]:
+    def _grant_reasons(self, call: RunCall, workflow_id: str, spec: dict[str, Any]) -> list[str]:
         plan = AgentGrantService(self._db, call.access, self._audit).plan("workflow", workflow_id, spec)
         return [f"needs a grant: {plan.describe()}"] if plan else []
 
-    def _decide_publish(self, call: _Call, args: WorkflowRef) -> Decision:
+    def _agents_with_publish(self, call: RunCall, draft: dict[str, Any]) -> list[AgentDraft]:
+        """The draft agents that go with this publish, once the run's principal may publish each of them. What an admin
+        has to grant is not asked here: the card asks for it, and `AgentService.publish_in` checks it at the publish."""
+        agents = agent_drafts_to_publish(self._db, call.tenant, draft)
+        for agent in agents:
+            call.access.require("publish", "agent", agent.agent_id)
+            require_workflow_tool_run(call.access, agent.draft_spec)
+        return agents
+
+    def _may_publish_agents(self, call: RunCall, draft: dict[str, Any]) -> bool:
+        try:
+            self._agents_with_publish(call, draft)
+        except (NotFound, Forbidden):
+            return False
+        return True
+
+    def _agent_line(self, call: RunCall, agent: AgentDraft) -> str:
+        """What a person approves for one agent: its model and what it can use, and what the approval would grant."""
+        spec = agent.draft_spec or {}
+        model = spec.get("model") or {}
+        uses = implied_permissions(spec, "agent").permissions
+        parts = [f"model {model.get('provider')}:{model.get('name')}"]
+        parts.append(f"tools {', '.join(uses.tools)}" if uses.tools else "no built-in tools")
+        parts += [f"MCP {m.server} ({', '.join(m.tools)})" for m in uses.mcp]
+        if uses.secrets:
+            parts.append(f"secrets {', '.join(uses.secrets)}")
+        if uses.agents:
+            parts.append(f"calls {len(uses.agents)} agent(s)")
+        if uses.workflows:
+            parts.append(f"calls {len(uses.workflows)} workflow(s)")
+        if uses.knowledge_bases:
+            parts.append(f"reads {len(uses.knowledge_bases)} knowledge base(s)")
+        if uses.memory_stores:
+            parts.append(f"uses {len(uses.memory_stores)} shared memory store(s)")
+        plan = AgentGrantService(self._db, call.access, self._audit).plan("agent", agent.agent_id, agent.draft_spec)
+        if plan:
+            parts.append(f"newly granted: {plan.describe()}")
+        return " ".join(f"- {agent.label}: {'; '.join(parts)}".split())  # one line: spec text cannot add another
+
+    def _decide_publish(self, call: RunCall, args: Publish) -> Decision:
         workflow, revision = self._workflow(call, args.workflow_id)
         wid = workflow["id"]
         call.access.require("publish", "workflow", wid)
@@ -378,23 +387,29 @@ class AgentWorkflowService:
         if not isinstance(draft, dict):
             raise Conflict("the workflow has no draft", code="no_draft")
         latest = self._latest(call.tenant, wid)
+        agents = self._agents_with_publish(call, draft) if args.publish_agents else []
         reasons: list[str] = []
+        if agents:  # whatever `change_approval` says
+            some = "a draft agent" if len(agents) == 1 else "draft agents"
+            reasons.append(f"publishes {some}: {', '.join(a.label for a in agents)}")
         standing = self._standing_reason(call, wid)
         if standing is not None:
             reasons.append(standing)
         else:
             managed = self._store.managed(call.tenant, call.run.agent_id, wid)
-            if managed is None or managed.draft_hash != _hash(draft):
+            if managed is None or managed.draft_hash != content_hash(draft):
                 reasons.append("someone else changed the draft after this agent saved it")
         old = [] if latest is None else self._closure(call.tenant, latest.spec)
         reasons += widening_reasons(old, self._closure(call.tenant, draft))
         reasons += self._grant_reasons(call, wid, draft)
         next_version = 1 if latest is None else latest.version + 1
         what = f"Publish workflow {workflow['name']!r} as version {next_version}, live for every run."
-        return Decision(tuple(reasons), _hash(draft), _summary(what, reasons), revision)
+        subject = publish_subject(draft, agents) if args.publish_agents else content_hash(draft)
+        summary = _summary(what, reasons, [self._agent_line(call, a) for a in agents])
+        return Decision(tuple(reasons), subject, summary, revision, tuple(agents))
 
     def _decide_activation(
-        self, call: _Call, action: str, workflow_id: str, value: Any, schedule: dict[str, Any] | None,
+        self, call: RunCall, action: str, workflow_id: str, value: Any, schedule: dict[str, Any] | None,
         name: str | None = None,
     ) -> Decision:
         workflow, _ = self._workflow(call, workflow_id)
@@ -416,22 +431,22 @@ class AgentWorkflowService:
                     f"(cron {schedule['cron']}, {schedule['timezone']}): it then starts runs by itself.")
         else:
             what = f"Create schedule {name!r} on workflow {workflow['name']!r}: it then starts runs by itself."
-        return Decision(tuple(reasons), _hash(subject), _summary(what, reasons))
+        return Decision(tuple(reasons), content_hash(subject), _summary(what, reasons))
 
-    def _decide_run_now(self, call: _Call, args: RunNow) -> Decision:
+    def _decide_run_now(self, call: RunCall, args: RunNow) -> Decision:
         workflow, _ = self._workflow(call, args.workflow_id)
         wid = workflow["id"]
         call.access.require("run", "workflow", wid)
         latest = self._latest(call.tenant, wid)
         reasons = self._secret_reasons(args.input)
         subject = None if latest is None else {"version": latest.version, "spec_hash": latest.spec_hash}
-        return Decision(tuple(reasons), _hash(subject), _summary(f"Run workflow {workflow['name']!r} now.", reasons))
+        return Decision(tuple(reasons), content_hash(subject), _summary(f"Run workflow {workflow['name']!r} now.", reasons))
 
     @staticmethod
     def _secret_reasons(value: Any) -> list[str]:
         return [f"passes a secret in its input: {name}" for name in secret_names(value, embedded=True)]
 
-    def _require_approval(self, call: _Call, action: str, args: _Args, decision: Decision) -> bool:
+    def _require_approval(self, call: RunCall, action: str, args: _Args, decision: Decision) -> bool:
         """True when a person approved exactly this call; False when none was needed; refused otherwise."""
         if not decision.needs_approval:
             return False
@@ -447,7 +462,7 @@ class AgentWorkflowService:
         if (
             waiting is None or decided is None or shown is None or decided.type != "tool_approved"
             or str(waiting.data.get("tool_name")) != WORKFLOW_MANAGEMENT_TOOL_PREFIX + action
-            or shown.action != action or shown.args_hash != _hash(args.model_dump(mode="json"))
+            or shown.action != action or shown.args_hash != _args_hash(args)
         ):
             raise required
         if shown.subject_hash != decision.subject_hash:
@@ -459,7 +474,7 @@ class AgentWorkflowService:
 
     # ------------------------------------------------------------------------------------- actions
 
-    def _list(self, call: _Call, args: NoArgs, target: _Target) -> dict[str, Any]:
+    def _list(self, call: RunCall, args: NoArgs, target: _Target) -> dict[str, Any]:
         mine = self._store.created_by(call.tenant, call.run.agent_id)
         return {"workflows": [
             {**{k: w[k] for k in ("id", "name", "latest_version", "archived")}, "mine": w["id"] in mine,
@@ -467,7 +482,7 @@ class AgentWorkflowService:
             for w in self._workflows(call).list(call.tenant)
         ]}
 
-    def _get(self, call: _Call, args: WorkflowRef, target: _Target) -> dict[str, Any]:
+    def _get(self, call: RunCall, args: WorkflowRef, target: _Target) -> dict[str, Any]:
         workflow, _ = self._workflow(call, args.workflow_id)
         wid = workflow["id"]
         latest = self._latest(call.tenant, wid)
@@ -480,7 +495,7 @@ class AgentWorkflowService:
             "draft_pending": latest is None or latest.spec != workflow["draft_spec"],
         }
 
-    def _runs(self, call: _Call, args: WorkflowRuns, target: _Target) -> dict[str, Any]:
+    def _runs(self, call: RunCall, args: WorkflowRuns, target: _Target) -> dict[str, Any]:
         workflow, _ = self._workflow(call, args.workflow_id)
         since = args.since
         if since is not None and since.tzinfo is None:
@@ -489,7 +504,7 @@ class AgentWorkflowService:
             call.tenant, workflow["id"], statuses=args.status, since=since, limit=args.limit)
         return {"name": workflow["name"], **found}
 
-    def _run_detail(self, call: _Call, args: RunRef, target: _Target) -> dict[str, Any]:
+    def _run_detail(self, call: RunCall, args: RunRef, target: _Target) -> dict[str, Any]:
         run = self._workflow_run(call, args.run_id)
         wid = str(run["workflow_id"])
         reader = RunFailureReader(self._db)
@@ -502,7 +517,7 @@ class AgentWorkflowService:
             "truncated": truncated, "summary": reader.summary(call.tenant, wid),
         }
 
-    def _workflow_run(self, call: _Call, run_id: str) -> dict[str, Any]:
+    def _workflow_run(self, call: RunCall, run_id: str) -> dict[str, Any]:
         """A run of a workflow the caller may read; anything else is the same `Run not found`."""
         try:
             run = self._run_store.get_run(call.tenant, uuid.UUID(run_id))
@@ -513,7 +528,7 @@ class AgentWorkflowService:
             raise NotFound(RUN_NOT_FOUND)
         return run
 
-    def _ask_architect(self, call: _Call, args: AskArchitect, target: _Target) -> dict[str, Any]:
+    def _ask_architect(self, call: RunCall, args: AskArchitect, target: _Target) -> dict[str, Any]:
         """The brief of a hand-off to the Architect, or the refusal: an infrastructure failure is reported, never
         handed over. The Architect then runs as a child of the calling run, so it acts for the same person or key."""
         workflow, revision = self._workflow(call, args.workflow_id)
@@ -557,11 +572,11 @@ class AgentWorkflowService:
         scope, revisable = self._handoff_agents(call, draft)
         return {
             "status": "brief", "workflow_id": wid, "workflow_slug": slug, "architect": architect,
-            "baseline": {"revision": revision, "draft_hash": _hash(draft)}, "agent_scope": scope,
+            "baseline": {"revision": revision, "draft_hash": content_hash(draft)}, "agent_scope": scope,
             "brief": _brief(slug, data, scope["create"], revisable),
         }
 
-    def _handoff_agents(self, call: _Call, draft: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    def _handoff_agents(self, call: RunCall, draft: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         """Which agents the hand-off's Architect may write, `{create, edit}` (`edit`: slugs and ids), and the slugs of
         the revisable ones. It may draft new agents when the person or key may create one, and revise only agents the
         workflow runs that they may edit and that hold nobody's unpublished changes (a never-published draft counts as
@@ -574,24 +589,31 @@ class AgentWorkflowService:
         edit = [ref for s in states for ref in (s["slug"], s["id"])]
         return {"create": call.access.allowed("create", "agent", None), "edit": edit}, [s["slug"] for s in states]
 
-    def _architect(self, call: _Call) -> dict[str, Any]:
+    def _architect(self, call: RunCall) -> dict[str, Any]:
         """The tenant's built-in Architect and its latest version, which the run's person or key must be able to run."""
-        agent_id, version = require_architect(self._db, call.tenant)
+        try:
+            agent_id, version = require_architect(self._db, call.tenant)
+        except Conflict as exc:
+            if exc.code != "architect_unavailable" or not offers(call.run.spec, "architect.set_up"):
+                raise
+            raise Conflict(f"{exc.message}{SET_UP_HINT}", code=exc.code) from None
         call.access.require("run", "agent", agent_id)
         return {"agent_id": agent_id, "version": version}
 
-    def _architect_report(self, call: _Call, args: ArchitectReport, target: _Target) -> dict[str, Any]:
+    def _architect_report(self, call: RunCall, args: ArchitectReport, target: _Target) -> dict[str, Any]:
         """What the Architect changed, and the card its publish asks a person with."""
         workflow, revision = self._workflow(call, args.workflow_id)
         wid = target.workflow_id = workflow["id"]
         call.access.require("edit", "workflow", wid)
         draft = workflow["draft_spec"] or {}
-        changed = not (revision == args.revision or _hash(draft) == args.draft_hash)
+        changed = not (revision == args.revision or content_hash(draft) == args.draft_hash)
         agents = self._drafted_agents(call, draft)
         if not changed and not agents:
             return {"workflow_id": wid, "changed": False}
         unpublished = self._unpublished(call, draft)
-        steps, by_hand = _next_steps(wid, agents, unpublished, changed)
+        steps, by_hand, proposals = _next_steps(
+            wid, agents, unpublished, changed, self._may_publish_agents(call, draft),
+            offers(call.run.spec, "agent.publish"))
         report: dict[str, Any] = {"workflow_id": wid, "changed": changed}
         if agents:
             report["agents"] = agents
@@ -599,23 +621,26 @@ class AgentWorkflowService:
             report["unpublished_agents"] = unpublished
         if steps:
             report["next_step"] = steps
-        if not changed:
+        if proposals:
+            report["proposals"] = proposals
+        if changed:
+            # Publishing a hand-off's draft is a person's decision, whatever `change_approval` says.
+            self._store.require_new_approval(call.tenant, call.run.agent_id, wid)
+            latest = self._latest(call.tenant, wid)
+            report["draft"] = {"revision": revision, "name": workflow["name"],
+                               **_step_changes({} if latest is None else latest.spec, draft)}
+        # No card when a person has to publish in Studio, or when there is nothing to publish.
+        if by_hand or not (changed or unpublished):
             return report
-        # Publishing a hand-off's draft is a person's decision, whatever `change_approval` says.
-        self._store.require_new_approval(call.tenant, call.run.agent_id, wid)
-        latest = self._latest(call.tenant, wid)
-        report["draft"] = {"revision": revision, "name": workflow["name"],
-                           **_step_changes({} if latest is None else latest.spec, draft)}
-        if by_hand:  # `workflows__publish` would be refused, or would run the agents' old versions: no card
-            return report
-        card: dict[str, Any] = {"tool": f"{WORKFLOW_MANAGEMENT_TOOL_PREFIX}publish", "args": {"workflow_id": wid}}
+        args = {"workflow_id": wid, **({"publish_agents": True} if unpublished else {})}
+        card: dict[str, Any] = {"tool": f"{WORKFLOW_MANAGEMENT_TOOL_PREFIX}publish", "args": args}
         if call.access.allowed("publish", "workflow", wid):
-            decision = self._decide_publish(call, WorkflowRef(workflow_id=wid))
+            decision = self._decide_publish(call, Publish(**args))
             card.update(needs_approval=decision.needs_approval, reasons=list(decision.reasons), summary=decision.summary)
         report["publish_card"] = card
         return report
 
-    def _drafted_agents(self, call: _Call, draft: dict[str, Any]) -> list[dict[str, Any]]:
+    def _drafted_agents(self, call: RunCall, draft: dict[str, Any]) -> list[dict[str, Any]]:
         """The agents the hand-off's Architect saved, from the `save_agent` results its child run recorded."""
         if not call.tool_call_id:
             return []
@@ -639,7 +664,7 @@ class AgentWorkflowService:
             for s in agent_states(self._db.connection(), call.tenant, list(created))
         ]
 
-    def _unpublished(self, call: _Call, draft: dict[str, Any]) -> list[dict[str, Any]]:
+    def _unpublished(self, call: RunCall, draft: dict[str, Any]) -> list[dict[str, Any]]:
         """The agents the draft runs that have no published version."""
         try:
             spec = WorkflowSpec.model_validate(draft)
@@ -649,15 +674,15 @@ class AgentWorkflowService:
                 for a in agents_to_publish(self._db.connection(), spec, call.tenant)]
 
     def _someone_elses_draft(
-        self, call: _Call, workflow_id: str, draft: dict[str, Any] | None, latest: WorkflowVersionModel | None
+        self, call: RunCall, workflow_id: str, draft: dict[str, Any] | None, latest: WorkflowVersionModel | None
     ) -> bool:
         """Whether the draft has unpublished changes this agent did not make."""
         if draft is None or (latest is not None and latest.spec == draft):
             return False
         managed = self._store.managed(call.tenant, call.run.agent_id, workflow_id)
-        return managed is None or managed.draft_hash != _hash(draft)
+        return managed is None or managed.draft_hash != content_hash(draft)
 
-    def _save_draft(self, call: _Call, args: SaveDraft, target: _Target) -> dict[str, Any]:
+    def _save_draft(self, call: RunCall, args: SaveDraft, target: _Target) -> dict[str, Any]:
         try:
             spec = WorkflowSpec.model_validate(args.spec)
         except ValidationError as exc:
@@ -671,7 +696,7 @@ class AgentWorkflowService:
             workflow, revision = self._workflows(call).create(call.tenant, spec)
             target.workflow_id = workflow["id"]
             self._store.saved_draft(
-                call.tenant, call.run.agent_id, workflow["id"], _hash(workflow["draft_spec"]), created=True)
+                call.tenant, call.run.agent_id, workflow["id"], content_hash(workflow["draft_spec"]), created=True)
             return {"id": workflow["id"], "status": "draft", "revision": revision, "mine": True}
         workflow, revision = self._workflow(call, args.workflow_id)
         wid = target.workflow_id = workflow["id"]
@@ -684,7 +709,7 @@ class AgentWorkflowService:
         if self._someone_elses_draft(call, wid, draft, self._latest(call.tenant, wid)) and not args.confirm:
             return _needs_confirmation(wid, "save again")
         saved, revision = self._workflows(call).replace_draft(call.tenant, wid, spec, revision)
-        self._store.saved_draft(call.tenant, call.run.agent_id, wid, _hash(saved["draft_spec"]))
+        self._store.saved_draft(call.tenant, call.run.agent_id, wid, content_hash(saved["draft_spec"]))
         return {"id": wid, "status": "draft", "revision": revision, "mine": managed is not None and managed.created}
 
     @staticmethod
@@ -696,7 +721,7 @@ class AgentWorkflowService:
                 f"{', '.join(written)}: a todo step marks an unfinished part of an imported workflow; keep one exactly "
                 "as it is or replace it with real steps", code="todo_not_writable")
 
-    def _validate(self, call: _Call, args: WorkflowRef, target: _Target) -> dict[str, Any]:
+    def _validate(self, call: RunCall, args: WorkflowRef, target: _Target) -> dict[str, Any]:
         """A publish of the draft that is rolled back: the real checks and warnings, nothing kept."""
         workflow, _ = self._workflow(call, args.workflow_id)
         wid = workflow["id"]
@@ -705,33 +730,47 @@ class AgentWorkflowService:
         listings = self._workflows(call).mcp_listings(call.tenant, workflow["draft_spec"])
         try:
             result = publish_workflow(
-                self._db.connection(), call.tenant, wid, created_by=self._user_id(call.principal),
+                self._db.connection(), call.tenant, wid, created_by=acting_user_id(call.principal),
                 mcp_listings=listings)
             warnings = [w["message"] for w in result.warnings]
         except DefinitionError as exc:
-            errors = [_detail(exc)]
+            errors = [_detail(_with_agents_hint(exc))]
         finally:
             self._db.rollback()
         approval: dict[str, Any] = {"needed": None, "reasons": []}
         if not errors and call.access.allowed("publish", "workflow", wid):
-            decision = self._decide_publish(call, WorkflowRef(workflow_id=wid))
+            decision = self._decide_publish(call, Publish(workflow_id=wid))
             approval = {"needed": decision.needs_approval, "reasons": list(decision.reasons)}
         return {"id": wid, "valid": not errors, "errors": errors, "warnings": warnings, "approval": approval}
 
-    def _publish(self, call: _Call, args: WorkflowRef, target: _Target) -> dict[str, Any]:
+    def _publish(self, call: RunCall, args: Publish, target: _Target) -> dict[str, Any]:
         decision = self._decide_publish(call, args)
         wid = target.workflow_id = self._workflow(call, args.workflow_id)[0]["id"]
         approved = self._require_approval(call, "publish", args, decision)
-        version, _ = self._workflows(call).publish(
-            call.tenant, self._user_id(call.principal), wid, expected_revision=decision.revision,
-            created_via=f"agent:{call.run.agent_id}:{call.run.run_id}",
-        )
+        if approved:
+            target.approval = f"approval tool:{call.tool_call_id}"
+        try:
+            version, _ = self._workflows(call).publish(
+                call.tenant, acting_user_id(call.principal), wid, expected_revision=decision.revision,
+                created_via=f"agent:{call.run.agent_id}:{call.run.run_id}", publish_agents=args.publish_agents,
+                # without an approval no agent may be published, whatever became one to publish meanwhile
+                expected_agents={a.agent_id: content_hash(a.draft_spec) for a in decision.agents},
+                run_id=call.run.run_id, reason=target.approval,
+            )
+        except DefinitionError as exc:
+            raise exc if args.publish_agents else _with_agents_hint(exc)
         if approved:
             self._store.approved_publish(call.tenant, call.run.agent_id, wid, version["version"])
-        return {"workflow_id": wid, "version": version["version"], "status": "published",
-                "warnings": [w["message"] for w in version["warnings"]]}
+        result = {"workflow_id": wid, "version": version["version"], "status": "published",
+                  "warnings": [w["message"] for w in version["warnings"]]}
+        if args.publish_agents:
+            result["published_agents"] = [
+                {k: a[k] for k in ("agent_id", "slug", "name", "version")} for a in version["published_agents"]]
+            result["warnings"] += [
+                f"agent {a['name']!r}: {w['message']}" for a in version["published_agents"] for w in a["warnings"]]
+        return result
 
-    def _run_now(self, call: _Call, args: RunNow, target: _Target) -> dict[str, Any]:
+    def _run_now(self, call: RunCall, args: RunNow, target: _Target) -> dict[str, Any]:
         decision = self._decide_run_now(call, args)
         wid = target.workflow_id = self._workflow(call, args.workflow_id)[0]["id"]
         self._require_approval(call, "run_now", args, decision)
@@ -745,20 +784,20 @@ class AgentWorkflowService:
         runs = WorkflowRunService(self._db, self._run_store, self._events, self._launcher, call.access)
         return runs.start(call.tenant, uuid.UUID(wid), args.input, run_id=run_id, actor=actor)
 
-    def _schedule(self, call: _Call, schedule_id: str) -> dict[str, Any]:
+    def _schedule(self, call: RunCall, schedule_id: str) -> dict[str, Any]:
         """A schedule of the tenant whose workflow the caller may read."""
         row = self._schedules.get(call.tenant, schedule_id)
         if row is None or not call.access.allowed("read", "workflow", row["workflow_id"]):
             raise NotFound("Schedule not found")
         return row
 
-    def _schedule_list(self, call: _Call, args: ScheduleList, target: _Target) -> dict[str, Any]:
+    def _schedule_list(self, call: RunCall, args: ScheduleList, target: _Target) -> dict[str, Any]:
         wid = None if args.workflow_id is None else self._workflow(call, args.workflow_id)[0]["id"]
         page = self._schedule_service(call).page(call.tenant, wid, 100, None)
         readable = {w["id"] for w in self._workflows(call).list(call.tenant, "all")}
         return {**page, "items": [s for s in page["items"] if s["workflow_id"] in readable]}
 
-    def _schedule_create(self, call: _Call, args: ScheduleCreate, target: _Target) -> dict[str, Any]:
+    def _schedule_create(self, call: RunCall, args: ScheduleCreate, target: _Target) -> dict[str, Any]:
         decision = self._decide(call, "schedule_create", args)
         wid = target.workflow_id = self._workflow(call, args.workflow_id)[0]["id"]
         self._require_approval(call, "schedule_create", args, decision)
@@ -767,7 +806,7 @@ class AgentWorkflowService:
         target.schedule_id = created["id"]
         return created
 
-    def _schedule_resume(self, call: _Call, args: ScheduleRef, target: _Target) -> dict[str, Any]:
+    def _schedule_resume(self, call: RunCall, args: ScheduleRef, target: _Target) -> dict[str, Any]:
         schedule = self._schedule(call, args.schedule_id)
         decision = self._decide(call, "schedule_resume", args)
         self._require_approval(call, "schedule_resume", args, decision)
@@ -775,12 +814,12 @@ class AgentWorkflowService:
             call.tenant, args.schedule_id, {"active": True}, schedule["revision"])
         return changed
 
-    def _schedule_pause(self, call: _Call, args: ScheduleRef, target: _Target) -> dict[str, Any]:
+    def _schedule_pause(self, call: RunCall, args: ScheduleRef, target: _Target) -> dict[str, Any]:
         self._schedule(call, args.schedule_id)
         changed, _ = self._schedule_service(call).update(call.tenant, args.schedule_id, {"active": False}, None)
         return changed
 
-    def _schedule_delete(self, call: _Call, args: ScheduleRef, target: _Target) -> dict[str, Any]:
+    def _schedule_delete(self, call: RunCall, args: ScheduleRef, target: _Target) -> dict[str, Any]:
         self._schedule(call, args.schedule_id)
         self._schedule_service(call).delete(call.tenant, args.schedule_id)
         return {"status": "deleted", "schedule_id": args.schedule_id}
@@ -792,6 +831,7 @@ class _Target:
 
     workflow_id: str | None
     schedule_id: str | None
+    approval: str | None = None  # the approved tool call a change was made under
 
 
 Outcome = Literal["denied", "failed"]
@@ -809,6 +849,13 @@ def _code(exc: Exception) -> str:
 
 def _detail(exc: DefinitionError) -> str:
     return exc.detail if isinstance(exc.detail, str) else json.dumps(exc.detail, default=str)
+
+
+def _with_agents_hint(exc: DefinitionError) -> DefinitionError:
+    """`agent_not_published` with what to do about it first (a long refusal is cut before the model reads it)."""
+    if exc.code != AGENT_NOT_PUBLISHED:
+        return exc
+    return type(exc)(_AGENT_NOT_PUBLISHED_HINT + str(exc.detail), code=exc.code, **exc.extra)
 
 
 def _needs_confirmation(workflow_id: str, again: str) -> dict[str, Any]:
@@ -839,33 +886,56 @@ def _studio_url(path: str) -> str:
 
 
 def _next_steps(
-    workflow_id: str, agents: list[dict[str, Any]], unpublished: list[dict[str, Any]], changed: bool
-) -> tuple[str, bool]:
-    """What a person has to do after a hand-off that drafted agents, in words the calling agent can pass on (empty:
-    nothing beyond the publish card), and whether publishing needs Studio (`workflows__publish` cannot do it)."""
+    workflow_id: str, agents: list[dict[str, Any]], unpublished: list[dict[str, Any]], changed: bool,
+    may_publish_agents: bool, can_propose: bool = False,
+) -> tuple[str, bool, list[dict[str, Any]]]:
+    """What has to happen after a hand-off that drafted agents, in words the calling agent can pass on (empty: nothing
+    beyond the publish card), whether a person has to publish in Studio or on a card (`workflows__publish` cannot do
+    it): a published agent's new draft goes on its own page, and so does everything that needs it. With `can_propose`
+    (the run may propose `agent.publish`) the new draft of a published agent is proposed as a card instead, and
+    `proposals` holds each proposal ready to send to `operations__propose`."""
     url = _studio_url(f"/workflows/{workflow_id}")
     steps: list[str] = []
+    proposals: list[dict[str, Any]] = []
     revised = [a for a in agents if a["used_by_workflow"] and a["published_version"] is not None and not a["published"]]
     for a in revised:
-        steps.append(
-            f"A person has to publish the new draft of agent {a['name']!r} on its page in Studio ({a['studio_url']}): "
-            f"until then runs use its version {a['published_version']}, and publishing the workflow leaves the draft alone.")
+        if can_propose:
+            args = {"agent_id": a["id"]}
+            steps.append(
+                f"Propose publishing it: operations__propose with operation agent.publish and args {json.dumps(args)} "
+                f"(a person approves it on a card); until then runs use its version {a['published_version']}, and "
+                "publishing the workflow leaves the draft alone.")
+            proposals.append({
+                "operation": "agent.publish", "args": args,
+                "why": one_line(f"The Architect revised agent {a['name']!r}; the workflow runs it, and until the new draft "
+                                f"is published runs use version {a['published_version']}.", 300)})
+        else:
+            steps.append(
+                f"A person has to publish the new draft of agent {a['name']!r} on its page in Studio ({a['studio_url']}): "
+                f"until then runs use its version {a['published_version']}, and publishing the workflow leaves the draft alone.")
+    by_hand = bool(revised)
     if unpublished:
         names = ", ".join(repr(a["name"]) for a in unpublished)
-        steps.append(
-            f"A person has to publish the workflow in Studio ({url}) with 'Publish these agents too' kept ticked, which "
-            f"publishes the draft agent(s) {names} together with it. workflows__publish cannot do this "
-            "(agent_not_published).")
+        call = "call workflows__publish with publish_agents: true"
+        card = f"a person approves it on its card, which publishes the draft agent(s) {names} together with the workflow."
+        if not may_publish_agents:
+            by_hand = True
+            steps.append(
+                f"A person who may publish them has to publish the workflow in Studio ({url}) with 'Publish these agents "
+                f"too' kept ticked, which publishes the draft agent(s) {names} together with it.")
+        elif revised:
+            steps.append(f"Then {call}: {card}")
+        else:
+            steps.append(f"To publish, {call}: {card}")
     elif revised and changed:
-        steps.append(f"Then a person publishes the workflow in Studio ({url}).")
-    by_hand = bool(steps)
+        steps.append("Then call workflows__publish." if can_propose else f"Then a person publishes the workflow in Studio ({url}).")
     spare = [a for a in agents if not a["used_by_workflow"]]
     if spare:
         listed = ", ".join(f"{a['name']!r} ({a['studio_url']})" for a in spare)
         steps.append(f"The workflow draft does not run the drafted agent(s) {listed}: a person decides what to do with them.")
     if steps:
         steps.append("Nothing has been published.")
-    return " ".join(steps), by_hand
+    return " ".join(steps), by_hand, proposals
 
 
 def _brief(slug: str, data: dict[str, Any], may_create: bool, revisable: list[str]) -> str:
@@ -909,9 +979,19 @@ def _step_changes(before: dict[str, Any], after: dict[str, Any]) -> dict[str, An
     }
 
 
-def _summary(what: str, reasons: list[str]) -> str:
+def _cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _summary(what: str, reasons: list[str], agent_lines: Sequence[str] = ()) -> str:
+    """The card's words. With draft agents, one line per agent after the reasons, each cut to an equal share of the
+    room, so a long list never pushes an agent's name off the card."""
     text = f"{what} Approval needed because: {'; '.join(reasons)}." if reasons else what
-    return text if len(text) <= _MAX_SUMMARY else text[: _MAX_SUMMARY - 1] + "…"
+    if not agent_lines:
+        return _cut(text, _MAX_SUMMARY)
+    text = f"{_cut(text, _MAX_SUMMARY // 2)}\nAlso publishes:"
+    share = max(80, (_MAX_SUMMARY - len(text)) // len(agent_lines) - 1)
+    return _cut("\n".join([text, *(_cut(line, share) for line in agent_lines)]), _MAX_SUMMARY)
 
 
 __all__ = [

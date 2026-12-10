@@ -130,16 +130,18 @@ def register_tools(tool: Any) -> None:
         return await _with_publish_refusals(ctx, saved)
 
     @tool("agent.publish", manage=True)
-    async def agent_publish(agent_id: str) -> dict[str, Any]:
+    async def agent_publish(agent_id: str, approved_draft_hash: str | None = None) -> dict[str, Any]:
         """Publish the agent's draft as the next immutable version, with the same checks as Studio. Returns
-        the version and `warnings`."""
+        the version and `warnings`. `approved_draft_hash`: the platform sets it when a person approved a card that
+        showed the draft; a draft that changed since is refused (409 `changed_since_approval`)."""
         from eap_api.services.agents import AgentService
 
         ctx = current_ctx()
         require_agent(ctx, agent_id)
         aid = uid(agent_id, "agent_id")
         version, _revision = await call_service(
-            ctx, AgentService, lambda s: s.publish(ctx.tenant_id, ctx.actor.user_id, aid))
+            ctx, AgentService,
+            lambda s: s.publish(ctx.tenant_id, ctx.actor.user_id, aid, expected_draft_hash=approved_draft_hash))
         return version
 
     @tool("agent.archive", manage=True)
@@ -260,8 +262,10 @@ def register_tools(tool: Any) -> None:
             ctx, revision_reader(ctx, "workflows", str(wid)), replace, "workflow")
 
     @tool("workflow.publish", manage=True)
-    async def workflow_publish(workflow_id: str) -> dict[str, Any]:
-        """Publish the workflow's draft as the next immutable version (409 when it equals the latest)."""
+    async def workflow_publish(workflow_id: str, approved_draft_hash: str | None = None) -> dict[str, Any]:
+        """Publish the workflow's draft as the next immutable version (409 when it equals the latest).
+        `approved_draft_hash`: the platform sets it when a person approved a card that showed the draft; a draft
+        that changed since is refused (409 `changed_since_approval`)."""
         from eap_api.mcp_servers.managed import get_mcp_runtime
         from eap_api.service_deps.connections import get_outbound_policy
         from eap_api.service_deps.workflows import build_workflow_service
@@ -272,7 +276,7 @@ def register_tools(tool: Any) -> None:
         # Publishing may list MCP servers, so this service is told how to reach them.
         version, _revision = await call_service(
             ctx, lambda db: build_workflow_service(db, ctx.engine, get_outbound_policy(), get_mcp_runtime()),
-            lambda s: s.publish(ctx.tenant_id, ctx.actor.user_id, wid))
+            lambda s: s.publish(ctx.tenant_id, ctx.actor.user_id, wid, expected_draft_hash=approved_draft_hash))
         return version
 
     @tool("workflow.archive", manage=True)
@@ -573,21 +577,31 @@ def register_tools(tool: Any) -> None:
     @tool("approvals.decide", manage=True, human_only=True, architect=True)
     async def approvals_decide(run_id: str, kind: Literal["tool", "step"], key: str,
                                decision: Literal["approve", "deny"], comment: str | None = None,
-                               resume_data: dict[str, Any] | None = None) -> dict[str, Any]:
+                               resume_data: dict[str, Any] | None = None, card_hash: str | None = None,
+                               inputs: Any = None) -> dict[str, Any]:
         """Decide a pending approval: `kind` tool (key = tool_call_id) or step (key = step_id of a workflow
         approval or input step; an input step takes `resume_data` instead of a bare approve). A denial's
-        comment reaches the model. Returns {decision, decided_by, notified, ...}; 409 when already decided."""
+        comment reaches the model. An operation card (its item in approvals.list has `card` and `card_hash`) is
+        approved with its `card_hash`: without it, or with another, the answer is `card_required` and nothing is
+        decided; a denial needs none. Returns {decision, decided_by, notified, ...} (an operation card's also
+        has `operation`, what the change came to); 409 when already decided. A card that asks the person for input
+        (a secret, a pick, a typed name, a file) is not approved here: the answer is `approve_in_studio` with the
+        link. `inputs` is never accepted: a value is typed on the card, never sent through a tool.
+        Tier 3 cards need the person they act for, signed in; a key gets `tier3_needs_person`."""
         from eap_api.bodies import ApprovalDecision, ResumeSubmission, ToolApprovalDecision
 
+        if inputs is not None:  # refused before anything is read, and never repeated
+            raise McpToolError(
+                "inputs_not_accepted", "inputs are not accepted here: a person approves a card that asks for input in Studio")
         ctx = current_ctx()
         await tenant_run(ctx, run_id)
         rid = uid(run_id, "run_id")
         if kind == "tool":
-            body = _model(ToolApprovalDecision, comment=comment)
+            body = _model(ToolApprovalDecision, comment=comment, card_hash=card_hash)
             return await call_service(
                 ctx, approvals(ctx), lambda s: s.decide_tool(
                     ctx.tenant_id, ctx.actor.user_id, rid, key, "approved" if decision == "approve" else "denied",
-                    body.comment))
+                    body.comment, body.card_hash))
         if resume_data is not None:
             guard_json(resume_data, "resume_data", max_bytes=32 * 1024)
             refuse_masked(resume_data=resume_data)

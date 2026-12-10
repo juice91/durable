@@ -13,7 +13,7 @@ def test_builtin_tool_declarations_expose_stable_input_schemas() -> None:
         "kb.source.sync", "workflow.run.wait", "workflow.run.result", "http.request", "http.request_unsafe",
         "workflow.return",
         "feed.parse", "json.query", "workflow.history", "html.extract", "text.check", "atproto.richtext", "clock.sleep", "workflows.manage",
-        "ui.suggest_replies",
+        "ui.suggest_replies", "operations.propose",
     ]
     assert TOOL_DECLARATIONS["clock.now"].input_json_schema() == {
         "additionalProperties": False,

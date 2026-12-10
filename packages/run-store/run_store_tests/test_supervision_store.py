@@ -72,3 +72,13 @@ def test_what_a_card_showed_never_changes(store, test_tenant):
     second = Assessment("publish", "args", "other", False, (), "Changed.")
     assert store.record_assessment(test_tenant, "r1", "c1", second) == first
     assert store.assessment("another-tenant", "r1", "c1") is None
+
+
+def test_a_voided_assessment_matches_no_subject(store, test_tenant):
+    store.record_assessment(test_tenant, "r1", "c1", Assessment("publish", "args", "subject", True, ("why",), "Publish it."))
+    store.void_assessment("another-tenant", "r1", "c1")  # not its tenant's: nothing changes
+    assert store.assessment(test_tenant, "r1", "c1").subject_hash == "subject"
+    store.void_assessment(test_tenant, "r1", "c1")
+    kept = store.assessment(test_tenant, "r1", "c1")
+    assert kept.subject_hash == "void" and (kept.args_hash, kept.reasons) == ("args", ("why",))
+    store.void_assessment(test_tenant, "r1", "no-such-call")  # nothing to void is not an error

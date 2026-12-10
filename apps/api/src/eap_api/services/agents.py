@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from sqlalchemy import func
@@ -44,7 +45,9 @@ from eap_run_store.agent_checks import (  # noqa: F401 - re-exported: the API's 
 from eap_run_store import AuditEntry, AuditStore
 from eap_run_store.agents import bot_agent_ids
 from eap_run_store.audit import add_audit
-from eap_run_store.definitions import Published, publish_agent, restore_agent_version, set_agent_archived
+from eap_run_store.definitions import (
+    Published, binding_hash, publish_agent, referencing_workflows, restore_agent_version, set_agent_archived,
+)
 from eap_run_store.revisions import RevisionMismatch, bump_row
 from eap_schemas import AgentSpec
 from eap_schemas.architect import BUILTIN_ONLY_TOOL_PREFIXES
@@ -214,6 +217,21 @@ def _compare_side(db: Session, agent: AgentModel, side: int | str) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class PublishView:
+    """What an operation card about publishing an agent's draft depends on, read together: the agent, its draft and its
+    latest version. `binding` is `definitions.binding_hash(draft)`: the hash a publish of this draft is held to."""
+
+    name: str
+    archived: bool
+    revision: int
+    draft: dict[str, Any] | None
+    latest_version: int | None
+    latest_spec: dict[str, Any] | None
+    unchanged: bool  # there is no draft, or it is the latest version
+    binding: str | None
+
+
 @plain_refusals
 class AgentService(AccessBound):
     """Agents and their versions. Reads return the API shapes; writes return `(shape, revision)` for the ETag."""
@@ -376,11 +394,12 @@ class AgentService(AccessBound):
 
     def publish_in(
         self, conn: Connection, tenant_id: str, user_id: str, agent_id: str, *, created_via: str,
-        tool_calling: Any = None,
+        tool_calling: Any = None, run_id: str | None = None, reason: str | None = None,
     ) -> tuple[Published, PublishGrants | None]:
         """The agent publish as part of a larger one (a workflow publishing its draft agents): the same checks as
         `publish`, in the caller's transaction `conn`, which this service's session must be in. Writes the version
-        and its audit row; the caller commits, then applies the returned grants."""
+        and its audit row (`run_id` and `reason`: the run that published and the approval behind it); the caller commits,
+        then applies the returned grants."""
         plan = self.require_publishable(tenant_id, agent_id)
         result = publish_agent(
             conn, tenant_id, str(agent_id), created_by=user_id, created_via=created_via, tool_calling=tool_calling,
@@ -390,24 +409,63 @@ class AgentService(AccessBound):
             add_audit(conn, AuditEntry(
                 tenant_id=tenant_id, actor_kind=principal.kind, actor_subject=principal.subject,
                 on_behalf_of=principal.on_behalf_of, action=AUDIT_PUBLISH, outcome="success",
-                resource_kind="agents", resource_id=str(agent_id), detail={"name": created_via},
+                resource_kind="agents", resource_id=str(agent_id), run_id=run_id,
+                detail={"name": created_via, **({"reason": reason} if reason else {})},
             ))
         return result, plan
 
-    def publish(self, tenant_id: str, user_id: str, agent_id: uuid.UUID) -> tuple[dict, int]:
+    def publish(
+        self, tenant_id: str, user_id: str, agent_id: uuid.UUID, *, expected_draft_hash: str | None = None,
+        created_via: str | None = None,
+    ) -> tuple[dict, int]:
         """Publish the draft as a new version: the version and `warnings` (publish-time advice that does not
-        block). The work is eap_run_store.definitions.publish_agent, shared with the Architect's publish tool."""
+        block). The work is eap_run_store.definitions.publish_agent, shared with the Architect's publish tool.
+        `expected_draft_hash` (`definitions.binding_hash`): only the draft an approval card showed; another is
+        refused, 409 `changed_since_approval`. `created_via`: what made the version when it was not a person at
+        the keyboard (an operation card approved for a Bot's run)."""
         plan = self.require_publishable(tenant_id, agent_id)
         grants = self._grants()
         tool_calling = model_discovery.tool_calling_reports()
         result = self._run_definition_op(
             lambda conn: publish_agent(
-                conn, tenant_id, str(agent_id), created_by=user_id,
+                conn, tenant_id, str(agent_id), created_by=user_id, created_via=created_via,
                 after_lock=lambda: _latest_version(self.db, str(agent_id)), tool_calling=tool_calling,
+                expected_drafts=None if expected_draft_hash is None else {str(agent_id): expected_draft_hash},
             )
         )
         grants.apply(plan, f"published version {result.version['version']}")
         return {**version_dict_to_response(result.version), "warnings": result.warnings}, result.revision
+
+    def publish_view(self, tenant_id: str, agent_id: uuid.UUID) -> PublishView:
+        """The agent's draft against its latest version, for a card about publishing it (`read`; 404 unknown)."""
+        self._require("read", agent_id)
+        agent = self.tenant_agent(tenant_id, agent_id)
+        latest = _latest_version(self.db, str(agent.id))
+        draft = agent.draft_spec if isinstance(agent.draft_spec, dict) else None
+        unchanged = draft is None or (latest is not None and draft_hash(draft) == latest.spec_hash)
+        return PublishView(
+            name=agent.name, archived=bool(agent.archived), revision=agent.revision, draft=draft,
+            latest_version=None if latest is None else latest.version, latest_spec=None if latest is None else latest.spec,
+            unchanged=unchanged, binding=None if draft is None else binding_hash(draft),
+        )
+
+    def publish_preview(self, tenant_id: str, agent_id: uuid.UUID) -> list[str]:
+        """The advice publishing the draft would give (`warnings`), found by publishing it in this session's transaction
+        and rolling back: nothing is kept. A draft the platform would refuse raises that refusal, as the publish would.
+        Needs `read` (what an operation card says), not `publish`."""
+        self._require("read", agent_id)
+        tool_calling = model_discovery.tool_calling_reports()
+        try:
+            result = publish_agent(
+                self.db.connection(), tenant_id, str(agent_id), created_by="preview", tool_calling=tool_calling)
+        finally:
+            self.db.rollback()
+        return [str(w.get("message") or w.get("code") or "") for w in result.warnings]
+
+    def referencing_workflow_count(self, tenant_id: str, agent_id: uuid.UUID) -> int:
+        """How many of the tenant's workflows have a published version that runs this agent (`read` on the agent)."""
+        self._require("read", agent_id)
+        return len(referencing_workflows(self.db.connection(), tenant_id, agent_id))
 
     def restore(
         self, tenant_id: str, user_id: str, agent_id: uuid.UUID, version_num: int, discard_draft: bool

@@ -20,7 +20,9 @@ class DevLoopbackProvider:
     kinds = frozenset({"user"})
     # A developer's shell, not a person: no personal API keys. Dev mode lets it try connected accounts through
     # `EXTRA_DEV_BEARER`, not through this declaration.
-    sign_in_declaration = SignInDeclaration(display_name="Loopback dev", sign_in_label="Dev bearer (SSH loopback)")
+    sign_in_declaration = SignInDeclaration(
+        display_name="Loopback dev", sign_in_label="Dev bearer (SSH loopback)", interactive=True,  # the developer is the person
+    )
 
     def __init__(self, env: Mapping[str, str]) -> None:
         self._extra_peers = {p.strip() for p in env.get("EAP_IAM_DEVLOOPBACK_EXTRA_PEERS", "").split(",") if p.strip()}

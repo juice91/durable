@@ -9,6 +9,8 @@ Plan: an internal design note (D2-D5, D7, D9, D13, D16, D18 and "### AGUI.6").
   accepts other `context` entries (what a client should send).
 - `GET  /api/v1/ag-ui/agents/{agent_id}/threads/{threadId}`: the thread's messages as AG-UI
   messages (history loading) and its turns, with the AG-UI runId of an unfinished turn.
+- `POST /api/v1/ag-ui/agents/{agent_id}/threads/{threadId}/messages`: add messages to a thread without
+  running the agent (what happened elsewhere, e.g. a voice call): same authorisation as a run (`ag_ui.append`).
 - `GET  /api/v1/ag-ui/agents/{agent_id}/threads/{threadId}/runs/{runId}/stream`: attach to a
   recorded run, from the start or after `Last-Event-ID: {runId}:{seq}` (or `?after=<seq>`).
 
@@ -81,6 +83,7 @@ from starlette.concurrency import run_in_threadpool
 from eap_observability import log_failure
 
 from eap_api.deps import get_delta_source, get_stream_limiter, get_wake_source
+from eap_api.ag_ui.append import AppendInput, derive_append_run_id, parse_append
 from eap_api.ag_ui.frames import (
     KEEP_ALIVE,
     custom_frame,
@@ -173,6 +176,7 @@ log = logging.getLogger("eap_api")
 PREVIOUS_TURN_WAIT_ENV = "EAP_AGUI_PREVIOUS_TURN_WAIT_S"
 DEFAULT_PREVIOUS_TURN_WAIT_S = 120.0
 DEFAULT_KEY_RECHECK_S = 60.0
+APPEND_RETRY_AFTER_S = 5
 STREAM_LIMIT_DETAIL = "Concurrent SSE stream limit reached; retry after another stream closes"
 SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -463,6 +467,29 @@ def _without_users(body: dict[str, Any], messages: list[Any], drop: set[str]) ->
     return parse_run_agent_input({**body, "messages": kept})
 
 
+def _without_appended(body: Any, mapped: AgUiInput, appended: tuple[set[str], set[str]]) -> tuple[Any, AgUiInput]:
+    """The request without what an append already gave the thread (its user messages and the tool results it
+    carried): a client that re-sends its history must not run them. Unlike a run's message, an appended one is never
+    regenerated; a request with nothing else is 422 `no_new_input`."""
+    user_ids, call_ids = appended
+    sent_calls = {r.tool_call_id for r in mapped.tool_results}
+    if not (user_ids & set(mapped.input_message_ids) or call_ids & sent_calls):
+        return body, mapped
+    kept = [
+        m
+        for m in body["messages"]
+        if not (
+            isinstance(m, dict)
+            and (
+                (m.get("role") == "user" and isinstance(m.get("id"), str) and m["id"] in user_ids)
+                or (m.get("role") == "tool" and isinstance(m.get("toolCallId"), str) and m["toolCallId"] in call_ids)
+            )
+        )
+    ]
+    body = {**body, "messages": kept}
+    return body, parse_run_agent_input(body)
+
+
 def _deduped(body: Any, mapped: AgUiInput, recorded_runs: list[tuple[str, ...]]) -> AgUiInput:
     """The input without the tail's user messages already recorded for this thread (AGUI.5
     review M1): after a lost stream, a plain client's next message re-sends the previous user
@@ -637,9 +664,10 @@ def _prepare_post(
         # record it now, first writer wins, then treat the runId as known.
         thread = resolve_agent_thread(c.svc, c.tenant_id, c.agent_id, mapped.thread_id)
         seen = c.svc.thread_message_ids(c.tenant_id, c.agent_id, mapped.thread_id)
+        unsent, new = _without_appended(body, mapped, c.svc.appended_inputs(c.tenant_id, thread.conversation_id))
         c.svc.require_own_turn(
             c.tenant_id, native_run_id, agent_id=c.agent_id, conversation_id=thread.conversation_id,
-            input_text=_deduped(body, mapped, seen).input_text,
+            input_text=_deduped(unsent, new, seen).input_text,
         )
         record = c.svc.adopt_turn(
             c.tenant_id, key, run_id=native_run_id, fingerprint=fp, input_message_ids=mapped.input_message_ids
@@ -666,7 +694,10 @@ def _prepare_post(
         # A new runId: validate everything before anything is written.
         thread = resolve_agent_thread(c.svc, c.tenant_id, c.agent_id, mapped.thread_id)
         seen = c.svc.thread_message_ids(c.tenant_id, c.agent_id, mapped.thread_id)
-        effective = _deduped(body, mapped, seen)
+        unsent, new_input = _without_appended(
+            body, mapped, c.svc.appended_inputs(c.tenant_id, thread.conversation_id)
+        )
+        effective = _deduped(unsent, new_input, seen)
         options = locked.new_turn_options(
             version=effective.options.version,
             request_context=effective.options.request_context,
@@ -985,6 +1016,68 @@ async def get_thread(
     thread_id = _path_id(thread_id, "Thread not found")
     c = _ctx(svc, principal, agent)
     return JSONResponse(content=await run_in_threadpool(_thread_json, c, thread_id))
+
+
+def _append(c: _Ctx, thread_id: str, new: AppendInput) -> bool:
+    """Resolve the thread as a run does (D3), then add the messages. True when they were added now."""
+    c.svc.require_agent(c.tenant_id, c.agent_id)
+    thread = resolve_agent_thread(c.svc, c.tenant_id, c.agent_id, thread_key(thread_id))
+    resource_id = None
+    if thread.conversation is not None:
+        if c.own_threads is not None:
+            c.svc.require_own_thread(c.own_threads, c.tenant_id, thread.conversation_id)
+        check_thread_resource(thread.conversation, new.options)
+    else:
+        resource_id = thread_resource_id(
+            new.options,
+            user_id=c.principal.user_id if not c.principal.is_api_key else None,
+            api_key_id=c.principal.key_id if c.principal.is_api_key else None,
+        )
+    return c.svc.append_messages(
+        c.tenant_id, c.agent_id, conversation_id=thread.conversation_id, exists=thread.exists,
+        external_thread_id=thread.external_thread_id, resource_id=resource_id,
+        run_id=derive_append_run_id(c.tenant_id, c.agent_id, thread.conversation_id, new.append_id),
+        append_id=new.append_id, source=new.source, fingerprint=new.fingerprint(), messages=new.messages,
+        tool_results=new.tool_results,
+    )
+
+
+@router.post(
+    "/agents/{agent_id}/threads/{thread_id}/messages",
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        200: {"description": "this appendId with this body was already added"}, 403: {"model": ErrorDetail},
+        409: {"model": ErrorDetail}, 413: {"model": ErrorDetail}, 422: {"model": ErrorDetail},
+    },
+)
+async def append_messages(
+    agent_id: str, thread_id: str, request: Request, principal: AgUiPrincipalDep, svc: AgUiServiceDep
+) -> JSONResponse:
+    """Add messages to a thread without running the agent: `{appendId, source, messages, resourceId?}` ->
+    `{appendId, messages: <count>}` (201; 200 for a retry). 409 with `Retry-After` while the latest turn is queued,
+    running or waiting for an approval."""
+    agent = _agent_id_or_404(principal, agent_id)
+    own_threads = await require_converse_access(request, svc.engine, principal, agent)
+    body = await _checked_json_body(request)
+    thread_id = _path_id(thread_id, "Thread not found")
+    new = parse_append(body)
+    await run_in_threadpool(
+        check_principal_options, new.options, build_access(request.app, principal), "agent", agent
+    )
+    c = replace(_ctx(svc, principal, agent), own_threads=own_threads)
+    try:
+        added = await run_in_threadpool(_append, c, thread_id, new)
+    except TurnBusy:
+        msg = "the thread's latest turn has not finished; send this again once it has"
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=[{"loc": ["body"], "msg": msg, "type": "turn_in_progress"}],
+            headers={"Retry-After": str(APPEND_RETRY_AFTER_S)},
+        ) from None
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED if added else status.HTTP_200_OK,
+        content={"appendId": new.append_id, "messages": len(new.messages) + len(new.tool_results)},
+    )
 
 
 def _prepare_attach(c: _Ctx, thread_id: str, run_id: str, last_event_id: str | None) -> _Prepared:

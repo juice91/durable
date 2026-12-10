@@ -25,6 +25,13 @@ The built-in Architect installs catalog entries, connects remote servers by `htt
 stops or restarts servers, each only after a person approves the card. Headers and secret variables are
 `secret:<name>` references. See [The Architect](architect.md#mcp-servers).
 
+## A Bot can propose a server
+
+A Bot with the `operations.propose` tool can propose `mcp_server.connect` or `mcp_server.install` as a card (tier 3). It names
+the URL or the catalog entry and the header names or variables; the person it acts for picks a stored secret for each header,
+types the value of each secret variable into a masked field, and types the server's name to confirm. No credential passes
+through the Bot. See [Operations as cards](agents/operations.md).
+
 ## Test starts a stopped server
 
 The **Test connection** button (`POST /mcp-servers/{id}/test`) starts a stopped managed server and waits for it, up to

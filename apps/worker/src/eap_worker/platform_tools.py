@@ -994,6 +994,30 @@ def secrets_request_summary(args: dict[str, Any]) -> str:
     return f"Store a secret named '{args.get('name')}' for: {args.get('purpose')}"
 
 
+REPLACES_SECRET_SENTENCE = "This replaces the existing secret '{name}': what uses it gets the new value."
+
+
+def secrets_request_card(engine: Any, tenant_id: str, args: dict[str, Any]) -> dict[str, Any] | None:
+    """What the approval card of a `secrets.request` call adds to its waiting event (blocking: read it in the approval's
+    begin step, which records it): `secret` `{name, exists}`, the fact the card is bound to (a secret that appears
+    between the card and its approval makes the approval ask again), and, when the name is taken, the summary saying
+    the approval replaces the existing secret. Names and facts only, never a value. None for a call that names no
+    valid secret."""
+    from eap_run_store.secrets import SecretStore
+    from eap_schemas.secrets import is_secret_name
+
+    name = args.get("name")
+    if not isinstance(name, str) or not is_secret_name(name):
+        return None
+    exists = SecretStore(engine, None).meta(tenant_id, name) is not None
+    card: dict[str, Any] = {"secret": {"name": name, "exists": exists}}
+    if exists:
+        base = secrets_request_summary(args).rstrip()
+        base += "" if base.endswith((".", "!", "?")) else "."
+        card["summary"] = f"{base} {REPLACES_SECRET_SENTENCE.format(name=name)}"
+    return card
+
+
 async def secrets_request(ctx: RunContext[RunDeps], name: str, purpose: str) -> dict[str, Any]:
     """Ask the person for a credential. The call is always gated: the person types the value into a
     masked card (Studio stores it, write-only) and approves; the tool then only checks that the secret
@@ -1025,6 +1049,9 @@ def register_platform_tools(registry: ToolRegistry) -> None:
     from eap_worker.workflow_management import register_workflow_management_tools
 
     register_workflow_management_tools(registry)
+    from eap_worker.operations_tools import register_operations_tools
+
+    register_operations_tools(registry)
     from eap_worker.architect_tools import register_architect_tools
 
     register_architect_tools(registry)

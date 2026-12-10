@@ -26,6 +26,8 @@ export interface AgentEditorStepper {
 }
 
 interface AgentEditorProps {
+  /** The saved agent's id (edit mode). Steps that act on the stored agent, not the draft (Scorers), need it. */
+  agentId?: string;
   /** The caller may not change the agent: the fields are shown, disabled, and there is no submit. */
   readOnly?: boolean;
   initialData?: AgentSpec;
@@ -54,7 +56,7 @@ const NO_LOCATIONS: readonly (readonly (string | number)[])[] = [];
  * (`stepper/registry.ts`) with it. Every step stays mounted; under the stepper only the active one
  * is shown, so a step's own state (loaded MCP tools, an open picker) survives switching steps.
  */
-export function AgentEditor({ initialData, onSubmit, submitLabel, onDirtyChange, serverError = null, serverErrorLocations = NO_LOCATIONS, stepper, steps = EDITOR_STEPS, readOnly = false }: AgentEditorProps) {
+export function AgentEditor({ agentId, initialData, onSubmit, submitLabel, onDirtyChange, serverError = null, serverErrorLocations = NO_LOCATIONS, stepper, steps = EDITOR_STEPS, readOnly = false }: AgentEditorProps) {
   const [draft, setDraft] = useState<EditorDraft>(() => draftFromSpec(initialData));
   const [submitting, setSubmitting] = useState(false);
   const instructionsRef = useRef<HTMLTextAreaElement>(null);
@@ -87,7 +89,7 @@ export function AgentEditor({ initialData, onSubmit, submitLabel, onDirtyChange,
       return { ...current, instructions: current.instructions.slice(0, start) + token + current.instructions.slice(end) };
     });
   }, []);
-  const services = useMemo<StepServices>(() => ({ instructionsRef, insertPlaceholder }), [insertPlaceholder]);
+  const services = useMemo<StepServices>(() => ({ instructionsRef, insertPlaceholder, agentId, readOnly }), [insertPlaceholder, agentId, readOnly]);
 
   const errors = useMemo(() => ({ serverError, target: serverError ? errorTarget(serverError) : null }), [serverError]);
   const errorStep = stepForError(serverError, steps, serverErrorLocations);

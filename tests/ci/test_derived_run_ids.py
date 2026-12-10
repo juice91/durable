@@ -51,7 +51,7 @@ DERIVATIONS: dict[str, bool] = {
 PRODUCERS = (
     "_derived", "derive_agent_run_id", "derive_workflow_run_id", "run_id_for", "eval_child_run_id", "tool_run_id",
     "follow_up_turn_run_id", "agent_tool_child_run_id", "child_run_id", "subscription_turn_run_id",
-    "scoped_child_run_id", "workflow_tool_child_run_id",
+    "scoped_child_run_id", "workflow_tool_child_run_id", "derive_append_run_id",
 )
 
 Check = tuple[str, str]  # (the function that adopts, a text its source must contain)
@@ -64,6 +64,10 @@ CALLERS: dict[tuple[str, str], Check | None] = {
     ("_derived", f"{API}/ag_ui/input.py::derive_conversation_id"): None,  # a conversation id
     ("derive_agent_run_id", f"{API}/routes/ag_ui.py::_prepare_post"): (
         f"{API}/routes/ag_ui.py::_prepare_post", "require_own_turn("),
+    ("_derived", f"{API}/ag_ui/append.py::derive_append_run_id"): None,  # a wrapper, itself a producer
+    # The turn of an AG-UI append: a row found under the id is a retry only with the same request in the same thread.
+    ("derive_append_run_id", f"{API}/routes/ag_ui.py::_append"): (
+        f"{STORE}/store.py::RunStore.append_messages", 'stored.get("fingerprint") != write.fingerprint'),
     ("derive_workflow_run_id", f"{API}/routes/ag_ui_workflows.py::_prepare_post"): (
         f"{API}/routes/ag_ui_workflows.py::_prepare_post", "require_thread_run("),
     ("derive_workflow_run_id", f"{API}/routes/ag_ui_workflows.py::_thread_json"): None,  # the thread GET

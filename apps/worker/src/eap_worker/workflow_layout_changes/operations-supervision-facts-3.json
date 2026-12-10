@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "the supervision-facts block is model input appended to instructions at run time and stripped from stored history: its operations list is shortened and two sentences about input cards are added; no step is added, removed or reordered"
+}

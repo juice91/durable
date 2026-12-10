@@ -442,6 +442,7 @@ from eap_worker.agent_messages import AgentQuestionsCapability, deliver_inbox
 from eap_worker.agent_tools import AgentToolsCapability, agent_toolset_for_run
 from eap_worker.workflow_tools import WorkflowToolsCapability, workflow_toolset_for_run
 from eap_worker.control_bridge import control_toolset_for_run
+from eap_worker.operations_tools import operations_toolset_for_run
 from eap_worker.workflow_management import ArchitectHandoffCapability, management_toolset_for_run
 from eap_worker.platform_tools import (
     RetrieveNumbering,
@@ -563,9 +564,11 @@ async def _toolset_for_run(ctx: RunContext[WorkerDeps]) -> AbstractToolset[Any]:
     workflows = workflow_toolset_for_run(spec)
     # Workflow management (`workflows.manage`): the `workflows__*` tools over the API, as the run's principal.
     management = management_toolset_for_run(spec)
-    if all(t is None for t in (mcp, platform, client, control, agents, workflows, management)):
+    # Operations as cards (`operations.propose`): `operations__find` over the API; `operations__propose` is a registry tool.
+    operations = operations_toolset_for_run(spec)
+    if all(t is None for t in (mcp, platform, client, control, agents, workflows, management, operations)):
         return builtin
-    return RunToolset(builtin, mcp, platform, client, control, agents, workflows, management)
+    return RunToolset(builtin, mcp, platform, client, control, agents, workflows, management, operations)
 
 
 def _text_of(event: Any) -> str | None:

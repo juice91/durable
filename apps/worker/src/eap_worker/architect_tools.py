@@ -61,12 +61,14 @@ from sqlalchemy.sql.expression import Insert, Select, Update
 
 from eap_run_store import RevisionMismatch, ScheduleNameConflict, ScheduleStore, definitions
 from eap_run_store.agent_checks import PublishProblem, model_setting_problems, publish_problems
+from eap_run_store.definitions import CHANGED_SINCE_APPROVAL
 from eap_run_store.definition_errors import DefinitionConflict, DefinitionError, DefinitionUnavailable
 from eap_run_store.definition_tables import BY_KIND
 from eap_run_store.mcp_publish import McpListings
 from eap_runtime import RunDeps, ToolRegistry, run_side_effect
 from eap_schemas.secrets import SecretArguments
 from eap_secrets.redaction import MASK_IN_INPUT, mask_in_input
+from eap_worker.card_binding import UNBOUND_CARD_MESSAGE, approved_binding
 from eap_worker.guarded_call import agent_call_key
 from eap_worker.resource_links import link_created
 from eap_schemas import AgentSpec, reserved_tool_name_conflicts
@@ -876,13 +878,17 @@ def _published(slug: str, result: definitions.Published) -> dict[str, Any]:
     }
 
 
-def publish_agent_sync(engine: Engine, tenant_id: str, id: str, run_id: str | None = None) -> dict[str, Any]:
+def publish_agent_sync(
+    engine: Engine, tenant_id: str, id: str, run_id: str | None = None, approved_drafts: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """Publish the agent's draft. `approved_drafts`: the drafts the approval card showed (its `binding`); another
+    draft is refused with `changed_since_approval` and nothing is published. None: no card to hold it to."""
     tool_calling = tool_calling_reports()  # before the transaction: no provider is asked while a row is locked
 
     def op(conn: Connection, row: Any) -> dict[str, Any]:
         result = definitions.publish_agent(
             conn, tenant_id, str(row["id"]), created_by=ARCHITECT_ACTOR, created_via=_via(run_id),
-            tool_calling=tool_calling,
+            tool_calling=tool_calling, expected_drafts=approved_drafts,
         )
         return _published(id, result)
 
@@ -953,8 +959,11 @@ def _workflow_listings(engine: Engine, tenant_id: str, slug: Any, version: int |
 
 
 def publish_workflow_sync(
-    engine: Engine, tenant_id: str, id: str, run_id: str | None = None, publish_agents: bool = False
+    engine: Engine, tenant_id: str, id: str, run_id: str | None = None, publish_agents: bool = False,
+    approved_drafts: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    """Publish the workflow's draft (with `publish_agents`, the agent drafts it runs). `approved_drafts`: as
+    `publish_agent_sync`, for the workflow and every agent draft published with it."""
     tool_calling = tool_calling_reports() if publish_agents else None  # before the transaction
     listings = _workflow_listings(engine, tenant_id, id)
     slugs: dict[str, str] = {}
@@ -963,7 +972,7 @@ def publish_workflow_sync(
         result = definitions.publish_workflow(
             conn, tenant_id, str(row["id"]), created_by=ARCHITECT_ACTOR, created_via=_via(run_id),
             publish_agent=_agent_publisher(tenant_id, tool_calling, slugs) if publish_agents else None,
-            mcp_listings=listings,
+            mcp_listings=listings, expected_drafts=approved_drafts,
         )
         published = _published(id, result)
         if publish_agents:
@@ -1176,8 +1185,10 @@ def set_workflow_schedule_sync(
 # ---- async entry points (what the tests and the registered tools call)
 
 
-async def publish_agent(engine: Engine, tenant_id: str, id: str, *, run_id: str | None = None) -> dict[str, Any]:
-    return await asyncio.to_thread(publish_agent_sync, engine, tenant_id, id, run_id)
+async def publish_agent(
+    engine: Engine, tenant_id: str, id: str, *, run_id: str | None = None, approved_drafts: dict[str, str] | None = None
+) -> dict[str, Any]:
+    return await asyncio.to_thread(publish_agent_sync, engine, tenant_id, id, run_id, approved_drafts)
 
 
 async def restore_agent_version(
@@ -1191,9 +1202,10 @@ async def archive_agent(engine: Engine, tenant_id: str, id: str, *, run_id: str 
 
 
 async def publish_workflow(
-    engine: Engine, tenant_id: str, id: str, *, publish_agents: bool = False, run_id: str | None = None
+    engine: Engine, tenant_id: str, id: str, *, publish_agents: bool = False, run_id: str | None = None,
+    approved_drafts: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    return await asyncio.to_thread(publish_workflow_sync, engine, tenant_id, id, run_id, publish_agents)
+    return await asyncio.to_thread(publish_workflow_sync, engine, tenant_id, id, run_id, publish_agents, approved_drafts)
 
 
 async def restore_workflow_version(
@@ -1313,6 +1325,7 @@ def approval_preflight(engine: Engine, tenant_id: str, tool_id: str, args: dict[
     label = "agent" if kind is AGENTS else "workflow"
     facts: list[str] = []
     refusals: list[tuple[str, str, str | None]] = []  # (code, message, fix) of what the real call would meet
+    binding: dict[str, str] = {}  # a publish card: the drafts these facts were read from
     agent_publish = kind is AGENTS and ("publish" in tool_id or "restore" in tool_id)
     tool_calling = {"tool_calling": tool_calling_reports()} if agent_publish else {}  # not under the dry run's lock
     with_agents = tool_id == "architect.publish_workflow" and bool(args.get("publish_agents"))
@@ -1333,6 +1346,9 @@ def approval_preflight(engine: Engine, tenant_id: str, tool_id: str, args: dict[
         try:
             if tool_id.endswith("publish_agent") or tool_id.endswith("publish_workflow"):
                 fn = definitions.publish_agent if kind is AGENTS else definitions.publish_workflow
+                # Before the dry publish, which would publish the agent drafts too: the rows are locked from here to the
+                # rollback, so these drafts are the ones the facts below are read from.
+                binding.update(definitions.draft_binding(conn, tenant_id, label, row_id, with_agents=with_agents, lock=True))
                 extra = {**tool_calling, **listed}
                 if with_agents:
                     extra["publish_agent"] = _agent_publisher(tenant_id, agent_reports, {})
@@ -1394,7 +1410,7 @@ def approval_preflight(engine: Engine, tenant_id: str, tool_id: str, args: dict[
         log.warning("architect approval summary failed tool=%s", tool_id, exc_info=True)
         return Preflight(base)
     summary = " ".join([base, *facts])
-    return refused(summary, *refusals[0]) if refusals else Preflight(summary)
+    return refused(summary, *refusals[0]) if refusals else Preflight(summary, binding=binding or None)
 
 
 # ------------------------------------------------------------------------------------- registry
@@ -1635,8 +1651,17 @@ async def _gated(
         raise ValueError("tool_call_id is required for the Architect's gated tools")
     key = agent_call_key(ctx, f"architect:{ctx.deps.run_id}:{ctx.tool_call_id}", "architect")
     tenant_id, run_id = ctx.deps.tenant_id, str(ctx.deps.run_id)
+    tool_call_id = ctx.tool_call_id
 
     def call() -> dict[str, Any]:
+        if publish_card:
+            # A publish publishes the drafts its card showed, and only those (eap_worker.card_binding).
+            from eap_worker.runtime import get_runtime
+
+            bound = approved_binding(get_runtime().event_log, tenant_id, run_id, tool_call_id)
+            if bound is None:
+                return error(CHANGED_SINCE_APPROVAL, UNBOUND_CARD_MESSAGE)
+            return fn(_engine(), tenant_id, *args, run_id=run_id, approved_drafts=bound, **kwargs)
         return fn(_engine(), tenant_id, *args, run_id=run_id, **kwargs)
 
     result, performed = await asyncio.to_thread(run_side_effect, ctx.deps.side_effects, key, call)

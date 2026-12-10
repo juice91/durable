@@ -262,7 +262,21 @@ export type ThreadTurn = {
   input: string;
   events: RunEvent[];
   partials?: PartialTextMap;
+  /** Messages added to the conversation without a run (the AG-UI append, e.g. a voice call). */
+  appended?: { source: string; messages: { id: string; role: "user" | "assistant"; content: string }[] } | null;
 };
+
+function appendedMessage(message: { id: string; role: "user" | "assistant"; content: string }): ThreadMessage {
+  // The caller's id, without the run prefix: no turn footer goes under it.
+  const base = { id: message.id, createdAt: new Date(), content: [{ type: "text" as const, text: message.content }] };
+  if (message.role === "user") return { ...base, role: "user", attachments: [], metadata: { custom: {} } };
+  return {
+    ...base,
+    role: "assistant",
+    status: { type: "complete", reason: "stop" },
+    metadata: { custom: {}, unstable_annotations: [], unstable_data: [], unstable_state: null, steps: [] },
+  };
+}
 
 // Convert a conversation's turns, in order, to one assistant-ui thread. A turn whose run_started event
 // has not arrived yet shows its input as the user message, so a sent message appears at once.
@@ -270,6 +284,10 @@ export function conversationToThread(turns: ThreadTurn[]): { messages: ThreadMes
   const messages: ThreadMessage[] = [];
   for (const turn of turns) {
     const prefix = `${turn.runId}:`;
+    if (turn.appended) {
+      messages.push(...turn.appended.messages.map(appendedMessage));
+      continue;
+    }
     if (!turn.events.some((event) => event.type === "run_started")) {
       messages.push({
         id: `${prefix}user-pending`,

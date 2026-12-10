@@ -152,6 +152,20 @@ def test_a_user_with_edit_may_use_the_option(signed_in, options):
 
 
 @requires_pg
+def test_a_user_without_edit_appends_on_their_own_resource_only(signed_in):
+    """`POST .../threads/{id}/messages` chooses the resource as a run does."""
+    signed_in.use(NoEdit())
+    url = f"/api/v1/ag-ui/agents/{signed_in.agent}/threads/t1/messages"
+    payload = {"appendId": "a1", "source": "voice", "messages": [{"id": "m1", "role": "user", "content": "hello"}]}
+    refused = signed_in.client.post(url, json={**payload, "resourceId": "zitadel:someone-else"}, headers=signed_in.me)
+    assert refused.status_code == 403 and refused.json()["detail"][0]["type"] == "resource_not_allowed", refused.text
+    assert runs_of(signed_in.app, signed_in.tenant) == [] and resource_of(signed_in) == []
+    added = signed_in.client.post(url, json=payload, headers=signed_in.me)
+    assert added.status_code == 201, added.text
+    assert resource_of(signed_in) == [ME]
+
+
+@requires_pg
 def test_request_context_of_a_user_is_validated_against_the_context_fields(signed_in):
     signed_in.use(NoEdit())
     for context in ({"items": "three"}, {"unknown": 1}):

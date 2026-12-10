@@ -242,7 +242,7 @@ def _card(w: World, user: str, workflow_id: str, monkeypatch, *, roles: set[str]
            "deadline": None, "decided_at": None, "decision": None, "decided_by": None, "run_status": "waiting"}
     woken: list[str] = []
     monkeypatch.setattr(module, "decide_approval", lambda *a, **k: woken.append(k["decision"]) or SimpleNamespace(
-        outcome="created", notified=True, waiting=True, recorded_decision=lambda: None))
+        outcome="created", notified=True, waiting=True, operation=None, recorded_decision=lambda: None))
     store = SimpleNamespace(get=lambda *a: row, run_target=lambda *a: (None, workflow_id))
     events = SimpleNamespace(get_event=lambda *a: None)
     principal = Principal(tenant_id=w.tenant, kind="user", subject=user, provider="t", roles=frozenset(roles))

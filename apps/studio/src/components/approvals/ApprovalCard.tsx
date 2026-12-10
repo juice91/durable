@@ -6,13 +6,17 @@ import { CopyableText } from "@/components/ui/CopyableText";
 import React, { useEffect, useRef, useState } from "react";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { ApiError } from "@/lib/api";
-import { announceToolDecided, decideToolApproval, MAX_TOOL_APPROVAL_COMMENT, parseAgentQuestion, parseSecretRequest, noteApprovalDecided, refreshPendingApprovals, type AskedBy } from "@/lib/approvals";
+import { announceToolDecided, cardRefusalMessage, decideToolApproval, getApproval, isOperationTool, MAX_TOOL_APPROVAL_COMMENT, parseAgentQuestion, parseOperationCard, parseSecretRequest, noteApprovalDecided, refreshPendingApprovals, type AskedBy, type OperationCardData } from "@/lib/approvals";
 import { TraceLink } from "@/components/traces/TraceLink";
 import { parseTags, putSecret } from "@/lib/secrets";
 import { decideApproval, MAX_APPROVAL_COMMENT, resumeStep } from "@/lib/workflows";
 import { JsonSchemaForm } from "@/components/tools/JsonSchemaForm";
 import { ProvenanceFooter } from "@/components/architect/ProvenanceFooter";
 import { isPublishTool, PublishGrantsLine } from "./PublishGrantsLine";
+import { cardBlocksApproval, OperationCard } from "./OperationCard";
+import { OperationInputs, type OperationInputsHandle } from "./OperationInputs";
+import Link from "next/link";
+import { routes } from "@/lib/routes";
 import { serverFieldErrors, validateAgainstSchema } from "@/lib/schemaValidation";
 import { deadlineSentence } from "@/lib/approvalDeadline";
 import { approvalRefusal, refusalComment, refusalText, type ApprovalRefusal } from "@/lib/approvalRefusal";
@@ -29,7 +33,7 @@ export const TOOL_NOT_WAITING_MESSAGE =
   "This tool call is no longer waiting for approval (already decided, timed out, or the run ended). The view was refreshed.";
 
 export type ApprovalTarget =
-  | { kind: "tool"; runId: string; toolCallId: string; toolName: string; args: unknown; deadline: string | null; /** What the call would do, in words (a tool with a registry summariser). */ summary?: string | null; /** A child run's question: who asks and why. */ askedBy?: AskedBy | null; /** Why the call could not succeed if it were approved. */ refusal?: ApprovalRefusal | null }
+  | { kind: "tool"; runId: string; toolCallId: string; toolName: string; args: unknown; deadline: string | null; /** What the call would do, in words (a tool with a registry summariser). */ summary?: string | null; /** A child run's question: who asks and why. */ askedBy?: AskedBy | null; /** Why the call could not succeed if it were approved. */ refusal?: ApprovalRefusal | null; /** An operation call: the platform-written card and the hash an approval sends back (read from the approval when a host has neither). */ card?: OperationCardData | null; cardHash?: string | null }
   | {
       kind: "step";
       runId: string;
@@ -76,7 +80,7 @@ export interface ApprovalCardProps {
   onConflict?: (message: string) => void;
   /** Optional (AGUI.12): records the decision another way than the REST routes (the AG-UI chat
    * answers its interrupt with `resume`). Errors are shown like a REST failure. */
-  submit?: (decision: "approve" | "deny", comment: string) => Promise<void>;
+  submit?: (decision: "approve" | "deny", comment: string, cardHash?: string | null) => Promise<void>;
 }
 
 /** The definition kind of an Architect publish approval (`architect.publish_agent` / `_workflow`), else null. */
@@ -171,6 +175,43 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
   // A child run's question: the person's comment is the answer the run reads.
   const question = approval.kind === "tool" ? parseAgentQuestion(approval.toolName, approval.args) : null;
   const [dialogError, setDialogError] = useState<string | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  // An operation call (`operations__propose`): the platform's card. A host that has the approval item passes it; the others
+  // (the chat) read it from the approval, and read it again after a 409 to show what it is now.
+  const [opCard, setOpCard] = useState<{ card: OperationCardData; hash: string | null } | null>(
+    approval.kind === "tool" && approval.card ? { card: approval.card, hash: approval.cardHash ?? null } : null,
+  );
+  const operationCall = approval.kind === "tool" && isOperationTool(approval.toolName);
+  const loadCard = (signal?: AbortSignal) => {
+    if (approval.kind !== "tool") return Promise.resolve();
+    return getApproval(approval.runId, "tool", approval.toolCallId, { signal })
+      .then((found) => {
+        const card = parseOperationCard(found?.card);
+        if (card && mounted.current) setOpCard({ card, hash: found?.card_hash ?? null });
+      })
+      .catch(() => undefined); // best effort: the summary (the whole card as text) is shown meanwhile
+  };
+  const cardKey = approval.kind === "tool" ? approval.toolCallId : "";
+  useEffect(() => {
+    if (!operationCall || opCard) return;
+    const controller = new AbortController();
+    void loadCard(controller.signal);
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [operationCall, cardKey]);
+  const cardBlocked = opCard !== null && cardBlocksApproval(opCard.card);
+  // What the approver supplies on the card. A masked value is read from its input at the moment of approval (never held in
+  // state); a host that decides through a chat stream cannot carry it, so the card is answered in Studio instead.
+  const inputFields = opCard?.card.inputs ?? [];
+  const inputsRef = useRef<OperationInputsHandle>(null);
+  const [inputsReady, setInputsReady] = useState(inputFields.length === 0);
+  const inputsBlocked = inputFields.length > 0 && (Boolean(submit) || !inputsReady);
   // A call that could not succeed: the card says so and offers to deny it with what to change.
   const refusal =
     approval.kind === "tool" && !secretRequest && question === null ? approvalRefusal(approval.toolName, approval.summary, approval.refusal) : null;
@@ -183,13 +224,6 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
   const expiry = showsOnTimeout
     ? null
     : deadlineSentence(asksQuestion ? "question" : tool ? "tool" : resumeSchema ? "input" : "step", approval.deadline, now);
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
 
   /** `note` replaces the typed comment, and the decision was made outside the confirm dialog. */
   const decide = async (decision: "approve" | "deny", note?: string) => {
@@ -218,16 +252,24 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
         }
         setSecretValue("");
       }
+      // The hash of an operation card goes with the decision (an approval needs it); any other decision is sent as before.
+      const cardHash = opCard?.hash ?? null;
+      const inputs = decision === "approve" && cardHash && inputFields.length > 0 ? (inputsRef.current?.collect() ?? {}) : {};
       if (submit) {
-        await submit(decision, note ?? comment);
+        await (cardHash ? submit(decision, note ?? comment, cardHash) : submit(decision, note ?? comment));
       } else if (approval.kind === "tool") {
-        await decideToolApproval(approval.runId, approval.toolCallId, decision, note ?? comment);
+        await (cardHash
+          ? Object.keys(inputs).length > 0
+            ? decideToolApproval(approval.runId, approval.toolCallId, decision, note ?? comment, cardHash, inputs)
+            : decideToolApproval(approval.runId, approval.toolCallId, decision, note ?? comment, cardHash)
+          : decideToolApproval(approval.runId, approval.toolCallId, decision, note ?? comment));
       } else if (resumeSchema && decision === "approve" && approval.kind === "step") {
         await resumeStep(approval.runId, approval.stepId, formValue, comment);
       } else {
         await decideApproval(approval.runId, approval.stepId, decision === "approve" ? "approve" : "reject", comment);
       }
       setConfirmDeny(false);
+      inputsRef.current?.clear();
       onDecided?.(decision === "approve" ? "approved" : "denied");
       if (tool) announceToolDecided(decision === "approve" ? "approved" : "denied");
       // The sidebar's pending count (AC.15) drops by one.
@@ -239,7 +281,28 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
     } catch (reason: unknown) {
       const status = reason instanceof ApiError ? reason.status : null;
       let message: string;
-      if (status === 409) {
+      const code = reason instanceof ApiError ? reason.apiCode : undefined;
+      const inWords = operationCall ? cardRefusalMessage(code) : null;
+      if (inWords) {
+        // The platform refused the approval itself: say why in words and keep the card (and what was typed) where it is. A card
+        // that changed or closed is read again.
+        message = inWords;
+        if (code === "input_unknown" || code === "card_not_open") {
+          setConfirmDeny(false);
+          onConflict?.(message);
+          void loadCard();
+          void refreshPendingApprovals().catch(() => undefined);
+          onRefresh();
+        }
+      } else if (status === 409 && operationCall && (code === "changed_since_card" || code === "card_required" || code === "card_not_open")) {
+        // The card is not what the platform has now (or was never shown in full): say why, and show it as it is.
+        message = `${reason instanceof Error && reason.message ? reason.message : "The card is out of date."} The card was refreshed.`;
+        setConfirmDeny(false);
+        onConflict?.(message);
+        void loadCard();
+        void refreshPendingApprovals().catch(() => undefined);
+        onRefresh();
+      } else if (status === 409) {
         message = tool ? TOOL_NOT_WAITING_MESSAGE : NOT_WAITING_MESSAGE;
         setConfirmDeny(false);
         onConflict?.(message);
@@ -359,6 +422,31 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
             </p>
           </CopyableText>
         </div>
+      ) : tool && opCard ? (
+        <div data-testid={`approval-operation-${key}`}>
+          <OperationCard card={opCard.card} toolCallId={approval.toolCallId} />
+          {mayDecide && inputFields.length > 0 ? (
+            submit ? (
+              <p data-testid={`approval-answer-in-studio-${key}`} className="mt-3 rounded-md border border-warning/40 bg-warning/10 p-2 text-sm text-warning-text">
+                This card asks for something only you can give. It cannot be answered in the chat:{" "}
+                <Link href={routes.approval(approval.runId, approval.toolCallId)} className="underline underline-offset-4">
+                  open it in Approvals
+                </Link>{" "}
+                to answer it.
+              </p>
+            ) : (
+              <div className="mt-3">
+                <OperationInputs
+                  key={inputFields.map((field) => field.name).join("|")}
+                  ref={inputsRef}
+                  fields={inputFields}
+                  targetName={opCard.card.target.name}
+                  onChange={({ ready }) => setInputsReady(ready)}
+                />
+              </div>
+            )
+          ) : null}
+        </div>
       ) : tool ? (
         <div>
           {approval.summary ? (
@@ -445,7 +533,7 @@ export function ApprovalCard({ approval, subject: owner = null, onRefresh, onDec
           <button
             type="button"
             onClick={() => decide("approve")}
-            disabled={Boolean(busy) || tooLong || grantsBlocked || (secretRequest !== null && !secretValue)}
+            disabled={Boolean(busy) || tooLong || grantsBlocked || cardBlocked || inputsBlocked || (secretRequest !== null && !secretValue)}
             aria-busy={busy === "approve"}
             className={`${BUTTON} ${refusal ? SECONDARY : PRIMARY}`}
           >

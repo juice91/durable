@@ -274,6 +274,35 @@ def insert_ag_ui_run_in_session(session, values: dict[str, Any]) -> bool:
     )
 
 
+def pending_calls_in_session(session, tenant_id: str, run_id: str) -> list[tuple[str, dict[str, Any]]]:
+    """The client tool calls this completed run ended with (`run_completed.pending_tool_call_ids`, in that order),
+    each as (tool_call_id, its `tool:{id}:call` event data)."""
+    completed = session.execute(
+        select(ExecutionEventModel.data).where(
+            ExecutionEventModel.tenant_id == tenant_id,
+            ExecutionEventModel.run_id == run_id,
+            ExecutionEventModel.type == "run_completed",
+        )
+    ).scalars().first()
+    ids = (completed or {}).get("pending_tool_call_ids") if isinstance(completed, dict) else None
+    if not isinstance(ids, list):
+        return []
+    ids = [i for i in dict.fromkeys(ids) if isinstance(i, str) and i]
+    if not ids:
+        return []
+    calls = {
+        (data or {}).get("tool_call_id"): data or {}
+        for data in session.execute(
+            select(ExecutionEventModel.data).where(
+                ExecutionEventModel.tenant_id == tenant_id,
+                ExecutionEventModel.run_id == run_id,
+                ExecutionEventModel.event_key.in_([f"tool:{i}:call" for i in ids]),
+            )
+        ).scalars()
+    }
+    return [(i, calls.get(i, {})) for i in ids]
+
+
 class AgUiStore:
     """The AG-UI run mapping and the pending client tool calls, tenant-scoped."""
 
@@ -410,36 +439,14 @@ class AgUiStore:
             latest = session.execute(query.order_by(RunModel.turn.desc()).limit(1)).one_or_none()
             if latest is None or latest.status != "completed":
                 return []
-            completed = session.execute(
-                select(ExecutionEventModel.data).where(
-                    ExecutionEventModel.tenant_id == tenant_id,
-                    ExecutionEventModel.run_id == latest.id,
-                    ExecutionEventModel.type == "run_completed",
-                )
-            ).scalars().first()
-            ids = (completed or {}).get("pending_tool_call_ids") if isinstance(completed, dict) else None
-            if not isinstance(ids, list):
-                return []
-            ids = [i for i in dict.fromkeys(ids) if isinstance(i, str) and i]
-            if not ids:
-                return []
-            calls = {
-                (data or {}).get("tool_call_id"): data or {}
-                for data in session.execute(
-                    select(ExecutionEventModel.data).where(
-                        ExecutionEventModel.tenant_id == tenant_id,
-                        ExecutionEventModel.run_id == latest.id,
-                        ExecutionEventModel.event_key.in_([f"tool:{i}:call" for i in ids]),
-                    )
-                ).scalars()
-            }
+            calls = pending_calls_in_session(session, tenant_id, latest.id)
             return [
                 PendingClientToolCall(
                     run_id=latest.id,
                     turn=int(latest.turn),
                     tool_call_id=i,
-                    tool_name=calls.get(i, {}).get("tool_name"),
-                    args=calls.get(i, {}).get("args"),
+                    tool_name=call.get("tool_name"),
+                    args=call.get("args"),
                 )
-                for i in ids
+                for i, call in calls
             ]

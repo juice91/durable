@@ -110,6 +110,7 @@ generated:
   - knowledge.
   - knowledge_search
   - memory.
+  - operations.
   - platform.
   - process.
   - retrieve
@@ -430,6 +431,11 @@ generated:
     side_effect: false
     writable_by_architect: false
   - id: memory.search
+    requires_approval: false
+    scope: platform_only
+    side_effect: false
+    writable_by_architect: false
+  - id: operations.propose
     requires_approval: false
     scope: platform_only
     side_effect: false

@@ -606,7 +606,7 @@ _RUNS = text(
     "r.model_id, a.name AS agent_name, w.name AS workflow_name "
     "FROM runs r LEFT JOIN agents a ON a.id = r.agent_id AND a.tenant_id = r.tenant_id "
     "LEFT JOIN workflows w ON w.id = r.workflow_id AND w.tenant_id = r.tenant_id "
-    "WHERE r.tenant_id = :t AND r.parent_run_id IS NULL "
+    "WHERE r.tenant_id = :t AND r.parent_run_id IS NULL AND r.appended IS NULL "
     "AND (CAST(:wf AS text) IS NULL OR CAST(r.workflow_id AS text) = :wf) "
     "AND (CAST(:ag AS text) IS NULL OR CAST(r.agent_id AS text) = :ag) "
     "AND (CAST(:kind AS text) IS NULL OR r.kind = :kind) AND (CAST(:st AS text) IS NULL OR r.status = :st) "

@@ -11,8 +11,13 @@ from typing import Any
 
 
 from eap_api.mcp_control.routing import Ctx, McpToolError, call_service
-from eap_api.deps import agent_message_store_of, approval_store_of, schedule_store_of
+from eap_api.deps import (
+    agent_message_store_of, approval_store_of, audit_store_of, blob_store_of, schedule_store_of, webhook_store_of,
+)
 from eap_api.ports import TERMINAL_RUN_STATUSES
+from eap_api.mcp_servers.managed import get_mcp_runtime
+from eap_api.service_deps.connections import build_secret_usage_service, get_outbound_policy
+from eap_api.service_deps.operations import build_operation_executor
 from eap_api.service_deps.runs import build_run_service
 from eap_api.services.agent_messages import RunMessageService
 from eap_api.services.approvals import ApprovalService
@@ -113,10 +118,24 @@ def schedules(ctx: Ctx) -> Any:
     return lambda db: ScheduleService(db, schedule_store_of(ctx.app))
 
 
+def provided(ctx: Ctx, provider: Any) -> Any:
+    """What FastAPI would inject for `provider` (honours a dependency override, as the API's tests install)."""
+    return ctx.app.dependency_overrides.get(provider, provider)()
+
+
 def approvals(ctx: Ctx) -> Any:
-    return lambda db: ApprovalService(
-        approval_store_of(ctx.app), ctx.stores[1], ctx.launcher, db=db, run_store=ctx.stores[0]
-    )
+    def build(db: Any) -> ApprovalService:
+        return ApprovalService(
+            approval_store_of(ctx.app), ctx.stores[1], ctx.launcher, db=db, run_store=ctx.stores[0],
+            secret_usages=build_secret_usage_service(db, ctx.engine, webhook_store_of(ctx.app)),
+            # An operation card is approved here as anywhere: the rules and the change run with this caller's `Access`
+            # (`call_service` binds it), so the key's own scopes and the caller's rights decide.
+            executor=build_operation_executor(
+                db, ctx.engine, ctx.stores, ctx.launcher, audit_store_of(ctx.app),
+                provided(ctx, get_outbound_policy), provided(ctx, get_mcp_runtime), blob_store_of(ctx.app)),
+        )
+
+    return build
 
 
 def run_message_service(ctx: Ctx) -> Any:

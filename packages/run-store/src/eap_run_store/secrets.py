@@ -149,6 +149,20 @@ class SecretStore:
             rows = db.execute(query.order_by(TenantSecretModel.name)).all()
         return [{"name": n, "tags": list(t), "created_at": c, "updated_at": u} for n, t, c, u in rows]
 
+    def meta(self, tenant_id: str, name: str) -> dict[str, Any] | None:
+        """`{created_at, updated_at, created_by, tags}` of one secret (never a value), None when this tenant has none.
+        `created_by` is whoever stored it first: a later replace keeps it."""
+        with self.Session() as db:
+            row = db.execute(
+                select(
+                    TenantSecretModel.created_at, TenantSecretModel.updated_at, TenantSecretModel.created_by,
+                    TenantSecretModel.tags,
+                ).where(TenantSecretModel.tenant_id == tenant_id, TenantSecretModel.name == name)
+            ).first()
+        if row is None:
+            return None
+        return {"created_at": row[0], "updated_at": row[1], "created_by": row[2], "tags": list(row[3])}
+
     def delete(self, tenant_id: str, name: str) -> bool:
         """True when a secret was removed."""
         with self.Session.begin() as db:

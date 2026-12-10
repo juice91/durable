@@ -160,6 +160,17 @@ describe("stepped editor (SL.11)", () => {
     expect(navButton(/^Processors/)).toHaveTextContent("Has an error");
   });
 
+  it("Scorers is a step of the stepper, not a section below it; opening it does not make the draft dirty", async () => {
+    nav.search = "step=scorers";
+    await renderEditor();
+    const regions = screen.getAllByRole("region", { name: "Scorers" });
+    expect(regions).toHaveLength(1);
+    expect(regions[0]).toHaveAttribute("data-step", "scorers");
+    expect(regions[0]).toBeVisible();
+    expect(screen.getByTestId("scorers-note")).toBeInTheDocument();
+    expect(screen.queryByText("Save the draft before publishing")).toBeNull();
+  });
+
   it("Test draft opens the chat with the draft selected", async () => {
     await renderEditor();
     expect(screen.getByRole("link", { name: "Test draft" })).toHaveAttribute("href", routes.agentChat("a1", { version: "draft" }));
@@ -574,7 +585,7 @@ describe("SL.11 review fixes", () => {
     fireEvent.click(navButton(/^Tools/));
     expect(screen.getByRole("heading", { level: 2, name: "Tools" })).toHaveFocus();
     fireEvent.click(screen.getByTestId("stepper-next"));
-    expect(screen.getByRole("heading", { level: 2, name: "Request context" })).toHaveFocus();
+    expect(screen.getByRole("heading", { level: 2, name: "Scorers" })).toHaveFocus();
     const publish = screen.getByRole("button", { name: "Publish" });
     publish.focus();
     fireEvent.click(publish);

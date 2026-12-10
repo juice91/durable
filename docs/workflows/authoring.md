@@ -14,8 +14,9 @@ verb like any other step (`collect`, `post_card`). Pin `version` when the parent
 A workflow goes live only when every agent its steps run has a published version. The publish can publish the missing
 ones with it: Studio's publish dialog and the Architect's workflow form list them with **Publish these agents too**
 ticked, the API takes `{"publish_agents": true}` on `POST /api/v1/workflows/{id}/versions`
-(`GET /api/v1/workflows/{id}/publish-check` lists them first), and the Architect's `publish_workflow` takes
-`publish_agents`. Each agent is published as its own publish would be (the same checks, `publish` right and audit
+(`GET /api/v1/workflows/{id}/publish-check` lists them first), the Architect's `publish_workflow` takes
+`publish_agents`, and so does an agent's [`workflows__publish`](../agents/supervision.md#publishing-the-workflows-draft-agents),
+behind an approval card that names the agents. Each agent is published as its own publish would be (the same checks, `publish` right and audit
 row, `created_via` naming the workflow), in one transaction: if one fails, nothing is published. An agent that already
 has a published version is never published this way; a newer draft of it stays a draft. Without the option the publish
 is refused and the refusal's `agents` names the drafts.

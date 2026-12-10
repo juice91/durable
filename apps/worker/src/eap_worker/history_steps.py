@@ -19,7 +19,7 @@ CARRIES_MEMORY = frozenset({
     # passes over model and tool text, tool calls and their approvals
     "eap.output_processors", "eap.output_processors_structured", "eap.step_processors", "eap.stream_processors",
     "eap.tool_approval_begin", "eap.tool_approval_decisions", "eap.tool_approval_deny", "eap.tool_approval_preflight",
-    "eap.tool_call", "eap.check_tool",
+    "eap.tool_call", "eap.check_tool", "eap.operation_assess",
     # agent tools and messages between agents
     "eap.agent_ask", "eap.agent_ask_person", "eap.agent_ask_poll", "eap.agent_inbox", "eap.agent_tool_cancel",
     "eap.agent_tool_resolve",

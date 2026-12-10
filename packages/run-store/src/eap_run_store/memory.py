@@ -2597,7 +2597,7 @@ class MemoryStore:
         (idempotent). Raises TurnInProgress when its latest turn is still queued or running.
 
         In the same transaction it records that the workflow history of those runs must be scrubbed whole
-        (eap_run_store.history_scrubs)."""
+        (eap_run_store.history_scrubs) and deletes the conversation's operation proposals (eap_run_store.operations)."""
         _require_tenant(tenant_id)
         conv = str(conversation_id)
         params = {"t": tenant_id, "c": conv}
@@ -2639,6 +2639,11 @@ class MemoryStore:
             ).scalars().all()
             record_scrubs(session, tenant_id, run_ids, ALL)  # their workflow history, in DBOS's database
             _scrub_runs(session, tenant_id, run_ids, all_side_effects=True)
+            # The operation cards proposed in it (0070): the Bot's reason and the card's text go with it; the audit
+            # trail keeps what an approver did, as ids and outcomes.
+            session.execute(
+                text("DELETE FROM operation_proposals WHERE tenant_id = :t AND conversation_id = :c"), params
+            )
             session.execute(text("DELETE FROM conversations WHERE tenant_id = :t AND id = :c"), params)
             session.commit()
         return True

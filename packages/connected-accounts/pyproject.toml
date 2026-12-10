@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "eap-connected-accounts"
-version = "0.7.0"
+version = "0.8.0"
 description = "Connected accounts: provider definitions, the OAuth client and the token broker"
 readme = "README.md"
 requires-python = ">=3.13"

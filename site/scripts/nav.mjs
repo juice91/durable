@@ -31,6 +31,7 @@ export const NAV = [
       page("memory/shared-memory.md", "guides/shared-memory", "Shared memory"),
       page("agents/run-subscriptions.md", "guides/run-subscriptions", "Run subscriptions"),
       page("agents/supervision.md", "guides/supervision", "Supervision (Bots)"),
+      page("agents/operations.md", "guides/operations", "Operations as cards"),
       page("architect.md", "guides/architect", "Architect"),
       page("architect-format.md", "reference/architect-format", "Architect formats"),
       page("evals.md", "guides/eval-rules", "Eval rules"),

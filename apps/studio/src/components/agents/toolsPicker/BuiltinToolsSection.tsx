@@ -2,11 +2,11 @@
 
 /** The Tools step's built-in tools (`spec.tools`): one row per catalogue tool, plus any selected id it no longer has. */
 import React from "react";
+import { CHANGES_VIA_APPROVAL, isReadOnlyTool } from "@/lib/toolEffects";
 import type { ToolDefinition } from "@/lib/tools";
 import { builtinApprovalSuggestion } from "../agentCapabilities";
 import { ApprovalToggle } from "../stepper/ApprovalToggles";
 import { problemClass } from "../stepper/knowledgeMemoryFields";
-import { WORKFLOW_MANAGEMENT_TOOL } from "../supervision";
 import { ASKS_A_PERSON, firstSentence, type PickerItem } from "./model";
 import { RiskBadges, SectionCard, ToolRow, useDetails } from "./parts";
 
@@ -60,14 +60,14 @@ function BuiltinRow({ item, hidden, gated, onToggle, onApproval }: RowProps) {
         <RiskBadges
           approval={gated || ASKS_A_PERSON.has(id)}
           outbound={tool?.side_effect}
-          // Workflow management changes what runs, with a person's approval per change: not read-only.
-          readOnly={tool ? !tool.side_effect && id !== WORKFLOW_MANAGEMENT_TOOL : false}
+          // Workflow management and operation proposals change the platform, with a person's approval per change: not read-only.
+          readOnly={tool ? isReadOnlyTool(tool) : false}
         />
       }
       actions={button}
     >
-      {/* Workflow management asks per change, as the Supervision section says: no per-call toggle. */}
-      {item.checked && id !== WORKFLOW_MANAGEMENT_TOOL ? (
+      {/* These tools ask a person per change (workflow management as the Supervision section says; every proposal is a card): no per-call toggle. */}
+      {item.checked && !CHANGES_VIA_APPROVAL.has(id) ? (
         <div className="min-w-0 pb-2 pl-6">
           <ApprovalToggle toolRef={id} checked={gated} suggestion={builtinApprovalSuggestion(tool ?? undefined)} onChange={onApproval} />
         </div>

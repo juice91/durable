@@ -30,7 +30,7 @@ DETAIL_FIELDS = frozenset({
     "client", "protocol", "export", "agent", "app", "provider", "capabilities",
     "format", "sha256", "workflows", "agents", "added", "removed",
     "grant", "within_grace", "same_browser",
-    "changed", "redirect_uris", "previous_redirect_uris",
+    "changed", "redirect_uris", "previous_redirect_uris", "proposal_id",
 })
 MAX_DETAIL_VALUE = 200
 # Fields that hold a list of names: a secret's full set of tags (16 of 64 characters) fits. An OAuth client's redirect

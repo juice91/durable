@@ -4,10 +4,11 @@ import React, { useEffect, useState } from "react";
 import { getApproval } from "@/lib/approvals";
 import type { PublishGrants } from "@/lib/agentGrants";
 
-/** The approval tools that publish a definition: the Architect's, and the control plane's `agent.publish` / `workflow.publish`. */
+/** The approval tools that publish a definition: the Architect's, the control plane's `agent.publish` / `workflow.publish`,
+ *  and an agent's `workflows__publish` (which may publish the workflow's draft agents with it). */
 const PUBLISH_TOOLS = [
   "architect.publish_agent", "architect.publish_workflow", "architect.restore_agent_version", "architect.restore_workflow_version",
-  "control.agent_publish", "control.workflow_publish",
+  "control.agent_publish", "control.workflow_publish", "workflows.publish",
 ];
 
 export function isPublishTool(toolName: string): boolean {
@@ -36,10 +37,16 @@ export function PublishGrantsLine({ runId, toolCallId, onBlocked }: { runId: str
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runId, toolCallId]);
   if (!grants) return null;
+  return <GrantsNotice grants={grants} toolCallId={toolCallId} />;
+}
+
+/** The grant line of a card: what it newly grants, and that an admin must approve it when the viewer is not one. */
+export function GrantsNotice({ grants, toolCallId }: { grants: { message?: string | null; can_approve?: boolean | null }; toolCallId: string }) {
+  if (!grants.message) return null;
   return (
     <div data-testid={`approval-grants-${toolCallId}`} className="mb-2 rounded-md border border-border bg-fill-hover p-2 text-sm text-foreground">
       <p>{grants.message}</p>
-      {!grants.can_approve ? (
+      {grants.can_approve === false ? (
         <p role="status" className="mt-1 text-caption text-muted-foreground">
           An admin must approve this publish.
         </p>

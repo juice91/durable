@@ -8,6 +8,8 @@ import { routes } from "@/lib/routes";
 
 export interface ToolPolicy {
   sideEffect: boolean;
+  /** Changes the platform only through a person's approval (the call itself has no side effect). */
+  viaApproval?: boolean;
   allowed: boolean;
 }
 
@@ -68,7 +70,7 @@ export function ToolOverview({
         <Section title="Policy" testId="tool-policy">
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-body">
             <dt className="text-muted-foreground">Effects</dt>
-            <dd className="text-foreground">{policy.sideEffect ? "Changes data outside Studio" : "Reads only"}</dd>
+            <dd className="text-foreground">{policy.sideEffect ? "Changes data outside Studio" : policy.viaApproval ? "Proposes changes; a person approves each one" : "Reads only"}</dd>
             <dt className="text-muted-foreground">Allowlist</dt>
             <dd className={policy.allowed ? "text-foreground" : "text-destructive-text"}>{policy.allowed ? "Allowed on this platform" : "Not allowed: the API refuses runs"}</dd>
           </dl>

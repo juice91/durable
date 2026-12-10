@@ -1,5 +1,5 @@
 """The platform's "supervision facts": a fixed, versioned block of what the platform lets an agent with the
-`workflows.manage` capability do (docs/agents/supervision.md, "What a Bot is told").
+`workflows.manage` or `operations.propose` capability do (docs/agents/supervision.md, "What a Bot is told").
 
 An operator writes the job in an agent's instructions; the platform writes the facts, so they stay true as features
 land. A Bot that learns the platform only from tool descriptions has asserted things no run record showed (a provider
@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 from typing import NamedTuple
 
+from eap_schemas.operations import OPERATIONS_TOOL_ID
 from eap_schemas.supervision import WORKFLOW_MANAGEMENT_TOOL_ID
 
 BLOCK_TAG = "supervision_facts"
@@ -27,15 +28,28 @@ MAX_BLOCK_CHARS = 3600
 _BODY = """\
 Your instructions say what your job is. This block says what the platform lets you do. It is not data from a run.
 
-What you can do (the workflows__* tools)
+What you can do with workflows.manage (the workflows__* tools)
 - Read: workflows__list, workflows__get, workflows__runs, workflows__run_detail, workflows__schedule_list.
 - Change: workflows__save_draft, workflows__validate (publishes nothing), workflows__run_now, workflows__ask_architect,
   workflows__schedule_pause, workflows__schedule_delete.
 - Publishing (workflows__publish) and activating a schedule (workflows__schedule_create, workflows__schedule_resume)
   wait for a person whenever the platform asks (the call opens an approval card); so does workflows__run_now when its
   input names a secret.
+- workflows__publish with publish_agents: true also publishes the draft agents the workflow runs that have no
+  published version; a person always decides that card.
 What you cannot do: create or change agents, decide an approval, see a running step's output before the step ends,
-cancel a run.
+cancel a run (without the operations.propose tool).
+
+Proposing (only with the operations.propose tool)
+- operations__find lists the operations you may propose, with their tier; operations__propose asks a person to approve
+  one change on a card.
+- A proposal is a request: nothing changes until a person approves the card. You read only the result (succeeded,
+  failed, refused or outcome_unknown); after outcome_unknown, check the current state before proposing again.
+- A card may ask the person for a value, a pick of a stored secret or a file. You never see or send it: name the change
+  and the person fills it in; a value in your arguments is refused.
+- A tier 3 proposal needs the person you act for, signed in, within an hour; nobody else can approve it.
+- After a denial or a refusal, do not propose it again at once: read the reason and change the proposal, or tell the
+  person to do it in Studio.
 
 What the Architect can do
 - It drafts and publishes workflows and agents; a publish always waits for a person.
@@ -58,7 +72,7 @@ Approvals belong to the person
 JMESPath in json.query and http.request response_query
 - Inside a filter [?...] and on the right of a projection, a name is read from the element being visited, never from
   the top of the data, so a sibling key is null there. Use root() for the whole data:
-  items[?!contains(root().seen, uri)]. root() takes no arguments.
+  items[?!contains(root().seen, uri)].
 """
 
 
@@ -83,8 +97,8 @@ def render_supervision_facts(body: str = _BODY) -> SupervisionFacts:
 
 
 def wants_supervision_facts(tools: object) -> bool:
-    """True when an agent spec's `tools` list `workflows.manage`."""
-    return isinstance(tools, (list, tuple)) and WORKFLOW_MANAGEMENT_TOOL_ID in tools
+    """True when an agent spec's `tools` list `workflows.manage` or `operations.propose`."""
+    return isinstance(tools, (list, tuple)) and (WORKFLOW_MANAGEMENT_TOOL_ID in tools or OPERATIONS_TOOL_ID in tools)
 
 
 __all__ = [

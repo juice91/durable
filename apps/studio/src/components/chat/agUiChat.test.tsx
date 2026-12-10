@@ -192,6 +192,8 @@ describe("AG-UI chat helpers", () => {
     expect(inputUserText({ messages: [{ id: "1", role: "user", content: "first" }, { id: "2", role: "assistant", content: "a" }, { id: "3", role: "user", content: [{ type: "text", text: "hi" }] }] as never })).toBe("hi");
     expect(resumeEntry("i1", true)).toEqual({ interruptId: "i1", status: "resolved", payload: { approved: true } });
     expect(resumeEntry("i1", false, "  no  ")).toEqual({ interruptId: "i1", status: "resolved", payload: { approved: false, reason: "no" } });
+    // An operation card's hash goes in the payload, so the API can check it was the card that was shown.
+    expect(resumeEntry("i1", true, "", "h".repeat(64))).toEqual({ interruptId: "i1", status: "resolved", payload: { approved: true, card_hash: "h".repeat(64) } });
   });
 
   it("keeps the protocol in localStorage, AG-UI by default, registered in Settings", () => {

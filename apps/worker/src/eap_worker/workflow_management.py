@@ -84,6 +84,13 @@ class _Workflow(_Args):
     workflow_id: str = Field(description="the workflow's id, from list")
 
 
+class _Publish(_Workflow):
+    publish_agents: bool = Field(
+        default=False,
+        description="also publish the draft agents the workflow runs that have no published version; a person approves it",
+    )
+
+
 class _Runs(_Workflow):
     status: list[Literal["queued", "running", "waiting_approval", "completed", "skipped", "failed", "needs_attention"]] | None = None
     since: str | None = Field(default=None, description="only runs created at or after this ISO 8601 time")
@@ -143,13 +150,16 @@ _TOOLS: dict[str, tuple[type[_Args], bool, str]] = {
                                            "for a workflow_definition problem. "
                                            "Never for model_provider, external_service or platform failures (it is "
                                            "refused): report those to the person as they are. Returns what changed, the "
-                                           "agents it drafted and, when a person has to publish in Studio, next_step: "
-                                           "tell the person that, with its links. Otherwise it returns publish_card: tell "
-                                           "the person what changed and call publish; a person decides on its card."),
+                                           "agents it drafted and next_step, what has to happen: tell the person that, "
+                                           "with its links. When it returns publish_card, tell the person what changed "
+                                           "and call publish with the card's args; a person decides on its card."),
     "save_draft": (_SaveDraft, True, "Create a workflow draft, or replace the draft of workflow_id. A draft is not live."),
     "validate": (_Workflow, False, "Check the draft as a publish would, publishing nothing: errors, warnings, and whether "
                                    "publishing would need approval and why."),
-    "publish": (_Workflow, True, "Publish the draft as the next version, live for every run." + _APPROVAL),
+    "publish": (_Publish, True, "Publish the draft as the next version, live for every run." + _APPROVAL + " When the "
+                                "draft runs agents that have no published version (agent_not_published), pass "
+                                "publish_agents: true: the same card publishes them with the workflow, and a person "
+                                "always decides it."),
     "run_now": (_RunNow, True, "Start one run of the latest published version now." + _APPROVAL),
     "schedule_list": (_ScheduleList, False, "Schedules (of one workflow when workflow_id is given)."),
     "schedule_create": (_ScheduleCreate, True, "Create an active schedule: the workflow then runs by itself." + _APPROVAL),
@@ -171,9 +181,11 @@ _client_factory: Callable[[str], Any] = _default_client
 
 
 async def call_api(
-    tenant_id: str, run_id: str, path: str, args: dict[str, Any], tool_call_id: str | None = None
+    tenant_id: str, run_id: str, path: str, args: dict[str, Any], tool_call_id: str | None = None,
+    path_prefix: str = API_PATH,
 ) -> dict[str, Any]:
-    """One management call as the run: the API's result, or `{"error": {code, message}}` (a refusal keeps its code)."""
+    """One management call as the run: the API's result, or `{"error": {code, message}}` (a refusal keeps its code).
+    `path_prefix`: the API area; the operations capability (`eap_worker.operations_tools`) shares this client."""
     url = os.environ.get(API_URL_ENV, "").strip().rstrip("/")
     secret = os.environ.get("EAP_SECRETS_KEY")
     if not url or not secret:
@@ -182,7 +194,7 @@ async def call_api(
     try:
         async with _client_factory(url) as client:
             response = await client.post(
-                f"{API_PATH}/{path}", json={"args": args, "tool_call_id": tool_call_id},
+                f"{path_prefix}/{path}", json={"args": args, "tool_call_id": tool_call_id},
                 headers={"Authorization": f"Bearer {token}"},
             )
         body = response.json()

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "eap-iam-oauthgrant"
-version = "0.7.0"
+version = "0.8.0"
 description = "IAM identity plug-in: an MCP OAuth access token (eat_...) resolves to the principal of its grant's backing key"
 readme = "README.md"
 requires-python = ">=3.13"

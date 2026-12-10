@@ -24,6 +24,8 @@ class ThreadView:
 def turn_entry(prefix: str, client_id: str | None, run: dict[str, Any], done: dict[str, Any] | None) -> list[dict[str, Any]]:
     """One earlier turn's AG-UI messages: from its stored messages when it completed with them,
     else its user input (and a completed run's output as the assistant answer)."""
+    if run.get("appended") and done is not None and done.get("messages"):
+        return appended_messages(run["appended"], done["messages"])
     if done is not None and done.get("messages"):
         structured = done.get("output") if run.get("output_format") == "json" else None
         return turn_messages(prefix, done["messages"], user_message_client_id=client_id, structured_output=structured)
@@ -35,11 +37,28 @@ def turn_entry(prefix: str, client_id: str | None, run: dict[str, Any], done: di
     return out
 
 
+def appended_messages(marker: dict[str, Any], stored: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages of a turn added without a run: every one, under the ids the caller gave, with `source`."""
+    return [
+        {
+            "id": message_id,
+            "role": "user" if message["kind"] == "request" else "assistant",
+            "content": message["parts"][0]["content"],
+            "source": marker["source"],
+        }
+        for message_id, message in zip(marker["message_ids"], stored)
+    ]
+
+
 def attachment_parts(
     messages: list[dict[str, Any]], files_of: Callable[[list[str]], dict[str, Any]], *, via_api_key: bool
 ) -> list[dict[str, Any]]:
-    """User messages that sent attachments carry AG-UI 1.0 media parts (text first)."""
-    ids = [m["id"] for m in messages if m.get("role") == "user" and isinstance(m.get("content"), str)]
+    """User messages that sent attachments carry AG-UI 1.0 media parts (text first). An appended message
+    (`source`) is text only: its id never picks up a file sent with another message."""
+    ids = [
+        m["id"] for m in messages
+        if m.get("role") == "user" and isinstance(m.get("content"), str) and "source" not in m
+    ]
     by_message = files_of(ids)
     if not by_message:
         return messages
@@ -47,7 +66,7 @@ def attachment_parts(
     base = "/api/v1/ag-ui/attachments" if via_api_key else "/api/v1/attachments"
     out: list[dict[str, Any]] = []
     for m in messages:
-        files = by_message.get(m.get("id")) if m.get("role") == "user" else None
+        files = by_message.get(m.get("id")) if m.get("role") == "user" and "source" not in m else None
         if not files:
             out.append(m)
             continue
@@ -104,6 +123,8 @@ def build_thread_view(
         client_id = rec.input_message_ids[0] if rec is not None and rec.input_message_ids else None
         if run_id not in superseded:
             view.messages += turn_entry(prefix, client_id, t, completed.get(run_id))
+        if t.get("appended"):
+            continue  # messages added without a run: no run to list
         view.runs.append(
             {
                 "runId": rec.external_run_id if rec is not None else None,
