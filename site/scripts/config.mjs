@@ -10,3 +10,8 @@ export function normalizeBase(value) {
 
 export const BASE = normalizeBase(process.env.SITE_BASE);
 export const REPO_URL = "https://github.com/juice91/durable";
+
+// Cloudflare Web Analytics. The token is public by design (it ships in every page); it identifies the site, it does not
+// authorise anything. This is the only place it is written. scripts/beacon.mjs puts the snippet into every built page.
+export const CF_BEACON_TOKEN = "c921838baf444630a06fccd599b63261";
+export const CF_BEACON_SRC = "https://static.cloudflareinsights.com/beacon.min.js";
