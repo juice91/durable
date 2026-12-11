@@ -1,7 +1,7 @@
 name: Pages
 
-# Publishes the website with GitHub Pages: the landing page, the documentation (built from docs/) and the slide deck
-# in docs/slides under /slides/. The build is site/build-pages.sh, the same script the CI `site` job runs.
+# Publishes the website with GitHub Pages: the landing page and the documentation (built from docs/).
+# The build is site/build-pages.sh, the same script the CI `site` job runs.
 # This file exists only in this repository; it is not part of the upstream export.
 on:
   push:
