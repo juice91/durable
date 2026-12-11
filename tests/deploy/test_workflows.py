@@ -38,6 +38,9 @@ OPERATOR_SECRETS = {
     "claude-code-review.yml": {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"},
     "project-sync.yml": {"PROJECT_TOKEN"},
 }
+# Read-only secrets a public workflow may use, on top of the rules above: a read-only token for the published
+# site's slide deck. test_pages_deck_token_is_only_passed_to_the_download_step limits where it may appear.
+READ_ONLY_SECRETS = {"pages.yml": {"SLIDES_TOKEN"}}
 CLA_SENTENCE = "I have read the CLA Document and I hereby sign the CLA"
 
 
@@ -143,9 +146,84 @@ def test_deploy_credentials_do_not_come_from_github_secrets():
         text = (WORKFLOW_DIR / name).read_text()
         if name in PRIVILEGED_WORKFLOWS:
             text = text.replace("secrets.GITHUB_TOKEN", "")
-        for secret in OPERATOR_SECRETS.get(name, ()):
+        for secret in (*OPERATOR_SECRETS.get(name, ()), *READ_ONLY_SECRETS.get(name, ())):
             text = text.replace(f"secrets.{secret}", "")
         assert not re.search(r"\$\{\{\s*secrets\.", text), name
+
+
+DECK_TOKEN = "secrets.SLIDES_TOKEN"
+DECK_TOKEN_USE = re.compile(r"^\$\{\{\s*secrets\.SLIDES_TOKEN\s*\}\}$")
+DECK_TOKEN_COMPARE = re.compile(r"^\$\{\{\s*secrets\.SLIDES_TOKEN\s*!=\s*''\s*\}\}$")
+
+
+def _deck_token_misuse(workflow: Any, path: tuple[Any, ...] = ()) -> list[str]:
+    """Paths where the deck token appears other than as a step's `with.token` or in a `!= ''` comparison."""
+    found: list[str] = []
+    if isinstance(workflow, dict):
+        for key, child in workflow.items():
+            found += _deck_token_misuse(child, (*path, key))
+    elif isinstance(workflow, list):
+        for index, child in enumerate(workflow):
+            found += _deck_token_misuse(child, (*path, index))
+    elif isinstance(workflow, str) and DECK_TOKEN in workflow:
+        value = workflow.strip()
+        in_step_token = path[-2:] == ("with", "token") and "steps" in path
+        allowed = "run" not in path and (
+            (in_step_token and DECK_TOKEN_USE.match(value) is not None) or DECK_TOKEN_COMPARE.match(value) is not None
+        )
+        if not allowed:
+            found.append(".".join(str(part) for part in path))
+    return found
+
+
+def test_deck_token_check_accepts_the_download_step_and_the_flag():
+    good = yaml.load(
+        """
+jobs:
+  site:
+    env:
+      HAS_SLIDES_TOKEN: ${{ secrets.SLIDES_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v1
+        with:
+          token: ${{ secrets.SLIDES_TOKEN }}
+""",
+        Loader=yaml.BaseLoader,
+    )
+    assert _deck_token_misuse(good) == []
+
+
+def test_deck_token_check_rejects_env_and_run_uses():
+    bad_env = yaml.load(
+        """
+jobs:
+  site:
+    env:
+      SLIDES_TOKEN: ${{ secrets.SLIDES_TOKEN }}
+    steps:
+      - run: echo hi
+""",
+        Loader=yaml.BaseLoader,
+    )
+    assert _deck_token_misuse(bad_env) == ["jobs.site.env.SLIDES_TOKEN"]
+    bad_run = yaml.load(
+        """
+jobs:
+  site:
+    steps:
+      - run: curl -H "${{ secrets.SLIDES_TOKEN }}" x
+      - run: test "${{ secrets.SLIDES_TOKEN != '' }}"
+""",
+        Loader=yaml.BaseLoader,
+    )
+    assert len(_deck_token_misuse(bad_run)) == 2
+
+
+def test_pages_deck_token_is_only_passed_to_the_download_step():
+    if "pages.yml" not in WORKFLOW_NAMES:
+        print("no pages.yml in this tree: nothing to check")
+        return
+    assert _deck_token_misuse(_load("pages.yml")) == []
 
 
 def test_hosted_ci_never_builds_studio():
