@@ -3,7 +3,8 @@ name: Pages
 # Publishes the website with GitHub Pages: the landing page and the documentation (built from docs/).
 # The build is site/build-pages.sh, the same script the CI `site` job runs.
 # The slide deck is downloaded at build time from a private repository named by the SLIDES_REPO variable, read with
-# the SLIDES_TOKEN secret; without them (a fork, for example) the site is built with no deck.
+# the SLIDES_TOKEN secret, which only the download step receives; without them (a fork, for example) the site is
+# built with no deck.
 # This file exists only in this repository; it is not part of the upstream export.
 on:
   push:
@@ -34,7 +35,7 @@ jobs:
       pages: read
     env:
       SLIDES_REPO: ${{ vars.SLIDES_REPO }}
-      SLIDES_TOKEN: ${{ secrets.SLIDES_TOKEN }}
+      HAS_SLIDES_TOKEN: ${{ secrets.SLIDES_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,15 +59,15 @@ jobs:
           cache-dependency-path: site/pnpm-lock.yaml
       - run: uv sync --all-packages --frozen
       - name: Fetch the slide deck
-        if: env.SLIDES_REPO != '' && env.SLIDES_TOKEN != ''
+        if: env.SLIDES_REPO != '' && env.HAS_SLIDES_TOKEN == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.SLIDES_REPO }}
-          token: ${{ env.SLIDES_TOKEN }}
+          token: ${{ secrets.SLIDES_TOKEN }}
           path: .slides-src
           persist-credentials: false
       - name: Place the slide deck
-        if: env.SLIDES_REPO != '' && env.SLIDES_TOKEN != ''
+        if: env.SLIDES_REPO != '' && env.HAS_SLIDES_TOKEN == 'true'
         run: |
           test -f .slides-src/deck/index.html || { echo "the fetched deck has no deck/index.html" >&2; exit 1; }
           mkdir -p docs/slides
