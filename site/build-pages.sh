@@ -14,4 +14,7 @@ if [ -d ../docs/slides ]; then
   rm -rf dist/slides
   cp -R ../docs/slides dist/slides
 fi
+# The deck is copied in as it is, so the analytics beacon is added after the copy, to the whole of dist.
+node scripts/beacon.mjs inject dist
 pnpm check-links
+SITE_REQUIRE_DIST=1 node --test tests/dist.test.mjs
