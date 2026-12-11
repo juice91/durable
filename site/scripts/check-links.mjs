@@ -1,11 +1,12 @@
 // Checks the built site: every internal link, image, script and stylesheet resolves to a file, every anchor exists,
-// nothing is loaded from another origin (no analytics, no third-party fonts), and no internal product name is shown.
+// nothing is loaded from another origin (no third-party fonts; the one exception is the Cloudflare Web Analytics beacon,
+// which scripts/beacon.mjs adds to every page), and no internal product name is shown.
 //
 //   node scripts/check-links.mjs dist
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { BASE } from "./config.mjs";
+import { BASE, CF_BEACON_SRC } from "./config.mjs";
 import { stripComments } from "./markdown.mjs";
 
 const decode = (s) => s.replace(/&#x([0-9a-f]+);/gi, (_m, h) => String.fromCodePoint(parseInt(h, 16))).replace(/&#(\d+);/g, (_m, d) => String.fromCodePoint(Number(d))).replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
@@ -57,7 +58,7 @@ export function check(dist, base = BASE) {
   for (const [file, page] of pages) {
     const html = fs.readFileSync(path.join(dist, file), "utf8");
     for (const word of FORBIDDEN) if (word.test(html)) problems.push(`${file}: contains the forbidden name ${word.source}`);
-    for (const url of page.loads) if (/^(https?:)?\/\//i.test(url)) problems.push(`${file}: loads ${url} from another origin`);
+    for (const url of page.loads) if (/^(https?:)?\/\//i.test(url) && url !== CF_BEACON_SRC) problems.push(`${file}: loads ${url} from another origin`);
     const pageUrl = new URL(`${base}/${file.replace(/(^|\/)index\.html$/, "$1")}`, "http://site.invalid");
     for (const link of page.links) {
       if (/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(link)) continue;
