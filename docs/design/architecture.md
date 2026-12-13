@@ -17,7 +17,7 @@ The goals, in priority order:
 
 Explicit non-goals: very low latency (persisting each step has a cost, and tens of milliseconds are accepted); a minimal single-tenant deployment (the multi-tenant structure is the default, and no simplified edition is maintained); a general programmatic workflow language (the flow vocabulary is deliberately small, and complex logic goes into the agent).
 
-Technology choices at a glance: Pydantic AI (agent loop and model abstraction), DBOS (durable execution, queues, recovery), FastAPI (control plane), Next.js (Studio), Postgres + pgvector (the only database server), Alembic (schema), OpenTelemetry + Grafana LGTM (telemetry), LiteLLM (model and embedding gateway, self-hosted).
+Technology choices at a glance: Pydantic AI (agent loop and model abstraction), DBOS (durable execution, queues, recovery), FastAPI (control plane), Next.js (Studio), Postgres + pgvector (the only database server), Alembic (schema), OpenTelemetry + Grafana LGTM (telemetry), model providers directly or through an OpenAI-compatible gateway such as LiteLLM.
 
 ## System overview and components
 
@@ -29,7 +29,7 @@ flowchart LR
   API -->|"write run, enqueue on DBOS queue"| PG[("Postgres<br/>eap_app + eap_dbos")]
   PG -->|"dequeue, step write-back"| Worker["Worker (DBOS + Pydantic AI)"]
   PG <-->|"NOTIFY"| API
-  Worker -->|"model / embedding"| LiteLLM["LiteLLM gateway"]
+  Worker -->|"model / embedding"| Models["Model provider or gateway"]
   Worker -->|"allow list + outbound policy"| MCP["MCP servers"]
   API -.->|"telemetry"| OTel["OTel LGTM"]
   Worker -.->|"telemetry"| OTel
@@ -43,7 +43,7 @@ Solid lines are the request path and the result flow back. Dashed lines are tele
 | Control plane API | `apps/api`, FastAPI, :8000 | Every human-initiated write: authentication, tenant authorization, publish checks, run recording, queueing, SSE streaming, proxying Loki queries | Running agents. It never imports the Worker, the runtime or Pydantic AI |
 | Worker | `apps/worker`, DBOS + Pydantic AI | Runs agents, tools, workflow nodes, knowledge ingest, memory observation and the retention sweep as durable workflows. Each model request and tool call is a step | Accepting HTTP. It takes work only from the queue |
 | Postgres | `eap_app` + `eap_dbos`, pgvector | The single source of truth: product data, runs, events, side effects, DBOS system tables and queues, vectors, memory |  |
-| Model gateway | Self-hosted LiteLLM | Chat and embedding models: one allow list, one price table |  |
+| Model access | A provider directly, or an OpenAI-compatible gateway such as LiteLLM that the operator runs | Chat and embedding models, under one allow list and one price table |  |
 | MCP servers | Registered by tenants, Streamable HTTP | External tools | Reaching the platform's internal network (the outbound policy blocks it) |
 | Observability | `grafana/otel-lgtm` | Traces, logs, metrics. The API queries Loki on :3100 |  |
 
@@ -159,7 +159,7 @@ The design principle of memory: every read or write of memory is a step, so a re
 | Model | The model and embedding-model allow lists are checked at publish, at run start and before every call. Tests use `test:*` scripted models | `EAP_ALLOWED_MODELS`, `EAP_ALLOWED_EMBEDDING_MODELS`, `EAP_ALLOWED_TOOLS` |
 | Guardrails | Processors are attached declaratively to the agent: PII redaction, RE2 blocklist (with a match and time budget), length, moderation. Matched text is not stored | `eap_processors` |
 | Code | A tenant can never send code into the Worker. Flows and branch conditions are data | Workflow interpreter |
-| Deployment | Secrets are obtained from a password-manager service at deploy time and are not stored in GitHub. Deployment is limited to the owner and to main | `deploy.yml` |
+| Deployment | Secrets are not part of the repository. The Compose quick start generates its own on first start. For Kubernetes, the deploy script puts the operator's secrets file into a Kubernetes Secret. No workflow in this repository deploys | `compose.yaml`, `deploy/scripts/up.sh` |
 
 Trust model: the platform administrator is trusted (sets the environment and allow lists). The tenant administrator is trusted inside their own tenant. Agent output, MCP server responses and knowledge base document content are untrusted data and are persisted only after processors and masking.
 
@@ -209,7 +209,10 @@ Studio (`apps/studio`) is a separate pnpm workspace. It talks to the API only th
 
 **Development stack**: `scripts/dev-up.sh` starts, in order, Postgres (compose, with pgvector), `grafana/otel-lgtm` (OTLP :4318, Grafana :3002, Loki :3100), the Worker (`dev-worker.sh` supervisor loop, fixed executor id), the API (:8000) and Studio (:3000), each waiting for its health check. The two databases `eap_app` and `eap_dbos` are created by `dev-db.sh`.
 
-**Production**: k3s, `deploy/k8s` kustomize. `deploy.yml` is triggered manually. After deploying on a self-hosted runner, it runs a loopback smoke test against the API and Studio. Models and embeddings go through the self-hosted LiteLLM.
+**Deployment**: the repository supports two ways.
+
+- **Docker Compose** (`compose.yaml`, [quick start](../quickstart-compose.md)): Postgres, the migration, the API, the Worker and Studio on one machine, with only Studio published, on the loopback address.
+- **Kubernetes** (`deploy/k8s` kustomize manifests, [README](../../deploy/k8s/README.md)): Postgres, PgBouncer, the API, the Worker, Studio, the observability stack, a backup job and network policies. `deploy/scripts/up.sh` builds the images and applies the manifests; it targets k3s in a Colima VM. The model gateway address in `configmap.yaml` must match the installation.
 
 **Startup checks**: the API and Worker refuse to start when Alembic is not at head; a Worker of an older release can be set to run on a newer schema (`EAP_WORKER_NEWER_SCHEMA=allow`). A malformed `EAP_SECRETS_KEY` also refuses startup. Run the migration first, then start the processes.
 
@@ -221,7 +224,13 @@ Studio (`apps/studio`) is a separate pnpm workspace. It talks to the API only th
 
 **Observability and operations**: one trace per run (Tempo). Logs carry the tenant and run id (Loki, queried by the API's `GET /logs`). Metrics (Prometheus). The Metrics page of Studio is computed from `run_model_requests` and the run rows. The `recovering` status, a `needs_attention` ending and the DBOS queue depth are the three signals that should be monitored.
 
-**CI**: hosted CI (about 18 minutes) runs lint, DB-free unit tests and Studio. The self-hosted CI Heavy runs the db / run-store / API suites on push to main, and adds the worker and recovery suites every night. The heavy runner has no Loki, so the related tests are skipped by default.
+**CI**: the workflows in `.github/workflows` run these checks.
+
+- `ci.yml`, on pushes to main and on pull requests, selected by the changed files: import contracts, undefined names, the generated-file and workflow-layout checks, DB-free unit tests of selected packages and plug-ins, Studio lint, type check, build and tests, manifest, script and deployment tests, and the website build. It uses GitHub-hosted runners unless the repository variable `CI_RUNNER` names others. Its jobs are skipped for pull requests from forks.
+- `compose.yml`: the Compose quick start end to end.
+- `security.yml` and `codeql.yml`: secret, dependency, code and container scans.
+
+No workflow here runs the database-backed suites (API, run store, migrations, Worker) or the crash tests in `tests/recovery`; they run in the maintainer's private CI. To run them locally (Docker needed), start Postgres with `bash scripts/dev-db.sh up`, then run `uv run pytest -q apps/api`, and the same for `packages/run-store`, `packages/db`, `apps/worker` and `tests/recovery`. `bash scripts/test.sh` runs everything. Tests that need Loki are skipped when it is not reachable.
 
 ## Design trade-offs and alternatives
 

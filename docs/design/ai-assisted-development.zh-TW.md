@@ -1,6 +1,6 @@
 # AI 輔助開發流程方法
 
-> 版本：2026-11-18
+> 版本：2026-12-13
 > English: [ai-assisted-development.md](./ai-assisted-development.md)
 
 ## 目的與適用範圍
@@ -112,14 +112,14 @@ flowchart TD
 
 | 層 | 關卡 | 內容 | 誰跑、何時 |
 | --- | --- | --- | --- |
-| 1 結構 | `uv run lint-imports` | pyproject 裡 9 条 import-linter 禁止契約：`eap_schemas` 不依賴任何內部套件；`eap_api` 永不 import `eap_worker`、`eap_runtime`、`pydantic_ai`；只有 `eap_observability` 可 import OpenTelemetry；`eap_processors`、`eap_knowledge` 只能用標準庫、`eap_schemas` 與各自的一個外部庫 | 每次 `scripts/test.sh`；CI `python` job |
-| 2 單元與套件 | `pytest`、`vitest`、`tsc --noEmit`、`next lint` | 測試不呼叫真実 LLM，用腳本模型 `test:ticket`、`test:hash`、`test:retrieve`、`test:moderation`；Studio 測試數不得下降，commit 訊息寫前後測試總數；測試 id 是契約 | 測試者代理每任務；CI `python`、`studio`、`studio-test`（3 片） |
-| 3 整合與恢復 | API 套件對真 Postgres；`tests/recovery` 崩潰矩陣 | Worker 以 `EAP_CRASH_AT=<point>` 啟動，在具名崩潰點 `os._exit(137)`（等同 kill -9），第二個同 executor id 的 worker 接手。每個情境斷言：外部副作用恰好一次；`seq` 連續無重複 `event_key`；事件故事符合預期；執行結束在 completed，DBOS workflow 恰一個 SUCCESS；SSE 以 `after_seq` / `Last-Event-ID` 重放與資料庫一致。崩潰點約 20 個（`model_request`、`after_tool_call`、`workflow_waiting`、`kb_batch_after_commit`、`after_observation_write`…） | `scripts/test.sh`；CI Heavy（自架主機 runner，每次 push main 跑 db / run-store / API 套件，每夜 18:17 加跑 worker 與 recovery） |
+| 1 結構 | `uv run lint-imports` | pyproject 裡的 import-linter 禁止契約，例如：`eap_schemas` 不依賴任何內部套件；`eap_api` 永不 import `eap_worker`、`eap_runtime`、`pydantic_ai`；只有 `eap_observability` 可 import OpenTelemetry；`eap_processors`、`eap_knowledge` 只能用標準庫、`eap_schemas` 與各自的一個外部庫 | 每次 `scripts/test.sh`；CI `python` job |
+| 2 單元與套件 | `pytest`、`vitest`、`tsc --noEmit`、`next lint` | 測試不呼叫真実 LLM，用腳本模型 `test:ticket`、`test:hash`、`test:retrieve`、`test:moderation`；Studio 測試數不得下降，commit 訊息寫前後測試總數；測試 id 是契約 | 測試者代理每任務；`ci.yml`：DB-free 的 Python 測試（`python`）與 Studio（`studio`、`studio-test`、`studio-guards`） |
+| 3 整合與恢復 | API 套件對真 Postgres；`tests/recovery` 崩潰矩陣 | Worker 以 `EAP_CRASH_AT=<point>` 啟動，在具名崩潰點 `os._exit(137)`（等同 kill -9），第二個同 executor id 的 worker 接手。每個情境斷言：外部副作用恰好一次；`seq` 連續無重複 `event_key`；事件故事符合預期；執行結束在 completed，DBOS workflow 恰一個 SUCCESS；SSE 以 `after_seq` / `Last-Event-ID` 重放與資料庫一致。崩潰點各有名稱（`model_request`、`after_tool_call`、`workflow_waiting`、`kb_batch_after_commit`、`after_observation_write`…） | 本機的 `scripts/test.sh`；維護者的私有 CI。本版本庫沒有任何工作流程執行需要資料庫的套件或崩潰矩陣 |
 | 4 審查與人工 | 任務審查 → 檢查點整支審查 → 最終整支審查 → 瀏覽器檢查 | 審查結論為 Critical / Important / Minor，合併標準是「沒有未解的 Critical 或 Important」。瀏覽器檢查是計畫裡的編號旅程清單，對真數據跑；SL 增加 1440 / 1024 / 768 / 400 px、深淺色、純鍵盤、Lighthouse a11y ≥ 95、400 px 無水平捲動、品牌字 grep | 檢查點在 wave 3（P0、SL）或 wave 4（RM）後；最終審查與瀏覽器檢查在合併前 |
 
 審查報告的形式（`docs/reviews/2026-11-13-milestone-2-final-review.md`）：`## Verdict`，然後每條 `### Critical|Important|Minor — 一句話結論`，帶 **File:** 路徑與行號、說明、**具體失敗情境**（推論要標明）、**建議修正**（通常是指名缺的測試）；再來 `## Checked and fine` 與 `## Commands run`。從 P0 起審查不再落檔，直接變成 `fix(rm): final-review backend fixes` 這類 commit；前兩次審查的結論都是「not ready」，没有一次合併是第一版就過。
 
-**部署關卡**：`deploy.yml` 只能手動觸發，輸入 「deploy」、限 repository owner、限 main；秘密從 密碼管理服務 在部署時取得，GitHub 不存。部署後對 API 與 Studio 跑回路 smoke test。`deploy-checks` job 在每次 CI 對 k8s manifest 跑 kubeconform、shellcheck、actionlint。
+**部署檢查**：本版本庫沒有任何工作流程做部署；維護者的部署關卡屬於私有 CI。這裡實際執行的是：變更碰到部署檔案時，`ci.yml` 的 `deploy-checks` job 以 kubeconform 驗證算出的 `deploy/k8s` manifest，對部署與 CI 腳本跑 shellcheck、對工作流程跑 actionlint，並執行 `tests/deploy`（不含映像建置）。`compose.yml` 端到端跑一次 Compose 快速啟動。
 
 ## 工具鏈與環境
 
@@ -128,9 +128,9 @@ flowchart TD
 | 代理執行框架 | Claude Code（編排者與子代理）；Orca（多工作者、各自的 worktree、ask/reply、worker\_done）；Pi（機械性任務） | 一個編排者會話指派工作者，每個工作者在自己的 worktree 工作，完成後釋放 |
 | 版本控制 | git worktree，一個里程碑一個分支（`milestone-p0`、`milestone-rag-memory`、`milestone-studio-layout`）；2026-11-17 起改走 GitHub PR | 多個里程碑同時進行；進行中的分支定期把 main 合回来並記錄 SHA |
 | 本地開發棧 | `scripts/dev-up.sh` / `dev-down.sh` / `dev-status.sh` / `dev-worker.sh` | 依序啟動 postgres、otel-lgtm、worker、api、studio 並等健康檢查；worker 由監督迴圈重啟，executor id 固定以便恢復 |
-| 模型存取 | 自架 LiteLLM 閘道（自架主機）；長回應走 SSH 隧道避開 Cloudflare 300 秒上限 | 平台本身和代理都經同一個閘道；qwen3 的串流用量需要容器補丁，重部署後要重上 |
-| 嵌入 | Qwen3-VL-Embedding-8B，1024 維，經同一閘道 | 知識庫與語意回想；圖片以 data URL 經閘道嵌入 |
-| CI | GitHub Actions `ci.yml`（路徑過濾、python、studio、studio-test × 3、deploy-checks）；`ci-heavy.yml`（自架 runner，Postgres 在 colima 容器 54359 端口） | hosted 約 18 分；heavy 沒有 Loki，Loki 測試預設 skip，除非 `EAP_REQUIRE_LOKI=1` |
+| 模型存取 | 直連供應商，或營運者自行運行的 LiteLLM 閘道 | 平台與代理可使用同一個閘道 |
+| 嵌入 | `EAP_ALLOWED_EMBEDDING_MODELS` 列出的模型（768、1024 或 1536 維） | 知識庫與語意回想 |
+| CI | 本版本庫的 GitHub Actions：`ci.yml`（路徑過濾、python、studio、studio-test、studio-guards、deploy-checks、site）、`compose.yml`、`security.yml`、`codeql.yml`。需要資料庫的套件與崩潰測試在維護者的私有 CI 裡跑 | 本機：`bash scripts/dev-db.sh up` 後執行 `uv run pytest -q`，或以 `bash scripts/test.sh` 跑全部檢查。連不到 Loki 時 Loki 測試會跳過；`EAP_REQUIRE_LOKI=1` 則讓它們改為失敗 |
 | 計畫與記憶 | `docs/plans/`、`docs/reviews/`；編排者的檔案記憶（一個檔一件事，含原因與怎麼用） | 跨會話保留決策與教訓；計畫是代理的上下文，記憶是編排者的 |
 
 **環境規則**：每個工作者只在自己的 worktree 或自己 Owns 的路徑下動作，共用 checkout 時只 stage 自己的路徑、遇 `index.lock` 重試；給代理的訊息從檔案讀（`--body-file`），避免內嵌反引號被 shell 執行；子代理不再派子代理等結果（會卡住）。
@@ -198,9 +198,9 @@ Harness 的工作之一是把邊界說清楚，讓代理不必猜：拆分準則
 | 多個工作者在同一個 checkout 互相覆蓋 staging、碰到 `index.lock` | 一個工作者一個 worktree；共用時只 stage 自己的路徑，遇鎖重試；每個驗證後續都要派出去，不假設它會自己跑 |
 | 給代理的訊息內嵌反引號，被 shell 當指令執行 | 訊息一律從檔案讀（`--body-file`、引號 heredoc） |
 | 完成的工作者沒有釋放，佇列被占住 | 收到 done / stop 就釋放；定期掃未就緒、未釋放的派工 |
-| 長模型回應被 Cloudflare 在 300 秒切斷 | 自架閘道走 SSH 隧道（`studio-tunnel`），不經 Cloudflare |
-| 閘道容器的補丁（串流用量）在重部署後消失 | 補丁檔留在 `營運端保存的補丁`，重部署清單加「重上補丁」；長期應進容器建置 |
-| Heavy runner 沒有 Loki，相關測試默默 skip | 測試預設 skip 並印原因；需要時以 `EAP_REQUIRE_LOKI=1` 強制；CI 配置寫進記憶 |
+| 長模型回應被代理伺服器的請求時限切斷 | 弄清平台到模型閘道之間每個代理的時限，調高它或讓長回應繞過它 |
+| 手動套用在執行中容器上的補丁，在重部署後消失 | 把修正放進映像建置；在那之前，把「重上補丁」列為重部署清單的一步 |
+| CI 環境缺少某個服務（例如 Loki），相關測試默默 skip | 測試跳過並印出原因；必須執行的環境以 `EAP_REQUIRE_LOKI=1` 強制 |
 | 早期計畫 58–133 行，代理猜設計；後期 480–875 行，返工少 | 計畫長度不是問題；具體到表、欄位、函式名、崩潰點、驗收結果 |
 | 共用檔案被兩個任務同時改 | 計畫列出共用檔案與順序；遷移鎖一次一個 |
 | 代理「記得」的架構規則在長任務後段鬆掉 | 規則進工具：import-linter、Alembic head 檢查、測試數不得下降 |
