@@ -8,16 +8,16 @@ The first goal of the architecture is: **the lifetime of a run is decided by the
 
 The goals, in priority order:
 
-1. **No loss, no repeat.** After any interruption, a run continues from the last completed step. An action on an external system is never executed a second time. When it is uncertain, a person decides.
+1. **No loss, no blind repeat.** After a crash, a run continues from the last completed step, and a step that was cut off runs again. An action that changes an external system is not sent again when a crash leaves its result unknown: the run ends `needs_attention` and a person decides. The limits are in "Durable execution contract".
 2. **Tenant isolation is a hard boundary.** Every row, every query and every external connection is bound to a tenant. A tenant can never send code into the execution layer.
-3. **One database holds everything.** Queue, events, wait state, vectors and memory are all in the same Postgres. One component fewer means one failure mode fewer and one consistency problem fewer.
+3. **One Postgres server holds everything.** Queue, events, wait state, vectors and memory are all in Postgres, in two databases: `eap_app` for product data and `eap_dbos` for DBOS state. One component fewer means one failure mode fewer. The two databases do not share a transaction, so the hand-off between them is made safe by idempotency (see "Lifecycle of a run").
 4. **Buy the engine, write the glue.** The agent loop, durable execution, vector retrieval and telemetry all use mature open-source components. What is built in-house is the policy, the interface and the rules that join them.
 5. **Observable by default.** Every run is one trace. Logs carry the tenant and run id. Usage and cost are written in the same transaction as events.
 6. **Boundaries are enforced by tools.** Package layering is locked by import-linter contracts, and a violation fails the build. Only Alembic can change the schema, and the API and Worker refuse to start when the version does not match.
 
 Explicit non-goals: very low latency (persisting each step has a cost, and tens of milliseconds are accepted); a minimal single-tenant deployment (the multi-tenant structure is the default, and no simplified edition is maintained); a general programmatic workflow language (the flow vocabulary is deliberately small, and complex logic goes into the agent).
 
-Technology choices at a glance: Pydantic AI (agent loop and model abstraction), DBOS (durable execution, queues, recovery), FastAPI (control plane), Next.js (Studio), Postgres + pgvector (the only database), Alembic (schema), OpenTelemetry + Grafana LGTM (telemetry), LiteLLM (model and embedding gateway, self-hosted).
+Technology choices at a glance: Pydantic AI (agent loop and model abstraction), DBOS (durable execution, queues, recovery), FastAPI (control plane), Next.js (Studio), Postgres + pgvector (the only database server), Alembic (schema), OpenTelemetry + Grafana LGTM (telemetry), LiteLLM (model and embedding gateway, self-hosted).
 
 ## System overview and components
 
@@ -53,7 +53,7 @@ Every kind of run uses the same hand-off: the control plane writes the row and e
 
 1. **Studio sends the request**: `POST /agents/{id}/runs`, with the input, an optional `run_id` (idempotent retry), the request context, a model override or `version: "draft"`.
 2. **The API checks and records**: the request guard limits size and characters. The version is resolved. The context fields are validated. The model allow list is checked. The run row is inserted with status `queued`.
-3. **The API enqueues**: `DBOSClient.enqueue` puts `eap.agent_run` on `eap-agent-runs`, with workflow id = run id. If enqueueing fails, the run is marked failed. A retry with the same run id attaches to the same workflow.
+3. **The API enqueues**: `DBOSClient.enqueue` puts `eap.agent_run` on `eap-agent-runs`, with workflow id = run id. If enqueueing fails, the run is marked failed, and the caller repeats the request with the same run id. Recording (step 2) and enqueueing are writes to two databases, not one transaction: if the API stops between them, the run stays `queued` until the caller's retry, or the Worker's stranded-runs sweep, enqueues it. A retry with the same run id attaches to the same workflow.
 4. **The Worker starts**: the `eap.start_run` step reads the model, context and draft snapshot from the run row and marks the run running. On replay it sees the same values. `eap.load_history`, `eap.load_memory`, `eap.memory_recall` and `eap.input_processors` run in order.
 5. **The agent runs step by step**: each model request and tool call is one DBOS step. Events are written by `eap.append_event` with an idempotent `event_key` and a continuous `seq`. Usage and cost go in the same transaction as the event. Side-effect tools go through `run_side_effect`.
 6. **Studio watches live**: durable events and transient token deltas reach the API through Postgres `NOTIFY`, and the API sends them as SSE. After a client disconnects, it reconnects with `after_seq` / `Last-Event-ID`.
@@ -78,13 +78,15 @@ These five rules make a Worker crash safe. The crash-injection suite in `tests/r
 
 | Contract | Content | Implementation |
 | --- | --- | --- |
-| One workflow per run | Workflow id = run id. On restart, DBOS recovers the unfinished workflows of the same app version and replays recorded steps without executing them again | DBOS; fixed `EAP_EXECUTOR_ID` |
+| One workflow per run | Workflow id = run id. On restart, DBOS recovers the unfinished workflows of the same app version and replays recorded steps without executing them again. A step with no recorded output runs again, so a model request may be sent, and paid for, twice | DBOS; fixed `EAP_EXECUTOR_ID` |
 | Events are idempotent and gap-free | Each event has a unique `event_key`, and an append on replay returns the existing row. `seq` is assigned under the run row lock | `eap_run_store` |
-| Side effect: reserve, call, complete | First write the `side_effects` key `run_id:tool_call_id`, then call, then write the result. If the process dies after the call and before the record, recovery finds the reservation, ends in `needs_attention` and does not call again | `eap_runtime.run_side_effect` |
+| Side effect: reserve, call, complete | First write the `side_effects` key `run_id:tool_call_id`, then call, then write the result. If the process dies after the call and before the record, recovery finds the reservation, ends in `needs_attention` and does not call again. A tool declared idempotent may be called again with the same key; a read-only call is repeated | `eap_runtime.run_side_effect` |
 | All non-determinism is recorded | The clock (`eap.workflow_clock`), the "latest version" resolution (`eap.workflow_resolve_agent`), environment limits and approval deadlines are each read once inside a step | The `eap.*` steps |
 | Step errors are replayable | Exceptions inside a step are pickle-safe. DBOS stores them and raises them again with the same type, fields and message | Exception class design |
 
 **How replay works**: a recovered Worker re-runs the workflow function from the beginning. Each step first looks up the DBOS system table. If there is an output, it is returned directly. If not, the step really runs. Therefore the code between steps must be deterministic: it must not read the clock, query the database or use random numbers.
+
+**What the ledger does not cover**: an answer lost while the Worker keeps running. An `http.request` (or `http.request_unsafe`) timeout or dropped connection is returned as an error result and recorded as the outcome, although the other side may have done the work. A workflow step then fails, or goes on with `on_error: continue`; an agent's model may send the request again. A lost answer from an MCP tool that changes something ends `needs_attention`.
 
 **The approval race**: approve, reject and timeout compete under the run row lock for the same decision event key, and the first to write wins. The workflow waits through DBOS `recv` and re-checks the deadline every hour (`EAP_APPROVAL_POLL_SECONDS`). The decision event is the source of truth, not the DBOS message.
 
@@ -240,8 +242,8 @@ The current approach is not yet written as an explicit strategy in the repo. It 
 
 | Decision | Chosen | Not chosen | Reason | Cost |
 | --- | --- | --- | --- | --- |
-| Durable execution | DBOS (inside Postgres) | Temporal, a hand-built state machine | No extra service. Native integration with Pydantic AI. Step output shares the transaction boundary of product data | Recovery is bound to the app version, so every change to what a workflow replays must be declared: the committed layout record, a patch marker, or a release started beside the old workers. Workflow code must be deterministic |
-| Queue and live notification | DBOS queue + Postgres NOTIFY | Redis, Kafka | One database. Durable events are written to rows first; NOTIFY only wakes the readers | A lower throughput ceiling than Redis or Kafka. Transient token deltas may be dropped |
+| Durable execution | DBOS (inside Postgres) | Temporal, a hand-built state machine | No extra service. Native integration with Pydantic AI. Workflow state is in the same Postgres server as product data, in its own database. The two do not share a transaction: a run is recorded first and then enqueued, and keys make repeats safe | Recovery is bound to the app version, so every change to what a workflow replays must be declared: the committed layout record, a patch marker, or a release started beside the old workers. Workflow code must be deterministic |
+| Queue and live notification | DBOS queue + Postgres NOTIFY | Redis, Kafka | One Postgres server. Durable events are written to rows first; NOTIFY only wakes the readers | A lower throughput ceiling than Redis or Kafka. Transient token deltas may be dropped |
 | Vectors | pgvector HNSW, with an exact-search fallback when the index returns fewer rows than asked and the scope holds at most 20,000 rows | A dedicated vector store | Same database, same tenant filter, same transaction | Approximate search can miss rows that sit behind duplicate or deleted vectors; the fallback costs one count and, rarely, an exact scan. Re-evaluate at tens of millions of vectors |
 | Agent framework | Pydantic AI | LangGraph, hand-written | Type safety, DBOS integration, model abstraction | Follows its version changes. Its version is part of the layout record, so an upgrade is a declared change |
 | Workflow | Declarative interpreter | Let tenants write Python | Multi-tenant isolation, versioning, visualization | Two execution models; lower expressiveness. Every new node kind (loops and waits were added) needs its own crash points |

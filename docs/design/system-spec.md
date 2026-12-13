@@ -4,7 +4,7 @@
 
 ## Purpose, scope and audience
 
-This document specifies the functional and non-functional requirements of Durable. It is the basis for development, testing and acceptance. Durable is a self-hostable platform for building, running and observing AI agents and their workflows. Every run is a durable record in the database. If a process stops, no run is lost and no external action is repeated.
+This document specifies the functional and non-functional requirements of Durable. It is the basis for development, testing and acceptance. Durable is a self-hostable platform for building, running and observing AI agents and their workflows. Every run is a durable record in the database. If a process stops, the run record is kept, and the run continues or ends with a status that says why. An external action whose result the stop left unknown is not sent again (NFR-2 states the limits).
 
 The scope covers the capabilities merged into main as of 2026-11-17, when the second Studio parity round was deployed: agent and version management, tools and MCP, workflows and human approval, knowledge bases and memory, conversations, observability, the Studio interface, multi-tenancy and security. Planned items that are not yet merged (attachment storage round two, the MCP local runtime and catalog, the Architect Agent, datasets and evaluation) are listed at the end. They are not part of the acceptance basis of this version.
 
@@ -19,8 +19,8 @@ Audience: platform engineers (implementation and acceptance), product and projec
 | Version | An immutable snapshot of an agent or workflow after publishing. Versions can be compared and restored. A run is always bound to one version or to a draft snapshot. |
 | Run | The execution record of one agent, tool, conversation turn or workflow. One run corresponds to one durable workflow with the same id. |
 | Event | A record written to a run in sequence order (seq): model request, tool call, text fragment, terminal state and so on. Each event has a unique event\_key. A replay returns the existing row. |
-| Step | The smallest replayable unit recorded by the durable execution engine. Once its output is written, it is not executed again on replay. |
-| Side effect | A call that has an irreversible effect on an external system. It is recorded in three stages, "reserve, call, complete", and is never repeated. |
+| Step | The smallest replayable unit recorded by the durable execution engine. Once its output is written, it is not executed again on replay. A step cut off before that is executed again. |
+| Side effect | A call that has an irreversible effect on an external system. It is recorded in three stages, "reserve, call, complete". If the process stops before the result is recorded, the call is not repeated, unless the tool is declared idempotent (NFR-2). |
 | Tool | A function an agent can call: a built-in platform tool or a tool provided by an MCP server. |
 | MCP server | An external tool server registered by a tenant (Streamable HTTP), reached through a client that enforces policy checks. Header secrets are stored encrypted. |
 | Workflow | A declarative flow graph: agent step, tool call, conditional branch, parallel branch, human approval. Branch conditions are data comparisons, not code. |
@@ -53,7 +53,7 @@ The following list is taken from the code (branch head 8afde89, 2026-11-14). Eac
 
 | ID | Requirement | Basis |
 | --- | --- | --- |
-| FR-2.1 | Start an agent run. A `run_id` can be supplied for an idempotent retry. A repeated start returns 409 | `POST /agents/{id}/runs` |
+| FR-2.1 | Start an agent run. The caller supplies a `run_id` for an idempotent retry. Creation returns 201; the same `run_id` and input again returns 200 with the recorded run; the same `run_id` with other input returns 409 | `POST /agents/{id}/runs` |
 | FR-2.2 | List and read runs. The statuses are queued / running / recovering / completed / failed / needs\_attention | `GET /runs`, `GET /runs/{id}` |
 | FR-2.3 | Replay the durable event log. Event `seq` is continuous with no gaps, and `event_key` is unique | `GET /runs/{id}/events?after_seq=` |
 | FR-2.4 | Live SSE streaming: first replay the events after `Last-Event-ID` or `after_seq`, then send live events and token deltas. A heartbeat every 10 seconds. A non-integer `Last-Event-ID` returns 400 | `GET /runs/{id}/stream` |
@@ -145,8 +145,8 @@ Routes and their purpose: `/agents` (list), `/agents/new` (creation steps), `/ag
 
 | ID | Requirement | Verification |
 | --- | --- | --- |
-| NFR-1 Durability | Every run is one DBOS workflow whose id equals the run id. After a Worker is hit by `kill -9` at any step, a new Worker with the same executor id must take over and finish. Recorded steps are not executed again | `tests/recovery` crash matrix, 19 named crash points |
-| NFR-2 Exactly-once side effects | An external side effect is reserved under `run_id:tool_call_id`. If the process stops between the call and the completion, the run ends in `needs_attention` and is never called again automatically | A fake external service counts by idempotency key. Each scenario asserts exactly 1 |
+| NFR-1 Durability | Every run is one DBOS workflow whose id equals the run id. After a Worker is hit by `kill -9` at any step, a new Worker with the same executor id must take over and finish. Recorded steps are not executed again; a step with no recorded output is | `tests/recovery` crash matrix, 19 named crash points |
+| NFR-2 Side effects after a crash | An external side effect is reserved under `run_id:tool_call_id`. If the process stops between the call and the completion, the run ends in `needs_attention` and is not called again automatically. A tool declared idempotent may be called again with the same key, and a read-only call is repeated. An error result, such as an `http.request` timeout, is recorded as the outcome: it does not end the run in `needs_attention`, and the call may be made again | A fake external service deduplicates by idempotency key and counts calls. Scenarios assert the expected number of effects and calls |
 | NFR-3 Event integrity | `seq` is assigned under the row lock, continuous with no duplicates. An append on replay returns the existing row. SSE replay matches the database | Crash matrix assertions; API suite |
 | NFR-4 Deterministic replay | The clock, version resolution, environment limits and approval deadline are read once inside a recorded step. Exceptions inside a step can be pickled, and on replay their type and message are unchanged | Worker suite |
 | NFR-5 Tenant isolation | A cross-tenant read always returns 404. Log search does not cross tenants. Reserved context fields are not accepted from the client | Cross-tenant scenarios in the API suite (required for every task) |
@@ -170,13 +170,13 @@ All routes are mounted under `/api/v1`, with JSON requests and responses. Readin
 | Agent | `POST/GET /agents`, `GET/PATCH /agents/{id}` | CRUD of the draft |
 | Version | `POST/GET /agents/{id}/versions`, `GET …/versions/{n}`, `GET …/versions/compare`, `POST …/versions/{n}/restore` | Publish, compare, restore |
 | Run options | `GET /models`, `GET /agents/{id}/request-context`, `POST …/request-context/validate` | Allowed models, context fields |
-| Run | `POST /agents/{id}/runs`, `GET /runs`, `GET /runs/{id}`, `GET /runs/{id}/events`, `GET /runs/{id}/stream`, `GET /runs/{id}/trace` | Start returns 201, repeat returns 409; no cancel endpoint |
+| Run | `POST /agents/{id}/runs`, `GET /runs`, `GET /runs/{id}`, `GET /runs/{id}/events`, `GET /runs/{id}/stream`, `GET /runs/{id}/trace`, `POST /runs/{id}/cancel` | Start returns 201, the same request again 200, the same `run_id` with other input 409. Cancel returns 202 and ends the run and its child runs as `failed` (`run_cancelled`); a run with a side effect still reserved ends `needs_attention`, because the outcome is unknown. A call already sent is not recalled. An ingest run, a child agent, tool or eval run that its parent waits for, and a run that has already ended answer 409 |
 | Conversation | `POST /agents/{id}/conversations`, `GET /conversations`, `GET/PATCH/DELETE /conversations/{id}`, `POST /conversations/{id}/runs` | A turn goes through `eap.agent_run` |
 | Tool | `GET /tools`, `GET /tools/{id}`, `POST /tools/{id}/runs` | Single-tool test run |
 | MCP | `POST/GET /mcp-servers`, `GET/PATCH/DELETE /mcp-servers/{id}`, `POST /mcp-servers/{id}/test` | Secrets are not returned |
 | Workflow | `POST/GET /workflows`, `GET/PATCH /workflows/{id}`, `POST/GET …/versions`, `GET …/versions/{n}` |  |
 | Workflow run | `POST /workflows/{id}/runs`, `POST /workflows/runs/{run}/steps/{step}/approve`, `…/reject` | Approval decision |
-| Knowledge base | `GET /embedding-models`, `GET/POST /knowledge-bases`, `GET/PATCH/DELETE /knowledge-bases/{id}`, `GET …/documents`, `GET/PUT/DELETE …/documents/{key}`, `POST …/documents/{key}/reingest`, `POST/DELETE …/reindex`, `POST …/search` | PUT upload limit 5 MiB |
+| Knowledge base | `GET /embedding-models`, `GET/POST /knowledge-bases`, `GET/PATCH/DELETE /knowledge-bases/{id}`, `GET …/documents`, `GET/PUT/DELETE …/documents/{key}`, `POST …/documents/{key}/reingest`, `POST/DELETE …/reindex`, `POST …/search` | Default upload limits: 5 MiB for text, 2 MiB for YAML and JSON, 25 MiB for PDF |
 | Memory | `GET/PUT/DELETE /conversations/{id}/memory/working` (ETag), `GET /agents/{id}/memory/working`, `GET/PUT/DELETE /agents/{id}/memory/resources/{rid}/working`, `GET/DELETE /conversations/{id}/memory/observations`, `DELETE …/observations/{oid}`, `DELETE /agents/{id}/memory/resources/{rid}`, `DELETE /memory/resources/{rid}` | The last two are forgetting |
 | Processor | `GET /processors`, `POST /processors/test`, `GET /processor-results` |  |
 | Metrics and logs | `GET /metrics/summary`, `/metrics/timeseries`, `/metrics/breakdown`, `GET /logs` | Logs query Loki |
@@ -247,12 +247,12 @@ All of the following must pass for this version to be accepted. The first three 
 | Architect Agent | Live | Designs agents and workflows through conversation; drafts need no review, publish needs approval; platform.\* read tools (PR 45) |
 | Evals: test suite, scorer, suggested rules | Live (PR 43, 46) | Builds evals from run records; the core of milestone 4 is delivered |
 | Secret input, http.request tool, KB source sync, OTLP ingest | Live (PR 12, 34, 19/42, 53) | Migrations up to 0032 |
-| Open-core split, docs site | Merged (PR 55, 48, 50) | Public repo in preparation: audit PR 49 awaits review |
-| Identity integration (AUTH) | Planned; requirements in FR-11.3–11.8 | ZITADEL; the platform changes only `current_principal` |
+| Open-core split, docs site | Merged (PR 55, 48, 50) | The public repository is published |
+| Identity integration (AUTH) | Live (checked 2026-12-13); requirements in FR-11.3–11.8 | ZITADEL sign-in and OpenFGA authorization as plug-ins; see [Identity and access](../iam.md) |
 | Studio parity round 3 | Planned |  |
-| KB native document formats (PDF, Office) | P1 follow-up | Only Markdown, HTML and plain text today |
-| Run cancel endpoint | None |  |
-| Workflow loop node | Branch in progress |  |
+| KB native document formats (PDF, Office) | PDF live (checked 2026-12-13); Office not supported | Markdown, HTML, plain text, reStructuredText, PDF, YAML, JSON and source code |
+| Run cancel endpoint | Live (checked 2026-12-13) | `POST /runs/{id}/cancel` for workflow, agent, tool, eval and source sync runs. A run with a side effect still reserved ends `needs_attention`, not `failed` |
+| Workflow loop node | Live (checked 2026-12-13) | `foreach` and `loop` steps |
 
 The FR chapters of this document are taken from the code of 2026-11-14 (8afde89). The capabilities marked "Live" in the table above have not yet been expanded into FRs. They will be added at the next update. The next milestone (2026-11-19) has four tracks: A Identity and Governance (maps to FR-11.3–11.8, plus an audit table, quotas and budgets), B Authoring and Verification (per-node editing, dry run, re-run from step N, tool mocks, publish gates), C Connect and Embed (webhooks, notification connectors, OAuth, SDK, local runner), D Operate (model fallback, alerts, bundles, injection detection, data governance). The acceptance conditions of each item are in that milestone's plan. After delivery they expand into chapters FR-12 and later.
 
