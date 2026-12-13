@@ -61,11 +61,24 @@ Thank you for your interest in contributing to Durable! This document covers how
 
 ### CI Checks
 
-A pull request from a fork gets no jobs from `ci.yml` or `compose.yml`. The crash tests (`crash-tests.yml`, when the
-change touches the Python code, the migrations or those tests) and the security and CodeQL scans do run for it. GitHub
+These workflows run on a pull request:
+
+- `ci.yml`: import contracts, undefined names, the generated-file and workflow-layout checks, database-free unit
+  tests, Studio lint, type check, build and tests, deployment files and scripts, and the website. Apart from a few checks
+  that always run, only the parts a change affects run.
+- `crash-tests.yml`: the crash tests in `tests/recovery`, when the change touches the Python code, the migrations or
+  those tests. The two upgrade tests are skipped here.
+- `compose.yml`: the Compose quick start, when the change touches it.
+- `security.yml` and `codeql.yml`: secret, dependency, code and container scans.
+
+No workflow here runs the other suites that need Postgres (API, run store, Worker, and some package and plug-in
+tests), the two upgrade tests, or the tests against real OpenFGA and ZITADEL servers; they run only in the maintainer's
+own CI. If your change touches what they cover, run them locally.
+
+A pull request from a fork gets no jobs from `ci.yml` or `compose.yml`; the other workflows above do run for it. GitHub
 may hold the runs of a first-time contributor until a maintainer approves them.
 
-The CI pipeline runs the following commands. Run them locally before pushing:
+These are the main commands to run before pushing; `ci.yml` has the full list of suites.
 
 #### Python checks
 
@@ -92,6 +105,15 @@ Run a specific test path:
 uv run pytest -p no:eap_db -q <path/to/tests>
 ```
 
+#### Python tests that need Postgres
+
+```bash
+bash scripts/dev-db.sh up               # Docker needed; without the database these tests skip
+uv run pytest -q apps/api               # or apps/worker (long), packages/run-store
+uv run pytest -q tests/recovery         # the crash tests
+bash scripts/dev-db.sh down
+```
+
 #### Studio (frontend) checks
 
 ```bash
@@ -103,7 +125,8 @@ pnpm -C apps/studio test
 ### Selecting Affected Tests
 
 - **Pull requests** run only the tests affected by the change (see `scripts/ci/affected.py` and `scripts/ci/select-tests.sh`).
-- **Main branch** and manual CI runs execute every test suite.
+- **Main branch** and manual runs of `ci.yml` execute every suite that workflow has (a manual run with `full` set to
+  `false` selects like a pull request).
 
 To manually determine affected tests:
 
@@ -159,7 +182,7 @@ fix(worker): handle timeout edge case in task processing
 
 ## Code Review
 
-- All PRs must pass CI checks.
+- All checks that run on a pull request must pass.
 - At least one maintainer approval is required before merging.
 - A pull request is merged into `main` with a merge commit or squashed.
 
