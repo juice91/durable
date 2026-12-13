@@ -5,9 +5,11 @@
 
 Website and documentation: <https://juice91.github.io/durable/>
 
-Durable is a self-hosted platform for building, running and observing AI agents and workflows.
-Every run is a durable record in Postgres: a crash never loses a run, and an external side effect
-is never performed twice.
+Durable is a self-hosted platform for AI workflows and agents. A run is recorded in Postgres and continues after a
+crash, and an outside action whose result a crash left unknown stops for a person instead of being repeated
+([what this covers](#what-happens-after-a-crash)). It is built on DBOS and is not a general-purpose durable execution
+engine for your own code, so it does not replace Temporal, Inngest or Restate; the nearest alternatives are visual AI
+workflow builders.
 
 Studio is the web console. A FastAPI control plane records runs and puts them on a queue. A DBOS
 worker executes every agent, tool call and workflow as a durable workflow, one recorded step at a
@@ -35,12 +37,33 @@ reset. To change the code instead, use the [development setup](#development-setu
 
 | Problem | How Durable handles it |
 | --- | --- |
-| An agent dies mid-run, and the retry sends the e-mail again or places the order twice. | Every step is persisted, and a run resumes from its last completed step. External actions follow reserve, call, complete: a crash between call and complete ends the run in `needs_attention` instead of repeating the call. |
+| An agent dies mid-run, and the retry sends the e-mail again or places the order twice. | Every step is persisted, and a run resumes from its last completed step. External actions follow reserve, call, complete: a crash between call and complete ends the run in `needs_attention` instead of repeating the call ([limits](#what-happens-after-a-crash)). |
 | A workflow waits hours or days for a human approval and breaks when the server restarts. | The wait state lives in Postgres. Approvals survive worker restarts, and approve, reject and timeout race for one key so exactly one wins. |
 | Several customers or departments share one platform. | Every row and query is tenant-scoped; an id that belongs to another tenant answers 404. |
 | Nobody can see what an agent did or what it cost. | One OpenTelemetry trace per run, and token usage and cost recorded per model request. |
 | Business users need to build flows without writing code. | Studio builds workflows, knowledge bases (RAG) and memory settings declaratively. Definitions are versioned, can be compared, and can be restored. |
-| Too many moving parts to operate. | One Postgres database and two processes (API and worker), plus Studio. Everything is self-hostable. |
+| Too many moving parts to operate. | One Postgres server, two processes (API and worker) and Studio. No separate queue or orchestration service. Everything is self-hostable. |
+
+## What happens after a crash
+
+- **The run is kept.** Its record is in Postgres. When a worker is running again, the run continues from the last
+  recorded step. A run that cannot be continued ends with a status that says why.
+- **A step that was cut off runs again.** A model or embedding request may be sent, and paid for, a second time; the
+  usage of the cut-off attempt is not recorded. A read-only call is made again.
+- **An outside action is not repeated blindly.** For MCP tools and for `http.request` and `http.request_unsafe` (every
+  method but `GET`), a worker that stops after the call and before the result is saved leaves the run in
+  `needs_attention`, and the call is not sent again. A tool declared idempotent may be called again with the same key.
+- **A lost answer is not a crash.** When `http.request` times out or the connection drops while the worker keeps running,
+  the tool returns an error result, although the other side may have done the work. A workflow step then fails, or goes
+  on with `on_error: continue`; an agent's model sees the error and may send the request again. A lost answer from an
+  MCP tool that changes something ends the run in `needs_attention`.
+- **This holds within one run.** Running a workflow again, or a model that decides to call a tool again, is a new call.
+
+**Starting a run.** Product data and DBOS state are two databases, so recording a run and putting it on the queue are
+two writes, not one transaction. Send your own `run_id` with a start request. If the request fails or gets no answer,
+send the same request again with the same `run_id`: it does not start a second run. If nobody retries after the API
+died between the two writes, the worker's sweep starts the recorded run after about a minute. A run it cannot start ends `failed`
+([details](./docs/concepts/durable-execution.md#starting-a-run-recorded-first-then-handed-over)).
 
 ## Features
 
@@ -77,9 +100,9 @@ Studio (Next.js) ──HTTPS / SSE──▶ API (FastAPI)
 
 Design rules the code enforces:
 
-- **One run, one DBOS workflow.** The workflow id is the run id. Recovery replays recorded steps instead of re-executing them.
+- **One run, one DBOS workflow.** The workflow id is the run id. Recovery uses the result of a recorded step instead of running it again; a step with no recorded result runs again.
 - **Events are idempotent and gap-free.** Each event has a unique key; `seq` is assigned under a row lock.
-- **Side effects are reserve, call, complete.** A crash between call and complete ends the run in `needs_attention`; the call is never repeated.
+- **Side effects are reserve, call, complete.** A crash between call and complete ends the run in `needs_attention` and the call is not sent again, unless the tool is declared safe to repeat.
 - **Non-determinism is recorded.** Clocks, "latest version" lookups and deadlines are read once inside a step.
 - **Package boundaries are build failures.** The import-linter contracts in `pyproject.toml` keep, for example, the API from importing the worker, the agent runtime or Pydantic AI, and allow only `eap_observability` to import OpenTelemetry.
 - **Alembic owns the schema.** The API and worker refuse to start unless the database is at the latest migration.
@@ -348,15 +371,34 @@ AG-UI, the Architect, and the crash-injection suite.
 ## FAQ
 
 **Why not Temporal?**
-Temporal runs as a separate service cluster that the workers connect to. Durable uses DBOS, a
-library that keeps workflow state in the same Postgres as the application data, so there is no
-extra service to operate, and a run's record and its execution state are committed together.
+Temporal is a general-purpose durable execution platform: you write workflows as code with its SDKs, and your workers
+connect to a Temporal Service that you host yourself or use as Temporal Cloud. If you need durable execution for your
+own application code, with your own control flow, choose Temporal or another general-purpose engine.
+
+Durable solves a narrower problem: agents and declarative workflows with published versions, approvals, access rules, a
+run log and a web console. It uses DBOS, a library, so there is no orchestration service to operate. There is one
+Postgres server to run, with two databases: one for product data and one for DBOS state. One transaction cannot span
+them; instead, the run id makes a repeated start safe, and keys keep a repeated step from writing an event or a reserved
+call twice ([what happens after a crash](#what-happens-after-a-crash)).
 
 **Why not n8n?**
-n8n is licensed under the Sustainable Use License, a fair-code licence that is not OSI-approved.
-Retrying a failed execution re-runs nodes, so an external call can be repeated unless the flow
-guards against it, and one instance serves one organisation. Durable is Apache-2.0, multi-tenant,
-and records every external side effect so that it is performed at most once.
+n8n is a mature visual workflow builder with a large set of ready-made integrations, a hosted cloud and human approval
+for AI agent tools. If you want to build integrations by wiring nodes on a canvas, choose n8n: Durable's Studio draws a
+workflow as a graph but has no drag-and-drop editor. The differences that may matter:
+
+- **Licence.** n8n is source-available under its
+  [Sustainable Use License](https://github.com/n8n-io/n8n/blob/master/LICENSE.md), a fair-code licence that is not
+  OSI-approved, and some features need an enterprise licence. The licence limits use to your own internal business,
+  non-commercial or personal purposes; [its FAQ](https://docs.n8n.io/n8n-community-license/community-license/license-faq)
+  does not allow hosting n8n for clients who build their own workflows. Durable is Apache-2.0.
+- **Separating teams.** n8n groups workflows and credentials in
+  [projects](https://docs.n8n.io/administer/manage-users-and-access/organize-work-in-projects); team projects need a
+  paid plan or edition, and projects share one deployment and database. Durable scopes every row to a tenant.
+- **After a failure.** n8n marks an execution whose instance stopped as `crashed`. A
+  [retry](https://docs.n8n.io/build/understand-workflows/understand-executions/view-all-executions) of a failed execution
+  keeps the results of completed nodes and runs the failed node again on all its items, so an external call can be
+  repeated unless the flow guards against it. Durable continues a run by itself after a crash, and stops at an outside
+  action the crash left unknown.
 
 **Why a declarative workflow interpreter instead of Python code?**
 A workflow is data: it can be validated before it is published, versioned, compared, shown as a
@@ -376,6 +418,8 @@ No. Queues, events, live deltas (`LISTEN`/`NOTIFY`) and workflow state are all i
 ## Contributing
 
 - [CONTRIBUTING.md](./CONTRIBUTING.md): setup, testing and commit conventions.
+- [How this repository is developed](./CONTRIBUTING.md#how-this-repository-is-developed): the private upstream
+  repository, and what happens to your pull request.
 - [SECURITY.md](./SECURITY.md): how to report a vulnerability privately.
 - [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md): community standards.
 - [CLA.md](./CLA.md): every contributor must sign the Contributor License Agreement before a pull

@@ -5,7 +5,7 @@
 
 ## 目的、範圍與讀者
 
-本文件規定本方案（Durable）的功能與非功能需求，作為開發、測試與驗收的依據。本方案是一套可自架的平台，用來建立、執行與觀測 AI Agent 及其工作流；每一次執行都是資料庫中的一筆持久紀錄，行程中斷不會遺失執行、也不會重做外部動作。
+本文件規定本方案（Durable）的功能與非功能需求，作為開發、測試與驗收的依據。本方案是一套可自架的平台，用來建立、執行與觀測 AI Agent 及其工作流；每一次執行都是資料庫中的一筆持久紀錄，行程中斷時，執行紀錄仍然保留，執行會繼續完成，或以說明原因的狀態結束；因中斷而結果不明的外部動作不會再次送出（適用範圍見 NFR-2）。
 
 範圍涵蓋目前已合併至 main 的能力（2026-11-17，Studio 對等第二輪已部署）：Agent 與版本管理、工具與 MCP、工作流與人工審批、知識庫與記憶、對話、觀測、Studio 操作介面、多租戶與安全。規劃中但尚未合併的項目（附件儲存第二輪、MCP 本地執行環境與目錄、Architect Agent、資料集與評測）列於文末，不作為本版驗收依據。
 
@@ -20,8 +20,8 @@
 | 版本（Version） | Agent 或工作流發布後的不可變快照；可比較、可還原。執行永遠綁定某一版本或草稿快照。 |
 | 執行（Run） | 一次 Agent、工具、對話回合或工作流的執行紀錄；一個執行對應一個持久工作流，id 相同。 |
 | 事件（Event） | 執行過程中依序編號（seq）寫入的紀錄：模型請求、工具呼叫、文字片段、終態等。每個事件有唯一 event\_key，重放時回傳既有列。 |
-| 步驟（Step） | 持久執行引擎記錄的最小可重放單位；輸出一旦寫入，重放時不再執行。 |
-| 副作用（Side effect） | 對外部系統造成不可逆影響的呼叫；以「預留、呼叫、完成」三段記錄，絕不重做。 |
+| 步驟（Step） | 持久執行引擎記錄的最小可重放單位；輸出一旦寫入，重放時不再執行；在寫入之前中斷的步驟會重新執行。 |
+| 副作用（Side effect） | 對外部系統造成不可逆影響的呼叫；以「預留、呼叫、完成」三段記錄。若行程在結果記錄前停止，不會重做該呼叫，除非工具宣告為冪等（見 NFR-2）。 |
 | 工具（Tool） | Agent 可呼叫的函式：平台內建工具或 MCP 伺服器提供的工具。 |
 | MCP 伺服器 | 租戶註冊的外部工具伺服器（Streamable HTTP），經政策檢查的用戶端連線；標頭秘密加密保存。 |
 | 工作流（Workflow） | 宣告式流程圖：Agent 步驟、工具呼叫、條件分支、平行分支、人工審批。分支條件是資料比對，不是程式碼。 |
@@ -54,7 +54,7 @@
 
 | 編號 | 需求 | 依據 |
 | --- | --- | --- |
-| FR-2.1 | 啟動 Agent 執行；可帶 `run_id` 做冪等重試，重複啟動回 409 | `POST /agents/{id}/runs` |
+| FR-2.1 | 啟動 Agent 執行；由呼叫端提供 `run_id` 以便冪等重試。建立時回 201；同一 `run_id` 與輸入再次送出回 200 與已記錄的執行；同一 `run_id` 但輸入不同回 409 | `POST /agents/{id}/runs` |
 | FR-2.2 | 列出與讀取執行；狀態為 queued / running / recovering / completed / failed / needs\_attention | `GET /runs`、`GET /runs/{id}` |
 | FR-2.3 | 重放持久事件日誌；事件 `seq` 連續無空洞，`event_key` 唯一 | `GET /runs/{id}/events?after_seq=` |
 | FR-2.4 | SSE 即時串流：先重放 `Last-Event-ID` 或 `after_seq` 之後的事件，再送即時事件與 token 增量；每 10 秒心跳；非整數 `Last-Event-ID` 回 400 | `GET /runs/{id}/stream` |
@@ -146,8 +146,8 @@
 
 | 編號 | 需求 | 驗證方式 |
 | --- | --- | --- |
-| NFR-1 持久性 | 每次執行是一個 DBOS 工作流，id 等於 run id。Worker 在任一步驟被 `kill -9` 後，同 executor id 的新 Worker 必須接手并完成，已記錄的步驟不重執行 | `tests/recovery` 崩潰矩陣，19 個具名崩潰點 |
-| NFR-2 副作用恰好一次 | 外部副作用以 `run_id:tool_call_id` 預留；中斷在呼叫與完成之間時執行結束在 `needs_attention`，永不自動再呼叫 | 假外部服務以冪等鍵計數，每情境斷言恰好 1 |
+| NFR-1 持久性 | 每次執行是一個 DBOS 工作流，id 等於 run id。Worker 在任一步驟被 `kill -9` 後，同 executor id 的新 Worker 必須接手并完成，已記錄的步驟不重執行；沒有記錄到輸出的步驟會重新執行 | `tests/recovery` 崩潰矩陣，19 個具名崩潰點 |
+| NFR-2 崩潰後的副作用 | 外部副作用以 `run_id:tool_call_id` 預留；中斷在呼叫與完成之間時執行結束在 `needs_attention`，不會自動再呼叫。宣告為冪等的工具可能以同一鍵再次呼叫，唯讀呼叫會重做。錯誤結果（例如 `http.request` 逾時）會記錄為該次呼叫的結果：執行不會因此結束在 `needs_attention`，且該呼叫可能再次發出 | 假外部服務以冪等鍵去重並計算呼叫次數；各情境斷言預期的效果數與呼叫數 |
 | NFR-3 事件完整性 | `seq` 在列鎖下配號，連續、無重複；重放的 append 回傳既有列；SSE 重放與資料庫一致 | 崩潰矩陣斷言；API 套件 |
 | NFR-4 決定性重放 | 時鐘、版本解析、環境上限、審批期限在被記錄的步驟裡讀一次；步驟內的例外可 pickle，重放時型別與訊息不變 | Worker 套件 |
 | NFR-5 租戶隔離 | 跨租戶讀取一律 404；日誌搜尋不跨租戶；保留上下文欄位不接受客戶端輸入 | API 套件的跨租戶情境（每任務必測） |
@@ -171,13 +171,13 @@
 | Agent | `POST/GET /agents`、`GET/PATCH /agents/{id}` | 草稿的 CRUD |
 | 版本 | `POST/GET /agents/{id}/versions`、`GET …/versions/{n}`、`GET …/versions/compare`、`POST …/versions/{n}/restore` | 發布、比較、還原 |
 | 執行選項 | `GET /models`、`GET /agents/{id}/request-context`、`POST …/request-context/validate` | 允許模型、上下文欄位 |
-| 執行 | `POST /agents/{id}/runs`、`GET /runs`、`GET /runs/{id}`、`GET /runs/{id}/events`、`GET /runs/{id}/stream`、`GET /runs/{id}/trace` | 啟動 201，重複 409；無取消端點 |
+| 執行 | `POST /agents/{id}/runs`、`GET /runs`、`GET /runs/{id}`、`GET /runs/{id}/events`、`GET /runs/{id}/stream`、`GET /runs/{id}/trace`、`POST /runs/{id}/cancel` | 啟動 201，相同請求再送 200，同一 `run_id` 但輸入不同 409。取消回 202，該執行及其子執行以 `failed`（`run_cancelled`）結束；仍有預留中副作用的執行因結果不明，結束在 `needs_attention`。已送出的呼叫不會收回。知識導入執行、父執行正在等待的子 Agent、工具或評測執行，以及已經結束的執行回 409 |
 | 對話 | `POST /agents/{id}/conversations`、`GET /conversations`、`GET/PATCH/DELETE /conversations/{id}`、`POST /conversations/{id}/runs` | 回合走 `eap.agent_run` |
 | 工具 | `GET /tools`、`GET /tools/{id}`、`POST /tools/{id}/runs` | 單工具測試執行 |
 | MCP | `POST/GET /mcp-servers`、`GET/PATCH/DELETE /mcp-servers/{id}`、`POST /mcp-servers/{id}/test` | 秘密不回傳 |
 | 工作流 | `POST/GET /workflows`、`GET/PATCH /workflows/{id}`、`POST/GET …/versions`、`GET …/versions/{n}` |  |
 | 工作流執行 | `POST /workflows/{id}/runs`、`POST /workflows/runs/{run}/steps/{step}/approve`、`…/reject` | 審批決定 |
-| 知識庫 | `GET /embedding-models`、`GET/POST /knowledge-bases`、`GET/PATCH/DELETE /knowledge-bases/{id}`、`GET …/documents`、`GET/PUT/DELETE …/documents/{key}`、`POST …/documents/{key}/reingest`、`POST/DELETE …/reindex`、`POST …/search` | PUT 上傳上限 5 MiB |
+| 知識庫 | `GET /embedding-models`、`GET/POST /knowledge-bases`、`GET/PATCH/DELETE /knowledge-bases/{id}`、`GET …/documents`、`GET/PUT/DELETE …/documents/{key}`、`POST …/documents/{key}/reingest`、`POST/DELETE …/reindex`、`POST …/search` | 預設上傳上限：文字 5 MiB、YAML 與 JSON 2 MiB、PDF 25 MiB |
 | 記憶 | `GET/PUT/DELETE /conversations/{id}/memory/working`（ETag）、`GET /agents/{id}/memory/working`、`GET/PUT/DELETE /agents/{id}/memory/resources/{rid}/working`、`GET/DELETE /conversations/{id}/memory/observations`、`DELETE …/observations/{oid}`、`DELETE /agents/{id}/memory/resources/{rid}`、`DELETE /memory/resources/{rid}` | 最後兩條為遺忘 |
 | 處理器 | `GET /processors`、`POST /processors/test`、`GET /processor-results` |  |
 | 指標與日誌 | `GET /metrics/summary`、`/metrics/timeseries`、`/metrics/breakdown`、`GET /logs` | 日誌查 Loki |
@@ -248,12 +248,12 @@
 | Architect Agent | 已上線 | 對話設計 Agent 與 Workflow；draft 免審，publish 需 approval；platform.\* 讀取 tools（PR 45） |
 | Evals：test suite、scorer、suggested rules | 已上線（PR 43、46） | 從 run 紀錄建立 eval；里程碑 4 的核心已交付 |
 | Secret input、http.request tool、KB source sync、OTLP ingest | 已上線（PR 12、34、19/42、53） | 遷移至 0032 |
-| Open-core split、docs site | 已合併（PR 55、48、50） | Public repo 準備中：audit PR 49 待 review |
-| Identity 整合（AUTH） | 規劃，需求見 FR-11.3–11.8 | ZITADEL；平台只改 `current_principal` |
+| Open-core split、docs site | 已合併（PR 55、48、50） | 公開版本庫已發布 |
+| Identity 整合（AUTH） | 已上線（2026-12-13 查核），需求見 FR-11.3–11.8 | ZITADEL 登入與 OpenFGA 授權，皆為插件；見[身分與存取](../iam.md) |
 | Studio parity round 3 | 規劃中 |  |
-| KB 原生文件格式（PDF、Office） | P1 後續 | 現在只有 Markdown、HTML、純文字 |
-| Run cancel endpoint | 無 |  |
-| Workflow loop node | 分支進行中 |  |
+| KB 原生文件格式（PDF、Office） | PDF 已上線（2026-12-13 查核）；不支援 Office | Markdown、HTML、純文字、reStructuredText、PDF、YAML、JSON 與原始碼 |
+| Run cancel endpoint | 已上線（2026-12-13 查核） | `POST /runs/{id}/cancel`，適用於工作流、Agent、工具、評測與來源同步執行。仍有預留中副作用的執行結束在 `needs_attention`，而非 `failed` |
+| Workflow loop node | 已上線（2026-12-13 查核） | `foreach` 與 `loop` 步驟 |
 
 本文件的 FR 章節依 2026-11-14 的程式碼（8afde89）盤點；上表「已上線」的能力尚未展開為 FR，下一次更新時補。下一個 milestone（2026-11-19）分四條主線：A Identity 與 Governance（對應 FR-11.3–11.8，另加稽核表、配額與預算）、B Authoring 與 Verification（per-node 編輯、dry run、從第 N 步重跑、工具 mock、發佈門檻）、C Connect 與 Embed（webhook、通知連接器、OAuth、SDK、本機 runner）、D Operate（模型 fallback、告警、bundle、注入偵測、資料治理）。每項的驗收條件在該 milestone 計畫；交付後展開為 FR-12 以後的章節。
 
