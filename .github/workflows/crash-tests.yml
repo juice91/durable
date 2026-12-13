@@ -1,0 +1,148 @@
+name: Crash tests
+
+# tests/recovery: real API and worker processes are killed at named points and fresh ones must recover the run.
+# Always GitHub-hosted runners, also for pull requests from forks: no secret, a read-only token and no cache.
+# This file exists only in this repository; it is not part of the upstream export.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/api/**"
+      - "apps/worker/**"
+      - "packages/**"
+      - "plugins/**"
+      - "tests/recovery/**"
+      - "config/**"
+      - "infrastructure/docker/**"
+      - "scripts/ci/shard.py"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".python-version"
+      - ".github/workflows/crash-tests.yml"
+  pull_request:
+    paths:
+      - "apps/api/**"
+      - "apps/worker/**"
+      - "packages/**"
+      - "plugins/**"
+      - "tests/recovery/**"
+      - "config/**"
+      - "infrastructure/docker/**"
+      - "scripts/ci/shard.py"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".python-version"
+      - ".github/workflows/crash-tests.yml"
+  schedule:
+    - cron: "37 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crash-tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The dummy passwords of the development database (infrastructure/docker/init-scripts); nothing here is a secret.
+  EAP_DATABASE_URL: postgresql+psycopg://eap_app:eap_app_password@127.0.0.1:54329/eap_app
+  EAP_TEST_DATABASE_URL: postgresql+psycopg://eap_app:eap_app_password@127.0.0.1:54329/eap_app
+  EAP_DBOS_URL: postgresql://eap_dbos:eap_dbos_password@127.0.0.1:54329/eap_dbos
+  EAP_TEST_DBOS_URL: postgresql://eap_dbos:eap_dbos_password@127.0.0.1:54329/eap_dbos
+  EAP_AUTH_MODE: dev
+
+jobs:
+  recovery:
+    name: recovery (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The upgrade tests look for older commits and fail in a shallow clone.
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - run: uv sync --all-packages --frozen
+      - name: Start Postgres
+        run: docker compose -f infrastructure/docker/compose.yaml up --detach --wait --wait-timeout 180 postgres
+      - name: Migrate the database
+        run: uv run alembic -c packages/db/alembic.ini upgrade head
+      - name: Crash tests
+        timeout-minutes: 35
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          files=$(uv run python scripts/ci/shard.py --index "$SHARD" --total 4 tests/recovery)
+          # One path per word: test file names have no spaces.
+          # shellcheck disable=SC2086
+          uv run pytest $files -v --durations=30 --basetemp="$RUNNER_TEMP/pytest" \
+            --junitxml="$RUNNER_TEMP/crash-tests.xml"
+      # Fails the job when nothing ran, or a test was skipped for any reason but the one below: the suite
+      # skips itself when Postgres is unreachable, and that must not look like success.
+      - name: Summarize what ran
+        if: ${{ !cancelled() }}
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python3 -I - "$RUNNER_TEMP/crash-tests.xml" <<'PY' >>"$GITHUB_STEP_SUMMARY"
+          import os, sys, xml.etree.ElementTree as ET
+
+          ALLOWED_SKIP = "is not in this repository's history"
+
+          print(f"## Crash tests, part {os.environ['SHARD']} of 4\n")
+          print("Each test runs the real API and worker against Postgres, with a scripted model and a fake ticket "
+                "service. Most of them kill a process at a chosen point and check what a fresh one does with the run.\n")
+          try:
+              cases = ET.parse(sys.argv[1]).getroot().iter("testcase")
+          except (OSError, ET.ParseError):
+              print("**No test result was written: the tests did not run.**")
+              sys.exit(1)
+          passed, failed, skipped = [], [], []
+          for case in cases:
+              name = f"{case.get('classname')}: {case.get('name')}"
+              skip = case.find("skipped")
+              if case.find("failure") is not None or case.find("error") is not None:
+                  failed.append(name)
+              elif skip is not None:
+                  skipped.append((name, skip.get("message", "no reason given")))
+              else:
+                  passed.append(name)
+          print(f"**{len(passed)} passed, {len(failed)} failed, {len(skipped)} skipped.**\n")
+          for title, names in (("Failed", failed), ("Passed", passed)):
+              if names:
+                  print(f"### {title}\n")
+                  print("\n".join(f"- `{n}`" for n in names) + "\n")
+          if skipped:
+              print("### Skipped\n")
+              print("\n".join(f"- `{n}`: {reason}" for n, reason in skipped) + "\n")
+          problems = []
+          if not passed and not failed:
+              problems.append("No test ran.")
+          if any(ALLOWED_SKIP not in reason for _, reason in skipped):
+              problems.append("A test was skipped for a reason this workflow does not accept.")
+          for problem in problems:
+              print(f"**{problem}**")
+          sys.exit(1 if problems else 0)
+          PY
+      # The logs of the API and worker processes. The job has no secret; every credential in them is a dummy.
+      - name: Keep the process logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crash-test-logs-${{ matrix.shard }}
+          path: ${{ runner.temp }}/pytest/**/*.log
+          retention-days: 5
+          if-no-files-found: ignore
