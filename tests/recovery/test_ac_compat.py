@@ -41,6 +41,7 @@ from typing import Any
 import pytest
 
 from conftest import APP_DB_URL, DBOS_DB_URL, REPO_ROOT, WorkerProcess, _libpq, read_sse, wait_for
+from old_build import archive_commit
 
 # main as deployed when the agent capabilities milestone merged (RAG P1 included; the first
 # baseline was 3369526, the commit before the milestone branched). Still at 0013_semantic_recall.
@@ -70,8 +71,8 @@ API_LAUNCHER = REPO_ROOT / "tests" / "recovery" / "api_server.py"
 def previous_build(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """`git archive` of the previous commit with its own virtualenv; returns its directory."""
     root = tmp_path_factory.mktemp(f"eap-build-{PREVIOUS_COMMIT}")
-    archive = subprocess.run(["git", "archive", PREVIOUS_COMMIT], cwd=REPO_ROOT, check=True, capture_output=True)
-    subprocess.run(["tar", "-x", "-C", str(root)], input=archive.stdout, check=True)
+    archive = archive_commit(REPO_ROOT, PREVIOUS_COMMIT)
+    subprocess.run(["tar", "-x", "-C", str(root)], input=archive, check=True)
     env = {k: v for k, v in os.environ.items() if k not in {"VIRTUAL_ENV", "PYTHONPATH"}}
     env["UV_PROJECT_ENVIRONMENT"] = str(root / ".venv")
     sync = subprocess.run(["uv", "sync", "--all-packages", "--frozen", "-q"], cwd=root, env=env,
