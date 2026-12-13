@@ -1,6 +1,6 @@
 # 本方案 架構設計文件
 
-> 版本：2026-11-18
+> 版本：2026-12-13
 > English: [architecture.md](./architecture.md)
 
 ## 設計目標與原則
@@ -40,7 +40,7 @@ flowchart LR
 
 | 元件 | 位置 | 負責 | 不負責 |
 | --- | --- | --- | --- |
-| Studio | `apps/studio`，Next.js，:3000 | 編輯與發布 Agent、Playground、工作流即時圖、追蹤、日誌、指標、知識庫、記憶檢視 | 任何業務邏輯；只透過 HTTP 與 SSE 跟 API 溝通 |
+| Studio | `apps/studio`，Next.js，:3000 | 編輯與發布 Agent、聊天、工作流即時圖、追蹤、日誌、指標、知識庫、記憶檢視 | 任何業務邏輯；只透過 HTTP 與 SSE 跟 API 溝通 |
 | 控制層 API | `apps/api`，FastAPI，:8000 | 每一個人為寫入：驗證、租戶授權、發布檢查、記錄執行、排佇列、SSE 串流、代查 Loki | 執行 Agent；永不 import Worker、runtime 或 Pydantic AI |
 | 執行層 Worker | `apps/worker`，DBOS + Pydantic AI | 以持久工作流執行 Agent、工具、工作流節點、知識導入、記憶觀察、保留期掃除；每個模型請求與工具呼叫是一個步驟 | 接受 HTTP；只從佇列取工作 |
 | Postgres | `eap_app` + `eap_dbos`，pgvector | 單一事實來源：產品資料、執行、事件、副作用、DBOS 系統表與佇列、向量、記憶 |  |
@@ -50,15 +50,15 @@ flowchart LR
 
 ## 一次執行的生命週期
 
-每種執行都走同一套交接：控制層寫列、排佇列；執行層取出、逐步落地。以從 Playground 啟動的 Agent 執行為例：
+每種執行都走同一套交接：控制層寫列、排佇列；執行層取出、逐步落地。以從 Studio 聊天啟動的 Agent 執行為例：
 
 1. **Studio 發出請求**：`POST /agents/{id}/runs`，帶輸入、可選的 `run_id`（冪等重試）、請求上下文、模型覆寫或 `version: "draft"`。
 2. **API 檢查並記錄**：請求守衛限制體積與字元；解析版本；驗證上下文欄位；檢查模型允許清單；插入執行列，狀態 `queued`。
-3. **API 排入佇列**：`DBOSClient.enqueue` 把 `eap.agent_run` 放上 `eap-agent-runs`，工作流 id = run id。排隊失敗則標為 failed，由呼叫端以同一個 run id 重送請求。記錄（步驟 2）與排入佇列分別寫入兩個資料庫，並非同一個交易：若 API 在兩者之間停止，執行會停留在 `queued`，直到呼叫端重試，或由 Worker 的滯留執行掃描（stranded-runs sweep）排入佇列。同 run id 重試會接到同一個工作流。
+3. **API 排入佇列**：`DBOSClient.enqueue` 把 `eap.agent_run` 放上 `eap-agent-runs-fair`，工作流 id = run id。排隊失敗則標為 failed，由呼叫端以同一個 run id 重送請求。記錄（步驟 2）與排入佇列分別寫入兩個資料庫，並非同一個交易：若 API 在兩者之間停止，執行會停留在 `queued`，直到呼叫端重試，或由 Worker 的滯留執行掃描（stranded-runs sweep）排入佇列。同 run id 重試會接到同一個工作流。
 4. **Worker 啟動**：`eap.start_run` 步驟從執行列讀模型、上下文、草稿快照並標為 running；重放時看到同樣的值。`eap.load_history`、`eap.load_memory`、`eap.memory_recall`、`eap.input_processors` 依序執行。
 5. **Agent 逐步執行**：每次模型請求與工具呼叫是一個 DBOS 步驟；事件以 `eap.append_event` 帶冪等 `event_key` 與連續 `seq` 寫入；用量與成本和事件同一交易。副作用工具走 `run_side_effect`。
 6. **Studio 即時觀看**：持久事件與暫時 token 增量經 Postgres `NOTIFY` 到 API，API 以 SSE 送出；客戶端斷線後用 `after_seq` / `Last-Event-ID` 接回。
-7. **結束**：`eap.output_processors`、`eap.memory_index`；`eap.finish_run` 寫入終態（`completed` / `failed` / `needs_attention`）、總量與 `finished_at`；`end` 事件關閉串流。若啟用觀察記憶，排入 `eap.memory_observe_run` 子工作流。
+7. **結束**：`eap.output_processors`、`eap.memory_index`；`eap.finish_run` 寫入終態（`completed` / `skipped` / `failed` / `needs_attention`）、總量與 `finished_at`；`end` 事件關閉串流。若啟用觀察記憶，排入 `eap.memory_observe_run` 子工作流。
 
 心跳每 5 秒寫 `heartbeat_at`；超過 20 秒無心跳的 running 執行在 Studio 顯示為 recovering，直到新 Worker 接手。
 
@@ -75,7 +75,7 @@ flowchart LR
 
 ## 持久執行契約
 
-這五條規則讓 Worker 崩潰變得安全。`tests/recovery` 的崩潰注入套件在 19 個具名點殺掉真実的 API 與 Worker 行程（`os._exit(137)`），逐條驗證。
+這五條規則讓 Worker 崩潰變得安全。`tests/recovery` 的崩潰注入套件在具名崩潰點殺掉真実的 API 與 Worker 行程（`os._exit(137)`），逐條驗證。
 
 | 契約 | 內容 | 实作 |
 | --- | --- | --- |
@@ -107,9 +107,9 @@ DBOS 本身就是「程式碼即工作流」，在它之上再做一層資料驅
 2. **版本化與發布。** 工作流與 Agent 共用草稿 → 發布 → 不可變版本 → 比較 → 還原的治理；存進 Postgres 的結構才做得到。
 3. **可視覺化。** Studio 把執行畫成即時圖，包含尚未跑到的分支；宣告式圖天生可渲染。
 4. **審批參數化。** 等誰、期限、超時路徑是設計者的設定，不寫死在程式裡。
-5. **詞彙小。** 節點只有五種：Agent 步驟、工具呼叫、條件分支、平行分支、人工審批。複雜邏輯在 Agent 內部由模型處理；直譯器只抽「哪個 Agent 接哪個 Agent」這一層。
+5. **詞彙小。** 步驟種類少且有型別（[規格文件](./system-spec.zh-TW.md)的 FR-5.2）：Agent、工具與 MCP 工具呼叫、子工作流、條件與平行分支、有上限的迴圈、等待（審批、輸入、sleep）與評測。複雜邏輯在 Agent 內部由模型處理；直譯器只抽「哪個 Agent 接哪個 Agent」這一層。
 
-代價：多一個要維護的執行模型，表達力永遠低於 Python（迴圈、複雜轉換、動態 fan-out 都要等新節點型別）；直譯器的 bug 影響所有租戶。平台工程師仍可在 Worker 裡用 DBOS 直接寫 Python 工作流（如 `eap.kb_ingest`、`eap.memory_retention`）；兩層並存，面向不同的人。
+代價：多一個要維護的執行模型，表達力永遠低於 Python（複雜轉換需要 Agent 或工具，每個迴圈都有固定上限）；直譯器的 bug 影響所有租戶。平台工程師仍可在 Worker 裡用 DBOS 直接寫 Python 工作流（如 `eap.kb_ingest`、`eap.memory_retention`）；兩層並存，面向不同的人。
 
 ### 直譯器的实作要點
 
@@ -131,9 +131,9 @@ DBOS 本身就是「程式碼即工作流」，在它之上再做一層資料驅
 
 | 層 | 負責 | 实作 |
 | --- | --- | --- |
-| 抽取與切塊 | 純函式，無 I/O：Markdown（markdown-it-py，程式碼區裡的 `#` 不是標題）、HTML（stdlib parser，丟掉 script / style / nav）、純文字。小於 `min_tokens` 的節併入下一節，大於 `max_tokens` 的依段、行、句、詞、字元切，帶 `overlap_tokens` 重畳。嵌入文字形式 `path: <doc> > <h1> > <h2>\n\ntitle: <heading>\n\n<text>`，附 sha256 與鏃點 URL | `eap_knowledge`（只 import stdlib、`eap_schemas`、markdown\_it） |
-| 導入 | DBOS 工作流：`eap.start_ingest` → `eap.kb_chunk` → `eap.kb_embed_batch` × n → `eap.kb_finalize`；失敗走 `eap.kb_mark_failed`。每批最多 32 輸入 / 16,384 tokens，超時 120 秒；中斷後從未完成批次繼續 | `eap.kb_ingest`，佇列 `eap-kb-ingest` |
-| 嵌入 | 經自架 LiteLLM 閘道，Qwen3-VL-Embedding-8B，1024 維；允許清單 `EAP_ALLOWED_EMBEDDING_MODELS`；嵌入閘道可與聊天閘道不同 | Worker embedding service |
+| 抽取與切塊 | 純函式，無 I/O：Markdown（markdown-it-py，程式碼區裡的 `#` 不是標題）、HTML（stdlib parser，丟掉 script / style / nav）、純文字、reStructuredText、YAML、JSON 與原始碼。PDF 在 Worker 的沙箱子行程中解析。小於 `min_tokens` 的節併入下一節，大於 `max_tokens` 的依段、行、句、詞、字元切，帶 `overlap_tokens` 重畳。嵌入文字形式 `path: <doc> > <h1> > <h2>\n\ntitle: <heading>\n\n<text>`，附 sha256 與鏃點 URL | `eap_knowledge`（只 import stdlib、`eap_schemas`、markdown\_it） |
+| 導入 | DBOS 工作流：`eap.start_ingest` → `eap.kb_chunk` → `eap.kb_embed_batch` × n → `eap.kb_finalize`；失敗走 `eap.kb_mark_failed`。每批最多 32 輸入 / 16,384 tokens，超時 120 秒；中斷後從未完成批次繼續 | `eap.kb_ingest`，佇列 `eap-kb-ingest-fair` |
+| 嵌入 | 經 LiteLLM 閘道，`openai:` 模型則直接呼叫；允許清單 `EAP_ALLOWED_EMBEDDING_MODELS` 列出每個模型與其維度（768、1024 或 1536）；嵌入閘道可與聊天閘道不同 | Worker embedding service |
 | 儲存與索引 | `kb_chunks.embedding` 為 pgvector，HNSW `vector_cosine_ops`（m=16，ef\_construction=64）；以世代（generation）支持重建索引後原子切換 | 遷移 0011 |
 | 檢索 | 平台工具 `retrieve(search_query, knowledge_base?)`，有知識庫時自動注入；結果 ≤ 24 KiB；引用編號跨整次執行連續，多次檢索不重編 | `platform_tools.py` |
 
@@ -164,24 +164,11 @@ DBOS 本身就是「程式碼即工作流」，在它之上再做一層資料驅
 
 信任模型：平台管理者可信（設定環境與允許清單）；租戶管理者在自己租戶內可信；Agent 的輸出、MCP 伺服器的回應、知識庫文件內容都是不可信資料，經處理器與遮罩後才落地。
 
-### 身分整合（規劃：ZITADEL）
+### 身分整合
 
-身分交給外部身分供應者，租戶與角色從 token 来，資源級授權留在平台資料庫。ZITADEL 的多組織模型和 `Principal(tenant_id, user_id)` 一對一，所以 API 只改 `current_principal` 一處。
+身分來自身分插件，授權來自政策插件（[規格文件](./system-spec.zh-TW.md)的 FR-11；細節見[身分與存取](../iam.md)，該文件為英文）。使用 ZITADEL 時，由設定的對應表把 token 的組織轉成 `tenant_id`，`sub` claim 成為 `user_id`。使用 OpenFGA 政策時，租戶角色（admin、editor、viewer）與單一資源的授予是關係 tuple。預設政策 `openaccess` 兩者都不強制。沒有身分供應者時，由唯一的內建 admin 以密碼登入。
 
-| 本方案 | ZITADEL | 平台端改動 |
-| --- | --- | --- |
-| 平台 | Instance 與一個 Project，授權（project grant）給每個客戶組織 | 無 |
-| `tenant_id` | Organization；使用者永遠屬於一個組織 | 組織 id → `tenant_id`；第一次登入 lazy-create 租戶列；SQL 租戶過濾不變 |
-| `user_id` | Human user 的 `sub` | `sub` → `user_id`，不用 email |
-| 角色（admin / designer / approver / viewer） | Project roles，客戶組織管理者指派，進 token | `Principal.roles` 新欄；`Depends(require_role(...))` 加在寫入與審批路由 |
-| 租戶 API 金鑰（scope `mcp` / `manage` / `otlp`） | Machine user + PAT 或 JWT profile key，scope 用同一套 roles | oidc 模式下兩種 bearer 並收（JWT 走 ZITADEL，`eap_` 前綴走金鑰表），一版後收掉 |
-| Studio 與外部前端登入 | OIDC PKCE，託管登入頁，MFA，企業 IdP 以 SAML / OIDC 接入 | Studio 改走 OIDC；不自建登入 |
-| 使用者刪除 → 記憶遺忘 | Actions / 事件觸發外部呼叫 | 呼叫 `DELETE /memory/resources/{rid}` |
-| 資源級授權 | 不在範圍（roles 是專案層級） | `resource_grants(tenant_id, resource_type, resource_id, principal, role)`，與資源同交易寫入 |
-
-`current_principal` 的 `oidc` 分支：以 JWKS 驗 JWT（app 設為 JWT access token，不每次 introspection）；請求 scope `urn:zitadel:iam:user:resourceowner` 取組織 id，`urn:zitadel:iam:org:projects:roles` 取 roles（claim 名稱依部署版本文件為準）。
-
-三條不變的規則：授權只在 API 的寫入時刻做，Worker 信任執行列記錄的 principal，重放不重做授權；租戶隔離仍在 SQL，身分供應者是加法不是唯一防線；ZITADEL 自己要一個資料庫，是「信任不同、資源只能有一個主人」的拆分，代價是多一個服務。OpenFGA 等到分享圖變複雜（群組、巢狀、列出「我能看的所有 Agent」）再引入；OPA 解的是屬性型政策，現有的允許清單與外連政策已用 Python 加測試覆蓋，不換。
+兩條規則不變。人員的請求在提出時由 API 授權，重放時不再重做。租戶隔離留在 SQL，所以身分供應者是外加層，不是唯一防線。Agent 或工作流對秘密與 MCP 伺服器的授予，Worker 在呼叫工具時會再檢查一次。
 
 ## 套件分層與依賴規則
 
@@ -199,7 +186,7 @@ DBOS 本身就是「程式碼即工作流」，在它之上再做一層資料驅
 | `eap_db` | Alembic 遷移與表定義，唯一 schema 所有者 | sqlalchemy、alembic |
 | `eap_schemas` | 純契約：Agent / 工作流規格、工具與處理器宣告、請求上下文、記憶設定 | 不 import 任何內部套件，無 sqlalchemy、fastapi、pydantic\_ai、dbos |
 
-九条契約的理由從四個問題来：哪些程式碼必須在不裝重依賴時也能跑（純套件）；哪些程式碼是不同行程（API / Worker 互不 import）；哪個資源只能有一個主人（schema → `eap_db`，OTel → `eap_observability`）；哪些常被代理寫錯（在 API 裡直接跑 Agent）。新套件在里程碑計畫裡同時新增它的契約。
+這些契約的理由從四個問題來：哪些程式碼必須在不裝重依賴時也能跑（純套件）；哪些程式碼是不同行程（API / Worker 互不 import）；哪個資源只能有一個主人（schema → `eap_db`，OTel → `eap_observability`）；哪些常被代理寫錯（在 API 裡直接跑 Agent）。新套件在里程碑計畫裡同時新增它的契約。
 
 ### API 內部分層
 
@@ -207,7 +194,7 @@ DBOS 本身就是「程式碼即工作流」，在它之上再做一層資料驅
 
 | 層 | 位置 | 規則 |
 | --- | --- | --- |
-| Controller | `eap_api.routes`、`eap_api.mcp_control`、`eap_api.ag_ui` | 只處理 HTTP 或協定：解析請求、呈現回應。不呼叫 store，不 import `sqlalchemy` |
+| Controller | `eap_api.routes`、`eap_api.mcp_control`、`eap_api.external_mcp`、`eap_api.external_a2a`、`eap_api.ag_ui` | 只處理 HTTP 或協定：解析請求、呈現回應。不呼叫 store，不 import `sqlalchemy` |
 | Service | `eap_api.services` | 與傳輸無關的業務邏輯。協作者由建構子注入。拋 `ServiceError` 子類，不拋 `HTTPException`。不 import web 框架 |
 | 資料存取 | `eap_run_store` | 所有 SQL。每個查詢都以租戶過濾 |
 
@@ -215,7 +202,7 @@ DBOS 本身就是「程式碼即工作流」，在它之上再做一層資料驅
 
 強制這些規則的 import-linter 契約為：「API services have no web framework imports」、「API dependency providers do not import entry points」、「API ports have no web or platform-entry imports」、「Service providers do not import entry points」、「API entry points do not query the database」、「API entry points reach data only through services」。另有架構測試，凡在 `app.py` 與 `deps.py` 之外存取 `app.state` 即失敗。
 
-規則出現之前的舊程式碼以**只減不增的棘輪**遷移：契約落地時已違規的模組列在該契約的 `ignore_imports`；模組乾淨後移除該行，絕不新增。於是新模組違規會使建置失敗，舊債則逐步縮小，不需要一次大搬家。
+這些契約沒有例外：不存在任何容許違規的清單。唯一的 `ignore_imports` 是一條限定範圍的許可，讓 `eap_api.ag_ui` 可以 import AG-UI 協定套件。
 
 Studio（`apps/studio`）是獨立的 pnpm 工作區，只透過 HTTP 與 SSE 與 API 溝通；共用的是 `eap_schemas` 的 JSON 形狀，不共用程式碼。
 
@@ -225,15 +212,13 @@ Studio（`apps/studio`）是獨立的 pnpm 工作區，只透過 HTTP 與 SSE �
 
 **生產**：k3s，`deploy/k8s` kustomize；`deploy.yml` 手動觸發，在自架 runner 上部署後對 API 與 Studio 跑回路 smoke test。模型與嵌入經自架 LiteLLM。
 
-**啟動檢查**：API 與 Worker 在 Alembic 不在 head 時拒絕啟動；`EAP_SECRETS_KEY` 格式錯誤拒絕啟動。先跑遷移，再起行程。
+**啟動檢查**：API 與 Worker 在 Alembic 不在 head 時拒絕啟動，較舊版本的 Worker 可設定為在較新的 schema 上執行（`EAP_WORKER_NEWER_SCHEMA=allow`）；`EAP_SECRETS_KEY` 格式錯誤拒絕啟動。先跑遷移，再起行程。
 
-**版本相容與恢復**：DBOS 恢復綁 `application_version`（`EAP_APP_VERSION`）：新 Worker 只接手同版本的待定工作流。部署頻繁時這是真正的難點，三条路：
+**版本相容與恢復**：DBOS 恢復綁定 `application_version`（`EAP_APP_VERSION`）。Worker 只接手同版本的待定工作流。部署腳本（`deploy/scripts/up.sh`）依已提交的工作流佈局紀錄（[Changing a workflow](../../apps/worker/README.md#changing-a-workflow)，該文件為英文）與遷移內容，為每次發布從三種方式中選一種。CI 對每個變更檢查該紀錄。
 
-1. **固定 app version**，程式碼改了仍宣告同版本：簡單，但若步驟順序或名稱變了，重放會錯位。只適合不改工作流結構的部署。
-2. **滾動部署**，舊版 Worker 跑完手上的執行再退場：正確，但審批等待可能跨天，舊版要活很久。
-3. **DBOS fork / 版本遷移**：把舊版本的待定工作流在新版本下從某一步重新分叉。
-
-目前的做法尚未在 repo 裡寫成明確策略；建議在下一個部署相關里程碑裡決定，並把「改步驟結構的部署」標為需要策略 2 或 3。
+1. **暫停後恢復**（佈局允許時）：Worker 停下來執行遷移，新的 Worker 恢復所有進行中的執行，API 持續服務。
+2. **多版本並存**（發布不相容時）：以新的 application version 在舊 Worker 旁執行，舊 Worker 完成自己的執行。舊 Worker 無法在新 schema 上執行時，拒絕部署。
+3. **排空**（依要求，或首次安裝）：先讓排隊中與進行中的執行完成，期間 API 停止服務。
 
 **觀測與運維**：每次執行一條追蹤（Tempo）；日誌帶租戶與執行 id（Loki，API 的 `GET /logs` 代查）；指標（Prometheus）；Studio 的 Metrics 頁從 `run_model_requests` 與執行列算。`recovering` 狀態、`needs_attention` 結束、DBOS 佇列深度是三個該被監控的訊號。
 
@@ -276,8 +261,8 @@ Studio（`apps/studio`）是獨立的 pnpm 工作區，只透過 HTTP 與 SSE �
 
 自前一版以來已解決：DBOS app version 策略（由佈局紀錄決定讓新 Worker 恢復進行中的執行，或在舊版旁另行發布）、登入（ZITADEL 與角色，資源授權採用 OpenFGA），以及執行取消（已提供端點）。
 
-待辦（2026-12-05）：
-- **共享記憶**：Studio 頁面，以及外部 Agent 透過 MCP 的唯讀存取，正在進行中；其後為整併、經審批步驟由私有記憶升級為共享記憶，以及記憶評測套件。
+待辦（2026-12-13）：
+- **共享記憶**：整併、經審批步驟由私有記憶升級為共享記憶，以及記憶評測套件。
 - **可觀測性與規模**：工作流持續失敗時的告警；pgvector 效能評測。
-- **連接**：為 MCP 端點提供 OAuth（已完成設計，暫緩），使僅接受 OAuth 的用戶端能夠連接；Agent 使用個人已連結帳號執行操作（已完成設計）。
+- **連接**：Agent 使用個人已連結帳號執行操作（已完成設計）。
 - **內容**：Office 文件導入。
