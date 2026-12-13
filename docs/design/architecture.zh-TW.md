@@ -18,7 +18,7 @@
 
 明確不追求的事：極低延遲（每步落地有成本，接受數十毫秒）；單租戶的極簡部署（多租戶結構是預設，不另維護簡化版）；通用的程式化工作流語言（流程詞彙刻意很小，複雜邏輯放進 Agent）。
 
-技術選型一覽：Pydantic AI（Agent 迴圈與模型抽象）、DBOS（持久執行、佇列、恢復）、FastAPI（控制層）、Next.js（Studio）、Postgres + pgvector（唯一的資料庫伺服器）、Alembic（Schema）、OpenTelemetry + Grafana LGTM（遙測）、LiteLLM（模型與嵌入閘道，自架）。
+技術選型一覽：Pydantic AI（Agent 迴圈與模型抽象）、DBOS（持久執行、佇列、恢復）、FastAPI（控制層）、Next.js（Studio）、Postgres + pgvector（唯一的資料庫伺服器）、Alembic（Schema）、OpenTelemetry + Grafana LGTM（遙測）、模型供應商直連，或經 LiteLLM 等 OpenAI 相容閘道。
 
 ## 系統全貌與元件
 
@@ -30,7 +30,7 @@ flowchart LR
   API -->|"寫入執行、排入 DBOS 佇列"| PG[("Postgres<br/>eap_app + eap_dbos")]
   PG -->|"dequeue、step 寫回"| Worker["執行層 Worker（DBOS + Pydantic AI）"]
   PG <-->|"NOTIFY"| API
-  Worker -->|"模型 / 嵌入"| LiteLLM["LiteLLM 閘道"]
+  Worker -->|"模型 / 嵌入"| Models["模型供應商或閘道"]
   Worker -->|"允許清單 + 外連政策"| MCP["MCP 伺服器"]
   API -.->|"遙測"| OTel["OTel LGTM"]
   Worker -.->|"遙測"| OTel
@@ -44,7 +44,7 @@ flowchart LR
 | 控制層 API | `apps/api`，FastAPI，:8000 | 每一個人為寫入：驗證、租戶授權、發布檢查、記錄執行、排佇列、SSE 串流、代查 Loki | 執行 Agent；永不 import Worker、runtime 或 Pydantic AI |
 | 執行層 Worker | `apps/worker`，DBOS + Pydantic AI | 以持久工作流執行 Agent、工具、工作流節點、知識導入、記憶觀察、保留期掃除；每個模型請求與工具呼叫是一個步驟 | 接受 HTTP；只從佇列取工作 |
 | Postgres | `eap_app` + `eap_dbos`，pgvector | 單一事實來源：產品資料、執行、事件、副作用、DBOS 系統表與佇列、向量、記憶 |  |
-| 模型閘道 | 自架 LiteLLM | 聊天與嵌入模型；一個允許清單、一套計價 |  |
+| 模型存取 | 直連供應商，或經營運者自行運行的 OpenAI 相容閘道（例如 LiteLLM） | 聊天與嵌入模型；一個允許清單、一套計價 |  |
 | MCP 伺服器 | 租戶註冊，Streamable HTTP | 外部工具 | 進入平台內網（外連政策擋住） |
 | 觀測 | `grafana/otel-lgtm` | 追蹤、日誌、指標；API 以 :3100 查 Loki |  |
 
@@ -160,7 +160,7 @@ DBOS 本身就是「程式碼即工作流」，在它之上再做一層資料驅
 | 模型 | 模型與嵌入模型允許清單在發布、執行開始、每次呼叫前檢查；測試用 `test:*` 腳本模型 | `EAP_ALLOWED_MODELS`、`EAP_ALLOWED_EMBEDDING_MODELS`、`EAP_ALLOWED_TOOLS` |
 | 防護 | 處理器宣告式掛在 Agent：PII 遮罩、RE2 封鎖（帶匹配與時間預算）、長度、審核；匹配文字不儲存 | `eap_processors` |
 | 程式碼 | 租戶永遠不能把程式碼送進 Worker；流程與分支條件是資料 | 工作流直譯器 |
-| 部署 | 秘密從 密碼管理服務 在部署時取得，GitHub 不存；部署僅限 owner、僅限 main | `deploy.yml` |
+| 部署 | 秘密不屬於版本庫。Compose 快速啟動在第一次啟動時自行產生；Kubernetes 則由部署腳本把營運者的秘密檔案放進 Kubernetes Secret。本版本庫沒有任何工作流程做部署 | `compose.yaml`、`deploy/scripts/up.sh` |
 
 信任模型：平台管理者可信（設定環境與允許清單）；租戶管理者在自己租戶內可信；Agent 的輸出、MCP 伺服器的回應、知識庫文件內容都是不可信資料，經處理器與遮罩後才落地。
 
@@ -210,7 +210,10 @@ Studio（`apps/studio`）是獨立的 pnpm 工作區，只透過 HTTP 與 SSE �
 
 **開發棧**：`scripts/dev-up.sh` 依序啟動 Postgres（compose，含 pgvector）、`grafana/otel-lgtm`（OTLP :4318，Grafana :3002，Loki :3100）、Worker（`dev-worker.sh` 監督迴圈，executor id 固定）、API（:8000）、Studio（:3000），每個等健康檢查。兩個資料庫 `eap_app`、`eap_dbos` 由 `dev-db.sh` 建立。
 
-**生產**：k3s，`deploy/k8s` kustomize；`deploy.yml` 手動觸發，在自架 runner 上部署後對 API 與 Studio 跑回路 smoke test。模型與嵌入經自架 LiteLLM。
+**部署**：版本庫支援兩種方式。
+
+- **Docker Compose**（`compose.yaml`，[快速啟動](../quickstart-compose.md)，該文件為英文）：在一台機器上跑 Postgres、遷移、API、Worker 與 Studio，只對外發布 Studio，且限回路位址。
+- **Kubernetes**（`deploy/k8s` kustomize manifest，[README](../../deploy/k8s/README.md)，該文件為英文）：Postgres、PgBouncer、API、Worker、Studio、觀測堆疊、備份工作與網路政策。`deploy/scripts/up.sh` 建置映像並套用 manifest；它以 Colima 虛擬機裡的 k3s 為目標。`configmap.yaml` 裡的模型閘道位址必須符合實際安裝。
 
 **啟動檢查**：API 與 Worker 在 Alembic 不在 head 時拒絕啟動，較舊版本的 Worker 可設定為在較新的 schema 上執行（`EAP_WORKER_NEWER_SCHEMA=allow`）；`EAP_SECRETS_KEY` 格式錯誤拒絕啟動。先跑遷移，再起行程。
 
@@ -222,7 +225,13 @@ Studio（`apps/studio`）是獨立的 pnpm 工作區，只透過 HTTP 與 SSE �
 
 **觀測與運維**：每次執行一條追蹤（Tempo）；日誌帶租戶與執行 id（Loki，API 的 `GET /logs` 代查）；指標（Prometheus）；Studio 的 Metrics 頁從 `run_model_requests` 與執行列算。`recovering` 狀態、`needs_attention` 結束、DBOS 佇列深度是三個該被監控的訊號。
 
-**CI**：hosted CI（約 18 分）跑 lint、DB-free 單元測試、Studio；自架 CI Heavy 在 push main 時跑 db / run-store / API 套件，每夜加 worker 與 recovery。Heavy runner 沒有 Loki，相關測試預設 skip。
+**CI**：`.github/workflows` 裡的工作流程執行下列檢查。
+
+- `ci.yml`：在 push main 與 pull request 時，依變更的檔案挑選執行：import 契約、未定義名稱、產生檔與工作流佈局檢查、部分套件與插件的 DB-free 單元測試、Studio 的 lint、型別檢查、建置與測試、manifest、腳本與部署測試，以及網站建置。預設使用 GitHub 託管的 runner，版本庫變數 `CI_RUNNER` 可指定其他 runner。來自 fork 的 pull request 會跳過它的工作。
+- `compose.yml`：端到端跑一次 Compose 快速啟動。
+- `security.yml` 與 `codeql.yml`：秘密、相依套件、程式碼與容器掃描。
+
+需要資料庫的套件（API、run store、遷移、Worker）與 `tests/recovery` 的崩潰測試，本版本庫沒有任何工作流程執行；它們在維護者的私有 CI 裡跑。要在本機執行（需要 Docker），先以 `bash scripts/dev-db.sh up` 啟動 Postgres，再執行 `uv run pytest -q apps/api`，`packages/run-store`、`packages/db`、`apps/worker` 與 `tests/recovery` 同理。`bash scripts/test.sh` 執行全部。需要 Loki 的測試在連不到 Loki 時會跳過。
 
 ## 設計取捨與替代方案
 
