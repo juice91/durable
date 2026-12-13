@@ -171,13 +171,13 @@
 | Agent | `POST/GET /agents`、`GET/PATCH /agents/{id}` | 草稿的 CRUD |
 | 版本 | `POST/GET /agents/{id}/versions`、`GET …/versions/{n}`、`GET …/versions/compare`、`POST …/versions/{n}/restore` | 發布、比較、還原 |
 | 執行選項 | `GET /models`、`GET /agents/{id}/request-context`、`POST …/request-context/validate` | 允許模型、上下文欄位 |
-| 執行 | `POST /agents/{id}/runs`、`GET /runs`、`GET /runs/{id}`、`GET /runs/{id}/events`、`GET /runs/{id}/stream`、`GET /runs/{id}/trace` | 啟動 201，相同請求再送 200，同一 `run_id` 但輸入不同 409；無取消端點 |
+| 執行 | `POST /agents/{id}/runs`、`GET /runs`、`GET /runs/{id}`、`GET /runs/{id}/events`、`GET /runs/{id}/stream`、`GET /runs/{id}/trace`、`POST /runs/{id}/cancel` | 啟動 201，相同請求再送 200，同一 `run_id` 但輸入不同 409。取消回 202，該執行及其子執行以 `failed`（`run_cancelled`）結束；仍有預留中副作用的執行因結果不明，結束在 `needs_attention`。已送出的呼叫不會收回。知識導入執行、父執行正在等待的子 Agent、工具或評測執行，以及已經結束的執行回 409 |
 | 對話 | `POST /agents/{id}/conversations`、`GET /conversations`、`GET/PATCH/DELETE /conversations/{id}`、`POST /conversations/{id}/runs` | 回合走 `eap.agent_run` |
 | 工具 | `GET /tools`、`GET /tools/{id}`、`POST /tools/{id}/runs` | 單工具測試執行 |
 | MCP | `POST/GET /mcp-servers`、`GET/PATCH/DELETE /mcp-servers/{id}`、`POST /mcp-servers/{id}/test` | 秘密不回傳 |
 | 工作流 | `POST/GET /workflows`、`GET/PATCH /workflows/{id}`、`POST/GET …/versions`、`GET …/versions/{n}` |  |
 | 工作流執行 | `POST /workflows/{id}/runs`、`POST /workflows/runs/{run}/steps/{step}/approve`、`…/reject` | 審批決定 |
-| 知識庫 | `GET /embedding-models`、`GET/POST /knowledge-bases`、`GET/PATCH/DELETE /knowledge-bases/{id}`、`GET …/documents`、`GET/PUT/DELETE …/documents/{key}`、`POST …/documents/{key}/reingest`、`POST/DELETE …/reindex`、`POST …/search` | PUT 上傳上限 5 MiB |
+| 知識庫 | `GET /embedding-models`、`GET/POST /knowledge-bases`、`GET/PATCH/DELETE /knowledge-bases/{id}`、`GET …/documents`、`GET/PUT/DELETE …/documents/{key}`、`POST …/documents/{key}/reingest`、`POST/DELETE …/reindex`、`POST …/search` | 預設上傳上限：文字 5 MiB、YAML 與 JSON 2 MiB、PDF 25 MiB |
 | 記憶 | `GET/PUT/DELETE /conversations/{id}/memory/working`（ETag）、`GET /agents/{id}/memory/working`、`GET/PUT/DELETE /agents/{id}/memory/resources/{rid}/working`、`GET/DELETE /conversations/{id}/memory/observations`、`DELETE …/observations/{oid}`、`DELETE /agents/{id}/memory/resources/{rid}`、`DELETE /memory/resources/{rid}` | 最後兩條為遺忘 |
 | 處理器 | `GET /processors`、`POST /processors/test`、`GET /processor-results` |  |
 | 指標與日誌 | `GET /metrics/summary`、`/metrics/timeseries`、`/metrics/breakdown`、`GET /logs` | 日誌查 Loki |
@@ -248,12 +248,12 @@
 | Architect Agent | 已上線 | 對話設計 Agent 與 Workflow；draft 免審，publish 需 approval；platform.\* 讀取 tools（PR 45） |
 | Evals：test suite、scorer、suggested rules | 已上線（PR 43、46） | 從 run 紀錄建立 eval；里程碑 4 的核心已交付 |
 | Secret input、http.request tool、KB source sync、OTLP ingest | 已上線（PR 12、34、19/42、53） | 遷移至 0032 |
-| Open-core split、docs site | 已合併（PR 55、48、50） | Public repo 準備中：audit PR 49 待 review |
-| Identity 整合（AUTH） | 規劃，需求見 FR-11.3–11.8 | ZITADEL；平台只改 `current_principal` |
+| Open-core split、docs site | 已合併（PR 55、48、50） | 公開版本庫已發布 |
+| Identity 整合（AUTH） | 已上線（2026-12-13 查核），需求見 FR-11.3–11.8 | ZITADEL 登入與 OpenFGA 授權，皆為插件；見[身分與存取](../iam.md) |
 | Studio parity round 3 | 規劃中 |  |
-| KB 原生文件格式（PDF、Office） | P1 後續 | 現在只有 Markdown、HTML、純文字 |
-| Run cancel endpoint | 無 |  |
-| Workflow loop node | 分支進行中 |  |
+| KB 原生文件格式（PDF、Office） | PDF 已上線（2026-12-13 查核）；不支援 Office | Markdown、HTML、純文字、reStructuredText、PDF、YAML、JSON 與原始碼 |
+| Run cancel endpoint | 已上線（2026-12-13 查核） | `POST /runs/{id}/cancel`，適用於工作流、Agent、工具、評測與來源同步執行。仍有預留中副作用的執行結束在 `needs_attention`，而非 `failed` |
+| Workflow loop node | 已上線（2026-12-13 查核） | `foreach` 與 `loop` 步驟 |
 
 本文件的 FR 章節依 2026-11-14 的程式碼（8afde89）盤點；上表「已上線」的能力尚未展開為 FR，下一次更新時補。下一個 milestone（2026-11-19）分四條主線：A Identity 與 Governance（對應 FR-11.3–11.8，另加稽核表、配額與預算）、B Authoring 與 Verification（per-node 編輯、dry run、從第 N 步重跑、工具 mock、發佈門檻）、C Connect 與 Embed（webhook、通知連接器、OAuth、SDK、本機 runner）、D Operate（模型 fallback、告警、bundle、注入偵測、資料治理）。每項的驗收條件在該 milestone 計畫；交付後展開為 FR-12 以後的章節。
 

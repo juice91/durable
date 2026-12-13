@@ -170,13 +170,13 @@ All routes are mounted under `/api/v1`, with JSON requests and responses. Readin
 | Agent | `POST/GET /agents`, `GET/PATCH /agents/{id}` | CRUD of the draft |
 | Version | `POST/GET /agents/{id}/versions`, `GET …/versions/{n}`, `GET …/versions/compare`, `POST …/versions/{n}/restore` | Publish, compare, restore |
 | Run options | `GET /models`, `GET /agents/{id}/request-context`, `POST …/request-context/validate` | Allowed models, context fields |
-| Run | `POST /agents/{id}/runs`, `GET /runs`, `GET /runs/{id}`, `GET /runs/{id}/events`, `GET /runs/{id}/stream`, `GET /runs/{id}/trace` | Start returns 201, the same request again 200, the same `run_id` with other input 409; no cancel endpoint |
+| Run | `POST /agents/{id}/runs`, `GET /runs`, `GET /runs/{id}`, `GET /runs/{id}/events`, `GET /runs/{id}/stream`, `GET /runs/{id}/trace`, `POST /runs/{id}/cancel` | Start returns 201, the same request again 200, the same `run_id` with other input 409. Cancel returns 202 and ends the run and its child runs as `failed` (`run_cancelled`); a run with a side effect still reserved ends `needs_attention`, because the outcome is unknown. A call already sent is not recalled. An ingest run, a child agent, tool or eval run that its parent waits for, and a run that has already ended answer 409 |
 | Conversation | `POST /agents/{id}/conversations`, `GET /conversations`, `GET/PATCH/DELETE /conversations/{id}`, `POST /conversations/{id}/runs` | A turn goes through `eap.agent_run` |
 | Tool | `GET /tools`, `GET /tools/{id}`, `POST /tools/{id}/runs` | Single-tool test run |
 | MCP | `POST/GET /mcp-servers`, `GET/PATCH/DELETE /mcp-servers/{id}`, `POST /mcp-servers/{id}/test` | Secrets are not returned |
 | Workflow | `POST/GET /workflows`, `GET/PATCH /workflows/{id}`, `POST/GET …/versions`, `GET …/versions/{n}` |  |
 | Workflow run | `POST /workflows/{id}/runs`, `POST /workflows/runs/{run}/steps/{step}/approve`, `…/reject` | Approval decision |
-| Knowledge base | `GET /embedding-models`, `GET/POST /knowledge-bases`, `GET/PATCH/DELETE /knowledge-bases/{id}`, `GET …/documents`, `GET/PUT/DELETE …/documents/{key}`, `POST …/documents/{key}/reingest`, `POST/DELETE …/reindex`, `POST …/search` | PUT upload limit 5 MiB |
+| Knowledge base | `GET /embedding-models`, `GET/POST /knowledge-bases`, `GET/PATCH/DELETE /knowledge-bases/{id}`, `GET …/documents`, `GET/PUT/DELETE …/documents/{key}`, `POST …/documents/{key}/reingest`, `POST/DELETE …/reindex`, `POST …/search` | Default upload limits: 5 MiB for text, 2 MiB for YAML and JSON, 25 MiB for PDF |
 | Memory | `GET/PUT/DELETE /conversations/{id}/memory/working` (ETag), `GET /agents/{id}/memory/working`, `GET/PUT/DELETE /agents/{id}/memory/resources/{rid}/working`, `GET/DELETE /conversations/{id}/memory/observations`, `DELETE …/observations/{oid}`, `DELETE /agents/{id}/memory/resources/{rid}`, `DELETE /memory/resources/{rid}` | The last two are forgetting |
 | Processor | `GET /processors`, `POST /processors/test`, `GET /processor-results` |  |
 | Metrics and logs | `GET /metrics/summary`, `/metrics/timeseries`, `/metrics/breakdown`, `GET /logs` | Logs query Loki |
@@ -247,12 +247,12 @@ All of the following must pass for this version to be accepted. The first three 
 | Architect Agent | Live | Designs agents and workflows through conversation; drafts need no review, publish needs approval; platform.\* read tools (PR 45) |
 | Evals: test suite, scorer, suggested rules | Live (PR 43, 46) | Builds evals from run records; the core of milestone 4 is delivered |
 | Secret input, http.request tool, KB source sync, OTLP ingest | Live (PR 12, 34, 19/42, 53) | Migrations up to 0032 |
-| Open-core split, docs site | Merged (PR 55, 48, 50) | Public repo in preparation: audit PR 49 awaits review |
-| Identity integration (AUTH) | Planned; requirements in FR-11.3–11.8 | ZITADEL; the platform changes only `current_principal` |
+| Open-core split, docs site | Merged (PR 55, 48, 50) | The public repository is published |
+| Identity integration (AUTH) | Live (checked 2026-12-13); requirements in FR-11.3–11.8 | ZITADEL sign-in and OpenFGA authorization as plug-ins; see [Identity and access](../iam.md) |
 | Studio parity round 3 | Planned |  |
-| KB native document formats (PDF, Office) | P1 follow-up | Only Markdown, HTML and plain text today |
-| Run cancel endpoint | None |  |
-| Workflow loop node | Branch in progress |  |
+| KB native document formats (PDF, Office) | PDF live (checked 2026-12-13); Office not supported | Markdown, HTML, plain text, reStructuredText, PDF, YAML, JSON and source code |
+| Run cancel endpoint | Live (checked 2026-12-13) | `POST /runs/{id}/cancel` for workflow, agent, tool, eval and source sync runs. A run with a side effect still reserved ends `needs_attention`, not `failed` |
+| Workflow loop node | Live (checked 2026-12-13) | `foreach` and `loop` steps |
 
 The FR chapters of this document are taken from the code of 2026-11-14 (8afde89). The capabilities marked "Live" in the table above have not yet been expanded into FRs. They will be added at the next update. The next milestone (2026-11-19) has four tracks: A Identity and Governance (maps to FR-11.3–11.8, plus an audit table, quotas and budgets), B Authoring and Verification (per-node editing, dry run, re-run from step N, tool mocks, publish gates), C Connect and Embed (webhooks, notification connectors, OAuth, SDK, local runner), D Operate (model fallback, alerts, bundles, injection detection, data governance). The acceptance conditions of each item are in that milestone's plan. After delivery they expand into chapters FR-12 and later.
 
