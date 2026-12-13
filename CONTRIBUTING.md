@@ -4,11 +4,25 @@ Thank you for your interest in contributing to Durable! This document covers how
 
 ## Table of Contents
 
+- [How this repository is developed](#how-this-repository-is-developed)
 - [Setup](#setup)
 - [Running Tests and Checks](#running-tests-and-checks)
 - [Contributor License Agreement](#contributor-license-agreement)
 - [Branch and Commit Conventions](#branch-and-commit-conventions)
-- [Pull Request Process](#pull-request-process)
+- [Pull Request Requirements](#pull-request-requirements)
+
+## How this repository is developed
+
+- Day-to-day development happens in a private upstream repository. Its core is published here as snapshot commits
+  titled `sync: …`, so one sync commit combines many changes. [CHANGELOG.md](CHANGELOG.md) lists them by release.
+- Not published: operator deployment configuration, internal planning notes and integrations that belong to one
+  installation. The published code is the complete platform under Apache-2.0.
+- An outside pull request is reviewed and merged here, under your name. A maintainer then applies the same change
+  upstream before the next sync, so the sync keeps it.
+- Open an issue first for anything larger than a small fix. The project has one maintainer, so a review can take time.
+- Durable is developed with AI agents: they plan tasks in detail, write the code and the tests, and review it. One
+  person owns direction and acceptance. See
+  [AI-assisted development](docs/design/ai-assisted-development.md).
 
 ## Setup
 
@@ -143,7 +157,7 @@ fix(worker): handle timeout edge case in task processing
 
 - All PRs must pass CI checks.
 - At least one maintainer approval is required before merging.
-- Squash-merge is used on `main`.
+- A pull request is merged into `main` with a merge commit or squashed.
 
 ## Questions?
 

@@ -9,16 +9,16 @@
 
 目標依優先順序：
 
-1. **不遺失、不重做。** 任何中斷後，執行從最後一個完成的步驟繼續；對外部系統的動作絕不執行第二次，不確定時交人判斷。
+1. **不遺失、不盲目重做。** 崩潰之後，執行從最後一個完成的步驟繼續，中途中斷的步驟會重新執行。會變更外部系統的動作，若崩潰使其結果不明，不會再次送出：執行結束在 `needs_attention`，交由人判斷。適用範圍見《持久執行契約》。
 2. **租戶隔離是硬邊界。** 每一筆資料、每一次查詢、每一個外部連線都綁定租戶；租戶永遠不能把程式碼送進執行層。
-3. **一個資料庫承載一切。** 佇列、事件、等待狀態、向量、記憶都在同一個 Postgres；少一個元件就少一種故障、少一種一致性問題。
+3. **一個 Postgres 伺服器承載一切。** 佇列、事件、等待狀態、向量、記憶都在 Postgres，分屬兩個資料庫：`eap_app` 存放產品資料，`eap_dbos` 存放 DBOS 狀態。少一個元件就少一種故障。兩個資料庫不共用交易，因此兩者之間的交接以冪等方式確保安全（見《一次執行的生命週期》）。
 4. **買引擎，寫黏合。** Agent 迴圈、持久執行、向量檢索、遙測都採用成熟開源元件；自建的是政策、介面與把它們接在一起的規則。
 5. **可觀測是預設。** 每次執行是一條追蹤；日誌帶租戶與執行 id；用量與成本和事件同一交易寫入。
 6. **邊界由工具強制。** 套件分層以 import-linter 契約鎖定，違反則建置失敗；Schema 只有 Alembic 能改，API 與 Worker 在版本不符時拒絕啟動。
 
 明確不追求的事：極低延遲（每步落地有成本，接受數十毫秒）；單租戶的極簡部署（多租戶結構是預設，不另維護簡化版）；通用的程式化工作流語言（流程詞彙刻意很小，複雜邏輯放進 Agent）。
 
-技術選型一覽：Pydantic AI（Agent 迴圈與模型抽象）、DBOS（持久執行、佇列、恢復）、FastAPI（控制層）、Next.js（Studio）、Postgres + pgvector（唯一資料庫）、Alembic（Schema）、OpenTelemetry + Grafana LGTM（遙測）、LiteLLM（模型與嵌入閘道，自架）。
+技術選型一覽：Pydantic AI（Agent 迴圈與模型抽象）、DBOS（持久執行、佇列、恢復）、FastAPI（控制層）、Next.js（Studio）、Postgres + pgvector（唯一的資料庫伺服器）、Alembic（Schema）、OpenTelemetry + Grafana LGTM（遙測）、LiteLLM（模型與嵌入閘道，自架）。
 
 ## 系統全貌與元件
 
@@ -54,7 +54,7 @@ flowchart LR
 
 1. **Studio 發出請求**：`POST /agents/{id}/runs`，帶輸入、可選的 `run_id`（冪等重試）、請求上下文、模型覆寫或 `version: "draft"`。
 2. **API 檢查並記錄**：請求守衛限制體積與字元；解析版本；驗證上下文欄位；檢查模型允許清單；插入執行列，狀態 `queued`。
-3. **API 排入佇列**：`DBOSClient.enqueue` 把 `eap.agent_run` 放上 `eap-agent-runs`，工作流 id = run id。排隊失敗則標為 failed；同 run id 重試會接到同一個工作流。
+3. **API 排入佇列**：`DBOSClient.enqueue` 把 `eap.agent_run` 放上 `eap-agent-runs`，工作流 id = run id。排隊失敗則標為 failed，由呼叫端以同一個 run id 重送請求。記錄（步驟 2）與排入佇列分別寫入兩個資料庫，並非同一個交易：若 API 在兩者之間停止，執行會停留在 `queued`，直到呼叫端重試，或由 Worker 的滯留執行掃描（stranded-runs sweep）排入佇列。同 run id 重試會接到同一個工作流。
 4. **Worker 啟動**：`eap.start_run` 步驟從執行列讀模型、上下文、草稿快照並標為 running；重放時看到同樣的值。`eap.load_history`、`eap.load_memory`、`eap.memory_recall`、`eap.input_processors` 依序執行。
 5. **Agent 逐步執行**：每次模型請求與工具呼叫是一個 DBOS 步驟；事件以 `eap.append_event` 帶冪等 `event_key` 與連續 `seq` 寫入；用量與成本和事件同一交易。副作用工具走 `run_side_effect`。
 6. **Studio 即時觀看**：持久事件與暫時 token 增量經 Postgres `NOTIFY` 到 API，API 以 SSE 送出；客戶端斷線後用 `after_seq` / `Last-Event-ID` 接回。
@@ -79,13 +79,15 @@ flowchart LR
 
 | 契約 | 內容 | 实作 |
 | --- | --- | --- |
-| 一次執行一個工作流 | 工作流 id = run id。重啟時 DBOS 恢復同 app version 的未完成工作流，重放已記錄步驟而不重執行 | DBOS；`EAP_EXECUTOR_ID` 固定 |
+| 一次執行一個工作流 | 工作流 id = run id。重啟時 DBOS 恢復同 app version 的未完成工作流，重放已記錄步驟而不重執行。沒有記錄到輸出的步驟會重新執行，因此模型請求可能送出並計費兩次 | DBOS；`EAP_EXECUTOR_ID` 固定 |
 | 事件冪等且無空洞 | 每事件唯一 `event_key`，重放的 append 回傳既有列；`seq` 在執行列鎖下配號 | `eap_run_store` |
-| 副作用：預留、呼叫、完成 | 先寫 `side_effects` 鍵 `run_id:tool_call_id`，再呼叫，再寫結果。死在呼叫後、記錄前：恢復時找到預留，結束在 `needs_attention`，不再呼叫 | `eap_runtime.run_side_effect` |
+| 副作用：預留、呼叫、完成 | 先寫 `side_effects` 鍵 `run_id:tool_call_id`，再呼叫，再寫結果。死在呼叫後、記錄前：恢復時找到預留，結束在 `needs_attention`，不再呼叫。宣告為冪等的工具可能以同一鍵再次呼叫；唯讀呼叫會重做 | `eap_runtime.run_side_effect` |
 | 非決定性全部記錄 | 時鐘（`eap.workflow_clock`）、「最新版本」解析（`eap.workflow_resolve_agent`）、環境上限、審批期限都在步驟裡讀一次 | 各 `eap.*` 步驟 |
 | 步驟錯誤可重放 | 步驟內的例外 pickle-safe，DBOS 儲存後以同型別、欄位、訊息重新招出 | 例外類別設計 |
 
 **重放的形式**：恢復的 Worker 從工作流函式開頭重跑；每個步驟先查 DBOS 系統表，有輸出就直接回傳，沒有才真的執行。因此步驟之間的程式碼必須是決定性的：不讀時鐘、不查資料庫、不用隨機數。
+
+**帳本未涵蓋的情況**：Worker 持續運作時遺失的回應。`http.request`（或 `http.request_unsafe`）逾時或連線中斷時，會以錯誤結果返回並記錄為該次呼叫的結果，但對方可能已經完成工作。工作流步驟隨之失敗，或依 `on_error: continue` 繼續；Agent 的模型可能再次送出請求。會變更資料的 MCP 工具若遺失回應，執行結束在 `needs_attention`。
 
 **審批的競爭**：同意、拒絕、超時三方在執行列鎖下競爭同一個決定事件鍵，先寫入者勝；工作流透過 DBOS `recv` 等待，每小時（`EAP_APPROVAL_POLL_SECONDS`）重檢一次期限。決定事件是事実来源，不是 DBOS 訊息。
 
@@ -241,8 +243,8 @@ Studio（`apps/studio`）是獨立的 pnpm 工作區，只透過 HTTP 與 SSE �
 
 | 決定 | 選了 | 沒選 | 理由 | 代價 |
 | --- | --- | --- | --- | --- |
-| 持久執行 | DBOS（Postgres 內） | Temporal、自建狀態機 | 不多一套服務；Pydantic AI 原生整合；步驟輸出與產品資料同一個交易邊界 | 恢復綁定 app version，因此對工作流重放內容的每一項變更都必須宣告：提交至版本庫的佈局紀錄（layout record）、patch 標記，或在舊 Worker 旁另行啟動的新版本。工作流程式碼必須具決定性 |
-| 佇列與即時通知 | DBOS 佇列 + Postgres NOTIFY | Redis、Kafka | 一個資料庫；持久事件先寫入資料列，NOTIFY 僅用於喚醒讀取端 | 吞吐量上限低於 Redis 或 Kafka；暫時性的 token 增量可能遺失 |
+| 持久執行 | DBOS（Postgres 內） | Temporal、自建狀態機 | 不多一套服務；Pydantic AI 原生整合；工作流狀態與產品資料位於同一個 Postgres 伺服器，但分屬不同資料庫，不共用交易：先記錄執行，再排入佇列，並以鍵值確保重做安全 | 恢復綁定 app version，因此對工作流重放內容的每一項變更都必須宣告：提交至版本庫的佈局紀錄（layout record）、patch 標記，或在舊 Worker 旁另行啟動的新版本。工作流程式碼必須具決定性 |
+| 佇列與即時通知 | DBOS 佇列 + Postgres NOTIFY | Redis、Kafka | 一個 Postgres 伺服器；持久事件先寫入資料列，NOTIFY 僅用於喚醒讀取端 | 吞吐量上限低於 Redis 或 Kafka；暫時性的 token 增量可能遺失 |
 | 向量 | pgvector HNSW；當索引回傳的列數少於要求且範圍內至多 20,000 列時，改用精確搜尋作為後備 | 專用向量資料庫 | 同一個資料庫、同一筆租戶過濾、同一個交易 | 近似搜尋可能漏掉被重複或已刪除向量遮蔽的資料列；後備機制需付出一次計數，少數情況下再加一次精確掃描。達千萬級向量時需重新評估 |
 | Agent 框架 | Pydantic AI | LangGraph、自行撰寫 | 型別安全、DBOS 整合、模型抽象 | 須跟隨其版本變動；其版本是佈局紀錄的一部分，因此升級屬於必須宣告的變更 |
 | 工作流 | 宣告式直譯器 | 讓租戶撰寫 Python | 多租戶隔離、版本化、可視覺化 | 兩套執行模型；表達力較低。每一種新節點類型（已新增迴圈與等待）都需要專屬的崩潰點 |
