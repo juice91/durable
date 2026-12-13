@@ -1,6 +1,7 @@
 # Durable
 
 [![CI](https://github.com/juice91/durable/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/juice91/durable/actions/workflows/ci.yml)
+[![Crash tests](https://github.com/juice91/durable/actions/workflows/crash-tests.yml/badge.svg?branch=main)](https://github.com/juice91/durable/actions/workflows/crash-tests.yml)
 [![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-blue.svg)](./LICENSE)
 
 Website and documentation: <https://juice91.github.io/durable/>
@@ -58,6 +59,10 @@ reset. To change the code instead, use the [development setup](#development-setu
   on with `on_error: continue`; an agent's model sees the error and may send the request again. A lost answer from an
   MCP tool that changes something ends the run in `needs_attention`.
 - **This holds within one run.** Running a workflow again, or a model that decides to call a tool again, is a new call.
+
+The [Crash tests workflow](https://github.com/juice91/durable/actions/workflows/crash-tests.yml) kills real API and
+worker processes at named points and checks what fresh ones do with the run, using a scripted model and a fake ticket
+service; it does not cover a failure of Postgres itself.
 
 **Starting a run.** Product data and DBOS state are two databases, so recording a run and putting it on the queue are
 two writes, not one transaction. Send your own `run_id` with a start request. If the request fails or gets no answer,

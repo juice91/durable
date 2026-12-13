@@ -227,10 +227,11 @@ Studio (`apps/studio`) is a separate pnpm workspace. It talks to the API only th
 **CI**: the workflows in `.github/workflows` run these checks.
 
 - `ci.yml`, on pushes to main and on pull requests, selected by the changed files: import contracts, undefined names, the generated-file and workflow-layout checks, DB-free unit tests of selected packages and plug-ins, Studio lint, type check, build and tests, manifest, script and deployment tests, and the website build. It uses GitHub-hosted runners unless the repository variable `CI_RUNNER` names others. Its jobs are skipped for pull requests from forks.
+- `crash-tests.yml`: the crash tests in `tests/recovery` on GitHub-hosted runners, on pushes to main and on pull requests (also from forks) that change the Python code, the migrations or these tests, nightly and by hand. The two upgrade tests are skipped here, because the older builds they start are not in this repository's history.
 - `compose.yml`: the Compose quick start end to end.
 - `security.yml` and `codeql.yml`: secret, dependency, code and container scans.
 
-No workflow here runs the database-backed suites (API, run store, migrations, Worker) or the crash tests in `tests/recovery`; they run in the maintainer's private CI. To run them locally (Docker needed), start Postgres with `bash scripts/dev-db.sh up`, then run `uv run pytest -q apps/api`, and the same for `packages/run-store`, `packages/db`, `apps/worker` and `tests/recovery`. `bash scripts/test.sh` runs everything. Tests that need Loki are skipped when it is not reachable.
+No workflow here runs the database-backed API, run-store, migration and Worker suites or the two upgrade tests (`test_ac_compat.py`, `test_lp17_upgrade_recovery.py`); they run only in the maintainer's private CI. To run them locally (Docker needed), start Postgres with `bash scripts/dev-db.sh up`, then run `uv run pytest -q apps/api`, and the same for `packages/run-store`, `packages/db`, `apps/worker` and `tests/recovery`. `bash scripts/test.sh` runs everything. Tests that need Loki are skipped when it is not reachable.
 
 ## Design trade-offs and alternatives
 
