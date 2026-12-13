@@ -61,6 +61,10 @@ Thank you for your interest in contributing to Durable! This document covers how
 
 ### CI Checks
 
+A pull request from a fork gets no jobs from `ci.yml` or `compose.yml`. The crash tests (`crash-tests.yml`, when the
+change touches the Python code, the migrations or those tests) and the security and CodeQL scans do run for it. GitHub
+may hold the runs of a first-time contributor until a maintainer approves them.
+
 The CI pipeline runs the following commands. Run them locally before pushing:
 
 #### Python checks

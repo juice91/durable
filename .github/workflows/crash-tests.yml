@@ -57,7 +57,7 @@ jobs:
   recovery:
     name: recovery (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -80,7 +80,7 @@ jobs:
       - name: Migrate the database
         run: uv run alembic -c packages/db/alembic.ini upgrade head
       - name: Crash tests
-        timeout-minutes: 35
+        timeout-minutes: 25
         env:
           SHARD: ${{ matrix.shard }}
         run: |
