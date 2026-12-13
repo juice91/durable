@@ -1,6 +1,6 @@
 # Architecture Design
 
-> Version: 2026-11-18 · 繁體中文版：[architecture.zh-TW.md](./architecture.zh-TW.md)
+> Version: 2026-12-13 · 繁體中文版：[architecture.zh-TW.md](./architecture.zh-TW.md)
 
 ## Design goals and principles
 
@@ -39,7 +39,7 @@ Solid lines are the request path and the result flow back. Dashed lines are tele
 
 | Component | Location | Responsible for | Not responsible for |
 | --- | --- | --- | --- |
-| Studio | `apps/studio`, Next.js, :3000 | Edit and publish agents, Playground, live workflow graph, traces, logs, metrics, knowledge bases, memory view | Any business logic. It talks to the API only through HTTP and SSE |
+| Studio | `apps/studio`, Next.js, :3000 | Edit and publish agents, chat, live workflow graph, traces, logs, metrics, knowledge bases, memory view | Any business logic. It talks to the API only through HTTP and SSE |
 | Control plane API | `apps/api`, FastAPI, :8000 | Every human-initiated write: authentication, tenant authorization, publish checks, run recording, queueing, SSE streaming, proxying Loki queries | Running agents. It never imports the Worker, the runtime or Pydantic AI |
 | Worker | `apps/worker`, DBOS + Pydantic AI | Runs agents, tools, workflow nodes, knowledge ingest, memory observation and the retention sweep as durable workflows. Each model request and tool call is a step | Accepting HTTP. It takes work only from the queue |
 | Postgres | `eap_app` + `eap_dbos`, pgvector | The single source of truth: product data, runs, events, side effects, DBOS system tables and queues, vectors, memory |  |
@@ -49,15 +49,15 @@ Solid lines are the request path and the result flow back. Dashed lines are tele
 
 ## Lifecycle of a run
 
-Every kind of run uses the same hand-off: the control plane writes the row and enqueues it, and the execution layer dequeues it and persists step by step. Take an agent run started from the Playground as an example:
+Every kind of run uses the same hand-off: the control plane writes the row and enqueues it, and the execution layer dequeues it and persists step by step. Take an agent run started from the chat in Studio as an example:
 
 1. **Studio sends the request**: `POST /agents/{id}/runs`, with the input, an optional `run_id` (idempotent retry), the request context, a model override or `version: "draft"`.
 2. **The API checks and records**: the request guard limits size and characters. The version is resolved. The context fields are validated. The model allow list is checked. The run row is inserted with status `queued`.
-3. **The API enqueues**: `DBOSClient.enqueue` puts `eap.agent_run` on `eap-agent-runs`, with workflow id = run id. If enqueueing fails, the run is marked failed, and the caller repeats the request with the same run id. Recording (step 2) and enqueueing are writes to two databases, not one transaction: if the API stops between them, the run stays `queued` until the caller's retry, or the Worker's stranded-runs sweep, enqueues it. A retry with the same run id attaches to the same workflow.
+3. **The API enqueues**: `DBOSClient.enqueue` puts `eap.agent_run` on `eap-agent-runs-fair`, with workflow id = run id. If enqueueing fails, the run is marked failed, and the caller repeats the request with the same run id. Recording (step 2) and enqueueing are writes to two databases, not one transaction: if the API stops between them, the run stays `queued` until the caller's retry, or the Worker's stranded-runs sweep, enqueues it. A retry with the same run id attaches to the same workflow.
 4. **The Worker starts**: the `eap.start_run` step reads the model, context and draft snapshot from the run row and marks the run running. On replay it sees the same values. `eap.load_history`, `eap.load_memory`, `eap.memory_recall` and `eap.input_processors` run in order.
 5. **The agent runs step by step**: each model request and tool call is one DBOS step. Events are written by `eap.append_event` with an idempotent `event_key` and a continuous `seq`. Usage and cost go in the same transaction as the event. Side-effect tools go through `run_side_effect`.
 6. **Studio watches live**: durable events and transient token deltas reach the API through Postgres `NOTIFY`, and the API sends them as SSE. After a client disconnects, it reconnects with `after_seq` / `Last-Event-ID`.
-7. **Finish**: `eap.output_processors`, `eap.memory_index`. `eap.finish_run` writes the terminal state (`completed` / `failed` / `needs_attention`), the totals and `finished_at`. The `end` event closes the stream. If observational memory is enabled, the `eap.memory_observe_run` child workflow is enqueued.
+7. **Finish**: `eap.output_processors`, `eap.memory_index`. `eap.finish_run` writes the terminal state (`completed` / `skipped` / `failed` / `needs_attention`), the totals and `finished_at`. The `end` event closes the stream. If observational memory is enabled, the `eap.memory_observe_run` child workflow is enqueued.
 
 The heartbeat writes `heartbeat_at` every 5 seconds. A running run with no heartbeat for more than 20 seconds is shown in Studio as recovering, until a new Worker takes it over.
 
@@ -74,7 +74,7 @@ The heartbeat writes `heartbeat_at` every 5 seconds. A running run with no heart
 
 ## Durable execution contract
 
-These five rules make a Worker crash safe. The crash-injection suite in `tests/recovery` kills real API and Worker processes (`os._exit(137)`) at 19 named points and verifies each rule.
+These five rules make a Worker crash safe. The crash-injection suite in `tests/recovery` kills real API and Worker processes (`os._exit(137)`) at named points and verifies each rule.
 
 | Contract | Content | Implementation |
 | --- | --- | --- |
@@ -106,9 +106,9 @@ DBOS is already "code as workflow". Adding a data-driven flow graph on top of it
 2. **Versioning and publishing.** Workflows and agents share the same governance: draft → publish → immutable version → compare → restore. Only a structure stored in Postgres can do this.
 3. **Visualization.** Studio draws a run as a live graph, including branches not yet reached. A declarative graph can be rendered by nature.
 4. **Parameterized approval.** Who is awaited, the deadline and the timeout path are the designer's settings, not hard-coded in a program.
-5. **Small vocabulary.** There are only five node kinds: agent step, tool call, conditional branch, parallel branch, human approval. Complex logic is handled by the model inside the agent. The interpreter abstracts only the layer of "which agent follows which agent".
+5. **Small vocabulary.** The step kinds are few and typed (FR-5.2 in the [specification](./system-spec.md)): agent, tool and MCP tool calls, sub-workflows, conditional and parallel branches, bounded loops, waits (approval, input, sleep) and evaluation. Complex logic is handled by the model inside the agent. The interpreter abstracts only the layer of "which agent follows which agent".
 
-The cost: one more execution model to maintain, and expressiveness that is always lower than Python (loops, complex transformations and dynamic fan-out all wait for new node types). A bug in the interpreter affects all tenants. Platform engineers can still write Python workflows directly with DBOS inside the Worker (such as `eap.kb_ingest` and `eap.memory_retention`). The two layers coexist and serve different people.
+The cost: one more execution model to maintain, and expressiveness that is always lower than Python (a complex transformation needs an agent or a tool, and every loop has a fixed bound). A bug in the interpreter affects all tenants. Platform engineers can still write Python workflows directly with DBOS inside the Worker (such as `eap.kb_ingest` and `eap.memory_retention`). The two layers coexist and serve different people.
 
 ### Interpreter implementation notes
 
@@ -130,9 +130,9 @@ Both share pgvector, but they are different concepts: a knowledge base is docume
 
 | Layer | Responsible for | Implementation |
 | --- | --- | --- |
-| Extraction and chunking | Pure functions, no I/O: Markdown (markdown-it-py; a `#` inside a code block is not a heading), HTML (stdlib parser; drops script / style / nav), plain text. A section smaller than `min_tokens` is merged into the next one. A section larger than `max_tokens` is split by paragraph, line, sentence, word, character, with `overlap_tokens` overlap. The embedding text has the form `path: <doc> > <h1> > <h2>\n\ntitle: <heading>\n\n<text>`, with a sha256 and an anchor URL | `eap_knowledge` (imports only stdlib, `eap_schemas`, markdown\_it) |
-| Ingest | DBOS workflow: `eap.start_ingest` → `eap.kb_chunk` → `eap.kb_embed_batch` × n → `eap.kb_finalize`. A failure goes to `eap.kb_mark_failed`. Each batch has at most 32 inputs / 16,384 tokens, with a 120-second timeout. After an interruption, it continues from the unfinished batch | `eap.kb_ingest`, queue `eap-kb-ingest` |
-| Embedding | Through the self-hosted LiteLLM gateway, Qwen3-VL-Embedding-8B, 1024 dimensions. Allow list `EAP_ALLOWED_EMBEDDING_MODELS`. The embedding gateway can differ from the chat gateway | Worker embedding service |
+| Extraction and chunking | Pure functions, no I/O: Markdown (markdown-it-py; a `#` inside a code block is not a heading), HTML (stdlib parser; drops script / style / nav), plain text, reStructuredText, YAML, JSON and source code. PDF is parsed in a sandboxed child of the Worker. A section smaller than `min_tokens` is merged into the next one. A section larger than `max_tokens` is split by paragraph, line, sentence, word, character, with `overlap_tokens` overlap. The embedding text has the form `path: <doc> > <h1> > <h2>\n\ntitle: <heading>\n\n<text>`, with a sha256 and an anchor URL | `eap_knowledge` (imports only stdlib, `eap_schemas`, markdown\_it) |
+| Ingest | DBOS workflow: `eap.start_ingest` → `eap.kb_chunk` → `eap.kb_embed_batch` × n → `eap.kb_finalize`. A failure goes to `eap.kb_mark_failed`. Each batch has at most 32 inputs / 16,384 tokens, with a 120-second timeout. After an interruption, it continues from the unfinished batch | `eap.kb_ingest`, queue `eap-kb-ingest-fair` |
+| Embedding | Through the LiteLLM gateway, or directly for `openai:` models. The allow list `EAP_ALLOWED_EMBEDDING_MODELS` names each model and its dimensions (768, 1024 or 1536). The embedding gateway can differ from the chat gateway | Worker embedding service |
 | Storage and index | `kb_chunks.embedding` is pgvector with HNSW `vector_cosine_ops` (m=16, ef\_construction=64). Generations support an atomic switch after a reindex | Migration 0011 |
 | Retrieval | Platform tool `retrieve(search_query, knowledge_base?)`, injected automatically when there is a knowledge base. Results ≤ 24 KiB. Citation numbers are continuous across the whole run and are not renumbered by multiple retrievals | `platform_tools.py` |
 
@@ -163,24 +163,11 @@ The design principle of memory: every read or write of memory is a step, so a re
 
 Trust model: the platform administrator is trusted (sets the environment and allow lists). The tenant administrator is trusted inside their own tenant. Agent output, MCP server responses and knowledge base document content are untrusted data and are persisted only after processors and masking.
 
-### Identity integration (planned: ZITADEL)
+### Identity integration
 
-Identity is delegated to an external identity provider. The tenant and roles come from the token, and resource-level authorization stays in the platform database. The multi-organization model of ZITADEL maps one-to-one to `Principal(tenant_id, user_id)`, so the API changes only in one place, `current_principal`.
+Identity comes from identity plug-ins, and authorization from a policy plug-in (FR-11 in the [specification](./system-spec.md); details in [Identity and access](../iam.md)). With ZITADEL, a configured map turns the organization of a token into `tenant_id`, and the `sub` claim becomes `user_id`. With the OpenFGA policy, tenant roles (admin, editor, viewer) and grants on single resources are relationship tuples. The default policy `openaccess` enforces neither. Without an identity provider, one built-in admin signs in with a password.
 
-| Durable | ZITADEL | Platform-side change |
-| --- | --- | --- |
-| The platform | An Instance and one Project, granted (project grant) to each customer organization | None |
-| `tenant_id` | Organization. A user always belongs to one organization | Organization id → `tenant_id`. The tenant row is lazily created on first sign-in. The SQL tenant filter is unchanged |
-| `user_id` | The `sub` of a human user | `sub` → `user_id`, not email |
-| Roles (admin / designer / approver / viewer) | Project roles, assigned by the customer organization's administrator, carried in the token | New `Principal.roles` field. `Depends(require_role(...))` is added to write and approval routes |
-| Tenant API keys (scope `mcp` / `manage` / `otlp`) | Machine user + PAT or JWT profile key, with scopes drawn from the same roles | In oidc mode both bearer kinds are accepted (JWT through ZITADEL, the `eap_` prefix through the key table), and one is retired after one version |
-| Studio and external front-end sign-in | OIDC PKCE, hosted login page, MFA, enterprise IdP connected by SAML / OIDC | Studio switches to OIDC. No in-house login is built |
-| User deletion → memory forgetting | Actions / events trigger an external call | Calls `DELETE /memory/resources/{rid}` |
-| Resource-level authorization | Out of scope (roles are project-level) | `resource_grants(tenant_id, resource_type, resource_id, principal, role)`, written in the same transaction as the resource |
-
-The `oidc` branch of `current_principal`: verify the JWT with JWKS (the app is set to JWT access tokens, with no introspection on each call). Request the scope `urn:zitadel:iam:user:resourceowner` to get the organization id, and `urn:zitadel:iam:org:projects:roles` to get roles (the claim names follow the documentation of the deployed version).
-
-Three rules do not change. Authorization is done only at the API at write time. The Worker trusts the principal recorded in the run row, and replay does not redo authorization. Tenant isolation stays in SQL, so the identity provider is an addition and not the only line of defense. ZITADEL needs a database of its own. This is a split made because "trust differs and a resource can have only one owner", and its cost is one more service. OpenFGA is introduced only when the sharing graph becomes complex (groups, nesting, listing "all agents I can see"). OPA solves attribute-based policy. The existing allow lists and outbound policy are already covered by Python plus tests, so they are not replaced.
+Two rules do not change. A person's request is authorized at the API when it is made, and replay does not redo it. Tenant isolation stays in SQL, so the identity provider is an addition and not the only line of defense. The grants of an agent or workflow to a secret or an MCP server are checked again in the Worker when it calls a tool.
 
 ## Package layering and dependency rules
 
@@ -198,7 +185,7 @@ The import-linter contracts in the root `pyproject.toml` lock the following boun
 | `eap_db` | Alembic migrations and table definitions, the only schema owner | sqlalchemy, alembic |
 | `eap_schemas` | Pure contracts: agent / workflow specifications, tool and processor declarations, request context, memory settings | Imports no internal package; no sqlalchemy, fastapi, pydantic\_ai, dbos |
 
-The reasons for the nine contracts come from four questions: which code must run without heavy dependencies installed (pure packages); which code lives in different processes (the API and Worker never import each other); which resource may have only one owner (schema → `eap_db`, OTel → `eap_observability`); and which mistakes agents often make (running an agent directly inside the API). A new package adds its contract in the same milestone plan.
+The reasons for these contracts come from four questions: which code must run without heavy dependencies installed (pure packages); which code lives in different processes (the API and Worker never import each other); which resource may have only one owner (schema → `eap_db`, OTel → `eap_observability`); and which mistakes agents often make (running an agent directly inside the API). A new package adds its contract in the same milestone plan.
 
 ### Layers inside the API
 
@@ -206,7 +193,7 @@ Rules between packages are not enough: the API is the largest package, and struc
 
 | Layer | Where | Rule |
 | --- | --- | --- |
-| Controller | `eap_api.routes`, `eap_api.mcp_control`, `eap_api.ag_ui` | HTTP or protocol only: parse the request, render the answer. Never calls a store and never imports `sqlalchemy` |
+| Controller | `eap_api.routes`, `eap_api.mcp_control`, `eap_api.external_mcp`, `eap_api.external_a2a`, `eap_api.ag_ui` | HTTP or protocol only: parse the request, render the answer. Never calls a store and never imports `sqlalchemy` |
 | Service | `eap_api.services` | Business logic, independent of the transport. Collaborators are injected through the constructor. Raises `ServiceError` subclasses, never `HTTPException`. No web framework imports |
 | Data access | `eap_run_store` | All SQL. Every query filters by tenant |
 
@@ -214,7 +201,7 @@ Supporting modules: `eap_api.deps` builds and exposes the long-lived objects and
 
 The import-linter contracts that enforce this are "API services have no web framework imports", "API dependency providers do not import entry points", "API ports have no web or platform-entry imports", "Service providers do not import entry points", "API entry points do not query the database" and "API entry points reach data only through services". An architecture test additionally fails on any `app.state` access outside `app.py` and `deps.py`.
 
-Code that predates the rules is migrated with a **shrink-only ratchet**: the modules that violated a contract when it landed are listed in that contract's `ignore_imports`. A line is removed when its module is clean and is never added, so a new module that breaks the rule fails the build while old debt shrinks over time without a big-bang move.
+The contracts are absolute: there is no list of tolerated violations. The only `ignore_imports` entry is a scoped allowance that lets `eap_api.ag_ui` import the AG-UI protocol package.
 
 Studio (`apps/studio`) is a separate pnpm workspace. It talks to the API only through HTTP and SSE. What is shared is the JSON shape of `eap_schemas`, not code.
 
@@ -224,15 +211,13 @@ Studio (`apps/studio`) is a separate pnpm workspace. It talks to the API only th
 
 **Production**: k3s, `deploy/k8s` kustomize. `deploy.yml` is triggered manually. After deploying on a self-hosted runner, it runs a loopback smoke test against the API and Studio. Models and embeddings go through the self-hosted LiteLLM.
 
-**Startup checks**: the API and Worker refuse to start when Alembic is not at head. A malformed `EAP_SECRETS_KEY` also refuses startup. Run the migration first, then start the processes.
+**Startup checks**: the API and Worker refuse to start when Alembic is not at head; a Worker of an older release can be set to run on a newer schema (`EAP_WORKER_NEWER_SCHEMA=allow`). A malformed `EAP_SECRETS_KEY` also refuses startup. Run the migration first, then start the processes.
 
-**Version compatibility and recovery**: DBOS recovery is bound to `application_version` (`EAP_APP_VERSION`). A new Worker takes over only pending workflows of the same version. With frequent deployments this is the real difficulty. There are three paths:
+**Version compatibility and recovery**: DBOS recovery is bound to `application_version` (`EAP_APP_VERSION`). A Worker takes over only pending workflows of the same version. The deploy script (`deploy/scripts/up.sh`) picks one of three ways for each release, from the committed workflow layout record ([Changing a workflow](../../apps/worker/README.md#changing-a-workflow)) and the migrations. CI checks the record on every change.
 
-1. **Fixed app version**, declaring the same version even when the code changed. Simple, but if the step order or names changed, replay misaligns. Suitable only for deployments that do not change the workflow structure.
-2. **Rolling deployment**, where the old Worker finishes the runs in hand before retiring. Correct, but an approval wait can last days, so the old version must live long.
-3. **DBOS fork / version migration**: fork the pending workflows of the old version under the new version, from a given step.
-
-The current approach is not yet written as an explicit strategy in the repo. It is recommended to decide it in the next deployment-related milestone, and to mark "a deployment that changes step structure" as needing strategy 2 or 3.
+1. **Pause and resume**, when the layout allows it: the workers stop for the migration, the new ones resume every run in flight, and the API keeps serving.
+2. **Versioned**, when the release is incompatible: it runs as a new application version beside the old workers, which finish their own runs. The deploy is refused if the old workers cannot run on the new schema.
+3. **Drain**, on request or for a first install: queued and running runs finish first, and the API is down meanwhile.
 
 **Observability and operations**: one trace per run (Tempo). Logs carry the tenant and run id (Loki, queried by the API's `GET /logs`). Metrics (Prometheus). The Metrics page of Studio is computed from `run_model_requests` and the run rows. The `recovering` status, a `needs_attention` ending and the DBOS queue depth are the three signals that should be monitored.
 
@@ -275,8 +260,8 @@ The current approach is not yet written as an explicit strategy in the repo. It 
 
 Resolved since the previous version: the DBOS app-version strategy (the layout record decides between resuming in-flight runs on the new workers and a release beside the old ones), sign-in (ZITADEL with roles, resource authorization in OpenFGA) and run cancellation (an endpoint exists).
 
-To do (2026-12-05):
-- **Shared memory**: Studio pages and read-only access for external agents over MCP are in progress; then consolidation, promotion from private to shared memory through an approval step, and a memory evaluation suite.
+To do (2026-12-13):
+- **Shared memory**: consolidation, promotion from private to shared memory through an approval step, and a memory evaluation suite.
 - **Observability and scale**: an alert when a workflow keeps failing; a pgvector benchmark.
-- **Connect**: OAuth for the MCP endpoints (designed, on hold), so clients that accept only OAuth can connect; agents acting with a person's connected account (designed).
+- **Connect**: agents acting with a person's connected account (designed).
 - **Content**: Office document ingest.
