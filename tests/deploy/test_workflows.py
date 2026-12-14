@@ -542,7 +542,7 @@ def test_no_workflow_hard_codes_a_github_hosted_runner():
     # GitHub-hosted runners are blocked for the private repository. A job either targets self-hosted labels or
     # reads the repository variable CI_RUNNER, falling back to ubuntu-latest where it is unset (the public mirror).
     for name in WORKFLOW_NAMES:
-        if name in ("cla.yml", "codeql.yml", "pages.yml", "security.yml"):
+        if name in ("cla.yml", "codeql.yml", "crash-tests.yml", "pages.yml", "security.yml"):
             continue  # owned by the public repository, where GitHub-hosted runners are the norm
         for job_name, job in (_load(name).get("jobs") or {}).items():
             runs_on = job.get("runs-on")
@@ -651,3 +651,25 @@ def test_the_site_job_builds_the_website_as_the_pages_workflow_does():
         Loader=yaml.BaseLoader,
     )["site"]
     assert {"site/**", "docs/**"} <= set(paths)
+
+
+def test_the_crash_tests_run_on_hosted_runners_with_nothing_to_steal():
+    """Runs a fork's pull request, so: hosted runners only, no secret, variable or write token, no cache, and the full
+    history the upgrade tests need."""
+    if "crash-tests.yml" not in WORKFLOW_NAMES:
+        return  # a workflow of the public repository only
+    workflow = _load("crash-tests.yml")
+    assert set(workflow["on"]) == {"push", "pull_request", "schedule", "workflow_dispatch"}
+    assert workflow["on"]["push"]["paths"] == workflow["on"]["pull_request"]["paths"]
+    assert workflow["permissions"] == {"contents": "read"}
+    text = (WORKFLOW_DIR / "crash-tests.yml").read_text()
+    assert not re.search(r"\b(secrets|vars)\.|github\.token|environment:", text)
+    job = workflow["jobs"]["recovery"]
+    assert job["runs-on"] == "ubuntu-latest" and "timeout-minutes" in job and "permissions" not in job
+    checkout = job["steps"][0]["with"]
+    assert checkout == {"persist-credentials": "false", "fetch-depth": "0"}
+    uses = [step.get("uses", "") for step in job["steps"]]
+    assert not any(action.startswith("actions/cache") for action in uses)
+    assert next(s for s in job["steps"] if "setup-uv" in s.get("uses", ""))["with"]["enable-cache"] == "false"
+    assert len(job["strategy"]["matrix"]["shard"]) == 4
+    assert "--total 4" in next(s for s in job["steps"] if s.get("name") == "Crash tests")["run"]

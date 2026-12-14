@@ -15,6 +15,9 @@ Without a reachable Postgres every test is skipped with the reason. Override the
 `EAP_TEST_DATABASE_URL` (eap_app) and `EAP_TEST_DBOS_URL` (eap_dbos). Each test has a 240 s hard
 timeout. A summary of what each scenario observed is printed at the end of the run.
 
+The two upgrade tests (`test_ac_compat.py`, `test_lp17_upgrade_recovery.py`) build an older commit. They skip in a
+full clone whose history does not have that commit, and fail in a shallow clone.
+
 Each test gets its own DBOS system schema, application version, executor id and tenant, so its
 workers recover and dequeue only its own run. Worker processes are stopped and the schema and the
 tenant's rows (runs, events, side effects, fake tickets, agents) are deleted afterwards.

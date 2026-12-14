@@ -228,10 +228,11 @@ Studio（`apps/studio`）是獨立的 pnpm 工作區，只透過 HTTP 與 SSE �
 **CI**：`.github/workflows` 裡的工作流程執行下列檢查。
 
 - `ci.yml`：在 push main 與 pull request 時，依變更的檔案挑選執行：import 契約、未定義名稱、產生檔與工作流佈局檢查、部分套件與插件的 DB-free 單元測試、Studio 的 lint、型別檢查、建置與測試、manifest、腳本與部署測試，以及網站建置。預設使用 GitHub 託管的 runner，版本庫變數 `CI_RUNNER` 可指定其他 runner。來自 fork 的 pull request 會跳過它的工作。
+- `crash-tests.yml`：在 GitHub 託管的 runner 上執行 `tests/recovery` 的崩潰測試；觸發時機是 push main、改到 Python 程式、遷移或這些測試的 pull request（來自 fork 的也會執行）、每晚排程與手動執行。兩個升級測試在這裡會跳過，因為它們要啟動的舊版本不在本版本庫的歷史裡。
 - `compose.yml`：端到端跑一次 Compose 快速啟動。
 - `security.yml` 與 `codeql.yml`：秘密、相依套件、程式碼與容器掃描。
 
-需要資料庫的套件（API、run store、遷移、Worker）與 `tests/recovery` 的崩潰測試，本版本庫沒有任何工作流程執行；它們在維護者的私有 CI 裡跑。要在本機執行（需要 Docker），先以 `bash scripts/dev-db.sh up` 啟動 Postgres，再執行 `uv run pytest -q apps/api`，`packages/run-store`、`packages/db`、`apps/worker` 與 `tests/recovery` 同理。`bash scripts/test.sh` 執行全部。需要 Loki 的測試在連不到 Loki 時會跳過。
+需要資料庫的 API、run store、遷移與 Worker 套件，以及兩個升級測試（`test_ac_compat.py`、`test_lp17_upgrade_recovery.py`），本版本庫沒有任何工作流程執行；它們只在維護者的私有 CI 裡跑。要在本機執行（需要 Docker），先以 `bash scripts/dev-db.sh up` 啟動 Postgres，再執行 `uv run pytest -q apps/api`，`packages/run-store`、`packages/db`、`apps/worker` 與 `tests/recovery` 同理。`bash scripts/test.sh` 執行全部。需要 Loki 的測試在連不到 Loki 時會跳過。
 
 ## 設計取捨與替代方案
 

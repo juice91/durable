@@ -114,7 +114,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | 1 結構 | `uv run lint-imports` | pyproject 裡的 import-linter 禁止契約，例如：`eap_schemas` 不依賴任何內部套件；`eap_api` 永不 import `eap_worker`、`eap_runtime`、`pydantic_ai`；只有 `eap_observability` 可 import OpenTelemetry；`eap_processors`、`eap_knowledge` 只能用標準庫、`eap_schemas` 與各自的一個外部庫 | 每次 `scripts/test.sh`；CI `python` job |
 | 2 單元與套件 | `pytest`、`vitest`、`tsc --noEmit`、`next lint` | 測試不呼叫真実 LLM，用腳本模型 `test:ticket`、`test:hash`、`test:retrieve`、`test:moderation`；Studio 測試數不得下降，commit 訊息寫前後測試總數；測試 id 是契約 | 測試者代理每任務；`ci.yml`：DB-free 的 Python 測試（`python`）與 Studio（`studio`、`studio-test`、`studio-guards`） |
-| 3 整合與恢復 | API 套件對真 Postgres；`tests/recovery` 崩潰矩陣 | Worker 以 `EAP_CRASH_AT=<point>` 啟動，在具名崩潰點 `os._exit(137)`（等同 kill -9），第二個同 executor id 的 worker 接手。每個情境斷言：外部副作用恰好一次；`seq` 連續無重複 `event_key`；事件故事符合預期；執行結束在 completed，DBOS workflow 恰一個 SUCCESS；SSE 以 `after_seq` / `Last-Event-ID` 重放與資料庫一致。崩潰點各有名稱（`model_request`、`after_tool_call`、`workflow_waiting`、`kb_batch_after_commit`、`after_observation_write`…） | 本機的 `scripts/test.sh`；維護者的私有 CI。本版本庫沒有任何工作流程執行需要資料庫的套件或崩潰矩陣 |
+| 3 整合與恢復 | API 套件對真 Postgres；`tests/recovery` 崩潰矩陣 | Worker 以 `EAP_CRASH_AT=<point>` 啟動，在具名崩潰點 `os._exit(137)`（等同 kill -9），第二個同 executor id 的 worker 接手。每個情境斷言：外部副作用恰好一次；`seq` 連續無重複 `event_key`；事件故事符合預期；執行結束在 completed，DBOS workflow 恰一個 SUCCESS；SSE 以 `after_seq` / `Last-Event-ID` 重放與資料庫一致。崩潰點各有名稱（`model_request`、`after_tool_call`、`workflow_waiting`、`kb_batch_after_commit`、`after_observation_write`…） | 本機的 `scripts/test.sh`；本版本庫的 `crash-tests.yml` 執行崩潰矩陣。需要資料庫的 API、run store、Worker 套件與兩個升級測試只在維護者的私有 CI 裡跑 |
 | 4 審查與人工 | 任務審查 → 檢查點整支審查 → 最終整支審查 → 瀏覽器檢查 | 審查結論為 Critical / Important / Minor，合併標準是「沒有未解的 Critical 或 Important」。瀏覽器檢查是計畫裡的編號旅程清單，對真數據跑；SL 增加 1440 / 1024 / 768 / 400 px、深淺色、純鍵盤、Lighthouse a11y ≥ 95、400 px 無水平捲動、品牌字 grep | 檢查點在 wave 3（P0、SL）或 wave 4（RM）後；最終審查與瀏覽器檢查在合併前 |
 
 審查報告的形式（`docs/reviews/2026-11-13-milestone-2-final-review.md`）：`## Verdict`，然後每條 `### Critical|Important|Minor — 一句話結論`，帶 **File:** 路徑與行號、說明、**具體失敗情境**（推論要標明）、**建議修正**（通常是指名缺的測試）；再來 `## Checked and fine` 與 `## Commands run`。從 P0 起審查不再落檔，直接變成 `fix(rm): final-review backend fixes` 這類 commit；前兩次審查的結論都是「not ready」，没有一次合併是第一版就過。
@@ -130,7 +130,7 @@ flowchart TD
 | 本地開發棧 | `scripts/dev-up.sh` / `dev-down.sh` / `dev-status.sh` / `dev-worker.sh` | 依序啟動 postgres、otel-lgtm、worker、api、studio 並等健康檢查；worker 由監督迴圈重啟，executor id 固定以便恢復 |
 | 模型存取 | 直連供應商，或營運者自行運行的 LiteLLM 閘道 | 平台與代理可使用同一個閘道 |
 | 嵌入 | `EAP_ALLOWED_EMBEDDING_MODELS` 列出的模型（768、1024 或 1536 維） | 知識庫與語意回想 |
-| CI | 本版本庫的 GitHub Actions：`ci.yml`（路徑過濾、python、studio、studio-test、studio-guards、deploy-checks、site）、`compose.yml`、`security.yml`、`codeql.yml`。需要資料庫的套件與崩潰測試在維護者的私有 CI 裡跑 | 本機：`bash scripts/dev-db.sh up` 後執行 `uv run pytest -q`，或以 `bash scripts/test.sh` 跑全部檢查。連不到 Loki 時 Loki 測試會跳過；`EAP_REQUIRE_LOKI=1` 則讓它們改為失敗 |
+| CI | 本版本庫的 GitHub Actions：`ci.yml`（路徑過濾、python、studio、studio-test、studio-guards、deploy-checks、site）、`crash-tests.yml`、`compose.yml`、`security.yml`、`codeql.yml`。需要資料庫的 API、run store、Worker 套件與兩個升級測試只在維護者的私有 CI 裡跑 | 本機：`bash scripts/dev-db.sh up` 後執行 `uv run pytest -q`，或以 `bash scripts/test.sh` 跑全部檢查。連不到 Loki 時 Loki 測試會跳過；`EAP_REQUIRE_LOKI=1` 則讓它們改為失敗 |
 | 計畫與記憶 | `docs/plans/`、`docs/reviews/`；編排者的檔案記憶（一個檔一件事，含原因與怎麼用） | 跨會話保留決策與教訓；計畫是代理的上下文，記憶是編排者的 |
 
 **環境規則**：每個工作者只在自己的 worktree 或自己 Owns 的路徑下動作，共用 checkout 時只 stage 自己的路徑、遇 `index.lock` 重試；給代理的訊息從檔案讀（`--body-file`），避免內嵌反引號被 shell 執行；子代理不再派子代理等結果（會卡住）。
