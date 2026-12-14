@@ -31,6 +31,7 @@ from pathlib import Path
 import pytest
 
 from conftest import REPO_ROOT, wait_for
+from old_build import archive_commit
 from test_ac_compat import (  # noqa: F401 - helper re-use
     BuildProcess,
     World,
@@ -55,8 +56,8 @@ def lp17_previous_build(tmp_path_factory: pytest.TempPathFactory) -> Path:
     import os
 
     root = tmp_path_factory.mktemp(f"eap-build-lp17-{LP17_PREVIOUS_COMMIT[:12]}")
-    archive = subprocess.run(["git", "archive", LP17_PREVIOUS_COMMIT], cwd=REPO_ROOT, check=True, capture_output=True)
-    subprocess.run(["tar", "-x", "-C", str(root)], input=archive.stdout, check=True)
+    archive = archive_commit(REPO_ROOT, LP17_PREVIOUS_COMMIT)
+    subprocess.run(["tar", "-x", "-C", str(root)], input=archive, check=True)
     env = {k: v for k, v in os.environ.items() if k not in {"VIRTUAL_ENV", "PYTHONPATH"}}
     env["UV_PROJECT_ENVIRONMENT"] = str(root / ".venv")
     sync = subprocess.run(["uv", "sync", "--all-packages", "--frozen", "-q"], cwd=root, env=env,
