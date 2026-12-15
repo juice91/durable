@@ -104,9 +104,10 @@ export class AccountsError extends ApiError {
   }
 }
 
+/** `path` is relative to the API root (`/api/v1`); the prefix is added here and only here. */
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = apiHeaders({ "Content-Type": "application/json", ...(init.headers as Record<string, string> | undefined) });
-  const response = await fetch(`${BASE_URL}${path}`, { ...init, headers, cache: "no-store" });
+  const response = await fetch(`${BASE_URL}/api/v1${path}`, { ...init, headers, cache: "no-store" });
   if (response.ok) return (response.status === 204 ? undefined : await response.json()) as T;
   const body = await response.clone().json().catch(() => null) as { code?: unknown; errors?: unknown } | null;
   const error = await apiErrorFromResponse(response);

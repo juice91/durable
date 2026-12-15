@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AccountsError, completeConnect, connectApp, disconnectApp, putOAuthClient, takeLanding } from "./connectedAccounts";
+import {
+  AccountsError, completeConnect, connectApp, disconnectApp, listApps, listDirectory, listMyConnections, listProviderSetup, putOAuthClient, takeLanding,
+} from "./connectedAccounts";
 
 const answer = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -36,8 +38,23 @@ describe("the requests", () => {
     vi.stubGlobal("fetch", fetch);
     await connectApp("gmail", true);
     const [url, init] = fetch.mock.calls[0];
-    expect(String(url)).toMatch(/\/me\/apps\/gmail\/connect$/);
+    expect(String(url)).toMatch(/\/api\/v1\/me\/apps\/gmail\/connect$/);
     expect(JSON.parse(init.body)).toEqual({ return_to: "studio", another_account: true });
+  });
+
+  it("sends every read to the /api/v1 root, not to Studio's own origin", async () => {
+    const fetch = vi.fn().mockImplementation(async () => answer(200, { items: [] }));
+    vi.stubGlobal("fetch", fetch);
+    await listApps();
+    await listDirectory();
+    await listProviderSetup();
+    await listMyConnections();
+    const urls = fetch.mock.calls.map(([url]) => String(url));
+    expect(urls).toHaveLength(4);
+    expect(urls[0]).toMatch(/\/api\/v1\/apps$/);
+    expect(urls[1]).toMatch(/\/api\/v1\/app-directory$/);
+    expect(urls[2]).toMatch(/\/api\/v1\/oauth-clients$/);
+    expect(urls[3]).toMatch(/\/api\/v1\/me\/connections$/);
   });
 
   it("keeps the server's code and the apps a disconnect would also end", async () => {
@@ -55,6 +72,7 @@ describe("the requests", () => {
     vi.stubGlobal("fetch", fetch);
     await completeConnect("f1", "fake-ticket");
     expect(String(fetch.mock.calls[0][0])).not.toContain("fake-ticket");
+    expect(String(fetch.mock.calls[0][0])).toContain("/api/v1/");
     await putOAuthClient("google", { client_id: "c1", secretName: "google-client", capabilities: ["gmail.read"] });
     expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({
       client_id: "c1", client_secret_ref: "secret:google-client", capabilities: ["gmail.read"], confirm_new_client: false,

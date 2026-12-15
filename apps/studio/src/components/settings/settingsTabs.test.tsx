@@ -51,6 +51,7 @@ const entry = (name: string) => within(sectionNav()).getByRole("link", { name })
 const findEntry = async (name: string) => within(sectionNav()).findByRole("link", { name });
 const current = () => within(sectionNav()).getAllByRole("link").filter((link) => link.getAttribute("aria-current") === "page");
 /** The nav as read: each group's heading and the entries of the list that heading names. */
+const groupTitle = (name: string) => within(sectionNav()).getByText(name);
 const grouped = () =>
   within(sectionNav())
     .getAllByRole("list")
@@ -103,6 +104,21 @@ describe("Settings sections", () => {
     expect(current()).toEqual([entry("Appearance")]);
     expect(screen.getByTestId("settings-appearance")).toBeInTheDocument();
     expect(screen.queryByTestId("settings-about")).not.toBeInTheDocument();
+  });
+
+  it("styles group titles as headings, not links, and keeps aria-current on the selected link", async () => {
+    page();
+    await findEntry("Audit");
+    for (const [title] of grouped()) {
+      const el = groupTitle(title as string);
+      expect(el.closest("a")).toBeNull();
+      expect(el).not.toHaveAttribute("tabindex");
+      // The same heading style as the conversation rail's group heading.
+      expect(el).toHaveClass("text-caption", "font-semibold", "uppercase", "tracking-wide", "text-muted-foreground");
+    }
+    expect(entry("Profile")).not.toHaveClass("uppercase");
+    expect(entry("Profile")).toHaveClass("text-foreground");
+    expect(current()).toEqual([entry("Appearance")]);
   });
 
   it.each([

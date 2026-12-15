@@ -217,6 +217,106 @@ def test_retention_never_deletes_the_newest_valid_dump(tmp_path: Path):
     assert not partial.exists()
 
 
+def _open(path: Path) -> int:
+    return os.open(path, os.O_RDONLY)
+
+
+def test_retention_empties_an_old_dump_before_deleting_it_and_leaves_the_kept_one_whole(tmp_path: Path):
+    """A VM file share keeps a deleted file's space while anything holds it open; emptying it first frees it."""
+    backup = tmp_path / "backups"
+    backup.mkdir()
+    old, keep = _nights(backup, [200, 100])
+    old.write_bytes(b"PGDMP-old" * 100)
+    os.utime(old, (time.time() - 200 * 3600,) * 2)
+    keep_body = keep.read_bytes()
+    fd_old, fd_keep = _open(old), _open(keep)
+    try:
+        proc = _retain(tmp_path, "1")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert not old.exists()
+        assert os.fstat(fd_old).st_size == 0
+        assert keep.read_bytes() == keep_body
+        assert os.fstat(fd_keep).st_size == len(keep_body)
+    finally:
+        os.close(fd_old)
+        os.close(fd_keep)
+
+
+def test_cleanup_empties_stale_partials_and_partial_directories_before_deleting_them(tmp_path: Path):
+    backup = tmp_path / "backups"
+    backup.mkdir()
+    stale = backup / "eap_app-20200101T000000Z.dump.other-run.partial"
+    stale.write_bytes(b"x" * 500)
+    stale_dir = backup / "cluster-20200101T000000Z.tar.other-run.partial.d"
+    stale_dir.mkdir()
+    inner = stale_dir / "base.tar.gz"
+    inner.write_bytes(b"y" * 500)
+    fresh = backup / "eap_app-20260101T000000Z.dump.other-run.partial"
+    fresh.write_bytes(b"still being written")
+    fresh_dir = backup / "cluster-20260101T000000Z.tar.other-run.partial.d"
+    fresh_dir.mkdir()
+    fresh_inner = fresh_dir / "base.tar.gz"
+    fresh_inner.write_bytes(b"z" * 500)
+    for path in (stale, stale_dir, inner):
+        os.utime(path, (0, 0))
+    fds = [_open(stale), _open(inner), _open(fresh), _open(fresh_inner)]
+    try:
+        proc = _retain(tmp_path, "30")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert not stale.exists() and not stale_dir.exists()
+        assert os.fstat(fds[0]).st_size == 0
+        assert os.fstat(fds[1]).st_size == 0
+        assert fresh.read_bytes() == b"still being written"
+        assert fresh_inner.read_bytes() == b"z" * 500
+        assert os.fstat(fds[2]).st_size == len(b"still being written")
+        assert os.fstat(fds[3]).st_size == 500
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def test_retention_only_unlinks_an_old_dump_that_has_another_hard_link(tmp_path: Path):
+    backup = tmp_path / "backups"
+    backup.mkdir()
+    old, _keep = _nights(backup, [200, 100])
+    old.write_bytes(b"PGDMP-old" * 100)
+    os.utime(old, (time.time() - 200 * 3600,) * 2)
+    other = tmp_path / "rotation"
+    other.mkdir()
+    copy = other / "copy.dump"
+    os.link(old, copy)
+    proc = _retain(tmp_path, "1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not old.exists()
+    assert copy.read_bytes() == b"PGDMP-old" * 100
+
+
+def test_cleanup_only_unlinks_a_partial_directory_file_that_has_another_hard_link(tmp_path: Path):
+    backup = tmp_path / "backups"
+    backup.mkdir()
+    stale_dir = backup / "cluster-20200101T000000Z.tar.other-run.partial.d"
+    stale_dir.mkdir()
+    inner = stale_dir / "base.tar.gz"
+    inner.write_bytes(b"y" * 500)
+    single = stale_dir / "pg_wal.tar.gz"
+    single.write_bytes(b"w" * 500)
+    other = tmp_path / "rotation"
+    other.mkdir()
+    copy = other / "base.tar.gz"
+    os.link(inner, copy)
+    for path in (stale_dir, inner, single):
+        os.utime(path, (0, 0))
+    fd = _open(single)
+    try:
+        proc = _retain(tmp_path, "30")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert not stale_dir.exists()
+        assert copy.read_bytes() == b"y" * 500
+        assert os.fstat(fd).st_size == 0
+    finally:
+        os.close(fd)
+
+
 def _nights(backup: Path, hours_ago: list[int]) -> list[Path]:
     files = []
     for i, h in enumerate(hours_ago):
