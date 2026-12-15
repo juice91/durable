@@ -120,7 +120,7 @@ The token tests mint tokens with generated RSA keys behind a JWKS fake; membersh
 stateful fake of the ZITADEL APIs (`iam_zitadel_tests/fakes.py`). `test_contract.py` runs the shared behaviour on the
 fake **and** on a real ZITADEL v4.20.5 with its own Postgres, plus the facts only a real server can show (the role-claim
 shape, what each machine user may do, registration refused, the invite link), when `EAP_TEST_ZITADEL_DOCKER=1`
-(CI Heavy sets it; a skipped run is not a pass):
+(the maintainer's own CI sets it, this repository's does not; a skipped run is not a pass):
 
 ```sh
 EAP_TEST_ZITADEL_DOCKER=1 uv run pytest -p no:eap_db -q plugins/iam-zitadel/iam_zitadel_tests/test_contract.py

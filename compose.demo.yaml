@@ -1,0 +1,67 @@
+# The demo (docs/demo.md): an override of compose.yaml for trying out what the platform does, with no model key.
+#
+#   python3 scripts/demo/demo.py            # starts this stack and runs the demo
+#   python3 scripts/demo/demo.py --remove   # removes it
+#
+# It is a stack of its own (project name, volumes, port and image tag), so an installation started from compose.yaml is
+# not touched. Never use it for one: it allows the scripted test models and lets workflows call one private address.
+name: durable-demo
+
+x-demo-volume: &demo-volume
+  labels:
+    # scripts/demo/demo.py refuses a project with a volume that lacks this label.
+    io.durable.demo: "1"
+
+x-demo-platform: &demo-platform
+  # Scripted models only: no model is called and no provider key is used.
+  EAP_ALLOWED_MODELS: "test:*"
+  EAP_ALLOWED_TOOLS: "http.request_unsafe,workflow.return"
+  # The one private address the workflows may call: the demo's outside service, inside the Compose network.
+  EAP_HTTP_UNSAFE_ALLOW_HOSTS: "demo-service:8080"
+
+services:
+  init:
+    image: eap-python:${EAP_IMAGE_TAG:-demo}
+
+  migrate:
+    image: eap-python:${EAP_IMAGE_TAG:-demo}
+
+  api:
+    image: eap-python:${EAP_IMAGE_TAG:-demo}
+    environment:
+      <<: *demo-platform
+      EAP_STUDIO_URL: http://localhost:${EAP_DEMO_PORT:-3100}
+
+  worker:
+    image: eap-python:${EAP_IMAGE_TAG:-demo}
+    environment: *demo-platform
+
+  studio:
+    image: eap-studio:${EAP_IMAGE_TAG:-demo}
+    ports: !override
+      - "127.0.0.1:${EAP_DEMO_PORT:-3100}:3000"
+
+  demo-service:
+    # The outside service: a standard-library program from scripts/demo/, in the platform's image. Not published.
+    image: eap-python:${EAP_IMAGE_TAG:-demo}
+    pull_policy: never
+    entrypoint: ["python", "-I", "/app/scripts/demo/service.py"]
+    command: []
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "python", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+      start_interval: 1s
+    restart: unless-stopped
+
+volumes:
+  postgres_data: *demo-volume
+  secrets: *demo-volume
+  blobs: *demo-volume
+  postgres_init: *demo-volume
+  postgres_secrets: *demo-volume
+  lgtm_data: *demo-volume

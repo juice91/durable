@@ -430,8 +430,8 @@ host_disk_preflight() { # [DIR]
   free_gb=$((avail / 1024 / 1024))
   free_pct=$((avail * 100 / total))
   if (( free_gb < min_gb )); then
-    printf 'Refusing to deploy: only %s GB are free on the volume that holds %s (%s%% free); at least %s GB are needed. A full disk gives the Colima VM I/O errors and stops production. Free space first (prune the build cache in the VM: docker --context colima-%s builder prune --all; move or delete old dumps in %s), then rerun.\n' \
-      "$free_gb" "$dir" "$free_pct" "$min_gb" "${PROFILE:-pydanticos}" "${PYDANTICOS_BACKUP_DIR:-~/pydanticos-data/backups}" >&2
+    printf 'Refusing to deploy: only %s GB are free on the volume that holds %s (%s%% free); at least %s GB are needed. A full disk gives the Colima VM I/O errors and stops production. Free space first (prune the build cache in the VM: docker --context colima-%s builder prune --all; remove old image versions that nothing runs, one by one: docker --context colima-%s images "pydanticos-python" and "pydanticos-studio", then docker image rm NAME:TAG; move or delete old dumps in %s), then rerun.\n' \
+      "$free_gb" "$dir" "$free_pct" "$min_gb" "${PROFILE:-pydanticos}" "${PROFILE:-pydanticos}" "${PYDANTICOS_BACKUP_DIR:-~/pydanticos-data/backups}" >&2
     return 1
   fi
   if (( free_pct < warn_pct )); then

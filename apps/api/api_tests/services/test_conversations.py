@@ -134,7 +134,7 @@ def test_record_and_launch_turn_replays_a_recorded_run_and_refuses_a_different_r
 
 
 def test_record_and_launch_turn_maps_store_refusals(monkeypatch):
-    options = SimpleNamespace(target=SimpleNamespace(version=1), store_kwargs=lambda: {})
+    options = SimpleNamespace(target=SimpleNamespace(version=1), stored=lambda **more: None)
     store = run_store_mock()
     store.get_run.return_value = None
     store.create_turn.side_effect = ConversationNotFound(TENANT, "c")

@@ -20,9 +20,10 @@ heartbeat in `worker_executors` (before DBOS launches, then on its own thread an
 executors of its DBOS system schema and `EAP_APP_VERSION` silent longer than `EAP_EXECUTOR_STALE_SECONDS`. Under a
 row lock on the silent executor, it runs DBOS 3.5.0's recovery for that id, which re-enqueues the pending
 workflows; whoever dequeues one replays its checkpointed steps. A resumed executor that was judged gone cannot
-record a step or an outcome for a taken-over workflow (DBOS's ownership token). Settings and operator behaviour:
-`deploy/README.md`, "Scaling the workers". On a DBOS upgrade, check `dbos_recover`: it calls the private
-`DBOS._recover_pending_workflows`.
+record a step or an outcome for a taken-over workflow (DBOS's ownership token). On a DBOS upgrade, check
+`dbos_recover`: it calls the private `DBOS._recover_pending_workflows`.
+
+Settings: [docs/configuration.md](../../docs/configuration.md).
 
 ## Database errors and stranded runs
 
@@ -158,6 +159,32 @@ differs from the base branch's unless the change says why it is safe:
 
 A declaration is a file of its own in `workflow_layout_changes/`; never edit or delete one that is on `main`. After
 merging `main` into a branch, run `--write` again if the record conflicts or `--check` fails.
+
+**`agent_run`'s arguments are frozen.** DBOS stores the six positional inputs of `eap.agent_run` and replays them into the new
+build, and the API and the worker deploy at different times, so its signature (names, order, types, defaults) never
+changes. It is defined once, as `eap_schemas.agent_run.AgentRunArgs`; start the workflow only through it: build it with
+keywords and pass `*args.positional()` (`DBOS.start_workflow_async(agent_run, *args.positional())`,
+`run_queue.start_run(agent_run, run_id, tenant_id, *args.positional())`, `client.enqueue(options, *args.positional())`),
+never as keyword arguments to DBOS and never by writing the six values out. `worker_tests/test_agent_run_args.py` holds
+the signature to the dataclass and scans `apps/`, `packages/`, `plugins/` and `tests/` for any other shape.
+
+**A new per-run option is never a new workflow argument.** The per-run options of a `runs` row are one object,
+`eap_schemas.run_options.RunOptions`, and a new one takes four steps, nothing else:
+
+1. A nullable `runs` column (an expand-only migration, `packages/db/README.md`) and its `RunModel` attribute. Until step 2 the
+   guard test `run_store_tests/test_run_options_columns.py` fails on the undecided column.
+2. A `RunOptions` field of the same name, declared with `option(inherit=...)`: `inherit=True` if a child run (an agent step's
+   run, an agent- or workflow-tool child, an eval case's run) keeps its parent's value, `False` if it gets the default.
+   Decide it once here; no creation site decides it again (`RunOptions.for_child()`, which the store applies when a child
+   creator is not given the child's options). A column that is not an option (identity, target, result, provenance) is
+   listed in `eap_run_store.run_options.NOT_OPTIONS` with its reason instead.
+3. Its use: whoever creates a run builds `RunOptions(...)` with keywords and passes it as `options=` (`create_run`,
+   `create_turn`, `create_workflow_run`, `create_eval_run`, the derived-run creators); `start_run_step` copies the column
+   into `RunLink` as a new key that is optional in the type and read with `.get(...)`, so a checkpoint recorded without it
+   reads as the default; never rename or drop a key. If callers set it through the API, add it to the request schema and to
+   `eap_api.services.run_options.RunOptions.stored`.
+4. A test for the new behaviour; `run_store_tests/test_run_options_children.py` already checks that each child creator gives a
+   child exactly the options its parent's flags allow.
 
 **What the check cannot see.** It reads source: a value that a step builds and workflow code reads (a new dictionary
 key that older recordings lack), a function looked up by a string, or a change inside another library is not detected.

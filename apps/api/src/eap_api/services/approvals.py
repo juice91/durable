@@ -4,14 +4,16 @@ Reading the pending_approvals projection with the events that add to each item, 
 tool call or a workflow step. REST, MCP and AG-UI all decide through this service, and nothing else calls
 eap_api.approvals.decide (api_tests/test_architecture_approvals.py), so the preconditions are the same everywhere:
 
-- an approval needs a person; an API key decides only with the `approvals:own` scope, and only for runs it started; a
+- an approval needs a person; an API key decides only with the `approvals:own` scope, and only for runs it started (a
+  connected chat product, scope `architect`: only the Architect's runs and their sub-agents, not workflow runs); a
   run never decides;
 - `approve` on the workflow or agent the run belongs to;
 - approving a card that publishes, restores or archives needs that right on the target (a schedule card: `run` on the
   workflow), `run` on every workflow the published definition runs, and an admin when it newly uses a server or a
   secret, whose grant the approval writes. A workflow publish that publishes its draft agents with it
   (`publish_agents`, of the Architect or of `workflows__publish`) needs all of that for each of those agents too, and an
-  approval of `workflows__publish` given while a draft differs from what its card showed publishes nothing.
+  approval of `workflows__publish` given while a draft differs from what its card showed publishes nothing;
+- approving a call that connects or installs an MCP server needs an interactive person, as a tier 3 card does.
 
 Refusals are `ServiceError`s and `DefinitionError`s (eap_run_store), whose bodies are what the API has always answered.
 """
@@ -41,6 +43,7 @@ from eap_api.services.masking import mask_approval, mask_value
 from eap_api.services.operations.inputs import InputValues
 from eap_api.services.operations.executor import (
     CARD_NOT_OPEN, CHANGED_SINCE_CARD, CardNotOpen, CardView, ChangedSinceCard, Checked, OperationExecutor,
+    approval_link, require_interactive_person,
 )
 from eap_api.services.publish_agents import AgentDraft, agent_drafts_to_publish, publish_subject, wants_agents
 from eap_api.services.secret_usages import SecretUsageService
@@ -87,7 +90,8 @@ OPERATION_CARD_NEEDS_ACCESS_DETAIL = "An operation card is approved by a signed-
 INPUTS_ON_DENIAL = "inputs_on_denial"
 APPROVAL_NEEDS_PERSON = "approval_needs_person"
 APPROVAL_NEEDS_PERSON_DETAIL = (
-    "A person decides approvals. An API key may decide only with the approvals:own scope, and only for runs it started."
+    "A person decides approvals. An API key may decide only with the approvals:own scope, and only for runs it started; "
+    "a connected chat product only for the runs of its Architect's conversations."
 )
 
 
@@ -196,6 +200,17 @@ CARD_RIGHTS: dict[str, CardRight] = {
     "workflows.schedule_resume": CardRight("workflow", "schedule_id", "run"),
     "workflows.run_now": CardRight("workflow", "workflow_id", "run"),
 }
+
+
+# The gated calls that do what a tier 3 operation does (`mcp_server.connect`, `mcp_server.install`), by the tool name the
+# run records, in either spelling: approving one needs the same interactive person. A run may still hold the control tool
+# calls the Architect made before it had its own. Changing a server's state is no tier 3 operation and is not here.
+TIER3_CALLS = frozenset({
+    "architect.connect_mcp_server",
+    "architect.install_mcp_server",
+    "control.mcp_server_connect",
+    "control.mcp_server_install",
+})
 
 
 @dataclass(frozen=True)
@@ -522,19 +537,41 @@ class ApprovalService(AccessBound):
         view = self._card_views(tenant_id, [row]).get((str(row["run_id"]), row["approval_key"]))
         return self._with_grants(tenant_id, row, {**approval_json(row), **self._extras(tenant_id, row, detail=True)}, view)
 
+    def waits(self, tenant_id: str, run_id: uuid.UUID, kind: str, key: str) -> bool:
+        """Whether the tenant has this approval and no decision is recorded."""
+        row = self._store.get(tenant_id, str(run_id), kind, key)
+        return row is not None and row["status"] == "pending"
+
     # -- decisions ----------------------------------------------------------------------------------------------
+
+    def _require_tier3_person(
+        self, tenant_id: str, run_id: uuid.UUID | str, kind: ApprovalKind, key: str, decision: Decision
+    ) -> None:
+        """Approving one of `TIER3_CALLS` needs an interactive person; a denial needs none."""
+        if kind != "tool" or decision != "approved":
+            return
+        row = self._store.get(tenant_id, str(run_id), kind, key)
+        if row is None or str(row.get("tool_name") or "").replace("__", ".") not in TIER3_CALLS:
+            return
+        if not self._decision_open(tenant_id, run_id, kind, key):
+            return  # nothing to approve: the helper answers `exists` / `not_waiting`
+        principal = None if self._access is None else self._access.principal
+        require_interactive_person(principal, approval_link(str(run_id), key))
 
     def _require_person(self, tenant_id: str, run_id: uuid.UUID | str) -> None:
         """A person decides. A key decides only with the `approvals:own` or the `architect` scope (the latter is an OAuth
         grant: the person confirmed in the chat product) and only for a run it started itself or through a run it
-        started; a run never decides."""
+        started; a run never decides. With `architect` alone, that is the Architect's runs and their sub-agents: what a
+        workflow started from them asks for is decided by a person."""
         if self._access is None:
             return
         principal = self._access.principal
         if principal.kind in ("user", "service"):
             return
         if principal.kind == "api_key" and {APPROVALS_OWN_SCOPE, ARCHITECT_SCOPE} & set(principal.scopes):
-            if self._store.run_starting_key(tenant_id, str(run_id)) == acting_key(principal):
+            if self._store.run_starting_key(tenant_id, str(run_id)) == acting_key(principal) and (
+                APPROVALS_OWN_SCOPE in principal.scopes or self._store.is_agent_run_tree(tenant_id, str(run_id))
+            ):
                 return
         raise Forbidden(APPROVAL_NEEDS_PERSON_DETAIL, code=APPROVAL_NEEDS_PERSON)
 
@@ -548,6 +585,7 @@ class ApprovalService(AccessBound):
         if self._access is None:
             if self._needs_access(tenant_id, run_id, kind, key, decision):
                 raise refuse(403, OPERATION_CARD_NEEDS_ACCESS_DETAIL, code=OPERATION_CARD_NEEDS_ACCESS)
+            self._require_tier3_person(tenant_id, run_id, kind, key, decision)
             return _Preconditions()
         target = self._store.run_target(tenant_id, str(run_id))
         if target is None:
@@ -557,6 +595,7 @@ class ApprovalService(AccessBound):
             self._authorize("approve", *target)
             if kind != "tool" or decision != "approved":
                 return _Preconditions()
+            self._require_tier3_person(tenant_id, run_id, kind, key, decision)
             checked = self._check_operation(tenant_id, run_id, key, card_hash, user_id, inputs, inputs_accepted)
             if checked is not None or self._db is None:
                 return _Preconditions(checked=checked)

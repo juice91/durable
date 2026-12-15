@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "the model request's usage rows are written by one call in the same transaction, so the run's totals are updated once; same rows, same step, no recorded value changes"
+}

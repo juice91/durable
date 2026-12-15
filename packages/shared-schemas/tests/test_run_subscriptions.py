@@ -14,6 +14,9 @@ from eap_schemas.run_subscriptions import (
     TRUNCATION_MARKER,
     RunSubscriptionCreate,
     RunSubscriptionUpdate,
+    MAX_ERROR_BYTES,
+    UNKNOWN_OUTCOME_MESSAGE,
+    child_notice,
     subscription_turn_input,
     subscription_turn_run_id,
 )
@@ -120,3 +123,15 @@ def test_the_error_is_code_and_message_without_credentials():
     assert payload["outcome"] is None and payload["error"]["code"] == "tool_failed"
     message = payload["error"]["message"]
     assert message.startswith("ToolFailed:") and secret not in message and "hunter2" not in message
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+def test_an_unknown_outcome_is_said_before_the_runs_own_error(status):
+    error = "SideEffectOutcomeUnknown: check the external system " + "x" * 5000
+    text = subscription_turn_input(**_event(status=status, output=None, error=error, error_code="c", unknown=True))
+    said = _payload(text)["error"]
+    assert said["code"] == "c" and said["message"].startswith(UNKNOWN_OUTCOME_MESSAGE)
+    assert "SideEffectOutcomeUnknown" in said["message"] and len(said["message"].encode()) <= MAX_ERROR_BYTES
+    assert "must check" in UNKNOWN_OUTCOME_MESSAGE and "not start it again" in UNKNOWN_OUTCOME_MESSAGE
+    notice = json.loads(child_notice(status=status, output=None, error_code=None, error=None, unknown=True))
+    assert notice["error"] == {"code": None, "message": UNKNOWN_OUTCOME_MESSAGE}

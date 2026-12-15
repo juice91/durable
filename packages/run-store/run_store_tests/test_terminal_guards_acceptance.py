@@ -225,14 +225,16 @@ def _tree(run_store, event_log, tenant, engine):
     a2 = _child(run_store, tenant, a1, "a2")
     _end_run(run_store, event_log, tenant, b, "completed")
     _end_run(run_store, event_log, tenant, a2, "failed")
-    PostgresSideEffectStore(engine, tenant).reserve(f"{a1}:call_1")
+    PostgresSideEffectStore(engine, tenant, run_id=None).reserve(f"{a1}:call_1")
     return root, a, b, c, a1, a2
 
 
 def test_cancel_depth_three_tree_with_mixed_states_is_idempotent(run_store, event_log, tenant, engine):
     root, a, b, c, a1, a2 = _tree(run_store, event_log, tenant, engine)
     first = run_store.cancel_run_tree(tenant, root)
-    expected = {root: "failed", a: "failed", b: "completed", c: "failed", a1: "needs_attention", a2: "failed"}
+    # a1's open write reaches up: a and the root end needs_attention too; a1's sibling and uncle do not
+    expected = {root: "needs_attention", a: "needs_attention", b: "completed", c: "failed", a1: "needs_attention",
+                a2: "failed"}
     assert first.statuses == {str(k): v for k, v in expected.items()}
     assert set(first.ended) == {str(x) for x in (root, a, c, a1)}  # b and a2 already ended
     assert event_log.get_event(tenant, a2, "end").data["error"] == "E: boom"  # a2 keeps its own end

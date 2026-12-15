@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Refactor only: the shared values of the knowledge-ingest batch path and the source-sync steps travel as frozen dataclasses built inside workflow code from the workflow's own arguments. Workflow signatures, step names, call order and recorded step outputs are unchanged; DBOS records step outputs, not inputs, and segment_workflow still takes and passes the same positional arguments."
+}

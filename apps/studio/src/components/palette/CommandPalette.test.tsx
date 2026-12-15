@@ -335,3 +335,22 @@ describe("review fixes", () => {
     expect(within(dialog).getAllByRole("status")).toEqual([region]);
   });
 });
+
+describe("Command palette: integration tools", () => {
+  const base = { description: "", side_effect: false, external_idempotent: true, input_schema: {}, allowed: true };
+
+  test("lists them under their integration and finds them by id and summary", async () => {
+    data.tools.mockResolvedValue([
+      { ...base, id: "get_weather", title: "Get weather" },
+      { ...base, id: "atproto.richtext", title: "Format Bluesky post: hashtags and links", summary: "Formats rich text for a post.", integration: "Bluesky" },
+    ]);
+    render(<KeyboardHarness />);
+    const dialog = await openPalette();
+    await within(dialog).findByText("Integrations: Bluesky");
+    expect(within(dialog).getByText("Get weather")).toBeInTheDocument();
+    for (const query of ["atproto", "rich text", "bluesky"]) {
+      type(query);
+      expect(await within(dialog).findByText("Format Bluesky post: hashtags and links")).toBeInTheDocument();
+    }
+  });
+});

@@ -13,7 +13,6 @@ from eap_run_store import knowledge, restore_quiesce, store
 
 METHODS = [
     store.RunStore.chat_usage,
-    knowledge.KnowledgeStore._active_chunk_count,
     restore_quiesce.RestoreQuiesceStore.release,
 ]
 

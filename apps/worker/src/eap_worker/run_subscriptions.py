@@ -41,6 +41,7 @@ from dbos import DBOS
 from eap_observability import log_failure
 from eap_run_store import RunSubscriptionStore
 from eap_run_store.run_tokens import mint_subscription_token, subscription_signing_key
+from eap_schemas.agent_run import AgentRunArgs
 from eap_worker import run_queue
 from eap_worker.cancel_reconcile import valid_cron
 from eap_worker.control_bridge import API_URL_ENV
@@ -237,7 +238,10 @@ async def run_subscriptions(scheduled_at: datetime, context: Any) -> dict[str, i
     for turn in result["start"]:
         await run_queue.start_run(
             agent_run, turn["run_id"], turn["tenant_id"],
-            turn["run_id"], turn["tenant_id"], turn["agent_id"], turn["version"], turn["spec_json"], turn["input"],
+            *AgentRunArgs(
+                run_id=turn["run_id"], tenant_id=turn["tenant_id"], agent_id=turn["agent_id"],
+                version=turn["version"], spec_json=turn["spec_json"], input_text=turn["input"],
+            ).positional(),
         )
     counts = result["counts"]
     if any(counts.values()) or result["start"]:

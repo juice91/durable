@@ -94,3 +94,20 @@ describe("WorkflowRunView recovered badge", () => {
     expect(screen.queryByTestId("run-recovered-badge")).toBeNull();
   });
 });
+
+describe("WorkflowRunView child run notice", () => {
+  it("links to the child run that needs attention", async () => {
+    runsMock.getRun.mockResolvedValue(run({ status: "failed", display_status: "failed", child_attention_run_id: "child-9" }));
+    await renderView();
+    const notice = await screen.findByTestId("child-attention-notice");
+    expect(notice).toHaveTextContent("A child run needs attention");
+    expect(notice.querySelector("a")).toHaveAttribute("href", expect.stringContaining("child-9"));
+  });
+
+  it("shows nothing when the field is null", async () => {
+    runsMock.getRun.mockResolvedValue(run({ child_attention_run_id: null }));
+    await renderView();
+    await waitFor(() => expect(wfMock.listWorkflowRuns).toHaveBeenCalled());
+    expect(screen.queryByTestId("child-attention-notice")).toBeNull();
+  });
+});

@@ -37,6 +37,20 @@ and the platform reads it once and discards the upload. See [Operations as cards
 Add the knowledge base in the agent editor's knowledge step. Each reference has `top_k` (1 to 20, default 8) and may set
 a minimum score and a metadata filter. An agent can use up to 8 knowledge bases.
 
+## How search finds chunks
+
+A search ranks chunks by the cosine distance between their embedding and the query's. It does this in one of two ways,
+and decides for each search:
+
+- **Exact**: every chunk the search can return is compared with the query. Nothing is missed. This is used when those
+  chunks (the active content of the knowledge bases, after the metadata filter) number at most
+  `EAP_KB_EXACT_SEARCH_MAX_CHUNKS` (20,000 by default).
+- **Vector index**: above that number, the HNSW index answers. It is much faster on a large set and it is
+  **approximate**: it can miss some of the nearest chunks.
+
+Exact search takes time in proportion to the number of chunks; the index takes a few milliseconds. A lower
+`EAP_KB_EXACT_SEARCH_MAX_CHUNKS` makes searches of middle-sized sets faster and less exact. `0` turns exact search off.
+
 ## Keep it in step with a source
 
 A **source** binds a connection to a knowledge base and is synced by a workflow that you can schedule. The GitHub

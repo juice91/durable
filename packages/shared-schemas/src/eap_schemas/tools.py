@@ -20,6 +20,7 @@ _TOOL_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 
 
 MAX_TOOL_SUMMARY_CHARS = 120
+MAX_TOOL_INTEGRATION_CHARS = 40
 # How Studio's tool pickers group the tools, and the order it shows them in.
 # `unsafe` is for tools that reach past a platform safeguard: always last, and marked in pickers.
 ToolCategory = Literal["general", "content", "knowledge", "integrations", "people", "workflow", "unsafe"]
@@ -73,6 +74,9 @@ class ToolDeclaration(BaseModel):
     # Also for people only. Every declaration of this module states both (test_tool_metadata).
     category: ToolCategory | None = None
     usable_in: ToolUsableIn | None = None
+    # Also for people only: the outside service a tool is for, when it serves just that one (Studio lists it under
+    # "Integrations"). None: a general tool.
+    integration: str | None = Field(default=None, min_length=1, max_length=MAX_TOOL_INTEGRATION_CHARS)
     side_effect: bool
     external_idempotent: bool
     input_model: type[BaseModel]
@@ -90,6 +94,14 @@ class ToolDeclaration(BaseModel):
     # value (`steps.<id>.output`), so a workflow reads a field as `steps.<id>.output.<field>`.
     result_example: Any = None
     result_schema: dict[str, Any] | None = None
+
+    @field_validator("integration")
+    @classmethod
+    def validate_integration(cls, value: str | None) -> str | None:
+        """A service name is a heading: one line, no surrounding space."""
+        if value is not None and (value != value.strip() or not value.isprintable()):
+            raise ValueError("integration must be a single line with no leading or trailing space")
+        return value
 
     @field_validator("id")
     @classmethod
@@ -522,7 +534,9 @@ class WorkflowHistoryInput(BaseModel):
 _HTTP_RESULT_TEXT = (
     'A non-2xx status is a result, not an error. Put a credential as secret:<name>; it is replaced at send time '
     'and never shown. A JSON answer is returned as json, anything else (RSS, HTML) as text. A transport failure '
-    'is {error: {code}} (http_timeout, http_connect_failed, outbound_blocked, secret_not_found). '
+    'is {error: {code}} (http_timeout, http_connect_failed, outbound_blocked, secret_not_found); for any method '
+    'but GET it means nothing was sent. When such a request may have arrived and the answer is lost, there is no '
+    'result: the run ends needs_attention. '
     'drop_response_paths removes JSON pointers from the answer before it is recorded. query is an object of '
     'strings. '
 )
@@ -920,9 +934,10 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
     ),
     "atproto.richtext": ToolDeclaration(
         id="atproto.richtext",
-        title="Bluesky rich text",
-        summary="Builds a Bluesky post's text with working hashtags and links.",
+        title="Format Bluesky post: hashtags and links",
+        summary="Formats rich text for a Bluesky post with working hashtags and links. Text only: it does not post.",
         category="integrations",
+        integration="Bluesky",
         usable_in="both",
         description=(
             "Build the text and the facets of a Bluesky post. Hashtags and links are only real tags and links when "

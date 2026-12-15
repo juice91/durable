@@ -106,6 +106,15 @@ def doc_keys(env) -> list[str]:
 # ------------------------------------------------------------------------------------------ targeted
 
 
+def _segment(args):
+    """`sync.segment_step` for an (run_id, tenant, source, n, ctx, mode, cursor, parts, page_budget, call_budget) tuple."""
+    run_id, tenant_id, source_id, n, ctx, mode, cursor, parts, pages, calls = args
+    return sync.segment_step(
+        sync.SyncRunCtx(run_id=run_id, tenant_id=tenant_id, source_id=source_id), n=n, ctx=ctx, mode=mode,
+        cursor=cursor, part_numbers=parts, page_budget=pages, call_budget=calls,
+    )
+
+
 def test_targeted_sync_stores_records_entities_documents_and_hands_off_to_kb_ingest(env, fake, launched):
     run_id, result = start(env, {"mode": "targeted", "part_numbers": ["FAKE0001", "FAKE0002"]})
     rep = report(result)
@@ -391,10 +400,10 @@ def test_segment_step_is_idempotent(env, fake, launched):
     same hashes, the same knowledge-base version, no second ingest run."""
     args = (str(uuid.uuid4()), env.tenant, env.source.id, 1, _ctx(env), "targeted", {}, keys(3), 10, 100)
     env.rt.run_store.create_kb_source_sync_run(env.tenant, uuid.UUID(args[0]), env.source.id, {"mode": "targeted"})
-    first = asyncio.run(sync.segment_step(*args))
+    first = asyncio.run(_segment(args))
     assert first["counters"]["inserted"] == 9 and first["counters"]["documents_queued"] == 3 and len(launched) == 3
     snapshot = _snapshot(env)
-    second = asyncio.run(sync.segment_step(*args))
+    second = asyncio.run(_segment(args))
     assert (second["counters"]["inserted"], second["counters"]["updated"], second["counters"]["unchanged"]) == (0, 0, 9)
     assert second["counters"]["documents_queued"] == 0
     assert _snapshot(env) == snapshot and len(launched) == 3
@@ -406,11 +415,11 @@ def test_a_crash_between_the_hand_off_and_the_ledger_row_replays_without_a_secon
     finds the same stored version, makes no second run and no second version, and completes the ledger."""
     args = (str(uuid.uuid4()), env.tenant, env.source.id, 1, _ctx(env), "targeted", {}, keys(2), 10, 100)
     env.rt.run_store.create_kb_source_sync_run(env.tenant, uuid.UUID(args[0]), env.source.id, {"mode": "targeted"})
-    asyncio.run(sync.segment_step(*args))
+    asyncio.run(_segment(args))
     with env.engine.begin() as conn:
         conn.execute(text("UPDATE kb_entity_documents SET status = 'discovered', queued_at = NULL, etag = NULL, content_hash = NULL"
                           " WHERE tenant_id = :t"), {"t": env.tenant})
-    replay = asyncio.run(sync.segment_step(*args))
+    replay = asyncio.run(_segment(args))
     assert replay["counters"]["documents_queued"] == 0 and len(launched) == 2
     assert scalar(env, "SELECT count(*) FROM kb_documents WHERE tenant_id = :t AND latest_version <> 1") == 0
     with env.engine.connect() as conn:
@@ -422,11 +431,11 @@ def test_a_stored_version_whose_run_row_was_never_created_gets_its_run(env, fake
     """A hand-off that died after the document write and before its run insert: the replay starts the run."""
     args = (str(uuid.uuid4()), env.tenant, env.source.id, 1, _ctx(env), "targeted", {}, keys(1), 10, 100)
     env.rt.run_store.create_kb_source_sync_run(env.tenant, uuid.UUID(args[0]), env.source.id, {"mode": "targeted"})
-    asyncio.run(sync.segment_step(*args))
+    asyncio.run(_segment(args))
     with env.engine.begin() as conn:
         conn.execute(text("DELETE FROM runs WHERE tenant_id = :t AND kind = 'kb_ingest'"), {"t": env.tenant})
         conn.execute(text("UPDATE kb_entity_documents SET status = 'discovered', etag = NULL WHERE tenant_id = :t"), {"t": env.tenant})
-    replay = asyncio.run(sync.segment_step(*args))
+    replay = asyncio.run(_segment(args))
     assert replay["counters"]["documents_queued"] == 1 and len(launched) == 2
     assert scalar(env, "SELECT count(*) FROM runs WHERE tenant_id = :t AND kind = 'kb_ingest'") == 1
 

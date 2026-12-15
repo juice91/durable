@@ -240,7 +240,10 @@ def guarded_call(
         return attempt()
 
     def call() -> dict[str, Any]:
-        value = attempt()
+        try:
+            value = attempt()
+        except SideEffectOutcomeUnknown:  # a tool that lost its answer does not know the key
+            raise SideEffectOutcomeUnknown(ledger.key) from None
         if ledger.called is not None:
             ledger.called()
         return {"value": to_jsonable_python(value, fallback=str)} if ledger.wrap else value

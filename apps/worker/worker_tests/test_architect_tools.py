@@ -523,6 +523,34 @@ def test_save_agent_takes_an_output_schema(engine, tenant):
     assert bad["error"]["code"] == "agent_invalid"
 
 
+def test_save_agent_sets_and_keeps_the_output_mode_and_lists_it(engine, tenant):
+    schema = {"type": "object", "properties": {"s": {"type": "string"}}, "required": ["s"]}
+
+    def save(**over):
+        return run(save_agent(engine, tenant, {"name": "Picker", "instructions": "Pick.", "id": "picker", **over},
+                              allowlist=allowlist()))
+
+    def stored_output():
+        (row,) = agents_rows(engine, tenant)
+        return row["draft_spec"]["output"]
+
+    def listed():
+        (item,) = run(list_created_agents(engine, tenant))["agents"]
+        return item
+
+    assert save(output_schema=schema)["status"] == "draft"
+    assert stored_output() == {"json_schema": schema} and "output_mode" not in listed()
+    assert save(output_schema=schema, output_mode="prompted")["status"] == "draft"
+    assert stored_output() == {"json_schema": schema, "mode": "prompted"} and listed()["output_mode"] == "prompted"
+    assert save(output_schema=schema)["status"] == "draft"  # not stated: the draft's mode stays
+    assert stored_output()["mode"] == "prompted"
+    assert save(output_schema=schema, output_mode="tool")["status"] == "draft"
+    assert stored_output()["mode"] == "tool" and listed()["output_mode"] == "tool"
+    refused = save(output_mode="prompted")
+    assert refused["error"]["code"] == "invalid_spec" and "give the schema as well" in refused["error"]["message"]
+    assert stored_output() == {"json_schema": schema, "mode": "tool"}  # nothing was written
+
+
 def test_save_agent_keeps_what_its_format_cannot_state(engine, tenant):
     run(save_agent(engine, tenant, agent_spec(id="desk", tools=("clock.now",)), allowlist=allowlist()))
     (row,) = agents_rows(engine, tenant)
@@ -690,3 +718,20 @@ def test_a_workflow_draft_names_a_draft_agent_and_publishing_needs_the_agent_pub
     with engine.begin() as conn:
         conn.execute(text("UPDATE agents SET archived = true WHERE tenant_id = :t"), {"t": tenant})
     assert approved().agents == ()
+
+
+def test_the_model_is_not_sent_a_tools_integration(engine, tenant, monkeypatch):
+    """`integration` is for people's pickers: what `architect.list_approved_tools` returns leaves it out."""
+    from eap_schemas.architect import Allowlist, offer_tool
+
+    from eap_worker import architect_tools
+
+    offered = offer_tool("atproto.richtext", "Format", "Formats.")
+    assert offered is not None and offered.integration == "Bluesky"
+
+    async def approved(_engine, _tenant_id):
+        return Allowlist(tools=(offered,), models=(), default_model=None)
+
+    monkeypatch.setattr(architect_tools, "approved_for_tenant", approved)
+    (entry,) = run(architect_tools.list_approved_tools(engine, tenant))["tools"]
+    assert entry["id"] == "atproto.richtext" and "integration" not in entry

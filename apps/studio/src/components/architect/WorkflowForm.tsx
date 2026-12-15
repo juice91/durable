@@ -48,6 +48,7 @@ import {
   type WfSpec,
 } from "@/lib/architect-workflow";
 import { Select } from "@/components/ui/Select";
+import { byIntegration, INTEGRATIONS_TITLE } from "@/lib/toolIntegrations";
 
 export interface WorkflowFormProps {
   /** GET /architect/options: the tools and the Architect-made agents a step may use. */
@@ -208,6 +209,23 @@ function McpToolFields({ row, servers, placeholders, error, onChange }: {
         <Problems messages={error ? [error] : undefined} />
       </div>
       <p className="text-caption text-muted-foreground">The step runs as published, without asking each time. Put an approval step before it when a person should decide.</p>
+    </>
+  );
+}
+
+/** The tool step's choices: the general tools, then each integration's under its own heading. A function, not a
+ * component: `Select` reads its `<option>` and `<optgroup>` children. */
+function toolOptions(tools: WfOptions["tools"]) {
+  const { general, services } = byIntegration(tools, (tool) => tool.integration);
+  const option = (t: WfOptions["tools"][number]) => (
+    <option key={t.id} value={t.id}>{t.title} ({t.id}){t.requires_approval ? " · needs approval" : ""}</option>
+  );
+  return (
+    <>
+      {general.map(option)}
+      {services.map(({ service, items }) => (
+        <optgroup key={service} label={`${INTEGRATIONS_TITLE}: ${service}`}>{items.map(option)}</optgroup>
+      ))}
     </>
   );
 }
@@ -486,7 +504,7 @@ export function WorkflowForm({ options, agents, initial, onSaved, onReload }: Wo
                       <label htmlFor={`${row.key}-tool`} className={labelClass}>Tool</label>
                       <Select id={`${row.key}-tool`} value={row.tool} onValueChange={(v) => patchRow(row.key, { tool: v })} className={field}>
                         <option value="">Choose a tool</option>
-                        {options.tools.map((t) => <option key={t.id} value={t.id}>{t.title} ({t.id}){t.requires_approval ? " · needs approval" : ""}</option>)}
+                        {toolOptions(options.tools)}
                         {row.tool && !options.tools.some((t) => t.id === row.tool) ? <option value={row.tool}>{row.tool} (not available)</option> : null}
                       </Select>
                     </div>

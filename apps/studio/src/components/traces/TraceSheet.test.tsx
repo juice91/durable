@@ -1,7 +1,7 @@
 // Task 20: the trace Sheet's header actions: Score trace (completed runs only) and Download.
 import React, { useState } from "react";
 import "@testing-library/jest-dom";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TraceSheet } from "./TraceSheet";
 import type { TraceTab } from "@/lib/routes/observability";
@@ -93,5 +93,26 @@ describe("trace Sheet header actions", () => {
     const blob = (create.mock.calls[0] as unknown as [Blob])[0];
     expect(JSON.parse(await new Promise<string>((resolve) => { const r = new FileReader(); r.onload = () => resolve(String(r.result)); r.readAsText(blob); })).run.run_id).toBe("run-77");
     await waitFor(() => expect(revoke).toHaveBeenCalledWith("blob:trace"));
+  });
+});
+
+describe("trace Sheet child run notice", () => {
+  beforeEach(() => vi.mocked(listRunScores).mockResolvedValue([]));
+  afterEach(() => vi.restoreAllMocks());
+
+  it("links to the child run that needs attention", async () => {
+    const loaded = trace("failed");
+    vi.mocked(getTrace).mockResolvedValue({ ...loaded, run: { ...loaded.run, child_attention_run_id: "child-9" } });
+    render(<View />);
+    const notice = await screen.findByTestId("child-attention-notice");
+    expect(notice).toHaveTextContent("A child run needs attention");
+    expect(within(notice).getByRole("link", { name: "Open the child run" })).toHaveAttribute("href", expect.stringContaining("child-9"));
+  });
+
+  it("shows nothing without one", async () => {
+    vi.mocked(getTrace).mockResolvedValue(trace("failed"));
+    render(<View />);
+    await screen.findByTestId("trace-sheet-meta");
+    expect(screen.queryByTestId("child-attention-notice")).toBeNull();
   });
 });

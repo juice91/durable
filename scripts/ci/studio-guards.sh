@@ -26,6 +26,7 @@ files=(
   src/lib/routes/routes.acceptance.test.ts
   src/lib/runKinds.test.ts
   src/test/a11y.guard.test.ts
+  src/test/approvalCardPage.test.ts
   src/test/contrast.test.ts
   src/test/language.test.ts
   src/test/layout-guard.test.ts

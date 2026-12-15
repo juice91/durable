@@ -571,6 +571,24 @@ class ApprovalStore:
                 ).scalar_one_or_none()
             return run.agent_id, workflow_id
 
+    def is_agent_run_tree(self, tenant_id: str, run_id: str) -> bool:
+        """Whether the run and every run above it are agent runs: a turn or a sub-agent of one, never a workflow run,
+        a step of one or an eval. An unknown run is not."""
+        next_id: str | None = str(run_id)
+        seen: set[str] = set()
+        with self.Session() as session:
+            while next_id is not None and next_id not in seen:
+                seen.add(next_id)
+                row = session.execute(
+                    select(RunModel.kind, RunModel.parent_run_id).where(
+                        RunModel.tenant_id == tenant_id, RunModel.id == next_id
+                    )
+                ).one_or_none()
+                if row is None or row.kind != "agent":
+                    return False
+                next_id = row.parent_run_id
+        return True
+
     def run_starting_key(self, tenant_id: str, run_id: str) -> str | None:
         """The API key that started the run (itself or through a parent run), or None."""
         from eap_run_store.store import starting_key

@@ -62,7 +62,7 @@ describe("ConnectApprovePage", () => {
     await enter();
     await screen.findByText("Chat product wants to connect");
     expect(screen.getByText(/chat\.example\.test/)).toBeTruthy();
-    expect(screen.getByText("Talk to the Architect, read this workspace (agents, workflows, runs with their input and output, knowledge, shared memory and approvals), and approve the publish cards of workflows designed in this chat")).toBeTruthy();
+    expect(screen.getByText("Talk to the Architect, read this workspace (agents, workflows, runs with their input and output, knowledge, shared memory and approvals), approve the publish cards of workflows designed in this chat, and start published workflows or change schedules after you approve each one")).toBeTruthy();
     expect(screen.queryByTestId("connect-other-browser")).toBeNull();
     fireEvent.click(screen.getByTestId("connect-approve"));
     await screen.findByTestId("connect-approved");

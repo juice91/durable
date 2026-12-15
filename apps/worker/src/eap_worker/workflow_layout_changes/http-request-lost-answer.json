@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "The change is inside the one step that runs the tool: no operation is added, removed or reordered, and a step recorded before it replays its recorded result. What differs is what a new execution of that step may do: raise SideEffectOutcomeUnknown, as a recovered one already does."
+}

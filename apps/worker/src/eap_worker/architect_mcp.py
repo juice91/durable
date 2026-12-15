@@ -18,10 +18,13 @@ import json
 import logging
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import UUID
 
+from dbos import DBOS
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from eap_run_store import ApiKeyStore, RunStore
 from eap_run_store.mcp_catalog import CatalogStore
 from eap_schemas.secrets import secret_names
 from eap_worker import architect_allowlist
@@ -370,11 +373,29 @@ def _state_facts(engine: Engine, tenant_id: str, args: dict[str, Any]) -> list[s
     return [f"Server {row.name!r} ({where}) is {state} now."]
 
 
+def _started_without_manage(engine: Engine, tenant_id: str) -> bool:
+    """Whether a key without `manage` started the run asking (a connected chat product's is one). The control tools
+    behind the three writes need `manage`, so such a call could only fail after its card was approved. The run is the
+    workflow this preflight's step belongs to."""
+    if DBOS.workflow_id is None:
+        return False
+    actor = RunStore(engine).get_run_actor(tenant_id, UUID(DBOS.workflow_id))
+    if actor is None or actor.key_id is None:
+        return False
+    key = ApiKeyStore(engine).get(tenant_id, actor.key_id)
+    return key is not None and "manage" not in key.scopes
+
+
 def approval_preflight(engine: Engine, tenant_id: str, tool_id: str, args: dict[str, Any]) -> Preflight:
     """`pure_summary` with the facts read now (blocking): the package or remote of the catalog entry, the URL of the
     server whose state changes, and what the call would be refused for."""
     base = pure_summary(tool_id, args)
     try:
+        if _started_without_manage(engine, tenant_id):
+            raise _Refused(
+                "studio_only", "MCP servers are added and changed in Studio, not from this chat.",
+                "Do not call this again. Tell the person to make the change in Studio, and offer to go on once it is done.",
+            )
         if tool_id == "architect.install_mcp_server":
             facts = _install_facts(engine, args)
         elif tool_id == "architect.connect_mcp_server":

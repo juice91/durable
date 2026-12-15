@@ -44,6 +44,7 @@ from eap_run_store.definition_errors import (
     DefinitionConflict,
     refuse,
 )
+from eap_schemas.run_options import RunOptions
 from eap_schemas.workflows import MAX_WORKFLOW_INPUT_BYTES, WorkflowSpec
 
 log = logging.getLogger("eap_api")
@@ -180,7 +181,8 @@ class WorkflowRunService(AccessBound):
         try:
             _, created = run_store.create_workflow_run(
                 tenant_id, workflow.id, version_row.version, input_json, run_id, trace_id=trace_id,
-                traceparent=traceparent, rerun_of=rerun_of, pause_after_each_step=pause_after_each_step,
+                traceparent=traceparent, rerun_of=rerun_of,
+                options=RunOptions(pause_after_each_step=pause_after_each_step),
                 trigger_id=trigger_id,
                 # A run an outside system started acts as its trigger, for nobody (never the person who enabled it).
                 actor=actor if trigger_id is None else RunActor(kind="webhook", subject=str(trigger_id)),

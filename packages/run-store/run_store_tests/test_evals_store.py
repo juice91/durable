@@ -30,6 +30,7 @@ from eap_run_store import (
 from eap_schemas.evals import EvalSuiteInvalid, EvalSuiteSnapshot
 
 import eap_run_store.evals as evals_mod
+from eap_schemas.run_options import RunOptions
 
 
 @pytest.fixture
@@ -249,7 +250,7 @@ def test_create_eval_run_published_and_draft(engine, store, tenant):
     run = rs.get_run(tenant, rid)
     assert run["kind"] == "eval" and run["eval_suite_id"] == suite.id and run["agent_version"] == 3
     draft = uuid4()
-    rs.create_eval_run(tenant, "ag", None, suite.id, snap.canonical_json(), draft, draft_spec={"model": "test:echo"})
+    rs.create_eval_run(tenant, "ag", None, suite.id, snap.canonical_json(), draft, options=RunOptions(draft_spec={"model": "test:echo"}))
     assert rs.get_run(tenant, draft)["draft_spec"] == {"model": "test:echo"}
     assert [r["id"] for r in store.list_runs(tenant, "ag", suite_id=suite.id)] == [str(draft), str(rid)]
 
@@ -470,14 +471,14 @@ def test_create_eval_child_run_version_and_draft(engine, store, tenant):
         "agent", run_id, f"case:{case.id}", 1, None)
 
     draft_parent = uuid4()
-    rs.create_eval_run(tenant, "ag", None, suite.id, snap.canonical_json(), draft_parent, draft_spec={"m": 1})
+    rs.create_eval_run(tenant, "ag", None, suite.id, snap.canonical_json(), draft_parent, options=RunOptions(draft_spec={"m": 1}))
     draft_child = uuid4()
-    rs.create_eval_child_run(tenant, draft_parent, case.id, "ag", None, case.input, draft_child, draft_spec={"m": 1})
+    rs.create_eval_child_run(tenant, draft_parent, case.id, "ag", None, case.input, draft_child, options=RunOptions(draft_spec={"m": 1}))
     row = rs.get_run(tenant, draft_child)
     assert row["agent_version"] is None and row["draft_spec"] == {"m": 1}
     for version, draft in ((None, None), (1, {"m": 1})):
         with pytest.raises(ValueError):
-            rs.create_eval_child_run(tenant, run_id, case.id, "ag", version, "x", uuid4(), draft_spec=draft)
+            rs.create_eval_child_run(tenant, run_id, case.id, "ag", version, "x", uuid4(), options=RunOptions(draft_spec=draft))
 
 
 def test_eval_run_records_the_suite_hash_and_rejects_bad_input(engine, store, tenant):

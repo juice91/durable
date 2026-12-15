@@ -7,7 +7,10 @@ Every tool call goes through one path, whoever makes it: an agent's built-in too
 2. **Grants.** Under [agent-bound grants](../iam.md#agent-and-workflow-grants) every name must be in the run's set,
    checked before any value is read.
 3. **Provenance and resolution.** A reference is replaced by the stored value only where its author wrote it (below).
-4. **Ledger.** A call with a side effect is reserved on the side-effect ledger, so it is not made twice.
+4. **Ledger.** A call with a side effect is reserved on the side-effect ledger. A recovered step uses the recorded result.
+   Without one, it does not send the call again, unless the tool is declared idempotent. Nor does
+   the run send an HTTP or MCP write again after a
+   [lost answer](../concepts/durable-execution.md#timeouts-and-dropped-connections).
 5. **The call.**
 6. **Redaction** of the resolved values from the result and from any error.
 

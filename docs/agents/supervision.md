@@ -134,7 +134,7 @@ The **platform** computes the class from the stored error code and error text, n
 | Class | Means | Examples |
 | --- | --- | --- |
 | `model_provider` | A model or embedding service is down, silent, refusing the credential or rate limiting | model HTTP 5xx, 401, 403, 404, 429, a timeout, every fallback failed |
-| `external_service` | The target of an `http.request` or MCP call answered with an error or could not be reached | `http_timeout`, `http_connect_failed`, an unavailable MCP server, a step reading the output of a request that was answered 4xx or 5xx |
+| `external_service` | The target of an `http.request` or MCP call answered with an error or could not be reached | `http_timeout`, `http_connect_failed`, an unavailable MCP server, a step reading the output of a request that was answered 4xx or 5xx. A write whose answer is lost is not here: the run is `needs_attention` with `side_effect_outcome_unknown`, class `platform` |
 | `platform` | The worker, the database or the deployment | `run_stranded`, `internal_error`, `run_not_started`, an MCP server the platform cannot run |
 | `workflow_definition` | The workflow itself | validation, a `$ref` that does not resolve, a schema mismatch, tool arguments, a step or loop limit, an unknown tool or agent |
 | `approval_or_input` | A person or the run's input stopped it | an approval denied or timed out, invalid input, a blocked input |

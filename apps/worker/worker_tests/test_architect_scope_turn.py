@@ -13,6 +13,7 @@ from eap_run_store import ApiKeyStore, RunActor
 
 from eap_api.launcher import get_run_launcher
 from worker_tests.test_architect_e2e import GREETER, schema, tool_result, world  # noqa: F401 - fixtures and helpers
+from eap_schemas.run_options import RunOptions
 
 
 def architect_key(world) -> str:  # noqa: F811
@@ -32,7 +33,7 @@ def start_as_key(world, key_id: str, tool: str, args: dict) -> str:  # noqa: F81
     input_text = json.dumps({"tool": tool, "args": args})
     world.worker.run_store.create_run(
         world.tenant, architect, version["version"], input_text, run_id,
-        actor=RunActor(kind="api_key", subject=key_id, key_id=key_id), model_id="test:approval", model_overridden=True,
+        actor=RunActor(kind="api_key", subject=key_id, key_id=key_id), options=RunOptions(model_id="test:approval", model_overridden=True),
     )
     launcher = world.api.app.dependency_overrides[get_run_launcher]()
     launcher.launch(

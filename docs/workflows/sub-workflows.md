@@ -85,7 +85,7 @@ it: their runs are refused, or fail at the step with `workflow_archived`.
 | `completed` | completes with the child's output. |
 | `skipped` (`workflow.return` with `outcome: "skipped"`) | completes with the child's output; `step_completed` has `child_status: "skipped"`. The parent run is **not** marked skipped. Branch on the returned value to end the parent early. |
 | `failed` | fails with `child_run_failed`; the child's code is in `child_error_code`. |
-| cancelled | fails with `child_run_cancelled`. |
+| cancelled | fails with `child_run_cancelled`, or as `needs_attention` when a change outside the platform had no recorded result. |
 | `needs_attention` (a side effect of unknown outcome) | fails and the parent ends `needs_attention`, whatever `on_error` says. |
 
 With `on_error: "continue"` a failed or cancelled child does not fail the parent: the step's output is

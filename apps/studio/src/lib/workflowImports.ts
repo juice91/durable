@@ -112,6 +112,11 @@ export const OUTCOME_TEXT: Record<ImportOutcome, string> = {
 /** A report code in words ("code_node" -> "code node"). */
 export const codeText = (code: string): string => code.replace(/_/g, " ");
 
+/** The warnings whose code alone does not say what to check. */
+export const WARNING_TEXT: Record<string, string> = {
+  lost_write_stops_run: "If this write is sent and no clear answer comes back, the run stops for a person to check, even with continue on error.",
+};
+
 // Asking the Architect to resolve an imported workflow's open items.
 // POST /api/v1/workflows/{id}/import-resolution {complete}  -> ImportResolutionState (202)
 // GET  /api/v1/workflows/{id}/import-resolution             -> ImportResolutionState (404 not_imported)

@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from .conftest import create_agent, get_auth_header, publish_version
+from eap_schemas.run_options import RunOptions
 
 
 def _row(key: str, inp: int, out: int, cost: str | None, op: str = "chat", model: str = "test:chat") -> dict:
@@ -154,7 +155,7 @@ def _fallback_run(client, tenant: str) -> tuple[str, str]:
     publish_version(client, agent_id, tenant, "alice")
     run_store, event_log = client.app.state.run_stores
     run_id = uuid.uuid4()
-    run_store.create_run(tenant, uuid.UUID(agent_id), 1, "hi", run_id, model_id="test:fail-503")
+    run_store.create_run(tenant, uuid.UUID(agent_id), 1, "hi", run_id, options=RunOptions(model_id="test:fail-503"))
     rows = [
         _row("model:0:failed:0", 1, 0, "0", model="test:fail-503"),
         _row("model:0", 10, 2, "0.0010000000", model="test:priced"),

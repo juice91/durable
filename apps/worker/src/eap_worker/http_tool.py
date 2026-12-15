@@ -17,8 +17,15 @@ The platform's general HTTP tool: a workflow can call a JSON API with a credenti
   request and must stay on the same host or an allowed one).
 - Result: `{status, ok, headers, json | text, truncated?, elapsed_ms, redirected_from?}`. A non-2xx status is
   a result. A transport failure is `{error: {code, message}}` with `outbound_blocked`, `http_timeout`,
-  `http_connect_failed`, `secret_not_found`, `secret_unreadable`, `response_too_large`. The messages are fixed
-  texts: never the URL, a header or an exception text.
+  `http_connect_failed`, `secret_not_found`, `secret_unreadable`, `response_too_large` (with
+  `request: {status}`). The messages are fixed texts: never the URL, a header or an exception text.
+- A lost answer: for a call on the ledger (every method but GET) an error object means that nothing was sent. When
+  the request may have been sent and no complete answer arrived (`timeout_s`, a read or write error, a closed
+  connection, a protocol error, also while the body is read), and after any failure that follows a sent non-GET hop
+  of a redirect chain, the tool raises `SideEffectOutcomeUnknown`: the run ends `needs_attention`. "Sent" is what
+  httpx2's `trace` extension reports, not a guess from the exception (headers the client refuses to write were not
+  sent). A failure to close after the complete answer was read keeps the answer. An answer such as 502 or 504 from a proxy is
+  a result like any other, and does not prove that the service behind it did nothing.
 - `max_redirects`: integer 0 to 5, default 0. When > 0, redirects (301/302/303/307/308) are followed up to the
   limit. Each hop is checked like a new request and must stay on the same host and port as the original URL or go
   to a host in `redirect_allowed_hosts` (host names, at most 20; no other `allowed_hosts` applies to redirects).
@@ -47,7 +54,7 @@ The platform's general HTTP tool: a workflow can call a JSON API with a credenti
 - Gating: an agent run's call that names a secret waits for an approval (`SpecCapability`,
   eap_worker.capabilities); a workflow tool step does not (the spec was published by a person).
 - Repeats: a request other than GET goes on the side-effect ledger, in an agent run as in a workflow step: it
-  is not sent again after a crash (`needs_attention`).
+  is not sent again after a crash or a lost answer (`needs_attention`).
 - Architect notes: article pages often answer 301 to a canonical URL (trailing slash, www); set `max_redirects: 3`
   on page fetches to follow these redirects safely, with each hop checked like a new request and constrained to
   the same host or hosts listed in `redirect_allowed_hosts`.
@@ -70,15 +77,16 @@ import logging
 import time
 from urllib.parse import unquote, unquote_plus, urljoin, urlsplit
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
+import httpcore2
 import httpx2
 from pydantic import Field
 from pydantic_ai import RunContext
 from pydantic_core import to_jsonable_python
 
-from eap_runtime import RunDeps, ToolRegistry
+from eap_runtime import RunDeps, SideEffectOutcomeUnknown, ToolRegistry
 from eap_schemas.http_request import http_request_summary
 from eap_schemas.tools import unsafe_http_hosts
 from eap_schemas.tools import (
@@ -100,7 +108,7 @@ from typing import Annotated, Literal
 from eap_worker.feed_tool import feed_parse
 from eap_worker.html_extract_tool import html_extract
 from eap_worker.json_query_tool import json_query
-from eap_worker.guarded_call import secret_values
+from eap_worker.guarded_call import ToolPolicy, secret_values
 
 log = logging.getLogger("eap_worker.http_tool")
 
@@ -202,6 +210,12 @@ _FAILURES = {
     "http_timeout": "the request timed out",
     "http_connect_failed": "the connection could not be made",
 }
+
+
+def _writes(method: str) -> bool:
+    """Whether a request with this method goes on the side-effect ledger (the declaration's `repeatable_when`)."""
+    repeatable_when = TOOL_DECLARATIONS[TOOL_ID].repeatable_when
+    return ToolPolicy(side_effect=True, repeatable_when=repeatable_when).needs_ledger({"method": method})
 
 
 def _redact_url(url: str, variants: list[str]) -> str:
@@ -306,6 +320,12 @@ def _reduce(kind: str, reduce: Callable[[Any], dict[str, Any]], raw: bytes, vari
     return {"value": redact(mask_split_secrets(outcome, variants), variants)}
 
 
+def _too_large(response: httpx2.Response) -> dict[str, Any]:
+    """With the status, so that a caller can tell the request arrived."""
+    return {**_error("response_too_large", "the response body is larger than max_response_bytes"),
+            "request": {"status": response.status_code}}
+
+
 async def _answer(
     response: httpx2.Response, max_bytes: int, variants: list[str], started: float, drop: Sequence[str] = (),
     reducer: Reducer | None = None,
@@ -317,10 +337,10 @@ async def _answer(
     ok = 200 <= response.status_code < 300
     if reducer is not None:
         if ok and declared and declared.isdigit() and int(declared) > max_bytes:
-            return _error("response_too_large", "the response body is larger than max_response_bytes")
+            return _too_large(response)
         raw, more = await _read(response, max_bytes)
         if ok and more:
-            return _error("response_too_large", "the response body is larger than max_response_bytes")
+            return _too_large(response)
         if not more:
             kind, reduce = reducer
             outcome = _reduce(kind, reduce, raw, variants, drop)
@@ -344,7 +364,7 @@ async def _answer(
         result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
         return result
     if is_json and declared and declared.isdigit() and int(declared) > max_bytes:
-        return _error("response_too_large", "the response body is larger than max_response_bytes")
+        return _too_large(response)
     raw, more = await _read(response, max_bytes + width + 1 if not is_json else max_bytes)
     result = {
         "status": response.status_code,
@@ -353,7 +373,7 @@ async def _answer(
     }
     if is_json:
         if more:
-            return _error("response_too_large", "the response body is larger than max_response_bytes")
+            return _too_large(response)
         try:
             parsed = jsonlib.loads(raw.decode("utf-8"))
         except ValueError:
@@ -467,6 +487,18 @@ class _Outgoing:
     query: dict[str, str] | None
     json: Any
     content: bytes | None
+    sent: set[str] = field(default_factory=set)  # the methods of the hops that may have reached the server
+    _before: set[str] = field(default_factory=set)  # `sent` without the hop whose headers are being written
+
+    async def trace(self, event: str, info: Any) -> None:
+        """httpx2's `trace` extension: `started` fires just before the first byte of a request is written."""
+        if event.endswith(".send_request_headers.started"):  # http11. and http2.
+            self._before = set(self.sent)
+            self.sent.add(self.method)
+        elif event.endswith(".send_request_headers.failed") and isinstance(
+            info.get("exception"), httpcore2.LocalProtocolError
+        ):
+            self.sent = self._before  # the client refused the headers: nothing of this request was written
 
     def drop_body(self) -> None:
         self.json = None
@@ -521,7 +553,7 @@ async def _send(
         current_url = chain[-1]
         async with client.stream(
             outgoing.method, current_url, headers=outgoing.headers, params=outgoing.query, json=outgoing.json,
-            content=outgoing.content,
+            content=outgoing.content, extensions={"trace": outgoing.trace},
         ) as response:
             location = response.headers.get("location")
             if max_redirects == 0 or response.status_code not in REDIRECT_STATUSES or not location:
@@ -637,10 +669,14 @@ async def _perform(
     chain = [url]
     started = time.monotonic()
 
+    answered: list[dict[str, Any]] = []  # the result, once the complete answer was read
+
     async def answer(response: httpx2.Response) -> dict[str, Any]:
         result = await _answer(response, max_response_bytes, variants, started, drop_response_paths or (), reducer)
-        return to_jsonable_python(result)
+        answered.append(to_jsonable_python(result))
+        return answered[-1]
 
+    unknown = False
     try:
         policy = reach.policy()
         async with new_client(policy, float(timeout_s)) as client:
@@ -649,8 +685,16 @@ async def _perform(
                     client, reach, policy, outgoing, chain, max_redirects, redirect_allowed_hosts, answer, variants)
     except Exception as exc:  # noqa: BLE001 - classified; the exception text is never returned
         code = _failure_code(exc)
-        log.warning("http.request failed code=%s error_type=%s", code, type(exc).__name__)
-        result = _error(code, _FAILURES[code])
+        log.warning("http.request failed code=%s sent=%s error_type=%s", code, bool(outgoing.sent), type(exc).__name__)
+        if answered:  # only closing the response or the connection failed: the answer stands
+            result = answered[-1]
+        else:
+            result = _error(code, _FAILURES[code])
+            unknown = any(map(_writes, outgoing.sent))
+    if unknown:
+        # Raised outside the handler, so it carries no exception that could quote the URL. guarded_call puts the
+        # ledger's key on it; this one is the key of a run recorded before there was a ledger.
+        raise SideEffectOutcomeUnknown(f"{getattr(ctx.deps, 'run_id', None)}:{getattr(ctx, 'tool_call_id', None)}")
     if len(chain) > 1:
         result["redirected_from"] = [_redact_url(u, variants) for u in chain]
     return result

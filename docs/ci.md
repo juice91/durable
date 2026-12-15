@@ -5,15 +5,32 @@ The test workflows live in `.github/workflows/`:
 | Workflow | Runs on | What it does |
 | --- | --- | --- |
 | `ci.yml` (**CI**) | pull requests, pushes to main, manual | Hosted runners: `python` (import contracts, DB-free unit tests, script tests), `studio` (lint, tsc), `studio-test` (five vitest shards), `studio-guards` (every pull request), `deploy-checks` (manifests, workflow lint, deploy tests), `site` (the website build and link check). A `changes` job decides which of them apply. |
-| `ci-heavy.yml` (**CI Heavy**) | same-repository pull requests, pushes to main, nightly, manual | The self-hosted Mac Studio: Postgres-backed package suites, run-store suite, script tests and API suite. The nightly adds the worker suite and the recovery suite in jobs of their own ([The nightly](#the-nightly)). |
-| `compose.yml` (**Compose quick start**) | pull requests that touch the quick start, pushes to main that touch what its images carry, nightly, manual | Builds the images, runs `docker compose up` from fresh volumes, creates the admin with the setup code, signs in, starts it again and removes it (`scripts/ci/compose_smoke.py`). Afterwards it removes its images and caps the build cache (`scripts/ci/compose_runner.sh`). Not part of the deploy gate. |
-| `deploy.yml` | manual | The deploy gate needs CI and CI Heavy green on the commit (or on an identical tree). |
+| `compose.yml` (**Compose quick start**) | pull requests that touch the quick start, pushes to main that touch what its images carry, nightly, manual | Builds the images, runs `docker compose up` from fresh volumes, creates the admin with the setup code, signs in, starts it again and removes it (`scripts/ci/compose_smoke.py`). Afterwards it removes its images and caps the build cache (`scripts/ci/compose_runner.sh`). |
+
+This repository has these as well:
+
+| Workflow | Runs on | What it does |
+| --- | --- | --- |
+| `security.yml` (**Security**) | pull requests, pushes to main, weekly, manual | Secret scan (gitleaks), dependency scan of the lockfiles (osv-scanner), Semgrep, and Trivy on the Dockerfiles, manifests and images. |
+| `codeql.yml` (**CodeQL**) | pull requests, pushes to main, weekly | CodeQL for Python and JavaScript/TypeScript. |
+| `pages.yml` (**Pages**) | pushes to main that change what the website is built from, manual | Builds and publishes the website. |
+| `crash-tests.yml` (**Crash tests**) | pull requests and pushes to main that change the Python code, the migrations or the crash tests, nightly, manual | Hosted runners, in four parts, each with its own Postgres: `tests/recovery`, which kills real API and worker processes and checks what fresh ones do with the run. The model is scripted and the ticket service a fake; a failure of Postgres itself is not covered. |
+
+`cla.yml`, `labeler.yml` and `release-public.yml` handle the contributor agreement, release-note labels and
+releases; they run no tests.
+
+**Pull requests from a fork run these checks too**, on GitHub-hosted runners, with a read-only token and no secret.
+`labeler.yml` skips them, so a maintainer sets the release-note label. GitHub may hold the runs of a first-time
+contributor until a maintainer approves them.
 
 ## What runs on a pull request
 
 A pull request runs **the tests its change affects**; a push to `main` runs everything.
 
-- **Python** (the `python` job in CI, the three suite steps in CI Heavy): `scripts/ci/affected.py`
+"Everything" means every suite `ci.yml` has. It has no suite that needs a database; the crash tests have a workflow of
+their own. See [What this repository's CI does not run](#what-this-repositorys-ci-does-not-run).
+
+- **Python** (the `python` job): `scripts/ci/affected.py`
   lists the changed files (`git diff` from the merge base with the base branch), maps each to a uv
   workspace member, and adds every member that depends on a changed one, transitively. The graph
   comes from each member's `pyproject.toml`: `[project].dependencies`, `[project.optional-dependencies]`,
@@ -37,22 +54,19 @@ A pull request runs **the tests its change affects**; a push to `main` runs ever
   workspace member): `affected.py` selects them on a full run, on a change to a member they import (`eap_api`,
   `eap_knowledge`, `eap_schemas`) and on a change to `examples/copilotkit-agui/scripts/`; a change under `scripts/` or
   `tests/scripts/` is a full run anyway. CI's `python` job runs them without a database (the live `kb_import` check
-  skips) and always runs the two `dev-*.sh` shell tests. CI Heavy runs them again with Postgres, and the pgvector
-  upgrade shell test on throw-away Docker containers and volumes.
+  skips) and always runs the two `dev-*.sh` shell tests.
 - **Studio** (`studio-test`): `vitest run --changed <merge-base>` (vitest's import-graph selection),
   still split into five shards so the check names do not change. A shard with nothing to run passes.
   `lint` and `tsc` run only when a Studio path changed (the `changes` filter), as before.
-  On CI each shard runs vitest with `maxWorkers: 3` (override with `VITEST_MAX_WORKERS`): the default of
-  cores-1 workers per shard put ~36 jsdom workers on the ten-core Mac when four shards overlapped, and the
-  tests timed out. Test and hook timeouts are 15 s everywhere; `findBy`/`waitFor` use 8 s.
+  On CI each shard runs vitest with `maxWorkers: 3` (override with `VITEST_MAX_WORKERS`).
+  Test and hook timeouts are 15 s everywhere; `findBy`/`waitFor` use 8 s.
 - **Studio guard tests** (`studio-guards`, every pull request, no path filter): the tests that read the source
   tree (hard-coded colours, accessibility timeouts, layout, route literals, the page list and the like) check files
   they do not import, so `--changed` misses them. `scripts/ci/studio-guards.sh` runs them: the quick files whole,
   and in the five files that also render pages only the scanning `describe`. A test that walks a directory
   (`readdirSync`) and is not listed there fails the job, as does a listed title that was renamed.
-- **Jobs with nothing to run still succeed.** CI Heavy skips the Postgres container, the install and
-  the migration when no suite is affected and reports "no affected Python tests" in the step summary.
-  Job and check names are the same as before, so branch protection and the deploy gate keep working.
+- **A skipped job is normal.** With no affected suite, the `python` job reports "No affected Python tests" and
+  still runs its other checks.
 - **The step summary lists what ran and why**: the mode (affected or full), the reason, the paths per
   suite, and the changed files with the member each one affects.
 
@@ -63,7 +77,7 @@ First match wins, per changed file:
 | Change | Result |
 | --- | --- |
 | `examples/copilotkit-agui/scripts/` (not `*.md`) | The script tests. |
-| `docs/`, `apps/docs/`, `site/`, `examples/`, `spikes/`, `.planning/`, any `*.md` | No tests. (CI Heavy does not start for these at all.) The `site` job builds the website for `docs/` and `site/` changes. |
+| `docs/`, `apps/docs/`, `site/`, `examples/`, `spikes/`, `.planning/`, any `*.md` | No tests. The `site` job builds the website for `docs/` and `site/` changes. |
 | `apps/studio/`, `package.json`, `pnpm-*.yaml`, `.npmrc` | Studio tests only, no Python tests. |
 | `tests/deploy/`, `deploy/`, `compose.yaml`, `.dockerignore`, other `.github/` files | The deploy checks (their own `deploy-checks` job), no member tests. |
 | root `pyproject.toml`, `uv.lock`, `.github/workflows/ci*.yml`, `scripts/ci/`, any `conftest.py`, the rest of `tests/` | **Everything.** |
@@ -72,6 +86,7 @@ First match wins, per changed file:
 | a path no rule knows (`config/`, `infrastructure/`, `scripts/`, new top-level paths) | Everything, to be safe. |
 | a file inside a workspace member | That member's tests plus the tests of every member that depends on it. |
 
+
 Two kinds of edge the pyprojects cannot express are written down in `affected.py`
 (`TEST_ONLY_DEPENDENCIES`): a few tests import a package their own package does not declare
 (for example the pricing tests import `eap_api` and `eap_worker`). Such an edge is one step: a change
@@ -79,78 +94,67 @@ to `eap_api` reruns the pricing tests but not everything that depends on pricing
 `tests/deploy/test_ci_affected.py` fails if a package imports another workspace package without a
 declared or listed edge, so the graph cannot drift silently.
 
-CI Heavy only runs the suites it ran before (package suites, run-store, API); a worker-only change
-selects the DB-free tests of the packages it touches and no worker suite, as the worker suite stays
-nightly.
+## What this repository's CI does not run
 
-## The nightly
+The only test suite run against a database here is the crash tests (`crash-tests.yml`; the Compose quick start also
+starts the real stack with Postgres, but only signs in). The `python` job runs the database-free suites listed in its
+`unit` variable in `ci.yml`, plus a few checks of its own. These run only in the maintainer's own CI:
 
-CI Heavy's nightly runs four jobs side by side, one per self-hosted runner, each with a `timeout-minutes` of 90:
+- the API, worker and run-store suites, and the package and plug-in suites that need Postgres;
+- the two upgrade tests in `tests/recovery` (`test_ac_compat.py`, `test_lp17_upgrade_recovery.py`): they start an
+  older build whose commit is not in this repository's history, so they are skipped here;
+- the tests against real OpenFGA and ZITADEL servers.
 
-| Job | What it runs |
-| --- | --- |
-| `heavy` | The package, run-store and API suites, as on `main`. |
-| `nightly (worker, 1, 2)` and `nightly (worker, 2, 2)` | One half each of the worker suite. `scripts/ci/shard.py` deals the test files out in path order, so every file runs in exactly one shard. |
-| `nightly (recovery, 1, 1)` | `tests/recovery`. |
+A green check on a pull request therefore says nothing about them. If your change touches what they cover, run
+them locally. They need Docker for the dev database, and they skip, with a reason, when it is not reachable: a
+skipped suite is not a pass.
 
-- Every job has a Postgres of its own (container name unique per run, attempt, suite and shard; port chosen by
-  Docker) and removes it with its data volume when it ends, also after a failure or a cancel. Nothing is shared
-  between jobs. Within a shard the tests run serially: they share that shard's DBOS database.
-- `nightly-record` remembers the commit as green, so an unchanged `main` is skipped the next night, only when
-  all four succeeded.
-- Both nightly suites print their 30 slowest tests (`--durations=30`). When a job nears the limit, first look
-  there for waits that never end early (a fixture polling for a status that does not occur costs its whole
-  timeout on every test), then add a shard to the matrix; heavy plus the matrix should stay within the number
-  of runners, or jobs queue.
-- By hand: **Run workflow** with `nightly` set to `true` (default `false`).
+```sh
+uv sync --all-packages --frozen
+bash scripts/dev-db.sh up
+uv run pytest -q apps/api              # or apps/worker (long), packages/run-store, any package or plug-in
+uv run pytest -q tests/recovery        # the crash tests
+bash scripts/dev-db.sh down
+```
+
+The real-server tests are opt-in and start throw-away containers: set `EAP_TEST_OPENFGA_DOCKER=1`
+([IAM](iam.md)) or `EAP_TEST_ZITADEL_DOCKER=1` (`plugins/iam-zitadel/README.md`).
 
 ## Forcing a full run
 
 - Add the **`ci:full`** label to the pull request, then re-run the workflow. The selection step reads
   the labels through the API on every run, so a re-run sees a label added after the first run.
   (If the labels cannot be read, the run is full.)
-- Run the workflow manually (**Actions → CI** or **CI Heavy → Run workflow**) with `full` set to
+- Run the workflow manually (**Actions → CI → Run workflow**) with `full` set to
   `true` (the default). With `full` set to `false` a manual run selects against `origin/main`
   like a pull request.
 
 ## Why main stays full
 
-Selection is a pull request optimisation. The deploy gate needs CI and CI Heavy green on the main
-commit, and a green run on main must mean the whole suite passed on that exact tree: a missed
-dependency edge, a flaky interaction between merged pull requests, or a stale base would otherwise
-reach a deploy unnoticed. Pushes to `main`, the nightly CI Heavy and every manual run (by default)
-therefore run every suite. A pull request that selects too little is caught on main, and the guard
-test above plus `ci:full` keep that rare.
+Selection is a pull request optimisation. A push to `main` and a manual run (by default) run every suite of
+`ci.yml`, so a missed dependency edge, a flaky interaction between merged pull requests or a stale base shows up
+there. A pull request that selects too little is caught on `main`, and the guard test above plus `ci:full` keep
+that rare.
 
-The deploy gate counts only **full** runs. It accepts a green run for the exact commit (a push to
-main), or a green run of a different commit with an identical tree if that run was a push to main or
-a manual run with `full=true`. A manual run says so in its title (`run-name` in `ci.yml` and
-`ci-heavy.yml`: "... (manual, full=true)"), which the gate reads from the runs API; a pull request
-run is selective, so it is ignored even when green.
+## Running CI on your own runners
 
-## Running the hosted CI on the Mac Studio
+Every job in `ci.yml` and `compose.yml` reads the runner from the variable `CI_RUNNER`:
 
-When GitHub-hosted runners are unavailable (a billing or spending-limit stop), `ci.yml` can run on the
-self-hosted Mac Studio runners. Set a repository variable holding a JSON label array:
-
-```sh
-gh variable set CI_RUNNER --body '["self-hosted","self-hosted-runner"]'
+```yaml
+runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
 ```
 
-Every job in `ci.yml` reads `runs-on: ${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}`,
-so with the variable set they land on the Studio runners and without it on `ubuntu-latest`.
+This repository does not set the variable, so those jobs run on GitHub-hosted `ubuntu-latest`. A repository that wants
+its own self-hosted runners sets it to a JSON label array:
 
-What changes while it is set:
+```sh
+gh variable set CI_RUNNER --body '["self-hosted","my-label"]'
+```
 
-- Pull request jobs run only for branches of this repository (the same guard as CI Heavy); a pull
-  request from a fork gets no CI jobs rather than running its code on the Studio.
-- The five Studio shards queue behind each other on the four runners instead of running in parallel,
-  and the four share one Mac, so they also compete for CPU.
-  Each job has a `timeout-minutes` so a stuck job cannot hold a runner.
-- Nothing else differs: the token stays `contents: read`, and the job names the deploy gate reads are the same.
-
-To go back to hosted runners, delete the variable: `gh variable delete CI_RUNNER`. The public export
-has no such variable and always uses `ubuntu-latest`.
+Delete it (`gh variable delete CI_RUNNER`) to go back to hosted runners. A pull request from a fork gets
+`ubuntu-latest` whatever the variable says, and its jobs are skipped where the run can see that the variable is set.
+GitHub does not pass variables to fork pull requests, so they usually run. With runners of your own, also review the
+repository's settings for pull requests from forks. Each job has a `timeout-minutes` so a stuck job cannot hold a runner.
 
 ## Running the selection locally
 

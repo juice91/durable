@@ -471,8 +471,8 @@ def workflow() -> dict[str, Any]:
 
 def test_a_pull_request_runs_the_job_only_when_it_touches_the_quick_start(workflow):
     assert set(workflow["on"]["pull_request"]["paths"]) == {
-        "compose.yaml", ".env.example", ".dockerignore", "deploy/docker/**", "docs/quickstart-compose.md",
-        "scripts/ci/compose_*", ".github/workflows/compose.yml",
+        "compose.yaml", "compose.demo.yaml", "scripts/demo/**", "docs/demo.md", ".env.example", ".dockerignore",
+        "deploy/docker/**", "docs/quickstart-compose.md", "scripts/ci/compose_*", ".github/workflows/compose.yml",
     }
     assert workflow["on"]["push"]["branches"] == ["main"] and workflow["on"]["push"]["paths"]
     assert workflow["on"]["schedule"]
@@ -538,6 +538,7 @@ def test_cleanup_removes_what_the_run_made_and_caps_the_cache(tmp_path, old_buil
     cap = "--keep-storage" if old_buildx else "--max-used-space"
     assert [c for c in calls if "--help" not in c and not c.startswith(("system df", "buildx inspect"))] == [
         "compose -p eap-smoke-1-1 down -v --remove-orphans",
+        "compose -p eap-smoke-1-1-demo down -v --remove-orphans",
         "image rm eap-python:smoke-1-1",
         "image rm eap-studio:smoke-1-1",
         "builder prune --force --filter until=72h",

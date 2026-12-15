@@ -30,7 +30,8 @@ a metadata or cluster control address. Network policies of the cluster still app
 ## Arguments, result and secrets
 
 Everything is as in [`http.request`](http-request.md): the arguments, the result, `drop_response_paths`, the reducers,
-`body_from_url`, secret references and their redaction, the side-effect ledger. What differs:
+`body_from_url`, secret references and their redaction, the side-effect ledger and
+[a lost answer](http-request.md#when-the-answer-is-lost). What differs:
 
 | | |
 | --- | --- |

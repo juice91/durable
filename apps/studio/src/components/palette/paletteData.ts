@@ -2,6 +2,7 @@ import { api } from "@/lib/api";
 import { listKnowledgeBases } from "@/lib/knowledge";
 import { mcpServers } from "@/lib/mcpServers";
 import { routes } from "@/lib/routes";
+import { INTEGRATIONS_TITLE } from "@/lib/toolIntegrations";
 import { listTools } from "@/lib/tools";
 import { listWorkflows } from "@/lib/workflows";
 
@@ -18,6 +19,10 @@ export interface PaletteEntity {
   label: string;
   /** A second line (description, URL). */
   detail?: string;
+  /** A section of its own, when not the source's. */
+  group?: string;
+  /** Searched with the label. */
+  keywords?: string[];
   href: string;
 }
 
@@ -85,6 +90,10 @@ export const ENTITY_SOURCES: readonly EntitySource[] = [
         label: tool.title || tool.id,
         detail: tool.title && tool.title !== tool.id ? tool.id : undefined,
         href: entityHref.tool(tool.id),
+        // An integration tool has its own section, and is found by its id, service and summary too.
+        ...(tool.integration
+          ? { group: `${INTEGRATIONS_TITLE}: ${tool.integration}`, keywords: [tool.id, tool.integration, tool.summary ?? ""] }
+          : {}),
       })),
   },
   {

@@ -53,6 +53,11 @@ export interface DataListProps<Row> {
   /** Accessible name of a row's link or button; defaults to the first cell's text. */
   getRowLabel?: (row: Row) => string;
   getRowTestId?: (row: Row) => string | undefined;
+  /**
+   * The headings a row is listed under, outermost first. Rows with none come first; each group follows under its
+   * headings, in heading order, keeping the sort within it.
+   */
+  getRowGroup?: (row: Row) => readonly string[];
   /** Extra classes for a row (a highlight, say). */
   getRowClassName?: (row: Row) => string | undefined;
   /** The row whose Sheet is open, highlighted. */
@@ -120,6 +125,22 @@ export function compareSortValues(a: string | number | null | undefined, b: stri
   if (aEmpty || bEmpty) return aEmpty === bEmpty ? 0 : aEmpty ? 1 : -1;
   if (typeof a === "number" && typeof b === "number") return a - b;
   return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
+}
+
+/** Orders two heading paths: a shorter prefix first (so ungrouped rows lead), then by heading. */
+export function compareGroups(a: readonly string[], b: readonly string[]): number {
+  for (let i = 0; i < Math.min(a.length, b.length); i += 1) {
+    const order = a[i].localeCompare(b[i]);
+    if (order !== 0) return order;
+  }
+  return a.length - b.length;
+}
+
+/** The headings to draw above a row of `path` that follows a row of `previous`. */
+function newHeadings(path: readonly string[], previous: readonly string[]): { title: string; level: number }[] {
+  let same = 0;
+  while (same < path.length && path[same] === previous[same]) same += 1;
+  return path.slice(same).map((title, i) => ({ title, level: same + i }));
 }
 
 /** Next sort after clicking a header: ascending, then descending, then unsorted. */
@@ -257,6 +278,7 @@ export function DataList<Row>({
   onRowOpen,
   getRowLabel,
   getRowTestId,
+  getRowGroup,
   getRowClassName,
   selectedRowId = null,
   onVisibleRowIdsChange,
@@ -326,8 +348,9 @@ export function DataList<Row>({
           .map((entry) => entry.row);
       }
     }
+    if (getRowGroup) result = [...result].sort((a, b) => compareGroups(getRowGroup(a), getRowGroup(b)));
     return result;
-  }, [columns, filterRow, manualSort, pinRank, rows, sort, trimmedQuery]);
+  }, [columns, filterRow, getRowGroup, manualSort, pinRank, rows, sort, trimmedQuery]);
 
   const visibleKey = useMemo(() => visibleRows.map((row) => getRowId(row)).join("\u0000"), [visibleRows, getRowId]);
   const onVisibleRef = useRef(onVisibleRowIdsChange);
@@ -528,34 +551,47 @@ export function DataList<Row>({
                   </td>
                 </tr>
               ) : (
-                visibleRows.map((row) => {
+                visibleRows.map((row, at) => {
+                  const headings = getRowGroup ? newHeadings(getRowGroup(row), at > 0 ? getRowGroup(visibleRows[at - 1]) : []) : [];
                   const id = getRowId(row);
                   const selected = selectedRowId !== null && selectedRowId === id;
                   return (
-                    <tr
-                      key={id}
-                      data-row-id={id}
-                      data-testid={getRowTestId?.(row)}
-                      data-selected={selected || undefined}
-                      aria-current={selected ? "true" : undefined}
-                      onClick={rowClickable ? onRowClick : undefined}
-                      className={cn(
-                        rowHeight,
-                        "border-b border-border last:border-b-0 focus-within:bg-fill-hover",
-                        rowClickable && "cursor-pointer hover:bg-fill-hover",
-                        selected && "bg-fill-selected hover:bg-fill-selected",
-                        getRowClassName?.(row),
-                      )}
-                    >
-                      {columns.map((column, index) => {
-                        const content = column.cell(row);
-                        return (
-                          <td key={column.id} className={cn("min-w-0 px-3 py-1.5 align-middle text-foreground", column.align === "end" && "text-right tabular-nums", column.className)}>
-                            {index === 0 ? renderPrimary(row, content) : content}
-                          </td>
-                        );
-                      })}
-                    </tr>
+                    <React.Fragment key={id}>
+                      {headings.map((heading) => (
+                        <tr key={`${heading.level}:${heading.title}`} data-testid="datalist-group" className="border-b border-border">
+                          <th
+                            colSpan={columns.length}
+                            scope="colgroup"
+                            className={cn("px-3 text-left", heading.level === 0 ? "pb-1 pt-4 text-label font-semibold text-foreground" : "py-1 text-caption font-medium text-muted-foreground")}
+                          >
+                            {heading.title}
+                          </th>
+                        </tr>
+                      ))}
+                      <tr
+                        data-row-id={id}
+                        data-testid={getRowTestId?.(row)}
+                        data-selected={selected || undefined}
+                        aria-current={selected ? "true" : undefined}
+                        onClick={rowClickable ? onRowClick : undefined}
+                        className={cn(
+                          rowHeight,
+                          "border-b border-border last:border-b-0 focus-within:bg-fill-hover",
+                          rowClickable && "cursor-pointer hover:bg-fill-hover",
+                          selected && "bg-fill-selected hover:bg-fill-selected",
+                          getRowClassName?.(row),
+                        )}
+                      >
+                        {columns.map((column, index) => {
+                          const content = column.cell(row);
+                          return (
+                            <td key={column.id} className={cn("min-w-0 px-3 py-1.5 align-middle text-foreground", column.align === "end" && "text-right tabular-nums", column.className)}>
+                              {index === 0 ? renderPrimary(row, content) : content}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    </React.Fragment>
                   );
                 })
               )}

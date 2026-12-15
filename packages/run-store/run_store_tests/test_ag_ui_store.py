@@ -21,6 +21,7 @@ from eap_run_store import (
     PendingClientToolCall,
     RunNotFound,
 )
+from eap_schemas.run_options import RunOptions
 
 
 def _fp(seed: str = "x") -> str:
@@ -57,7 +58,7 @@ def ag_ui(engine):
 
 def _turn(run_store, tenant, conv_id, *, status="completed", **kwargs):
     run_id = uuid4()
-    run_store.create_turn(tenant, conv_id, 1, "hi", run_id, **kwargs)
+    run_store.create_turn(tenant, conv_id, 1, "hi", run_id, options=RunOptions(**kwargs))
     if status != "queued":
         run_store.set_status(tenant, run_id, "running")
         if status != "running":
@@ -369,7 +370,7 @@ def test_pending_before_run_id_reads_the_turn_the_new_turn_answers(run_store, ev
     fourth = uuid4()
     # First POST: the turn does not exist yet; before_run_id unknown -> the latest turn (3).
     assert [p.tool_call_id for p in ag_ui.pending_client_tool_calls(tenant, conv["id"], before_run_id=str(fourth))] == ["c1"]
-    run_store.create_turn(tenant, conv["id"], 1, "", fourth, client_tool_results=[{"tool_call_id": "c1"}])
+    run_store.create_turn(tenant, conv["id"], 1, "", fourth, options=RunOptions(client_tool_results=[{"tool_call_id": "c1"}]))
     # ...crash: no ag_ui_runs row. The re-POST finds no AG-UI row and validates again.
     assert ag_ui.get_ag_ui_run(
         tenant, scope_kind="agent", scope_id="agent-1", external_thread_id="th", external_run_id="R2"

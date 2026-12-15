@@ -346,6 +346,7 @@ def test_options_say_how_to_group_each_tool_and_where_it_may_be_used(api):
     assert clock["summary"] == TOOL_DECLARATIONS["clock.now"].summary
     assert clock["description"] == TOOL_DECLARATIONS["clock.now"].description and clock["title"] == "Current time"
     assert tools["atproto.richtext"]["category"] == "integrations"
+    assert (tools["atproto.richtext"]["integration"], clock["integration"]) == ("Bluesky", None)
     # Listed for the workflow form; no agent is offered them.
     assert {i for i, t in tools.items() if t["usable_in"] == "workflow"} == {"workflow.return", "workflow.history"}
 

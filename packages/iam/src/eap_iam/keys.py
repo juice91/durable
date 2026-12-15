@@ -17,8 +17,9 @@ from eap_iam.types import ACTION_INGEST_OTLP, ACTION_RUN_EXTERNAL, Principal
 # Deliberately named scopes, never implied by another one and never a default.
 PUBLISH_SCOPE = "publish"  # publish, restore and archive agents and workflows
 APPROVALS_OWN_SCOPE = "approvals:own"  # decide the approvals of runs the same key started
-# The scope of an MCP OAuth grant's backing key (docs/mcp-control.md): design with the built-in Architect and decide the
-# cards of the runs its own grant started, after the person confirms in the chat product. Only the platform mints such a
+# The scope of an MCP OAuth grant's backing key (docs/mcp-control.md): design with the built-in Architect, have it start
+# published workflows, and decide the cards of the Architect runs its own grant started (not of the workflow runs those
+# start), after the person confirms in the chat product. Only the platform mints such a
 # key, at consent; the routes that mint `pos_` keys never list it. The tool list that holds it (`mcp_control`) has no
 # publish, archive or schedule tool of its own: publish, archive and schedule changes happen only through an approved card.
 ARCHITECT_SCOPE = "architect"
@@ -53,6 +54,7 @@ TENANT_KEY_ACTIONS: dict[str, frozenset[tuple[str, str]]] = {
         _SEE
         | _pairs(_DEFINITIONS, "create", "edit", "approve", "publish", "archive")
         | _pairs(("agent", "workflow"), "run")
+        | _pairs(("schedule",), "create", "edit")  # `workflow.schedule.set`, after its card; delete is not listed
     ),
     "otlp": _pairs(("tenant",), ACTION_INGEST_OTLP),
     "run": _pairs(("workflow",), ACTION_RUN_EXTERNAL),

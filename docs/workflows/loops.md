@@ -392,6 +392,13 @@ on what the run belongs to (a tool run: `run` on the tenant); a person who may o
 built-in Architect can stop the turns of their own conversations. A model request already in
 flight is left to end by itself; its answer is dropped.
 
+Once the cancel is recorded, the run and everything under it start no new tool call that goes on
+the side-effect ledger (a tool or MCP call that changes something), even from a step that was
+already running. A call already on its way when you cancel cannot be called back. A call that is
+safe to repeat (a read, such as an `http.request` with `GET`) is not on the ledger and can still go
+out from a step that was already running. A call whose earlier attempt was interrupted, to a system
+that deduplicates it, can be sent again to finish it.
+
 The responses:
 
 | Status | When | Body |

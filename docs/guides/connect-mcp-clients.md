@@ -24,8 +24,12 @@ A connection gets the `architect` scope, in the workspace of the person who appr
   evaluations and webhooks, for the whole workspace. The one read it does not get is `settings.connection.check`.
 - **Talk to the Architect.** `agent.chat` with the built-in [Architect](../architect.md), and with no other agent, in
   conversations this connection started. This is how it changes anything: it asks the Architect.
-- **Decide the approval cards it caused.** `approvals.decide`, for cards of runs this connection started, including
-  the approval steps of workflows run on its behalf.
+- **Start published workflows, after approval.** Ask it to run one: the Architect opens an approval card with the
+  workflow, version and input, and the run starts once the card is approved. It reports the result.
+- **Create or change schedules, after approval.** Ask for another time or input: the Architect opens an approval card
+  that shows what the schedule had and what it gets, and the change is made once the card is approved.
+- **Decide the approval cards of its Architect.** `approvals.decide`, for cards of the Architect's runs in this
+  connection's conversations. Cards and input steps **inside a workflow it started** are decided by a person in Studio.
 
 It cannot call any other tool that changes something, and its token works on the MCP endpoint only.
 
@@ -33,7 +37,10 @@ It cannot call any other tool that changes something, and its token works on the
 arrive as approval cards. You can approve a card in Studio, or tell the chat product to approve it, and it does so with
 `approvals.decide`. The chat product is instructed to read the card to you and ask first, but Durable cannot check that
 it did. If you want to approve in Studio only, say so in the chat and keep the product's own confirmation for tool calls
-switched on. A publish that needs a new grant of an MCP server or a secret (under a policy engine that keeps
+switched on. In ChatGPT and Claude a card with **Approve**, **Deny** and **Open in Studio** can appear in the chat when
+the Architect needs an approval, so you can read it and press a button there
+([approval cards](../mcp-control.md#approval-cards)). Where no card appears, use the link or answer in words as before.
+A publish that needs a new grant of an MCP server or a secret (under a policy engine that keeps
 [grants](../iam.md)) cannot be approved by a connection: an admin approves it in Studio.
 
 **Secrets.** No tool returns the value of a stored secret. Answers that carry what a run, a model or a person wrote are

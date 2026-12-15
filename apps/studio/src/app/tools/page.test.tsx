@@ -417,3 +417,48 @@ describe("ToolsPage", () => {
     expect(await screen.findByTestId("tool-run-output")).toHaveTextContent('"ticket": "T-1"');
   });
 });
+
+describe("ToolsPage: integration tools", () => {
+  const bluesky: ToolDefinition = {
+    id: "atproto.richtext",
+    title: "Format Bluesky post: hashtags and links",
+    summary: "Formats rich text for a Bluesky post.",
+    integration: "Bluesky",
+    description: "Build the text and the facets of a Bluesky post",
+    side_effect: false,
+    external_idempotent: false,
+    input_schema: { type: "object" as const, properties: {} },
+    allowed: true,
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    toolsNavigation.reset(routes.tools());
+    vi.mocked(listTools).mockResolvedValue([bluesky, ...tools]);
+  });
+
+  const headings = () => screen.queryAllByTestId("datalist-group").map((row) => row.textContent);
+  const rowIds = () => [...screen.getByLabelText("Tool catalog").querySelectorAll("tbody tr[data-row-id]")].map((row) => row.getAttribute("data-row-id"));
+
+  it("lists them after the others, under Integrations and the service", async () => {
+    render(<ToolsPage />);
+    await screen.findByText("Create ticket");
+    expect(headings()).toEqual(["Integrations", "Bluesky"]);
+    expect(rowIds()).toEqual(["builtin:tickets.create", "builtin:clock.now", "builtin:atproto.richtext"]);
+    expect(screen.getByRole("button", { name: "Format Bluesky post: hashtags and links, Bluesky" })).toBeInTheDocument();
+  });
+
+  it.each(["bluesky", "atproto", "rich text", "integrations"])("finds the tool by %s", async (query) => {
+    render(<ToolsPage />);
+    await screen.findByText("Create ticket");
+    fireEvent.change(screen.getByLabelText("Search tools"), { target: { value: query } });
+    await waitFor(() => expect(rowIds()).toEqual(["builtin:atproto.richtext"]));
+  });
+
+  it("has no Integrations heading without an integration tool", async () => {
+    vi.mocked(listTools).mockResolvedValue(tools);
+    render(<ToolsPage />);
+    await screen.findByText("Create ticket");
+    expect(headings()).toEqual([]);
+  });
+});

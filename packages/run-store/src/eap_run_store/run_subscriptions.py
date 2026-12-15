@@ -779,11 +779,13 @@ def _turn_input(status: str, source: Any, *, child: bool = False) -> str:
             name = f"{name} / {source.schedule_name}"
         described |= {"run_id": source.id, "name": name}
     failed = status in ("failed", "cancelled")
+    unknown = source.status == "needs_attention"
     return subscription_turn_input(
         source=described, status=status, output=None if failed else source.output,
         error_code=source.error_code if failed else None, error=source.error if failed else None,
         started_at=_iso(source.started_at), finished_at=_iso(source.finished_at),
         cost_usd=None if source.cost_usd is None else format(source.cost_usd.normalize(), "f"), child=child,
+        unknown=unknown,
     )
 
 

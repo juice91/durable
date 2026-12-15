@@ -49,7 +49,8 @@ parsed `json` before the tool returns, so they never reach the step output, even
 the way to keep tokens you do not need out of the record. A path that does not exist, or a result that is not
 JSON, is left as it is. (Secret values you sent are redacted separately; this is for values the server sends.)
 
-A transport failure is the platform's error object, `{"error": {"code": "...", "message": "..."}}` (in a
+A transport failure is the platform's error object, `{"error": {"code": "...", "message": "..."}}` (for a method
+other than `GET` only when nothing was sent: see [When the answer is lost](#when-the-answer-is-lost); in a
 workflow tool step it fails the run with that code, unless the step sets [`on_error: continue`](#keeping-an-error-and-going-on)). The messages are fixed texts: never the URL, a header or
 an exception text.
 
@@ -57,11 +58,35 @@ an exception text.
 | --- | --- |
 | `url_not_https`, `body_conflict`, `reducer_conflict`, `max_response_bytes_too_large` | the arguments |
 | `outbound_blocked` | the outbound policy refused the host (see below) |
-| `http_timeout` | `timeout_s` passed |
-| `http_connect_failed` | the connection or TLS handshake failed |
+| `http_timeout` | `timeout_s` passed. For a method other than `GET`: it passed before anything was sent |
+| `http_connect_failed` | the connection or TLS handshake failed, or the client refused to write a header: nothing was sent. For a `GET`, also a connection lost later |
 | `secret_not_found` | a `secret:<name>` has no stored value for the tenant; **nothing was sent** |
 | `secret_unreadable` | a stored secret could not be decrypted; nothing was sent |
-| `response_too_large` | a JSON body is larger than `max_response_bytes` (a text body is truncated instead) |
+| `response_too_large` | a JSON body is larger than `max_response_bytes` (a text body is truncated instead). The server answered: `request.status` holds the status |
+
+## When the answer is lost
+
+A request other than `GET` can change something on the other side. When it may have been sent and no complete answer
+arrived, nobody knows whether it took effect, so it is not an error object:
+
+- this covers `timeout_s` passing, a read or write error, the server closing the connection, a protocol error, and a
+  failure while the body is read after the status line arrived;
+- with `max_redirects`, once a hop that was not a `GET` has been sent, any later failure of the call counts too (the
+  next hop refusing the connection, or the `GET` after a 303 timing out);
+- the run ends `needs_attention` with `side_effect_outcome_unknown`. `on_error: continue` and a `foreach` with
+  `collect` do not keep it, an agent's model does not see it, and the request is not sent again. A person checks the
+  other system and decides.
+- an agent or workflow that called this run and waits for it ends `needs_attention` too
+  ([child runs](../concepts/durable-execution.md#child-runs-with-an-unknown-outcome)). A background caller is told that
+  the outcome is unknown.
+
+A failure before anything was sent (the arguments, a secret, the outbound policy, DNS, the TCP connect or TLS
+handshake, the `body_from_url` download, a header the client refuses to write) stays an error object, and so does
+every failure of a `GET`. When the complete answer was read and only closing the connection fails, the answer is the
+result.
+
+An answer is a result whatever its status. A 502 or 504 from a proxy does not prove that the service behind it did
+nothing: check before sending such a request again.
 
 ## Redirects
 
@@ -131,7 +156,8 @@ the normal result is returned with `text` cut to 4 KiB (`truncated: true` when c
 A workflow tool step whose result is `{"error": {"code": ...}}` fails the run with that code. For a best-effort
 step, such as a link-card thumbnail upload that may answer `body_source_rejected` (an oversize or non-image file),
 or one of several news sources answering `http_timeout`, set `"on_error": "continue"` on the step (`"fail"` is the
-default; only tool steps take it). The error result is then kept, unchanged, as the step's output, the step's
+default; only tool steps take it). It keeps error results only: a request other than `GET` whose
+[answer is lost](#when-the-answer-is-lost) still stops the run. The error result is then kept, unchanged, as the step's output, the step's
 `step_completed` event says `"outcome": "error_kept"` (with the `error_code`), and the run goes on to `next`. A branch
 can route on it. An exception inside the tool is still a step failure.
 
@@ -143,6 +169,9 @@ can route on it. An exception inside the tool is still a step failure.
 {"id": "thumb_gate", "type": "branch", "default": "post_with_card",
  "cases": [{"when": {"op": "exists", "left": {"$ref": "steps.thumb.output.error"}}, "next": "post_plain"}]}
 ```
+
+The upload is a `POST`: the run goes on to `post_plain` when the image could not be fetched or the upload was not
+sent, and stops with `needs_attention` when the upload was sent and its answer was lost.
 
 A runnable example is [`best-effort-fetch.json`](../../examples/workflows/best-effort-fetch.json).
 
@@ -226,6 +255,7 @@ connection is made, and proxies from the environment are ignored. Redirects are 
   `swapRecord`; see [Changing an AT Protocol record](../workflows/authoring.md#changing-an-at-protocol-record).
 - The tool is declared `side_effect`, and every method but `GET` is on the side-effect ledger, in an agent run as in
   a workflow step: a worker that stops after the request was sent and before the result was saved does not send it
-  again; the run ends `needs_attention`. A `GET` is repeated.
+  again; the run ends `needs_attention`, as it does when the [answer is lost](#when-the-answer-is-lost). A `GET` is
+  repeated.
 - Compose a header or a request body from step outputs in a workflow with `{"$template": ...}`; see
   [Bluesky post](../workflows/bluesky-post.md).

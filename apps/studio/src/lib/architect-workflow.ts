@@ -189,7 +189,8 @@ export interface WfSpec {
 
 /** What the form needs from GET /architect/options. */
 export interface WfOptions {
-  tools: { id: string; title: string; description?: string; requires_approval?: boolean }[];
+  /** `integration`: the outside service a tool is for, listed apart. */
+  tools: { id: string; title: string; description?: string; requires_approval?: boolean; integration?: string | null }[];
   agents: { id: string; name: string }[];
   /** The registered MCP servers and their tools, for an MCP tool step (a server's `id` is its name). */
   mcp_servers?: { id: string; name: string; tools: string[] }[];

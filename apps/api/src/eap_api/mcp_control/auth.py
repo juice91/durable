@@ -43,6 +43,13 @@ def is_architect_only(principal: AgUiPrincipal) -> bool:
     return principal.kind == "api_key" and ARCHITECT_SCOPE in principal.scopes and not has_manage(principal)
 
 
+def is_architect_scoped_run(principal: AgUiPrincipal) -> bool:
+    """The Architect's run of an `architect` key without `manage`: what a connected chat product's turn is. It reads, and
+    the only control tools it may change something with are those in `server.ARCHITECT_RUN_CHANGES` (a workflow run
+    start, and a schedule's create or change)."""
+    return principal.kind == "architect_run" and ARCHITECT_SCOPE in principal.scopes and not has_manage(principal)
+
+
 def oauth_ids(principal: AgUiPrincipal) -> tuple[str | None, str | None]:
     """The OAuth grant and client a request came through, from the identity plug-in's extras; None for any other caller."""
     extra = principal.iam.extra if principal.iam is not None else {}

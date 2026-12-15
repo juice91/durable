@@ -95,6 +95,15 @@ describe("TracesPage", () => {
     expect(screen.queryByText(/Tool: unknown/)).toBeNull();
   });
 
+  it("marks a run whose child run needs attention, and no other", async () => {
+    (listRuns as any).mockResolvedValue({
+      items: [{ ...mockRuns[0], run_id: "run-2", status: "failed", display_status: "failed", child_attention_run_id: "child-1" }, mockRuns[0]],
+      next_before: null,
+    });
+    render(<TracesPage />);
+    expect(await screen.findAllByRole("img", { name: "A child run needs attention" })).toHaveLength(1);
+  });
+
   it("renders the traces page title and header", async () => {
     (listRuns as any).mockResolvedValue(mockResponse);
 

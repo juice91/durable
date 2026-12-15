@@ -21,6 +21,7 @@ from worker_tests.test_client_tools import WEATHER, frontend_spec
 from worker_tests.test_crash_recovery import APP_VERSION as CRASH_APP_VERSION
 from worker_tests.test_crash_recovery import WorkerProcess, _env, crash_schema  # noqa: F401 - fixture
 from worker_tests.test_limits_fallback import usage_rows
+from eap_schemas.run_options import RunOptions
 
 
 class Rig:
@@ -41,7 +42,7 @@ class Rig:
     def turn(self, text: str, results: list[dict[str, Any]] | None = None) -> uuid.UUID:
         store = self.worker.run_store
         run_id, created = store.create_turn(
-            self.tenant, self.conv["id"], 1, text, uuid.uuid4(), client_tools=[WEATHER], client_tool_results=results
+            self.tenant, self.conv["id"], 1, text, uuid.uuid4(), options=RunOptions(client_tools=[WEATHER], client_tool_results=results)
         )
         assert created
         enqueue_run(self.client, store, tenant_id=self.tenant, spec=self.spec, input_text=text,

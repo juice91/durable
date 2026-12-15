@@ -86,7 +86,9 @@ endpoint behaves exactly as above, while it is off.
 Step by step, with ChatGPT's and Claude's own settings and troubleshooting:
 [Connect ChatGPT and Claude](guides/connect-mcp-clients.md). This section is the reference.
 
-**What the chat product gets** is the `architect` scope: it reads like an `mcp` key and changes nothing by itself.
+**What the chat product gets** is the `architect` scope: it reads like an `mcp` key and changes nothing by itself. Through
+the Architect, and after an approval card each time, it can have drafts published, archived and scheduled, published
+workflows **started**, and schedules **created or changed**.
 
 - **Reads.** Every [read tool](#read-mcp-or-manage) and [resource](#resources), with the whole answer, for any agent,
   workflow and run of the tenant, so it can say why a run failed without asking the Architect. The one exception is
@@ -94,10 +96,29 @@ Step by step, with ChatGPT's and Claude's own settings and troubleshooting:
   is an admin's. `memory.recall` starts a recall run, whose embedding cost is recorded, as it does for a key. No tool
   answers the value of a stored secret.
 - **Changes.** Only `agent.chat`, to the built-in Architect and to no other agent, in conversations that belong to the
-  connection that started them, and `approvals.decide`, for the cards of runs the same connection started (the Architect
-  asks the person to confirm in the chat before it does). The Architect's publish, archive and schedule steps arrive as
-  approval cards, as for a key. Every other `manage` tool and every route outside `/api/v1/mcp` refuses the connection's
-  token.
+  connection that started them, and `approvals.decide`, for the cards of its Architect's runs and of their sub-agents
+  (the chat product asks the person to confirm in the chat before it does). The Architect's publish, archive and schedule
+  steps arrive as approval cards, as for a key, each with [its link in Studio](#approval-cards). Every other `manage` tool
+  and every route outside `/api/v1/mcp` refuses the connection's token.
+- **MCP servers.** The Architect finds and lists them, but raises no card to add or change one: it says to do that in
+  Studio and offers to go on afterwards ([MCP servers](architect.md#mcp-servers)).
+- **Starting a workflow.** Asked to run one, the Architect calls `workflow.run.start` behind an approval card that names
+  the workflow, the version and the input. It and `workflow.schedule.set` (below) are the only changing control tools the
+  Architect's run of a connection may call; the others are not offered to it, so no card is raised that could not
+  succeed, and the chat product itself cannot call either. The start is refused unless the connection is still live and may still hold `architect`, its person is still an
+  editor or an admin (with a membership source) who may run that workflow, and the workflow is inside the connection key's
+  allowlist. The run is the Architect run's, so the key bounds what it may do. That the card was approved is enforced by
+  the worker, which sends the call only then, as for every `control__*` change.
+- **Creating or changing a schedule.** Asked to change an existing schedule's time, timezone or input (or to create one),
+  the Architect calls `workflow.schedule.set` behind an approval card that names the workflow and the schedule, shows
+  old -> new for each field the call sets (the input masked as `workflow.schedule.list` masks it, and cut when long, which
+  the card says), and whether the schedule is active or paused afterwards. A schedule starts runs later, by itself, so the
+  call is refused under the same rules as a start (live connection that still holds `architect`, a person who is still an
+  editor or an admin and may run that workflow, a workflow inside the key's allowlist). The connection's key holds
+  `create` and `edit` on schedules for this; it cannot delete one through this tool.
+- **Cards inside the started run are a person's.** A tool that asks or an approval or input step of the workflow run (and
+  of the agent runs and sub-workflows under it) is decided in Studio: `approvals.decide` answers `approval_needs_person`
+  with the card's link. A key with `approvals:own` still decides the runs it started.
 
 What the reads return (run inputs and outputs, memory records, knowledge source errors) is text other people and systems
 wrote, [masked](#masking) for credentials, and it reaches a chat product that can also talk to the Architect and decide
@@ -199,7 +220,7 @@ Names are the platform's functional namespace (`agent.*`, `workflow.*`, `kb.*`, 
 | `workflow.list` | `limit?`, `offset?` | workflows (not archived) |
 | `workflow.get` | `workflow_id` | one workflow |
 | `workflow.versions` | `workflow_id`, `limit?`, `offset?` | published versions |
-| `workflow.run.get` | `run_id` | status, display_status, error |
+| `workflow.run.get` | `run_id` | status, display_status, error, child_attention_run_id (a child run that needs attention) |
 | `workflow.run.wait` | `run_id`, `timeout_seconds?` (≤ 300) | `{status, done}`; `done` once the run ended or waits for approval |
 | `workflow.run.result` | `run_id` | bounded report: status, usage, error, input and output (each ≤ 32 KiB), [masked](#masking) |
 | `workflow.schedule.list` | `workflow_id?`, `limit?` | schedules |
@@ -229,7 +250,8 @@ Names are the platform's functional namespace (`agent.*`, `workflow.*`, `kb.*`, 
 | `webhook.delivery.list` / `.get` | `trigger_id?`, `outcome?`, `limit?` / `delivery_id` | authenticated deliveries: outcome, reason, size, skew, the run started (no body, no signature) |
 | `workflow.import.preview` | `content`, `format?`, `file_name?` | what importing an n8n or Dify file would create, and the [conversion report](workflows/import.md); creates nothing, and answers no secret value or e-mail address |
 | `workflow.import.resolution` | `workflow_id` | what is open in an imported workflow, the Architect's [outcome per item](workflows/import.md#ask-the-architect) with any tool proposal, and the imported and current drafts |
-| `approvals.list` | `status?`, `kind?`, `agent_id?`, `limit?`, `cursor?` | gated tool calls and workflow approval steps |
+| `approvals.list` | `status?`, `kind?`, `agent_id?`, `limit?`, `cursor?` | gated tool calls and workflow approval steps, each with [`studio_url`](#approval-cards) |
+| `approvals.show` | `run_id` | what that run waits for, as a chat product [draws it on a card](#approval-cards) with Approve and Deny: `{items: [{run_id, kind, key, text, can_approve, card_hash, studio_url}]}`, masked. Not available to the Architect |
 | `scorer.list` | `limit?`, `offset?` | reusable scorers with the agents each is attached to |
 | `eval.suite.list` | `agent_id` or `workflow_id` (or neither), `include_archived?`, `limit?`, `offset?` | the target's test suites with their evaluators and case counts; with neither, every test suite of the tenant, as Studio's Test suites page lists them (with the latest run of each). Giving both is `invalid` |
 | `eval.suite.get` | `suite_id` | one test suite: its target (`target_kind`, `target_id`, `target_name`), evaluators and case count; `not_found` for another tenant's suite |
@@ -320,15 +342,15 @@ offered to the built-in Architect.
 | `agent.save_draft` | `spec`, `agent_id?` | create an agent, or replace its draft; `warnings` when publishing it would be refused |
 | `agent.publish` | `agent_id`, `approved_draft_hash?` | publish the draft with Studio's checks (`warnings` returned); with the hash of the draft a card showed, a draft changed since is refused (`changed_since_approval`) |
 | `agent.archive` | `agent_id`, `archived?`, `force?` | archive or unarchive |
-| `agent.chat` | `agent_id`, `message`, `conversation_id?`, `wait_seconds?` (≤ 300) | one turn: `{text, run_id, conversation_id, status, done, pending_approvals}` |
+| `agent.chat` | `agent_id`, `message`, `conversation_id?`, `wait_seconds?` (≤ 300) | one turn: `{text, run_id, conversation_id, status, done, pending_approvals}`; each pending approval has [`studio_url` and, for a card that grants something, `grants`](#approval-cards) |
 | `workflow.save_draft` | `spec`, `workflow_id?` | create a workflow, or replace its draft |
 | `workflow.publish` | `workflow_id`, `approved_draft_hash?` | publish the draft as the next version; same hash rule as `agent.publish` |
 | `workflow.archive` | `workflow_id`, `archived?`, `force?` | archive or unarchive any workflow; pauses its schedules, refused (`runs_active`) while runs are queued or running unless `force` |
-| `workflow.run.start` | `workflow_id`, `input`, `version?`, `run_id?` | start a run (`run_id`, a version 4 UUID, makes a retry idempotent) |
+| `workflow.run.start` | `workflow_id`, `input`, `version?`, `run_id?` | start a run (`run_id`, a version 4 UUID, makes a retry idempotent). Also the [connected chat product's Architect](#connect-an-oauth-client-chatgpt), after its card; that Architect's model is not offered `run_id` |
 | `workflow.run.cancel` | `run_id` | cancel the run and its tree |
 | `workflow.import` | `content`, `attest`, `format?`, `file_name?`, `source?` | create drafts from an n8n or Dify file ([import](workflows/import.md)); stores no secret (people only); refused for a key restricted to listed ids |
 | `workflow.import.resolve` | `workflow_id`, `complete?` | [ask the Architect](workflows/import.md#ask-the-architect) to resolve the open items: it saves a draft and never publishes; refused for a restricted key, and not available to the Architect itself |
-| `workflow.schedule.set` | `workflow_id`, `name?`, `cron?`, `timezone?`, `input?`, `schedule_id?`, `active?` | create a schedule, or change / pause one |
+| `workflow.schedule.set` | `workflow_id`, `name?`, `cron?`, `timezone?`, `input?`, `schedule_id?`, `active?` | create a schedule (`timezone` UTC unless given), or change / pause one (only what is given changes). Also the [connected chat product's Architect](#connect-an-oauth-client-chatgpt), after its card |
 | `run.subscription.create` | `conversation_id`, `workflow_id` or `schedule_id`, `on?`, `enabled?` | wake the conversation's agent when a run of the source finishes |
 | `run.subscription.update` / `.delete` | `subscription_id`, `on?`, `enabled?` | change, pause or remove it |
 | `kb.create` | `name`, `embedding_model`, `description?`, `chunking?` | create a knowledge base |
@@ -340,7 +362,7 @@ offered to the built-in Architect.
 | `mcp.server.install` | `catalog_name`, `package_index?`, `remote_index?`, `name?`, `env?` | install a catalog entry |
 | `mcp.server.runtime` | `server_id`, `action` (`start` / `stop` / `restart`) | control a managed server's pod |
 | `mcp.server.connect`, `mcp.server.set_enabled` | `name`, `url`, `headers?` / `server_id`, `enabled` | the [built-in Architect's](architect.md#mcp-servers) own (a key gets `architect_only`) |
-| `approvals.decide` | `run_id`, `kind` (`tool` / `step`), `key`, `decision` (`approve` / `deny`), `comment?`, `resume_data?`, `card_hash?` | decide an approval of a run this key started (scope `approvals:own` or `architect`). An operation card (its item in `approvals.list` has `card` and `card_hash`) is approved with its `card_hash`: without it, or with another, the answer is `card_required` and nothing is decided; a denial needs none. The answer of an approved operation card has `operation`: what the change came to (`status`, `code`, `message`, `ids`). A card that asks the person for input is not approved here (409 `approve_in_studio`, with the Studio link), a tier 3 card needs the person signed in (403 `tier3_needs_person`), and the tool takes no `inputs` (`inputs_not_accepted`) |
+| `approvals.decide` | `run_id`, `kind` (`tool` / `step`), `key`, `decision` (`approve` / `deny`), `comment?`, `resume_data?`, `card_hash?` | decide an approval of a run this key started (scope `approvals:own`; with `architect` alone, only the Architect's runs and their sub-agent runs, not workflow runs). An operation card (its item in `approvals.list` has `card` and `card_hash`) is approved with its `card_hash`: without it, or with another, the answer is `card_required` and nothing is decided; a denial needs none. The answer of an approved operation card has `operation`: what the change came to (`status`, `code`, `message`, `ids`). A card that asks the person for input is not approved here (409 `approve_in_studio`, with the Studio link), a tier 3 card needs the person signed in (403 `tier3_needs_person`), and so does approving the Architect's `install_mcp_server` or `connect_mcp_server` call (raised by a key with `manage`, never by a connected chat product's turn: [MCP servers](architect.md#mcp-servers)), and the tool takes no `inputs` (`inputs_not_accepted`). A refusal a person can settle in Studio [names the card's link](#approval-cards) |
 | `webhook.trigger.create` | `name`, `workflow_id`, `version`, `preset`, `secrets`, `actions`, `description?`, `preset_config?`, `tolerance_seconds?`, `limits?` | create a **disabled** trigger; `secrets` are existing `secret:<name>` references, never values (`generate` is Studio-only); a restricted key cannot |
 | `webhook.trigger.update` | `trigger_id`, `changes`, `if_revision?` | change a trigger; a grant change returns it to `disabled` |
 | `webhook.trigger.request_enable` | `trigger_id` | ask for the trigger to be enabled (`pending_enable`); a person enables it in Studio. There is no tool that enables, and `approvals.decide` does not take this kind |
@@ -363,10 +385,51 @@ gets, with the platform's stable code.
 `agent.chat` with the built-in Architect agent (find it with `agent.list`, `include_system`
 unnecessary) turns an external client into a front end for it. The Architect's own publish,
 archive and schedule tools are gated by approvals: they arrive in `pending_approvals` (also in
-`approvals.list` and Studio) and are decided by a person in Studio, or with `approvals.decide` by a key with
+`approvals.list` and Studio, at their [`studio_url`](#approval-cards)) and are decided by a person in Studio, or with `approvals.decide` by a key with
 `approvals:own` that started the turn (and, for a publish card, may publish the target). After the decision read the
 finished run with the `pydanticos://runs/{run_id}/report` resource, or continue the conversation
 with `agent.chat` and the same `conversation_id` once `done` is true.
+
+### Approval cards
+
+A chat product cannot approve everything, so it is given the card's address to hand to the person.
+
+- Every item of `approvals.list` and of `agent.chat`'s `pending_approvals`, tool and step cards alike, has `studio_url`:
+  the card in Studio (`<EAP_STUDIO_URL>/approvals?approval=<run>:<key>`, percent-encoded), which
+  [`link.resolve`](#studio-links) answers. **Without `EAP_STUDIO_URL` it is the path alone** (`/approvals?approval=…`),
+  which a person has to put after Studio's address themselves: set the variable on a deployment that chat products
+  connect to.
+- A pending approval of `agent.chat` whose approval writes a grant (a publish that newly uses an MCP server, a secret or
+  a memory store) also has `grants`: `{newly_uses, can_approve, message}`, as `approvals.list` gives it. `can_approve` is
+  about this connection, not the person behind it: an OAuth connection never grants, an admin's included.
+- A connect or install card of the Architect writes no grant, so it has no `grants` line: approving it from here is
+  refused with `tier3_needs_person` and the link. Only a run that may make the change raises such a card, so a connected
+  chat product's own turns raise none ([MCP servers](architect.md#mcp-servers)).
+- A refusal of `approvals.decide` that a person can settle in Studio ends with `Open it in Studio: <link>` in its
+  message: `grant_approval_required`, `approval_needs_person`, `self_only_needs_the_person`, `forbidden`,
+  `tier3_needs_person` and `approve_in_studio`. The codes and who may decide are the same as everywhere else. A refusal
+  about a run or approval that does not exist (or is another tenant's) has no link, nor does one about a card that is
+  already decided or closed. The REST API and Studio answer as they did.
+
+What the person sees: the chat product shows the card's link when the card opens, says plainly when it cannot approve it
+itself, and looks at the run again once the person says they approved it in Studio (the built-in Architect's role
+instructions tell it to).
+
+**The card inside the chat.** A product that supports MCP Apps (ChatGPT, Claude Desktop, claude.ai) shows what
+`approvals.show` returns as a card in the chat: the approval's words, **Approve**, **Deny** and **Open in Studio**. It
+appears only when the model calls the tool, which the role instructions ask for when `agent.chat` came back with pending
+approvals.
+
+- A button calls `approvals.decide`, so who may decide what is the same as for a typed answer. After a decision the card
+  says what was decided and tells the chat to check the run; a refusal is shown in the service's words, with Studio still
+  one button away. An old card of an approval that was decided elsewhere gets that refusal too.
+- There is no **Approve** button when the decision cannot be made from here: `grants.can_approve` is false, a tier 3
+  card, a connect or install call, and every card that needs something typed or picked (a secret, a child run's
+  question, an input step, an operation card's input fields). The service decides every approval in any case.
+- The card is a static page (`ui://approvals/card-<hash>.html`, type `text/html;profile=mcp-app`) with no tenant data and
+  no outside address. A client without MCP Apps gets the same result as text, with the links, and a typed approval works
+  as before.
+- A connection is as trustworthy as its chat product: Durable cannot tell a button press from the model's own call.
 
 ## Resources
 
@@ -411,5 +474,5 @@ read the resource again before saving. See [concurrency.md](concurrency.md).
 
 The built-in Architect discovers these tools itself (`platform__list_capabilities`) and calls them as
 `control__<name with dots as underscores>`; the tools that change something ask the person for approval first, and
-`approvals.decide`, `agent.chat`, `workflow.import.resolve` and the `memory.*` reads are not available to it. Its audit actor is `architect-run:<run id>`. See
+`approvals.show`, `approvals.decide`, `agent.chat`, `workflow.import.resolve` and the `memory.*` reads are not available to it. Its audit actor is `architect-run:<run id>`. See
 [The Architect](architect.md#what-the-architect-can-operate).

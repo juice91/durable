@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Image } from "astro:assets";
 import Recorder from "../components/Recorder.astro";
+import ReleaseLink from "../components/ReleaseLink.astro";
 import { BASE, REPO_URL } from "../../scripts/config.mjs";
 import "../styles/fonts.css";
 import "../styles/tokens.css";
@@ -84,15 +85,15 @@ const steps = [
         <div class="pitch">
           <h1>Agent runs that survive the crash</h1>
           <p>
-            Durable is a self-hosted platform for AI agents and workflows. Every step is recorded in Postgres, so a restart
-            resumes a run from where it stopped, an approval can wait for days, and you can read back what happened.
+            Durable is a self-hosted platform for AI agents and workflows. Every step is recorded in Postgres, so after a
+            restart a run continues from its last recorded step, an approval can wait for days, and you can read back what happened.
           </p>
           <div class="actions">
             <a class="button primary" href="#quick-start">Quick start</a>
             <a class="button" href={docs()}>Read the docs</a>
             <a class="button" href={REPO_URL}>View on GitHub</a>
           </div>
-          <p class="fine">Apache-2.0. FastAPI, DBOS, Pydantic AI, Next.js and Postgres.</p>
+          <p class="fine">Apache-2.0. FastAPI, DBOS, Pydantic AI, Next.js and Postgres. <ReleaseLink /></p>
         </div>
         <Recorder />
       </section>
@@ -145,7 +146,7 @@ const steps = [
           <div class="reasons">
             <div>
               <h3>Durable execution underneath</h3>
-              <p>One run is one durable workflow. Recorded steps are not run again, and a call whose outcome cannot be known stops the run instead of being repeated.</p>
+              <p>One run is one durable workflow. Recorded steps are not run again. A model request cut off by a crash is made again. An HTTP or MCP write that a crash leaves without a result stops the run instead of being sent again.</p>
             </div>
             <div>
               <h3>Every run on the record</h3>
@@ -156,6 +157,7 @@ const steps = [
               <p>Drafts change nothing. Published versions are immutable and earlier ones can be restored. What the built-in Architect drafts needs a person's approval to publish.</p>
             </div>
           </div>
+          <p><a href={docs("comparison")}>How Durable compares with workflow engines, agent frameworks, Dify and n8n</a></p>
         </div>
       </section>
 
@@ -173,7 +175,7 @@ const steps = [
 
       <section class="band" aria-labelledby="arch">
         <div class="wrap">
-          <h2 id="arch">Three processes and one database</h2>
+          <h2 id="arch">Three processes and one Postgres server</h2>
           <p class="lead">The API and the worker never call each other. They meet in Postgres, which holds the definitions, the queue, the events and the workflow state. No Redis, no message broker.</p>
           <div class="arch">
             <ul class="edge" aria-label="Callers">

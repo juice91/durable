@@ -940,7 +940,7 @@ class AgentMessageStore:
                 status = "cancelled" if code == "run_cancelled" else run.status
                 body = child_notice(
                     status=status, output=run.output if status in ("completed", "skipped") else None,
-                    error_code=code, error=run.error,
+                    error_code=code, error=run.error, unknown=run.status == "needs_attention",
                 )
                 now = _now()
                 session.add(AgentMessageModel(

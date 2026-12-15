@@ -733,6 +733,16 @@ class McpOAuthStore:
             ).scalar_one_or_none()
             return None if row is None else _grant_with_use(session, row)
 
+    def grant_of_key(self, tenant_id: str, key_id: str) -> GrantRecord | None:
+        """The connection a backing key belongs to; None for a key that backs none."""
+        with self.Session() as session:
+            row = session.execute(
+                select(OAuthGrantModel).where(
+                    OAuthGrantModel.tenant_id == tenant_id, OAuthGrantModel.backing_key_id == key_id
+                )
+            ).scalar_one_or_none()
+            return None if row is None else _grant_with_use(session, row)
+
     def list_grants(
         self, tenant_id: str, *, subject: str | None = None, key_id: str | None = None
     ) -> list[GrantRecord]:

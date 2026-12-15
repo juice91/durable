@@ -6,8 +6,10 @@ records every run, a worker executes it step by step as a durable workflow in Po
 ## Start here
 
 - [Quick start with Docker Compose](quickstart-compose.md): the whole platform on one machine.
+- [Demo](demo.md): an approval, a killed worker, a reused agent and a lost answer, with no model key.
 - [How Durable works](concepts/architecture.md): the processes, the database and what a run is.
 - [Durable execution](concepts/durable-execution.md): what happens when a process dies mid-run.
+- [How Durable compares](comparison.md): against workflow engines, agent frameworks, Dify and n8n.
 
 ## Build
 
