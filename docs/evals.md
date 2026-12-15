@@ -213,3 +213,66 @@ For a workflow that posts, test the path up to the post, not the post:
 4. **`max_duration`**, so a run that hangs fails the case.
 
 Then start a run and read it with `architect.get_eval_run`; each failing case lists the assertion that failed.
+
+# Reading an eval run
+
+An eval run answers one question: what did this version of the agent or workflow do on the cases of this suite, this
+time. This section says how far its numbers go.
+
+## What each number means
+
+| Field | Means |
+|---|---|
+| `passed` | the target finished the case and every assertion was true |
+| `failed` | the target finished, and an assertion was false or an evaluator could not run. A judge call that failed counts here too: read `evaluator_failures` before you blame the answer |
+| `errors` | the target did not finish the case (an agent error, a limit, a cancel); its evaluators did not run, and `error_code` says why |
+| `pass_rate` | `passed / cases`; errors count as not passed |
+| `scores_avg` | per score (an `llm_judge` gives one from 0 to 1), the mean over the cases that have it |
+| `duration_ms_p50`, `cost_usd` | the median case duration, and the total cost (empty when a model has no price) |
+
+Two cases to know about:
+
+- An evaluator that compares with the expected output (`equals_expected`, and `contains` without its own `value`) is
+  skipped on a case that has no expected output. A case whose evaluators were all skipped passes with no assertions.
+- An `llm_judge` is a model's opinion against your rubric. In a suite run, its reason is kept with the result: read it
+  on the failing cases. Deterministic evaluators give the same answer every time.
+
+## How sure a pass rate is
+
+Each case runs once per eval run, and a model can answer the same case differently on two runs. A pass rate is
+therefore a sample. With a pass rate of 80%, the true rate is likely (95%) within:
+
+| Cases | Range |
+|---|---|
+| 10 | 49% to 94% |
+| 20 | 58% to 92% |
+| 50 | 67% to 89% |
+| 100 | 71% to 87% |
+| 200 | 74% to 85% |
+
+So with 20 cases, one case is 5 points, and 80% against 85% says little. More cases narrow the range.
+
+## Comparing two runs
+
+Compare (`GET /agents/{agent_id}/evals/compare`, the compare view in Studio; agents only) matches the cases of two
+runs and marks each `fixed`, `regressed`, `unchanged`, `added` or `removed`, with the deltas of the run's numbers.
+
+- `regressed` means that this case passed in the base run and did not in the target run. With one run per case, that can
+  be chance.
+- To see how much is chance, run the same version twice and compare the two runs. The cases that change there show the
+  noise. A difference between two versions means something only when it is clearly larger than that.
+- When `same_suite` is false (the suite's cases or evaluators changed between the runs), `warnings` says so. Compare
+  only the cases you care about, or run both versions on the current suite.
+
+## What an eval run does not tell you
+
+- How the target does on inputs that are not in the suite. A suite is as good as its cases.
+- Whether people agree with an `llm_judge`. Check a sample of its verdicts yourself before you rely on its pass rate.
+- What happened outside. In an agent's eval run, a tool with a side effect that is not gated by an approval runs for
+  real; the start answer lists such tools in `warnings` (`GET /agents/{agent_id}/evals/warnings` shows them before a
+  run), and a call gated by an approval is denied. A workflow's eval run runs the published workflow and lists no
+  warnings: give its cases inputs that stop before a write, as in [the pattern for a posting
+  workflow](#the-pattern-for-a-posting-workflow).
+
+When you report a result, say which version and suite ran, how many cases, which evaluators decide "pass", and give the
+range, not only the rate.
