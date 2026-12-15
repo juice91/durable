@@ -11,8 +11,10 @@ import { ApiError, ConflictError } from "@/lib/api";
 import {
   canonicalJson,
   draftDiffers,
+  hasMcpToolStep,
   lineDiff,
   summarizeChanges,
+  withoutPins,
   type WorkflowChanges,
 } from "@/lib/workflowDraft";
 import { routes } from "@/lib/routes";
@@ -36,6 +38,12 @@ import { publishWarningsOf } from "@/components/agents/agentCapabilities";
 import { PublishAgentsChoice } from "./PublishAgentsChoice";
 
 export const NOT_PUBLISHED_TEXT = "Not published yet: this workflow has a draft only. Publish it to run it.";
+
+export const REPUBLISH_TEXT = "No unpublished changes. If a tool of an MCP server changed, publish again to use its new schema.";
+
+export function nothingChangedText(version: number): string {
+  return `Nothing was published: nothing changed since v${version}, neither in the draft nor in the tools of the MCP servers.`;
+}
 
 export function unpublishedText(version: number): string {
   return `This workflow has unpublished changes (draft differs from v${version})`;
@@ -70,7 +78,11 @@ function ReviewSheet({ workflow, live, changes, onClose, onPublish, canPublish }
 }) {
   const [raw, setRaw] = useState(false);
   const rows = useMemo(
-    () => (raw ? sideBySideRows(lineDiff(live ? canonicalJson(live.spec, 2) : "", canonicalJson(workflow.draft_spec, 2))) : []),
+    () => {
+      if (!raw || !workflow.draft_spec) return [];
+      const before = live ? canonicalJson(withoutPins(live.spec), 2) : "";
+      return sideBySideRows(lineDiff(before, canonicalJson(withoutPins(workflow.draft_spec), 2)));
+    },
     [raw, live, workflow.draft_spec],
   );
   const liveLabel = live ? `v${live.version}` : "nothing";
@@ -191,6 +203,8 @@ export function WorkflowDraftBar({ workflow, live, onChanged, canPublish = true 
   const dirty = draftDiffers(draft, live?.spec);
   const changes = useMemo(() => (draft ? summarizeChanges(live?.spec, draft) : null), [draft, live]);
   const nextVersion = (workflow.latest_version ?? 0) + 1;
+  // An unchanged draft can still be worth publishing: it pins the MCP tools' schemas anew (docs/workflows/authoring.md).
+  const republishable = !dirty && live !== null && canPublish && !workflow.archived && hasMcpToolStep(draft);
 
   const closeConfirm = () => { setConfirming(false); setError(null); };
 
@@ -220,9 +234,11 @@ export function WorkflowDraftBar({ workflow, live, onChanged, canPublish = true 
         setConfirming(false);
         setNotice("Someone else changed this workflow while you were publishing. The page now shows the current draft: review it and publish again.");
         onChanged();
-      } else if (err instanceof ApiError && err.status === 409) {
+      } else if (err instanceof ApiError && err.status === 409 && (dirty || err.message.startsWith("no changes since version"))) {
         setConfirming(false);
-        setNotice(live ? `Nothing to publish: the draft is the same as v${live.version}.` : "Nothing to publish.");
+        setReviewing(false);
+        if (republishable && live) setNotice(nothingChangedText(live.version));
+        else setNotice(live ? `Nothing to publish: the draft is the same as v${live.version}.` : "Nothing to publish.");
         onChanged();
       } else {
         setError(err instanceof ApiError && err.message ? `Could not publish: ${err.message}` : "Could not publish the workflow. Try again.");
@@ -275,6 +291,16 @@ export function WorkflowDraftBar({ workflow, live, onChanged, canPublish = true 
           ) : null}
         </div>
       ) : null}
+      {draft && republishable ? (
+        <div
+          role="status"
+          data-testid="workflow-republish-note"
+          className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-4 py-2 text-label text-muted-foreground md:px-6"
+        >
+          <span className="min-w-0 flex-1">{REPUBLISH_TEXT}</span>
+          <Button ref={publishRef} size="sm" variant="secondary" data-testid="workflow-republish" onClick={() => setConfirming(true)}>Publish again</Button>
+        </div>
+      ) : null}
       {reviewing && changes ? (
         <ReviewSheet
           workflow={workflow}
@@ -290,8 +316,14 @@ export function WorkflowDraftBar({ workflow, live, onChanged, canPublish = true 
           title={`Publish v${nextVersion} of ${workflow.name}?`}
           description={
             <div className="space-y-2" data-testid="workflow-publish-confirm">
-              <p>{live ? `Live v${live.version} will be replaced for new runs by the draft: ${countsLine(changes)}.` : "The draft becomes the first published version."}</p>
-              {live ? <ChangeSummary changes={changes} live /> : null}
+              {live && !dirty ? (
+                <p>The draft has no changes since v{live.version}. Publishing makes v{nextVersion} with the current schemas of its MCP tools.</p>
+              ) : (
+                <>
+                  <p>{live ? `Live v${live.version} will be replaced for new runs by the draft: ${countsLine(changes)}.` : "The draft becomes the first published version."}</p>
+                  {live ? <ChangeSummary changes={changes} live /> : null}
+                </>
+              )}
               {check === null ? <p role="status">Checking the agents this workflow runs…</p> : null}
               <PublishAgentsChoice
                 agents={unpublished.map((a) => ({ key: a.agent_id, name: a.name, agentId: a.agent_id }))}

@@ -34,7 +34,7 @@ from pydantic import (
 
 from eap_schemas import AgentSpec, ApprovalPolicy, KnowledgeBaseRef, McpToolRef, MemoryConfig, ModelRef, ModelSettings
 from eap_schemas.bot import BotSpec
-from eap_schemas.output import OutputSpec
+from eap_schemas.output import OutputMode, OutputSpec
 from eap_schemas.supervision import SupervisionSpec
 from eap_schemas.tools import (
     ARCHITECT_GATED_TOOL_IDS,
@@ -253,6 +253,7 @@ def offer_tool(
         summary=tool_summary(description or title, declared.summary if declared else None),
         category=(declared and declared.category) or "general",
         usable_in=(declared and declared.usable_in) or "both",
+        integration=declared.integration if declared else None,
         requires_approval=bool(side_effect) or tool_id in GATED_TOOL_IDS,
         input_schema=input_schema, example=example, result_example=result_example, result_schema=result_schema,
     )
@@ -272,6 +273,8 @@ class AllowlistTool(BaseModel):
     summary: str = ""
     category: ToolCategory = "general"
     usable_in: ToolUsableIn = "both"
+    # For people only: the outside service the tool is for (ToolDeclaration.integration), None for a general tool.
+    integration: str | None = None
     # Kept for the Studio: true when an agent that is granted the tool waits for a person on each call.
     requires_approval: bool = False
     # Where that applies: `agent_runs` an agent's own call waits for approval; `workflow_steps` is always false,
@@ -431,6 +434,9 @@ class ArchitectAgentSpec(BaseModel):
     # A JSON Schema object every answer must match (structured output). A workflow step then reads a field as
     # `steps.<id>.output.<field>`.
     output_schema: dict[str, Any] | None = None
+    # How the model is made to give that object (`OutputSpec.mode`). null: a save keeps the draft's mode, and a new agent
+    # takes the platform default and stores none. "tool" goes back to the default.
+    output_mode: OutputMode | None = None
     # The Bot mark and the supervision settings (eap_schemas.bot, eap_schemas.supervision). null: a save keeps what the
     # draft has. A value replaces the whole section, so state every setting it should keep.
     bot: BotSpec | None = None
@@ -454,6 +460,12 @@ class ArchitectAgentSpec(BaseModel):
         if value is not None and (":" not in value or value.startswith(":") or value.endswith(":")):
             raise ValueError('model must look like "provider:name"')
         return value
+
+    @model_validator(mode="after")
+    def _output(self) -> ArchitectAgentSpec:
+        if self.output_mode is not None and self.output_schema is None:
+            raise ValueError("output_mode needs output_schema: give the schema as well")
+        return self
 
 
 def offered_workflows(allowlist: Allowlist) -> dict[str, AllowlistWorkflow]:
@@ -479,7 +491,7 @@ def compile_agent(spec: ArchitectAgentSpec, allowlist: Allowlist, draft: Mapping
 
     - a section in `ARCHITECT_WRITTEN_SECTIONS` is written from `spec`; the settings inside it that the format has no
       field for stay (a knowledge base's `top_k`, the memory configuration, `top_p`, a workflow tool's limits, the
-      output's name);
+      output's name, and its mode while `output_mode` is null);
     - `bot` and `supervision` are written when `spec` states them, else kept;
     - every other section is kept;
     - a tool the Architect may not grant (`is_denied_tool`) that the draft already lists stays, and an approval a
@@ -604,7 +616,8 @@ def _compile_stated(spec: ArchitectAgentSpec, allowlist: Allowlist) -> AgentSpec
                 max_tokens=settings.max_tokens if settings else None,
             ),
             approvals=ApprovalPolicy(tools=tuple(dict.fromkeys(gated))) if gated else None,
-            output=OutputSpec(json_schema=spec.output_schema) if spec.output_schema is not None else None,
+            output=None if spec.output_schema is None
+            else OutputSpec(json_schema=spec.output_schema, mode=spec.output_mode),
             bot=spec.bot,
             supervision=spec.supervision,
         )

@@ -41,7 +41,18 @@ _shift_flags() {
 }
 case "$tool" in
   docker)
-    if [[ " $* " == *" -m eap_worker.layout "* ]]; then
+    if [[ " $* " == *" image ls "* ]]; then
+      # The images of one name (the last argument): "<tag> <created>" lines from ${STUB_STATE}/images_<name>.
+      [[ -z "${STUB_IMAGE_LS_FAIL:-}" ]] || { printf 'Cannot connect to the Docker daemon\n' >&2; exit 1; }
+      file="${STUB_STATE}/images_${*: -1}"
+      [[ ! -f "$file" ]] || cat "$file"
+    elif [[ " $* " == *" image rm "* ]]; then
+      # STUB_RMI_REFUSE: a reference Docker refuses (a container still uses it).
+      if [[ "${*: -1}" == "${STUB_RMI_REFUSE:-}" ]]; then
+        printf 'Error response from daemon: conflict: unable to remove repository reference (must force)\n' >&2
+        exit 1
+      fi
+    elif [[ " $* " == *" -m eap_worker.layout "* ]]; then
       # A release's workflow layout: STUB_LAYOUT_RUNNING for the image that runs, STUB_LAYOUT_NEW for the built one.
       # Unset: the image has no such module.
       if [[ " $* " == *":previous000 "* ]]; then line=${STUB_LAYOUT_RUNNING:-}
@@ -82,6 +93,10 @@ case "$tool" in
       printf '%s\n' "${@: -1}" >"${STUB_STATE}/kube_context"
     elif [[ "$verb" == kustomize ]]; then
       "${REAL_KUBECTL}" "$@"
+    elif [[ "$verb" == get && " $* " == *",replicasets,"* ]]; then
+      # Every workload object of the cluster, one line each, as image-cleanup.sh asks for it.
+      [[ -z "${STUB_CLUSTER_FAIL:-}" ]] || { printf 'Unable to connect to the server\n' >&2; exit 1; }
+      [[ ! -f "${STUB_STATE}/cluster_objects" ]] || cat "${STUB_STATE}/cluster_objects"
     elif [[ "$verb" == get && " $* " == *" get job migrate "* ]]; then
       migrate_gets_file="${STUB_STATE}/migrate_get_count"
       migrate_gets=0
@@ -204,6 +219,8 @@ case "$tool" in
       elif [[ -n "${STUB_COLIMA_STOPPED:-}" ]]; then
         printf '%s\n' 'PROFILE STATUS' 'pydanticos Stopped'
       fi
+    elif [[ "${1:-}" == ssh && " $* " == *" df "* ]]; then
+      printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' '/dev/vdb1 104857600 62914560 41943040 60% /var/lib/docker'
     elif [[ "${1:-}" == ssh ]]; then
       printf '%s\n' '192.168.5.2 host.lima.internal'
     fi

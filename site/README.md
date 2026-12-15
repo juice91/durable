@@ -5,6 +5,8 @@ The landing page and documentation published with GitHub Pages: an Astro site wi
 - Documentation is written in the repository's `docs/` folder. `scripts/nav.mjs` lists what is published and where.
 - `scripts/sync-docs.mjs` generates the pages from `docs/`, and the API reference from the API's OpenAPI schema.
 - The landing page is `src/pages/index.astro`. Studio screenshots are in `docs/assets/studio`.
+- The landing page and the documentation footer show the newest released version and its date, read from
+  `CHANGELOG.md` at build time (`scripts/changelog.mjs`); the build fails when it has no released heading.
 - Nothing is loaded from another origin except the Cloudflare Web Analytics beacon; the link check enforces it.
   `scripts/beacon.mjs` adds the beacon to every built HTML page (the slide deck too, which is copied in as it is) and
   checks that each page has it exactly once. The token is public by design and is written once, in `scripts/config.mjs`.

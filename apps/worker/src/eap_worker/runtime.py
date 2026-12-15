@@ -183,7 +183,7 @@ class WorkerRuntime:
         return WorkerDeps(
             tenant_id=tenant_id,
             run_id=UUID(run_id),
-            side_effects=PostgresSideEffectStore(self.engine, tenant_id),
+            side_effects=PostgresSideEffectStore(self.engine, tenant_id, run_id=run_id),
             ticket_service=_CrashAfterCallTicketService(self.tickets.for_tenant(tenant_id)),
             spec=spec,
             allowed_tools=self.allowed_tools_for(builtin=builtin),
@@ -196,7 +196,7 @@ class WorkerRuntime:
         return RunDeps(
             tenant_id=tenant_id,
             run_id=UUID(run_id),
-            side_effects=PostgresSideEffectStore(self.engine, tenant_id),
+            side_effects=PostgresSideEffectStore(self.engine, tenant_id, run_id=run_id),
             ticket_service=_CrashAfterCallTicketService(self.tickets.for_tenant(tenant_id)),
         )
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any
 
 from eap_observability import dbos_trace_attributes
+from eap_schemas.agent_run import AgentRunArgs
 from eap_schemas.knowledge import kb_ingest_partition_key
 from eap_schemas.run_queue import run_queue_target
 
@@ -32,9 +33,10 @@ def enqueue_request(handoff: dict[str, Any], app_version: str) -> tuple[dict[str
     target: dict[str, Any] = run_queue_target(tenant_id)
     if kind == "agent":
         name = AGENT_RUN
-        args: tuple[Any, ...] = (
-            run_id, tenant_id, handoff["agent_id"], handoff["version"], handoff["spec_json"], handoff["input"]
-        )
+        args: tuple[Any, ...] = AgentRunArgs(
+            run_id=run_id, tenant_id=tenant_id, agent_id=handoff["agent_id"], version=handoff["version"],
+            spec_json=handoff["spec_json"], input_text=handoff["input"],
+        ).positional()
     elif kind == "workflow":
         name, args = WORKFLOW_RUN, (run_id, tenant_id, handoff["workflow_version_id"], handoff["input"])
     elif kind == "tool":

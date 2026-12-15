@@ -25,12 +25,14 @@ concurrency:
 
 # runs-on reads the repository variable CI_RUNNER (a JSON label array, e.g. ["self-hosted","self-hosted-runner"]);
 # without it every job runs on GitHub-hosted ubuntu-latest. See docs/ci.md.
+# A pull request from a fork never runs on a self-hosted runner: runs-on gives it ubuntu-latest whatever the
+# variable says, because GitHub does not pass variables to such a run and CI_RUNNER can look unset there. Where
+# the variable is visible and set, the job's condition skips the fork's pull request instead.
 jobs:
   changes:
-    # Pull requests from forks never run on a self-hosted runner (CI_RUNNER); same guard as ci-heavy.yml.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || !vars.CI_RUNNER
     timeout-minutes: 10
-    runs-on: ${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
     # paths-filter lists the PR's files through the API; the workflow default stays contents: read.
     permissions:
       contents: read
@@ -115,9 +117,9 @@ jobs:
   python:
     needs: changes
     if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || !vars.CI_RUNNER)
       && needs.changes.outputs.python == 'true'
-    runs-on: ${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
     # 25, not 15: four self-hosted runners share one Mac; a full main run exceeded 15 minutes
     # under contention (run 44681356522 was cancelled after its tests had passed).
     timeout-minutes: 25
@@ -230,9 +232,9 @@ jobs:
   studio:
     needs: changes
     if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || !vars.CI_RUNNER)
       && needs.changes.outputs.studio == 'true'
-    runs-on: ${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -257,9 +259,9 @@ jobs:
   studio-test:
     needs: changes
     if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || !vars.CI_RUNNER)
       && needs.changes.outputs.studio == 'true'
-    runs-on: ${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -316,9 +318,9 @@ jobs:
     # The Studio tests that read the source tree (scripts/ci/studio-guards.sh). `vitest --changed` does not select
     # them, and what they read is not only under apps/studio, so every pull request runs them, with no path filter.
     # Pushes to main run them within the full `studio-test` shards. The condition is false for any event that is
-    # not a pull request (there is no head repository), and for forks.
-    if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
+    # not a pull request (there is no head repository).
+    if: github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository || !vars.CI_RUNNER)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -340,9 +342,9 @@ jobs:
   deploy-checks:
     needs: changes
     if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || !vars.CI_RUNNER)
       && needs.changes.outputs.deploy == 'true'
-    runs-on: ${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
     # 25, not 15: see the python job.
     timeout-minutes: 25
     env:
@@ -401,9 +403,9 @@ jobs:
     # checks every internal link and anchor.
     needs: changes
     if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || !vars.CI_RUNNER)
       && needs.changes.outputs.site == 'true'
-    runs-on: ${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

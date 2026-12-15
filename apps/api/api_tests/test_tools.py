@@ -41,6 +41,7 @@ def test_tool_catalog_defaults_to_all_tools_allowed(client, auth_header, monkeyp
             "title": "Current time",
             "description": TOOL_DECLARATIONS["clock.now"].description,
             "summary": TOOL_DECLARATIONS["clock.now"].summary,
+            "integration": None,
             "side_effect": False,
             "external_idempotent": False,
             "input_schema": {
@@ -58,6 +59,7 @@ def test_tool_catalog_defaults_to_all_tools_allowed(client, auth_header, monkeyp
             "title": "Create ticket",
             "description": "Create a new ticket",
             "summary": TOOL_DECLARATIONS["tickets.create"].summary,
+            "integration": None,
             "side_effect": True,
             "external_idempotent": True,
             "input_schema": {
@@ -79,6 +81,7 @@ def test_tool_catalog_defaults_to_all_tools_allowed(client, auth_header, monkeyp
                 "reference (secret:<name>) to pass as an argument, never the value"
             ),
             "summary": TOOL_DECLARATIONS["secrets.request"].summary,
+            "integration": None,
             "side_effect": True,
             "external_idempotent": False,
             "input_schema": {
@@ -93,6 +96,14 @@ def test_tool_catalog_defaults_to_all_tools_allowed(client, auth_header, monkeyp
             "allowed": True,
         },
     ]
+
+
+def test_the_catalog_names_the_service_of_an_integration_tool_and_of_no_other(client, auth_header) -> None:
+    body = client.get("/api/v1/tools", headers=auth_header).json()
+    assert {t["id"]: t["integration"] for t in body if t["integration"] is not None} == {"atproto.richtext": "Bluesky"}
+    assert all("integration" in t for t in body)
+    one = client.get("/api/v1/tools/atproto.richtext", headers=auth_header).json()
+    assert (one["title"], one["integration"]) == ("Format Bluesky post: hashtags and links", "Bluesky")
 
 
 def test_tool_detail_reflects_explicit_platform_allowlist(client, auth_header, monkeypatch) -> None:

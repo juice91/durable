@@ -100,7 +100,7 @@ def test_a_reserved_side_effect_needs_attention(run_store, engine, tenant):
     from eap_run_store import PostgresSideEffectStore
 
     run_id = _run(run_store, engine, tenant)
-    PostgresSideEffectStore(engine, tenant).reserve(f"{run_id}:call_1")
+    PostgresSideEffectStore(engine, tenant, run_id=None).reserve(f"{run_id}:call_1")
     assert run_store.finish_stranded(tenant, run_id, quiet_for=QUIET, reason="ERROR") == "needs_attention"
     assert run_store.get_run(tenant, run_id)["status"] == "needs_attention"
 

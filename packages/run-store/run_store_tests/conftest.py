@@ -46,7 +46,7 @@ def event_log(engine):
 def side_effect_store(engine, test_tenant):
     """Create a PostgresSideEffectStore for testing."""
     from eap_run_store import PostgresSideEffectStore
-    return PostgresSideEffectStore(engine, test_tenant)
+    return PostgresSideEffectStore(engine, test_tenant, run_id=None)
 
 
 def cleanup_run(engine, run_id):

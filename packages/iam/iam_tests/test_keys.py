@@ -86,9 +86,11 @@ def test_the_architect_scope_designs_and_decides_cards_and_nothing_else():
     assert key_scope_allows(held, "run", "agent")  # the Architect chat
     assert key_scope_allows(held, "run", "workflow")  # a schedule card's right
     assert key_scope_allows(held, "read", "workflow")
+    # `workflow.schedule.set`, which its Architect may call after a card: create and change, never delete or share.
+    assert key_scope_allows(held, "create", "schedule") and key_scope_allows(held, "edit", "schedule")
     for verb, kind in (
         ("create", "secret"), ("create", "mcp_server"), ("create", "api_key"), ("create", "knowledge_base"),
-        ("create", "schedule"), ("write", "tenant"), ("manage_settings", "tenant"), ("manage_members", "tenant"),
+        ("archive", "schedule"), ("publish", "schedule"), ("write", "tenant"), ("manage_settings", "tenant"), ("manage_members", "tenant"),
         ("grant_use", "agent"), ("revoke", "agent"), ("run", "knowledge_base"),
     ):
         assert not key_scope_allows(held, verb, kind), (verb, kind)

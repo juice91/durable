@@ -6,7 +6,7 @@ import type { Agent, AgentSpec } from "@/lib/api";
 import { agentUsageByKey, type AgentUsage } from "@/lib/agentUsage";
 import type { ToolDefinition } from "@/lib/tools";
 
-export type ToolSource = { kind: "builtin" } | { kind: "mcp"; server: string };
+export type ToolSource = { kind: "builtin" } | { kind: "integration"; service: string } | { kind: "mcp"; server: string };
 
 export interface ToolRow {
   /** Unique across sources: the built-in id, or the MCP server and tool name. */
@@ -16,7 +16,7 @@ export interface ToolRow {
   title: string;
   description: string;
   source: ToolSource;
-  /** The catalog entry (built-in tools only). */
+  /** The catalog entry (tools of `GET /tools`: built-in and integration tools). */
   definition: ToolDefinition | null;
 }
 
@@ -49,7 +49,7 @@ export function buildToolRows(catalog: readonly ToolDefinition[], agents: readon
     name: definition.id,
     title: definition.title,
     description: definition.description,
-    source: { kind: "builtin" },
+    source: definition.integration ? { kind: "integration", service: definition.integration } : { kind: "builtin" },
     definition,
   }));
   const mcp = new Map<string, { server: string; tool: string }>();
@@ -73,7 +73,8 @@ export function findToolRow(rows: readonly ToolRow[], name: string | null, serve
   return rows.find((row) => row.key === toolKey(name, server)) ?? null;
 }
 
-/** "Built-in" or the MCP server's name. */
+/** "Built-in", the integration's service or the MCP server's name. */
 export function sourceLabel(source: ToolSource): string {
+  if (source.kind === "integration") return source.service;
   return source.kind === "builtin" ? "Built-in" : source.server;
 }

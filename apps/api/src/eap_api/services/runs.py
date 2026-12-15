@@ -63,6 +63,7 @@ from eap_run_store.chat_attachments import ATTACHMENT_CAPABILITIES_KEY
 from eap_run_store.cursor import MAX_CURSOR_LENGTH  # noqa: F401 - re-exported for the routes' query limits
 from eap_run_store.store import run_tags
 from eap_schemas import AgentSpec, ModelRef, ModelSettings
+from eap_schemas.run_options import RunOptions
 
 log = logging.getLogger("eap_api")
 
@@ -123,6 +124,8 @@ def run_json(
         "display_status": run["display_status"],
         # A sleeping run's next wake-up (a `sleep` step); null otherwise.
         "wake_at": iso(run.get("wake_at")),
+        # A run below this one that ended needs_attention (the store derives it for an ended run); null otherwise.
+        "child_attention_run_id": run.get("child_attention_run_id"),
         "input": run["input"],
         "output": run["output"],
         **output_json(run),
@@ -350,7 +353,7 @@ class RunService(AccessBound):
             try:
                 stored_id, created = recording.create_run(
                     tenant_id, agent_id, options.target.version, input_text, run_id,
-                    trace_id=trace_id, traceparent=traceparent, **options.store_kwargs(),
+                    trace_id=trace_id, traceparent=traceparent, options=options.stored(),
                 )
             except RunIdConflict:
                 raise Conflict(RUN_ID_IN_USE) from None
@@ -386,7 +389,7 @@ class RunService(AccessBound):
         recording = self.run_store.within(self.db)
         recording.create_run(
             tenant_id, agent_id, None, input_text, run_id, trace_id=trace_id, traceparent=traceparent,
-            draft_spec=snapshot, model_id=effective_model(parsed, None)[0],
+            options=RunOptions(draft_spec=snapshot, model_id=effective_model(parsed, None)[0]),
         )
         run = get_run_or_404(recording, tenant_id, run_id)
         return launch_recorded_run(self.db, self.launcher, self.run_store, tenant_id, run, True)

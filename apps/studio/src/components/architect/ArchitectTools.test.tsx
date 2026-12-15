@@ -145,3 +145,24 @@ describe("Architect form: MCP tools", () => {
     expect(mcp().getAllByTestId("architect-tool-group")[0]).toHaveTextContent("1 of 2 selected");
   });
 });
+
+describe("Architect form: integration tools", () => {
+  const bluesky = tool("atproto.richtext", "Format Bluesky post", "content", { integration: "Bluesky" });
+  const ticket = tool("tickets.create", "Create ticket", "integrations");
+
+  test("an integration tool is in the Integrations group under its service, whatever its category", () => {
+    const area = mount(null, { tools: [bluesky, ticket, tool("feed.parse", "Parse a feed", "content")] });
+    fireEvent.click(header(area, "Integrations"));
+    const group = header(area, "Integrations").closest<HTMLElement>("[data-testid=architect-tool-group]")!;
+    expect(within(group).getByRole("heading", { name: "Bluesky" })).toBeInTheDocument();
+    expect(within(within(group).getByRole("list", { name: "Bluesky" })).getByRole("checkbox", { name: "Format Bluesky post" })).toBeInTheDocument();
+    expect(group).toHaveTextContent("0 of 2 selected");
+    expect(header(area, "Web and content").closest("[data-testid=architect-tool-group]")).toHaveTextContent("0 of 1 selected");
+  });
+
+  test("there is no Integrations group without an integration or integrations-category tool", () => {
+    const area = mount(null, { tools: [tool("clock.now", "Current time", "general")] });
+    expect(area.queryByRole("button", { name: "Integrations" })).toBeNull();
+    expect(area.queryByRole("heading", { name: "Bluesky" })).toBeNull();
+  });
+});

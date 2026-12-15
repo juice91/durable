@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 
-from eap_api.mcp_control.routing import Ctx, McpToolError, call_service
+from eap_api.mcp_control.routing import MAX_MESSAGE_CHARS, Ctx, McpToolError, call_service
 from eap_api.deps import (
     agent_message_store_of, approval_store_of, audit_store_of, blob_store_of, schedule_store_of, webhook_store_of,
 )
@@ -20,7 +20,8 @@ from eap_api.service_deps.connections import build_secret_usage_service, get_out
 from eap_api.service_deps.operations import build_operation_executor
 from eap_api.service_deps.runs import build_run_service
 from eap_api.services.agent_messages import RunMessageService
-from eap_api.services.approvals import ApprovalService
+from eap_api.services.approvals import APPROVAL_NEEDS_PERSON, ApprovalService
+from eap_api.services.operations.executor import GRANT_APPROVAL_REQUIRED, SELF_ONLY_REQUIRED, approval_link
 from eap_api.services.schedules import ScheduleService
 from eap_api.services.workflow_runs import WorkflowRunService
 from eap_secrets.redaction import MASK_IN_INPUT, mask_in_input
@@ -136,6 +137,46 @@ def approvals(ctx: Ctx) -> Any:
         )
 
     return build
+
+
+def with_studio_url(approval: dict[str, Any]) -> dict[str, Any]:
+    """An approval as a tool returns it: with the card's address in Studio, so a chat product can give it to the person."""
+    return {**approval, "studio_url": approval_link(approval["run_id"], approval["approval_key"])}
+
+
+_PENDING_FIELDS = (
+    "kind", "approval_key", "tool_name", "prompt", "args", "deadline", "on_timeout", "timeout_next", "deadline_reason",
+    "reminded_at",
+)
+
+
+def pending_approval(item: dict[str, Any], run_id: str) -> dict[str, Any]:
+    """An inbox item as `agent.chat` returns it, with `grants` when approving it grants something: whether this caller may
+    approve it is then known before trying. A publish's item holds that line itself, an operation card inside `card`."""
+    out = {k: item[k] for k in _PENDING_FIELDS} | {"run_id": run_id}
+    grants = item.get("grants") or (item.get("card") or {}).get("grants")
+    if grants:
+        out["grants"] = {k: grants.get(k) for k in ("newly_uses", "can_approve", "message")}
+    return with_studio_url(out)
+
+
+# Refusals of a decision that a person signed in to Studio can settle. Those of a tier 3 card and of a card that asks
+# for input already name the link; a closed, stale or unknown approval has nothing to open.
+_SETTLED_IN_STUDIO = frozenset({APPROVAL_NEEDS_PERSON, GRANT_APPROVAL_REQUIRED, SELF_ONLY_REQUIRED, "forbidden"})
+
+
+async def with_approval_link(ctx: Ctx, refused: McpToolError, run_id: uuid.UUID, kind: str, key: str) -> McpToolError:
+    """`refused` naming where the person decides, when they can and the approval is there and still waits (else as it
+    was). Added here and not by the service, which answers Studio too."""
+    if refused.code not in _SETTLED_IN_STUDIO or not await call_service(
+        ctx, approvals(ctx), lambda s: s.waits(ctx.tenant_id, run_id, kind, key)
+    ):
+        return refused
+    suffix = f" Open it in Studio: {approval_link(str(run_id), key)}"
+    said = refused.message[: max(0, MAX_MESSAGE_CHARS - len(suffix) - 1)].rstrip()
+    out = McpToolError(refused.code, "", **refused.extra)
+    out.message = f"{said if said.endswith('.') else said + '.'}{suffix}"  # set here: the cap must not cut the link
+    return out
 
 
 def run_message_service(ctx: Ctx) -> Any:

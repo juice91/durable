@@ -59,6 +59,9 @@ def test_preflight_fails_under_30_gb_free_with_a_clear_message(tmp_path: Path):
     assert "Refusing to deploy: only 29 GB are free" in proc.stderr
     assert "at least 30 GB" in proc.stderr
     assert "builder prune" in proc.stderr
+    # Old image versions are the other thing that fills the disk; never a blanket image prune.
+    assert "image rm" in proc.stderr and "pydanticos-python" in proc.stderr
+    assert "image prune" not in proc.stderr
 
 
 def test_preflight_thresholds_are_configurable(tmp_path: Path):

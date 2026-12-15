@@ -29,13 +29,14 @@ from pydantic_ai.exceptions import (
 )
 
 from eap_observability import exception_type
+from eap_run_store import RunCancelled
 from eap_runtime import SideEffectOutcomeUnknown, ToolNotAllowedError, UnknownToolError
 from eap_schemas.evals import EvalSuiteInvalid
 from eap_schemas.limits import USAGE_LIMIT_KWARGS, RunBudgetExceeded
 from eap_schemas.models_policy import ModelNotAllowed
 from eap_schemas.output import OutputInvalid
 from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
-from eap_schemas.workflow_scope import LOOP_WORKFLOW_FAILURES
+from eap_schemas.workflow_scope import LOOP_ERROR_MESSAGES, LOOP_WORKFLOW_FAILURES
 from eap_worker.attachments import AttachmentGone, AttachmentTooLarge, AttachmentUnsupported
 from eap_worker.client_tools import ClientToolArgsInvalid
 from eap_worker.mcp import McpToolUnavailable
@@ -389,14 +390,24 @@ def _http_message(exc: BaseException) -> str:
     return f"the model provider returned HTTP {status}" if isinstance(status, int) else "the model provider request failed"
 
 
+def _unknown_outcome_message(exc: BaseException) -> str:
+    message = "a tool's external side effect may or may not have happened; check the external system"
+    child = getattr(exc, "child_run_id", None)
+    if child is None:
+        return message
+    return f"{message} (tool '{_field(exc, 'tool_name')}', child run {child})"
+
+
 # (class, status, code, message) in priority order: the first class found anywhere in the chain wins.
 _KNOWN: tuple[tuple[type[BaseException], str, str, Callable[[BaseException], str]], ...] = (
     (
         SideEffectOutcomeUnknown,
         "needs_attention",
         "side_effect_outcome_unknown",
-        lambda e: "a tool's external side effect may or may not have happened; check the external system",
+        lambda e: _unknown_outcome_message(e),
     ),
+    # A side effect refused before its reservation: nothing was sent, and the run ends as a cancelled one.
+    (RunCancelled, "failed", "run_cancelled", lambda e: LOOP_ERROR_MESSAGES["run_cancelled"]),
     (
         ModelNotAllowed,
         "failed",
@@ -511,6 +522,8 @@ def classify(exc: BaseException) -> RunFailure:
 
 def _data(code: str, exc: BaseException) -> dict[str, Any] | None:
     """The run_failed data a code carries (AC.5), built from structured fields only."""
+    if code == "side_effect_outcome_unknown" and getattr(exc, "child_run_id", None) is not None:
+        return {"tool_name": _field(exc, "tool_name"), "child_run_id": _field(exc, "child_run_id")}
     if code == "usage_limit_exceeded":
         return usage_limit_data(exc)
     if code == "run_budget_exceeded":

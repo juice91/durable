@@ -630,7 +630,7 @@ integration tests (`test_integration.py`: the matrix with contextual roles, gran
 the bootstrap, all against the pinned server image) are skipped unless `EAP_TEST_OPENFGA_URL` points at a server or
 `EAP_TEST_OPENFGA_DOCKER=1` lets the test start a throw-away container (memory datastore, removed afterwards). The Access
 tab's API against a real server (`apps/api/api_tests/test_iam_access_openfga_real.py`, which also needs Postgres) is
-switched on the same way. CI Heavy sets the second; a skipped run is not a pass.
+switched on the same way. This repository's CI sets neither; a skipped run is not a pass.
 
 ## Switching to OpenFGA
 
@@ -941,7 +941,7 @@ needs (`eap_iam.permits`). The rules are data in core (`eap_iam.keys`), so every
 | `manage` | the `mcp` reads; `create` and `edit` agents, workflows, knowledge bases and schedules; `run` them; tenant `run` and `write` |
 | `publish` | `publish` (restore included) and `archive` agents and workflows |
 | `approvals:own` | `approve`, for runs the same key started only ([Approvals](#approvals)) |
-| `architect` | `read` on the tenant, agents, workflows and runs; `create`, `edit`, `approve`, `publish` and `archive` agents and workflows; `run` them. Only an MCP OAuth connection's backing key carries it, beside `mcp` and so with its reads ([MCP OAuth](mcp-control.md#connect-an-oauth-client-chatgpt)); no key route mints it. `approve` holds for runs the same connection started only. These are the rights the connection's cards use: the endpoint offers it the read tools and, to change anything, only `agent.chat` and `approvals.decide` |
+| `architect` | `read` on the tenant, agents, workflows and runs; `create`, `edit`, `approve`, `publish` and `archive` agents and workflows; `run` them; `create` and `edit` schedules (not delete). Only an MCP OAuth connection's backing key carries it, beside `mcp` and so with its reads ([MCP OAuth](mcp-control.md#connect-an-oauth-client-chatgpt)); no key route mints it. `approve` holds for the Architect runs (and their sub-agent runs) the same connection started only, not for workflow runs. These are the rights the connection's cards use: the endpoint offers it the read tools and, to change anything, only `agent.chat` and `approvals.decide`; its Architect may also [start a published workflow, and create or change a schedule, after approval](mcp-control.md#connect-an-oauth-client-chatgpt) |
 | `otlp` | OTLP ingest |
 | `run` | `run.external` on the key's workflows ([External access](#external-access-run-keys)) |
 
@@ -984,7 +984,8 @@ checks, before anything is written:
    [workflow management tools](#agents-that-manage-workflows) are all covered. A publish also needs `run` on every workflow the definition runs, and an admin when it newly uses a
    server or a secret (403 `grant_approval_required`); the admin's approval writes the grant. A publish that takes the
    workflow's draft agents with it (`publish_agents`) needs all of this for each of those agents too. A denial needs
-   only 1 and 2.
+   only 1 and 2. Approving a call that connects or installs an MCP server also needs an interactive person, as a tier 3
+   card does ([MCP servers](architect.md#mcp-servers)).
 4. **For an approval of an [operation card](#agents-that-propose-operations-as-cards)**, the rules of that card, in this
    order, after 1 and 2: a **tier 3** card is approved only by an interactive person (`eap_iam.interactive_person`: a
    `user` whose sign-in declares `interactive`, see [What a plug-in declares](#what-a-plug-in-declares)) who is the person
@@ -1001,7 +1002,7 @@ checks, before anything is written:
    checked against the card's fields before anything is claimed (422 `input_required`, `input_unknown`, `input_invalid`,
    naming the field and never the value), reach the one service that needs them in the approver's own request, and are
    never stored, logged or answered. A key with `approvals:own` or `architect` approves a card of tier 1 or 2 of a run it
-   started with the same rules, with its own rights.
+   started (`architect` alone: an Architect or sub-agent run, not a workflow's) with the same rules, with its own rights.
 
 Each recorded decision writes an `approval_decision` audit row in the same transaction as the decision event, and a
 refused one a `denied` row: who (a personal key's owner, with `via_api_key`), the run, the approval and the decision,

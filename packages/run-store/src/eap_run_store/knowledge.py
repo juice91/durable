@@ -34,10 +34,10 @@ rows.** No method locks a document and then waits for its knowledge base:
   name the model they embedded with (GenerationModelMismatch otherwise).
 - Embedding writes and finalisation append their event (and usage row) in the same transaction
   (`append_event_in_session`), so data, events and cost commit together or not at all.
-- Retrieval sets `hnsw.ef_search`, `hnsw.iterative_scan` and `hnsw.max_scan_tuples` with `SET LOCAL`
-  semantics (`set_config(..., true)`) inside its own transaction, and re-sorts by exact distance. A
-  small knowledge base that the shared index under-fills (fewer than top_k rows) is searched again
-  exactly, in the same transaction (EXACT_SEARCH_MAX_CHUNKS).
+- Retrieval decides per search between an exact search and the HNSW index, which is approximate:
+  exact when the search can return at most EXACT_SEARCH_MAX_CHUNKS chunks, the index above that. It
+  sets `hnsw.ef_search`, `hnsw.iterative_scan` and `hnsw.max_scan_tuples` with `SET LOCAL` semantics
+  (`set_config(..., true)`) inside its own transaction, and re-sorts by exact distance.
 """
 
 from __future__ import annotations
@@ -64,13 +64,10 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
-    and_,
-    bindparam,
     cast,
     column,
     delete,
     func,
-    literal,
     literal_column,
     or_,
     select,
@@ -129,16 +126,21 @@ HNSW_DIMENSIONS: tuple[int, ...] = ALLOWED_EMBEDDING_DIMENSIONS  # (768, 1024, 1
 HNSW_M = 16
 HNSW_EF_CONSTRUCTION = 64
 HNSW_MAX_EF_SEARCH = 1000  # pgvector's upper bound for hnsw.ef_search
-MIN_EF_SEARCH = 40
+MIN_EF_SEARCH = 40  # semantic and shared-memory recall (ann.py)
+# Knowledge search's smallest search width: at 40 the index misses results on knowledge bases of tens of
+# thousands of chunks (docs/guides/knowledge-bases.md).
+KB_MIN_EF_SEARCH = 100
 # Iterative HNSW scans stop after this many visited tuples (pgvector's default, set explicitly so the
 # bound is ours). The index is shared by every tenant and knowledge base of a dimension, so a small
 # knowledge base whose chunks lie behind many nearer foreign rows can exhaust it with fewer than
-# top_k hits: the exact-search fallback below covers that case. Semantic recall (memory.py) sets the
-# same bound.
+# top_k hits, or fill top_k and still miss nearer chunks. A search that can return at most
+# EXACT_SEARCH_MAX_CHUNKS chunks therefore does not use the index: a count decides that before the
+# search. A larger one keeps what the index returns. Semantic recall (memory.py) sets the same bound.
 HNSW_MAX_SCAN_TUPLES = 20_000
-# Exact-search fallback: when the ANN query returns fewer than top_k rows and the attached knowledge
-# bases' active generations hold at most this many chunks (and more than were returned), the search
-# runs again as an exact scan of those chunks (no HNSW index). Override: EAP_KB_EXACT_SEARCH_MAX_CHUNKS.
+# Exact search: when the chunks a search can return (the knowledge bases' active generations, the
+# metadata filter, the kind) number at most this, they are scanned and sorted by exact distance, without
+# the HNSW index. Above it the index answers, approximately. 0 turns exact search off.
+# Override: EAP_KB_EXACT_SEARCH_MAX_CHUNKS.
 EXACT_SEARCH_MAX_CHUNKS = 20_000
 EXACT_SEARCH_MAX_CHUNKS_ENV = "EAP_KB_EXACT_SEARCH_MAX_CHUNKS"
 MAX_SEARCH_TOP_K = 200
@@ -313,7 +315,7 @@ class KbChunkModel(Base):
 
 
 def exact_search_max_chunks() -> int:
-    """EAP_KB_EXACT_SEARCH_MAX_CHUNKS (default EXACT_SEARCH_MAX_CHUNKS; 0 turns the fallback off)."""
+    """EAP_KB_EXACT_SEARCH_MAX_CHUNKS (default EXACT_SEARCH_MAX_CHUNKS; 0 turns exact search off)."""
     return platform_settings.get(EXACT_SEARCH_MAX_CHUNKS_ENV)
 
 
@@ -2614,30 +2616,44 @@ class KnowledgeStore:
     # ------------------------------------------------------------------ retrieval (RM.11)
 
     @staticmethod
-    def _search_sql(dims: int, filter_clauses: Sequence[str], with_min_score: bool, exact: bool = False) -> str:
+    def _scope_sql(generations: int, conditions: Sequence[str] = ()) -> str:
+        """The WHERE of the chunks `c` a search reads: the tenant, the generations and `conditions`. Each of
+        the `generations` terms pairs a generation number (`:g0`, ...) with the knowledge bases it is
+        the active one of (`:kbs0`, ...). Constants, not a join on `knowledge_bases`: the planner
+        estimated that join at 1/200 of the rows and then preferred a scan and sort to the index."""
+        pairs = " OR ".join(
+            f"(c.generation = :g{i} AND c.kb_id = ANY(CAST(:kbs{i} AS uuid[])))" for i in range(generations)
+        )
+        return f"c.tenant_id = :t AND ({pairs})" + "".join(f" AND {c}" for c in conditions)
+
+    @staticmethod
+    def _search_sql(dims: int, searched: str, with_min_score: bool, exact: bool = False) -> str:
         # `dims` is one of HNSW_DIMENSIONS (checked), inlined so that the partial index predicate
-        # and the cast match the index definition exactly. `exact`: ORDER BY `distance + 0`, an
-        # expression no HNSW index matches, so the chunks are scanned (by the tenant/kb btree) and
-        # sorted by exact distance.
-        where = "".join(f" AND {c}" for c in filter_clauses)
-        order_open, order_close = ("(", ") + 0") if exact else ("", "")
-        cut = " WHERE hits.distance <= :max_distance" if with_min_score else ""
-        return (
-            "SELECT * FROM ("
-            " SELECT c.id, c.kb_id, c.document_id, d.document_key, d.title AS document_title, c.doc_version,"
+        # and the cast match the index definition exactly. `exact`: `OFFSET 0` keeps the planner from
+        # merging the two levels, so no HNSW index can give the order (the chunks are read by a btree
+        # or a scan) and each chunk's distance, with its stored vector, is computed once.
+        distance = f"(c.embedding::public.vector({dims})) OPERATOR(public.<=>) CAST(:q AS public.vector({dims}))"
+        chunks = (
+            "SELECT c.id, c.kb_id, c.document_id, d.document_key, d.title AS document_title, c.doc_version,"
             " c.generation, c.ordinal, c.title, c.heading_path, c.anchor_url, c.content, c.metadata, c.kind, c.image,"
-            f" (c.embedding::public.vector({dims})) OPERATOR(public.<=>) CAST(:q AS public.vector({dims})) AS distance"
+            f" {distance} AS distance"
             " FROM kb_chunks c"
-            " JOIN knowledge_bases kb ON kb.tenant_id = c.tenant_id AND kb.id = c.kb_id"
-            " AND kb.active_generation = c.generation"
             " JOIN kb_documents d ON d.tenant_id = c.tenant_id AND d.id = c.document_id"
             " AND d.active_version = c.doc_version"
-            f" WHERE c.tenant_id = :t AND c.kb_id = ANY(CAST(:kb_ids AS uuid[])) AND c.dimensions = {dims}"
-            f" AND kb.tenant_id = :t AND kb.embedding_model = :model AND kb.dimensions = {dims}{where}"
-            f" ORDER BY {order_open}(c.embedding::public.vector({dims})) OPERATOR(public.<=>) CAST(:q AS public.vector({dims})){order_close}"
-            " LIMIT :k"
-            f") hits{cut} ORDER BY hits.distance, hits.id"
+            f" WHERE {searched}"
         )
+        if exact:
+            nearest = f"SELECT * FROM ({chunks} OFFSET 0) scanned ORDER BY scanned.distance LIMIT :k"
+        else:
+            nearest = f"{chunks} ORDER BY {distance} LIMIT :k"
+        cut = " WHERE hits.distance <= :max_distance" if with_min_score else ""
+        return f"SELECT * FROM ({nearest}) hits{cut} ORDER BY hits.distance, hits.id"
+
+    @staticmethod
+    def _count_sql(searched: str) -> str:
+        """How many chunks `searched` holds, counted up to `:bound`. Every document version counts: an upper
+        bound of what the search can return."""
+        return f"SELECT count(*) FROM (SELECT 1 FROM kb_chunks c WHERE {searched} LIMIT :bound) found"
 
     def _prepare_search(
         self,
@@ -2650,10 +2666,11 @@ class KnowledgeStore:
         min_score: float | None,
         metadata_filter: Mapping[str, Any] | None,
         kind: str | None = None,
-    ) -> tuple[tuple[str, str, dict[str, Any]] | None, dict[str, str]]:
-        """((ANN SQL, exact SQL, params) with this transaction's HNSW settings applied, or None when
-        no knowledge base is eligible; the requested knowledge bases of the tenant under another
-        embedding model -> their model)."""
+    ) -> tuple[tuple[str, str, list[str], dict[str, Any]] | None, dict[str, str]]:
+        """((ANN SQL, exact SQL, count SQL, params) with this transaction's HNSW settings applied, or
+        None when no knowledge base is eligible; the requested knowledge bases of the tenant under
+        another embedding model -> their model). The count statements, cheapest first, decide between
+        the two queries (`_use_exact`)."""
         _require_tenant(tenant_id)
         dims = len(query_embedding)
         if dims not in HNSW_DIMENSIONS:
@@ -2668,7 +2685,7 @@ class KnowledgeStore:
         # The tenant's knowledge bases among the ids: another tenant's id simply matches nothing.
         kbs = session.execute(
             text(
-                "SELECT id, embedding_model, dimensions FROM knowledge_bases"
+                "SELECT id, embedding_model, dimensions, active_generation FROM knowledge_bases"
                 " WHERE tenant_id = :t AND id = ANY(CAST(:ids AS uuid[]))"
             ),
             {"t": tenant_id, "ids": ids},
@@ -2676,54 +2693,45 @@ class KnowledgeStore:
         for kb in kbs:
             if kb["embedding_model"] == embedding_model and kb["dimensions"] != dims:
                 raise EmbeddingDimensionMismatch(embedding_model, kb["dimensions"], dims)
-        eligible = [str(kb["id"]) for kb in kbs if kb["embedding_model"] == embedding_model]
+        eligible: dict[int, list[str]] = {}  # active generation -> knowledge bases
+        for kb in kbs:
+            if kb["embedding_model"] == embedding_model:
+                eligible.setdefault(kb["active_generation"], []).append(str(kb["id"]))
         moved = {str(kb["id"]): str(kb["embedding_model"]) for kb in kbs if kb["embedding_model"] != embedding_model}
         if not eligible:
             return None, moved
         clauses, params = _filter_clauses(metadata_filter)
         if kind is not None:  # one of the two constants: inlined, so the planner sees it
             clauses = [*clauses, f"c.kind = '{CHUNK_KIND_IMAGE if kind == CHUNK_KIND_IMAGE else CHUNK_KIND_TEXT}'"]
-        ef_search = min(HNSW_MAX_EF_SEARCH, max(MIN_EF_SEARCH, 4 * int(top_k)))
+        ef_search = min(HNSW_MAX_EF_SEARCH, max(KB_MIN_EF_SEARCH, 4 * int(top_k)))
         # SET LOCAL equivalents (bindable): reset when this transaction ends.
         session.execute(text("SELECT set_config('hnsw.ef_search', :v, true)"), {"v": str(ef_search)})
         session.execute(text("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)"))
         session.execute(
             text("SELECT set_config('hnsw.max_scan_tuples', :v, true)"), {"v": str(int(HNSW_MAX_SCAN_TUPLES))}
         )
-        params.update(
-            {
-                "t": tenant_id,
-                "kb_ids": eligible,
-                "model": embedding_model,
-                "q": vector_literal(query_embedding),
-                "k": int(top_k),
-            }
-        )
+        params.update({"t": tenant_id, "q": vector_literal(query_embedding), "k": int(top_k)})
+        for i, (generation, kb_ids) in enumerate(sorted(eligible.items())):
+            params[f"g{i}"], params[f"kbs{i}"] = generation, kb_ids
         if min_score is not None:
             params["max_distance"] = 1.0 - float(min_score)
         with_min = min_score is not None
-        return (
-            (self._search_sql(dims, clauses, with_min), self._search_sql(dims, clauses, with_min, exact=True), params),
-            moved,
-        )
+        searched = self._scope_sql(len(eligible), [f"c.dimensions = {dims}", *clauses])
+        # The first count reads the tenant/kb/generation index only. Only above the bound, and only when a
+        # filter or kind narrows the search, is it worth reading the rows to count what that leaves.
+        counts = [self._count_sql(self._scope_sql(len(eligible)))]
+        if clauses:
+            counts.append(self._count_sql(searched))
+        ann, exact = (self._search_sql(dims, searched, with_min, exact=e) for e in (False, True))
+        return (ann, exact, counts, params), moved
 
     @staticmethod
-    def _active_chunk_count(session, params: Mapping[str, Any], limit: int, kind: str | None = None) -> int:
-        """The embedded chunks of the eligible knowledge bases' active generations (every document
-        version: an upper bound), counted up to `limit + 1` only."""
-        chunk, kb = KbChunkModel, KnowledgeBaseModel
-        found = (
-            select(literal(1))
-            .select_from(chunk)
-            .join(kb, and_(kb.tenant_id == chunk.tenant_id, kb.id == chunk.kb_id,
-                           kb.active_generation == chunk.generation))
-            .where(chunk.tenant_id == params["t"], chunk.kb_id.in_(params["kb_ids"]), kb.tenant_id == params["t"],
-                   chunk.embedding.is_not(None))
+    def _use_exact(session, counts: Sequence[str], params: Mapping[str, Any]) -> bool:
+        """Whether the chunks the search can return number at most EXACT_SEARCH_MAX_CHUNKS."""
+        limit = exact_search_max_chunks()
+        return limit > 0 and any(
+            session.execute(text(count), {**params, "bound": limit + 1}).scalar_one() <= limit for count in counts
         )
-        if kind is not None:  # rendered into the statement, so the planner can match the partial index of a kind
-            found = found.where(chunk.kind == bindparam("kind", kind, literal_execute=True))
-        bounded = found.limit(int(limit) + 1).subquery()
-        return int(session.execute(select(func.count()).select_from(bounded)).scalar_one())
 
     def search(
         self,
@@ -2736,22 +2744,20 @@ class KnowledgeStore:
         min_score: float | None = None,
         metadata_filter: Mapping[str, Any] | None = None,
     ) -> list[SearchHit]:
-        """Nearest active chunks by cosine distance, one SQL query: `tenant_id` from trusted deps
-        (never a model argument), `kb_id = ANY(ids ∩ the tenant's knowledge bases embedded with
-        embedding_model)`, the active generation and document version only, the metadata filter
+        """Nearest active chunks by cosine distance: `tenant_id` from trusted deps (never a model
+        argument), `kb_id` among `ids ∩ the tenant's knowledge bases embedded with embedding_model`,
+        each at its own active generation, the active document version only, the metadata filter
         (`metadata @> …`: key = value, a list = any of), the dimension predicate and cast of the
         partial HNSW index, `ORDER BY distance LIMIT top_k`, then the `min_score` cut
-        (score = 1 - distance), re-sorted by exact distance. `hnsw.ef_search = max(40, 4 × top_k)`,
-        `hnsw.iterative_scan = relaxed_order` and `hnsw.max_scan_tuples = HNSW_MAX_SCAN_TUPLES` are
-        set for this transaction only.
+        (score = 1 - distance), re-sorted by exact distance.
 
-        Exact-search fallback: the HNSW index is shared by every tenant, so a small knowledge base
-        behind many nearer foreign rows can exhaust the scan with fewer than top_k rows, and chunks
-        behind many identical (or deleted, not yet vacuumed) vectors can be unreachable in the graph
-        at any scan limit. Then, when those knowledge bases' active chunks number at most
-        EXACT_SEARCH_MAX_CHUNKS (EAP_KB_EXACT_SEARCH_MAX_CHUNKS) and more than were returned, the
-        same query runs again, exactly (no index), in the same transaction. Larger knowledge bases
-        keep the ANN result.
+        Exact or approximate: when the chunks the search can return number at most
+        EXACT_SEARCH_MAX_CHUNKS (EAP_KB_EXACT_SEARCH_MAX_CHUNKS; 0 turns this off), they are scanned
+        and sorted exactly, without the index, so no result is missed. A small knowledge base does not
+        depend on the shared index this way, and neither does a filter that keeps few chunks of a large
+        one. Above the bound the HNSW index answers, which is approximate (it can miss some of the
+        nearest chunks): `hnsw.ef_search = max(100, 4 × top_k)`, `hnsw.iterative_scan = relaxed_order`
+        and `hnsw.max_scan_tuples = HNSW_MAX_SCAN_TUPLES`, set for this transaction only.
 
         Knowledge bases of another tenant, deleted ones, and ones under another embedding model
         give no rows (use existing_knowledge_base_ids for the "no longer exists" error). Raises
@@ -2797,7 +2803,7 @@ class KnowledgeStore:
             if prepared is None:
                 session.rollback()
                 return SearchResult([], moved)
-            rows = self._nearest(session, prepared, int(top_k), kind)
+            rows = self._nearest(session, prepared)
             image_rows: Sequence[Any] = []
             if with_images:
                 images, _ = self._prepare_search(
@@ -2805,7 +2811,7 @@ class KnowledgeStore:
                     CHUNK_KIND_IMAGE,
                 )
                 assert images is not None  # the same eligible knowledge bases as the text search
-                image_rows = self._nearest(session, images, int(images_top_k), CHUNK_KIND_IMAGE)
+                image_rows = self._nearest(session, images)
             session.commit()
         return SearchResult([_search_hit(r) for r in rows], moved, [_search_hit(r) for r in image_rows])
 
@@ -2823,17 +2829,11 @@ class KnowledgeStore:
             ).scalar()
         )
 
-    def _nearest(
-        self, session, prepared: tuple[str, str, dict[str, Any]], top_k: int, kind: str | None
-    ) -> Sequence[Any]:
-        """The ANN query, and the exact one when it under-fills a small set (see `search`)."""
-        sql, exact_sql, params = prepared
-        rows = session.execute(text(sql), params).mappings().all()
-        if len(rows) < top_k:
-            limit = exact_search_max_chunks()
-            if limit > 0 and len(rows) < self._active_chunk_count(session, params, limit, kind) <= limit:
-                rows = session.execute(text(exact_sql), params).mappings().all()
-        return rows
+    def _nearest(self, session, prepared: tuple[str, str, list[str], dict[str, Any]]) -> Sequence[Any]:
+        """The exact query for a small set, else the index query (see `search`)."""
+        ann_sql, exact_sql, counts, params = prepared
+        sql = exact_sql if self._use_exact(session, counts, params) else ann_sql
+        return session.execute(text(sql), params).mappings().all()
 
     def explain_search(
         self,
@@ -2846,12 +2846,12 @@ class KnowledgeStore:
         min_score: float | None = None,
         metadata_filter: Mapping[str, Any] | None = None,
         disable_seqscan: bool = True,
-        exact: bool = False,
+        exact: bool | None = None,
     ) -> str:
-        """EXPLAIN of exactly the SQL `search` runs (`exact`: its exact-search fallback), with the
-        same settings (diagnostics and tests: a small table makes the planner prefer a sequential
-        scan, hence `disable_seqscan`). Empty when the search would not query (no eligible
-        knowledge base)."""
+        """EXPLAIN of exactly the SQL `search` runs, with the same settings (`exact`: True or False for
+        one of its two queries whatever the size). Diagnostics and tests: a small table makes the planner
+        prefer a sequential scan, hence `disable_seqscan`. Empty when the search would not query (no
+        eligible knowledge base)."""
         with self.Session() as session:
             prepared, _moved = self._prepare_search(
                 session, tenant_id, knowledge_base_ids, query_embedding, embedding_model, top_k, min_score,
@@ -2860,7 +2860,9 @@ class KnowledgeStore:
             if prepared is None:
                 session.rollback()
                 return ""
-            ann_sql, exact_sql, params = prepared
+            ann_sql, exact_sql, counts, params = prepared
+            if exact is None:
+                exact = self._use_exact(session, counts, params)
             sql = exact_sql if exact else ann_sql
             if disable_seqscan:
                 session.execute(text("SET LOCAL enable_seqscan = off"))

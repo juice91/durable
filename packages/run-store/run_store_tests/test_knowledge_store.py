@@ -438,7 +438,8 @@ def test_search_uses_the_hnsw_index_of_its_dimension(isolated_store, tenant, dim
     store = isolated_store
     kb = make_kb(store, tenant, name=f"kb{dims}", model=model, dims=dims)
     ingest(store, tenant, kb, "a", ["one", "two"], hot=[1, 2], dims=dims)
-    plan = store.explain_search(tenant, [kb["id"]], vec(dims, 1), embedding_model=model, top_k=4)
+    # exact=False: two chunks are searched exactly; this is about the index query's shape.
+    plan = store.explain_search(tenant, [kb["id"]], vec(dims, 1), embedding_model=model, top_k=4, exact=False)
     assert f"ix_kb_chunks_embedding_{dims}" in plan, plan
     assert [h.ordinal for h in search(store, tenant, [kb["id"]], vec(dims, 1), embedding_model=model)] == [0, 1]
 

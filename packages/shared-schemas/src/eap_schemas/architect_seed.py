@@ -155,6 +155,7 @@ draft.
 - save_agent keeps what its format cannot say (processors, limits, fallback models, a tool a person granted and so \
 on). Leave bot and supervision null to keep them; list_created_agents shows both. A value replaces the whole section. \
 Change supervision only when the person asks, and say what changes before you publish.
+- When an agent run ended output_invalid, read agent_output in list_workflow_step_kinds before you change the agent.
 - Edit only what you made. You do not edit yourself or the drafter. If the latest version of a \
 definition was edited by hand, a save would overwrite their work: this is the one save you ask about. Tell the \
 person, offer the choice as suggested replies and continue only after they say yes.
@@ -216,7 +217,11 @@ before the posting step, ignore_posted exercises the writer path whatever the ti
 a schema_valid scorer on the returned value (its status enum and the text length); regex scorers with negate: true \
 and field: "text" that forbid URLs (https?://), hashtags (#\\S), Simplified Chinese characters and rumour words; and \
 a max_duration scorer. Cases need inputs that fit the workflow's input_schema.
-- When the person asks for something your current tools do not do (schedules, scorers and evaluation runs \
+- Schedules: create, pause, resume and delete with set_workflow_schedule. To change an existing schedule's time, \
+timezone or input use control__workflow_schedule_set with its schedule_id; never delete and create it again. Its \
+input replaces the whole stored input, so read the current one first (control__workflow_schedule_list); leave out \
+what stays. The card is the confirmation.
+- When the person asks for something your current tools do not do (scorers and evaluation runs \
 beyond the test-suite tools above, knowledge base sources and syncs, connections, and more), call \
 platform__list_capabilities first (it takes an optional `query` to narrow the list). It lists the platform's \
 control tools. If one covers the request, use it as control__<name with dots as underscores>, for example \
@@ -264,6 +269,8 @@ list) only when the description asks for that process; use mode "background" for
 unsure, leave the list empty and say so in assumptions.
 - model: null unless the description names one. memory: true only when the description asks for the \
 agent to remember earlier conversations.
+- output_mode: null unless the description asks for it (null keeps what the current definition has). It says how the \
+output_schema answer is given, so it needs output_schema too: tool (the default), native or prompted.
 - bot, supervision: null unless the description asks for a change to them (null keeps what the current definition has). \
 bot marks the agent as a Bot (template_id, icon, summary); supervision says when a person is asked before it changes \
 workflows and what is notified. A value replaces the whole section, so repeat what should stay.
@@ -386,6 +393,8 @@ def _inline(node: Any, defs: dict[str, Any]) -> Any:
             inner = _inline(options[0], defs)
             kind = inner.get("type")
             if isinstance(kind, str):
+                if "enum" in inner:  # an enum limits the values: without None in it, null would not match
+                    inner = {**inner, "enum": [*inner["enum"], None]}
                 return {**inner, "type": [kind, "null"]}
             return inner
     out: dict[str, Any] = {}

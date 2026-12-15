@@ -497,7 +497,8 @@ def _knobs() -> list[Setting]:
         _tuning("Agent runs", "EAP_MAX_HISTORY_BYTES", "int", 1_000_000, WORKER,
                 "Conversation history given to a turn; the oldest whole turns are left out beyond it.", minimum=0),
         _tuning("Knowledge bases", "EAP_KB_EXACT_SEARCH_MAX_CHUNKS", "int", 20_000, BOTH,
-                "Largest knowledge base searched exactly when the index returns too little (0 turns this off).",
+                "A knowledge search that can return at most this many chunks is exact; above it the vector index "
+                "answers, which is approximate (0 turns exact search off).",
                 minimum=0),
         _tuning("MCP servers", "EAP_MCP_IDLE_MINUTES", "int", 30, BOTH,
                 "A managed server unused this long is stopped. The API reports it to Studio, so set it for both processes.",

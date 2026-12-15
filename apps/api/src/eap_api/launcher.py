@@ -23,6 +23,7 @@ from eap_observability import dbos_trace_attributes
 from eap_api.ports import RunLauncher  # noqa: F401 - re-exported: the Protocol lives in eap_api.ports
 from eap_run_store.approvals import tool_approval_topic
 from eap_run_store.pools import pool_size_from_env
+from eap_schemas.agent_run import AgentRunArgs
 from eap_schemas.knowledge import kb_ingest_partition_key
 from eap_schemas.run_queue import RUN_QUEUE_NAME, run_queue_target
 
@@ -144,7 +145,11 @@ class DBOSRunLauncher:
         traceparent: str | None = None,
     ) -> None:
         options = self._options(WORKFLOW_NAME, run_id, traceparent, tenant_id=tenant_id)
-        self._get_client().enqueue(options, str(run_id), tenant_id, str(agent_id), version, spec_json, input_text)
+        args = AgentRunArgs(
+            run_id=str(run_id), tenant_id=tenant_id, agent_id=str(agent_id), version=version,
+            spec_json=spec_json, input_text=input_text,
+        )
+        self._get_client().enqueue(options, *args.positional())
 
     def launch_tool(
         self,

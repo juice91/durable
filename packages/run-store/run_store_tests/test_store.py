@@ -39,7 +39,7 @@ def event_log(engine):
 @pytest.fixture
 def side_effect_store(engine, test_tenant):
     """Create a PostgresSideEffectStore for testing."""
-    return PostgresSideEffectStore(engine, test_tenant)
+    return PostgresSideEffectStore(engine, test_tenant, run_id=None)
 
 
 # ============ RunStore Tests ============
@@ -592,8 +592,8 @@ def test_side_effect_different_tenants_independent(event_log, engine, run_store)
     tenant2 = f"test_tenant_{uuid4().hex[:8]}"
     key = "shared_key"
     
-    store1 = PostgresSideEffectStore(engine, tenant1)
-    store2 = PostgresSideEffectStore(engine, tenant2)
+    store1 = PostgresSideEffectStore(engine, tenant1, run_id=None)
+    store2 = PostgresSideEffectStore(engine, tenant2, run_id=None)
     
     state1, _ = store1.reserve(key)
     state2, _ = store2.reserve(key)

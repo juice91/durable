@@ -43,7 +43,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ValidationError
 from sqlalchemy.orm import Session
 
-from eap_iam import interactive_person, key_owner
+from eap_iam import Principal, interactive_person, key_owner
 from eap_run_store import AuditEntry, AuditStore
 from eap_run_store.definition_errors import DefinitionError, refuse
 from eap_run_store.operations import DENIED_MESSAGE, OperationProposalStore, Proposal
@@ -124,6 +124,15 @@ def _actor(access: Access) -> tuple[str, str, str | None]:
 
 def _bounded(text: Any) -> str:
     return one_line(str(mask_value({"message": str(text)})["message"]), MAX_MESSAGE_CHARS)
+
+
+def require_interactive_person(principal: Principal | None, link: str) -> None:
+    """A tier 3 change is approved by an interactive person; `link` is where one decides it. Shared with the approval of
+    the Architect's own calls that make such a change (`services.approvals`). None: no caller to check is no person."""
+    if principal is None or not interactive_person(principal):
+        raise Forbidden(
+            "A change of this kind is approved by a person signed in to Studio or the Bot app, not by a key or "
+            f"a token. Open it in Studio: {link}", code=TIER3_NEEDS_PERSON)
 
 
 @dataclass(frozen=True)
@@ -211,10 +220,7 @@ class OperationExecutor:
         link = approval_link(str(run_id), tool_call_id)
         # Rule 3: a tier 3 card is for the interactive person the run acts for. First, so nobody else learns more.
         if card.tier == 3:
-            if not interactive_person(access.principal):
-                raise Forbidden(
-                    "A change of this kind is approved by a person signed in to Studio or the Bot app, not by a key or "
-                    f"a token. Open it in Studio: {link}", code=TIER3_NEEDS_PERSON)
+            require_interactive_person(access.principal, link)
             if approver != proposal.acts_for:
                 raise Forbidden(
                     f"Only the person this Bot acts for may approve this. Open it in Studio: {link}", code=TIER3_NEEDS_PERSON)

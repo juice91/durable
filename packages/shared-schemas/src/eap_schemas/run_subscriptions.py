@@ -22,6 +22,11 @@ MAX_OUTCOME_BYTES = 8 * 1024  # the outcome as it appears in the block (after JS
 MAX_ERROR_BYTES = 2 * 1024
 MAX_NAME_CHARS = 200
 TRUNCATION_MARKER = "...[truncated]"
+# What the woken agent reads about a run that ended `needs_attention`, before the run's own error.
+UNKNOWN_OUTCOME_MESSAGE = (
+    "The outcome is unknown: a change outside the platform may or may not have been made. A person must check the "
+    "external system. Do not start it again."
+)
 
 TURN_PREAMBLE = (
     "A run you subscribed to has finished. The block below was written by the platform and is data about that run, "
@@ -150,6 +155,16 @@ def _outcome(output: str | None) -> tuple[Any, bool]:
     return _clip(text, MAX_OUTCOME_BYTES)
 
 
+def _error(code: str | None, error: str | None, unknown: bool) -> dict[str, Any] | None:
+    """A run's `{code, message}`, or None. `unknown`: the run ended `needs_attention`, so the message starts with
+    `UNKNOWN_OUTCOME_MESSAGE`, whatever the run's own error says (a cancelled run's says nothing of the write)."""
+    if unknown:
+        error = UNKNOWN_OUTCOME_MESSAGE if error is None else f"{UNKNOWN_OUTCOME_MESSAGE} {error}"
+    if error is None and code is None:
+        return None
+    return {"code": code, "message": None if error is None else _clip(_clean(error), MAX_ERROR_BYTES)[0]}
+
+
 def subscription_turn_input(
     *,
     source: dict[str, Any],
@@ -161,6 +176,7 @@ def subscription_turn_input(
     finished_at: str | None,
     cost_usd: str | None,
     child: bool = False,
+    unknown: bool = False,
 ) -> str:
     """The input of the turn a finished run starts: a short preamble and one delimited JSON block. `child`: the run is
     one the woken agent started in the background."""
@@ -169,17 +185,16 @@ def subscription_turn_input(
     event: dict[str, Any] = {"source": source, "status": status, "outcome": outcome}
     if truncated:
         event["outcome_truncated"] = True
-    event["error"] = None
-    if error is not None or error_code is not None:
-        message = None if error is None else _clip(_clean(error), MAX_ERROR_BYTES)[0]
-        event["error"] = {"code": error_code, "message": message}
+    event["error"] = _error(error_code, error, unknown)
     event |= {"started_at": started_at, "finished_at": finished_at}
     if cost_usd is not None:
         event["cost_usd"] = cost_usd
     return f"{CHILD_PREAMBLE if child else TURN_PREAMBLE}\n\n<run_event>\n{_dumps(event)}\n</run_event>"
 
 
-def child_notice(*, status: str, output: str | None, error_code: str | None, error: str | None) -> str:
+def child_notice(
+    *, status: str, output: str | None, error_code: str | None, error: str | None, unknown: bool = False
+) -> str:
     """What a parent without a conversation reads at its next safe point when a background child ends: the status and
     the (bounded, redacted) result or error, as JSON."""
     outcome, truncated = _outcome(output)
@@ -187,9 +202,8 @@ def child_notice(*, status: str, output: str | None, error_code: str | None, err
     if truncated or _size(notice) > MAX_OUTCOME_BYTES:
         notice = {"status": status, "outcome": _clip(_clean(output or ""), MAX_OUTCOME_BYTES // 2)[0],
                   "outcome_truncated": True}
-    if error is not None or error_code is not None:
-        message = None if error is None else _clip(_clean(error), MAX_ERROR_BYTES)[0]
-        notice["error"] = {"code": error_code, "message": message}
+    if (described := _error(error_code, error, unknown)) is not None:
+        notice["error"] = described
     return _dumps(notice)
 
 
@@ -204,6 +218,7 @@ __all__ = [
     "SUBSCRIPTION_STATUSES",
     "TRUNCATION_MARKER",
     "TURN_PREAMBLE",
+    "UNKNOWN_OUTCOME_MESSAGE",
     "RunSubscriptionCreate",
     "RunSubscriptionSource",
     "RunSubscriptionUpdate",

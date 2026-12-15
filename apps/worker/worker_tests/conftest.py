@@ -17,6 +17,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.schema import DropSchema
 
+from eap_schemas.agent_run import AgentRunArgs
 from eap_schemas.run_queue import run_queue_target
 
 APP_DB_URL = os.environ.get(
@@ -216,12 +217,10 @@ def enqueue_run(client, run_store, *, tenant_id: str, spec: dict[str, Any], inpu
             "workflow_id": str(run_id),
             "app_version": app_version,
         },
-        str(run_id),
-        tenant_id,
-        str(agent_id),
-        version,
-        json.dumps(spec),
-        input_text,
+        *AgentRunArgs(
+            run_id=str(run_id), tenant_id=tenant_id, agent_id=str(agent_id), version=version,
+            spec_json=json.dumps(spec), input_text=input_text,
+        ).positional(),
     )
     return run_id
 

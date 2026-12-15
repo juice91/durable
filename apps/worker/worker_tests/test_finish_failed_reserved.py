@@ -14,7 +14,7 @@ def _failed_run(rt, tenant, *, reserved: bool) -> str:
     rt.run_store.create_run(tenant, uuid.uuid4(), 1, "hi", run_id)
     rt.run_store.mark_running(tenant, run_id)
     if reserved:
-        PostgresSideEffectStore(rt.engine, tenant).reserve(f"{run_id}:tool")
+        PostgresSideEffectStore(rt.engine, tenant, run_id=None).reserve(f"{run_id}:tool")
     rt.event_log.append(tenant, run_id, END_EVENT_KEY, "run_failed", {"status": "failed", "error": "E: boom"})
     return str(run_id)
 

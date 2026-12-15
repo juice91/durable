@@ -457,7 +457,7 @@ def test_index_is_used_with_filters_and_several_knowledge_bases(isolated_store, 
         ingest(store, tenant, b, "y", ["two"], hot=[2], dims=dims, metadata={"lang": "de"})
         plan = store.explain_search(
             tenant, [a["id"], b["id"]], vec(dims, 1), embedding_model=model, top_k=5,
-            metadata_filter={"lang": ["en", "de"]}, min_score=0.0,
+            metadata_filter={"lang": ["en", "de"]}, min_score=0.0, exact=False,  # two chunks: exact otherwise
         )
         assert f"ix_kb_chunks_embedding_{dims}" in plan, plan
         hits = search(store, tenant, [a["id"], b["id"]], vec(dims, 1), embedding_model=model)

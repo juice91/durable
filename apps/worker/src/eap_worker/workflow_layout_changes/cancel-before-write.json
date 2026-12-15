@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "A new side-effect key is refused for a cancelled or ended run. No step, event key or recorded value of an earlier run changes: the new error type cannot be in any recorded history, a key already reserved or completed is answered as before, and the refusal only happens inside a step that had no record yet."
+}

@@ -124,6 +124,7 @@ import random
 import sys
 from array import array
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
@@ -458,6 +459,44 @@ def _scope(mode: str, document_id: str | None, doc_version: int | None) -> dict[
 # --------------------------------------------------------------------------- steps
 
 
+@dataclass(frozen=True, kw_only=True)
+class IngestRunCtx:
+    """What every step of one ingest run addresses: the run, the tenant, the knowledge base and the scope
+    (one document version in `ingest` mode, the whole generation in `reindex` mode). A plain value built
+    inside a step or workflow code from arguments that are already recorded; it is never a workflow or
+    child-workflow argument."""
+
+    run_id: str
+    tenant_id: str
+    kb_id: str
+    mode: str
+    document_id: str | None = None
+    doc_version: int | None = None
+
+    @property
+    def scope(self) -> dict[str, Any]:
+        """The store's scope keyword arguments (`_scope`)."""
+        return _scope(self.mode, self.document_id, self.doc_version)
+
+
+@dataclass(frozen=True, kw_only=True)
+class EmbedBatchCtx(IngestRunCtx):
+    """One embedding batch: the run's scope plus the generation and model it embeds for and the batch's
+    identity (`index` names its request key; `embedded_before` and `total` are the counts the workflow
+    took from the previous step outputs, so no step recounts the scope)."""
+
+    generation: int
+    embedding_model: str
+    index: int
+    embedded_before: int
+    total: int
+
+    @property
+    def key(self) -> str:
+        """The batch's event and request key (`embed:batch:{index}`)."""
+        return batch_request_key(self.index)
+
+
 @DBOS.step(name="eap.start_ingest")
 async def start_ingest_step(run_id: str, tenant_id: str, kb_id: str, input_json: str) -> dict[str, Any]:
     """Returns {"traceparent", "outcome": ok | missing | superseded | already_active, "reason"?,
@@ -611,8 +650,7 @@ EMPTY_REASON = "no_extractable_text"
 
 
 def _finish_empty(
-    run_id: str, tenant_id: str, kb_id: str, document_id: str, doc_version: int, extractor: str,
-    base: dict[str, Any], key: str, limit: int, result: Any = None,
+    ctx: IngestRunCtx, *, extractor: str, base: dict[str, Any], key: str, limit: int, result: Any = None,
 ) -> dict[str, Any]:
     """kb_extract_chunk's outcome for a version with no extractable text, on a document with no
     active chunks: the `extracted` event (counts only, `empty_reason`), no rows, and the usual "ok"
@@ -633,9 +671,9 @@ def _finish_empty(
         warnings=(len(document.warnings) or None) if document is not None else None,
         empty_reason=EMPTY_REASON,
     ).model_dump(mode="json")
-    rt.event_log.append(tenant_id, UUID(str(run_id)), key, "extracted", data)
+    rt.event_log.append(ctx.tenant_id, UUID(str(ctx.run_id)), key, "extracted", data)
     progress = store.embedding_progress(
-        tenant_id, kb_id, base["generation"], document_id=document_id, doc_version=doc_version
+        ctx.tenant_id, ctx.kb_id, base["generation"], document_id=ctx.document_id, doc_version=ctx.doc_version
     )
     return {
         **base,
@@ -731,6 +769,9 @@ async def kb_extract_chunk_step(
 
     from eap_worker import extract_sandbox
 
+    ingest_ctx = IngestRunCtx(
+        run_id=run_id, tenant_id=tenant_id, kb_id=kb_id, mode="ingest", document_id=document_id, doc_version=doc_version
+    )
     rt = get_runtime()
     store = _store()
     limit = max_ingest_tokens()
@@ -787,8 +828,9 @@ async def kb_extract_chunk_step(
         except ExtractionFailed as exc:
             log.info("kb_ingest run %s extraction failed: %s", run_id, exc.code)
             if exc.code == EMPTY_REASON and may_be_empty:
-                return await asyncio.to_thread(_finish_empty, run_id, tenant_id, kb_id, document_id, doc_version,
-                                               extractor, base, key, limit)
+                return await asyncio.to_thread(
+                    _finish_empty, ingest_ctx, extractor=extractor, base=base, key=key, limit=limit
+                )
             return _extraction_failure(exc)
         del source, doc
         crash_point("kb_extract_sandbox")
@@ -800,8 +842,9 @@ async def kb_extract_chunk_step(
             if may_be_empty:
                 # A toctree- or include-only rst page, an empty YAML file: ready with 0 chunks, the
                 # `extracted` event saying why. Not a failure.
-                return await asyncio.to_thread(_finish_empty, run_id, tenant_id, kb_id, document_id, doc_version,
-                                               extractor, base, key, limit, result)
+                return await asyncio.to_thread(
+                    _finish_empty, ingest_ctx, extractor=extractor, base=base, key=key, limit=limit, result=result
+                )
             # Fail closed: never switch to an empty version (that would delete the active one's chunks).
             return _extraction_failure(ExtractionFailed(EMPTY_REASON))
         event_data = _extracted_event_data(extractor, result, chunks)
@@ -1006,42 +1049,44 @@ def _gone_outcome(exc: BaseException, mode: str) -> dict[str, Any]:
     return {"status": "stale"}  # the active generation switched under an ingest: chunk again
 
 
-def _recorded_batch(rt: Any, tenant_id: str, run_id: str, key: str, mode: str, embedding_model: str,
-                    embedded_before: int, total: int) -> dict[str, Any] | None:
+def _recorded_batch(rt: Any, ctx: EmbedBatchCtx) -> dict[str, Any] | None:
     """The outcome a committed batch recorded (its event), or None. Committed before a crash (after
     the commit, before the checkpoint): no provider call, nothing written twice."""
-    done = rt.event_log.get_event(tenant_id, run_id, key)
+    done = rt.event_log.get_event(ctx.tenant_id, ctx.run_id, ctx.key)
     if done is not None and done.type == _embeddings.EMBEDDING_EVENT_TYPE:
         # The batch was embedded and paid for, but the store refused the vectors: replay the refusal.
-        return refusal_outcome(str(done.data.get("refused", "")), mode, embedding_model, embedded_before, total)
+        return refusal_outcome(
+            str(done.data.get("refused", "")), ctx.mode, ctx.embedding_model, ctx.embedded_before, ctx.total
+        )
     if done is not None:
         d = done.data
         return {
-            "status": "embedded", "embedded": int(d.get("embedded", embedded_before)),
-            "total": int(d.get("total", total)), "written": int(d.get("written", 0)),
+            "status": "embedded", "embedded": int(d.get("embedded", ctx.embedded_before)),
+            "total": int(d.get("total", ctx.total)), "written": int(d.get("written", 0)),
             "filled": int(d.get("filled", 0)), "tokens": int(d.get("approx_tokens", 0)), "replayed": True,
         }
     return None
 
 
-def _prepare_batch(
-    rt: Any, store: KnowledgeStore, *, run_id: str, tenant_id: str, kb_id: str, mode: str, generation: int,
-    embedding_model: str, key: str, embedded_before: int, total: int, scope: dict[str, Any],
-) -> dict[str, Any]:
+def _prepare_batch(rt: Any, store: KnowledgeStore, ctx: EmbedBatchCtx) -> dict[str, Any]:
     """Select the batch and fill it from the cache. {"status": "pending", "batch", "filled"} or a
     final outcome (replayed, done, stale, cancelled)."""
-    recorded = _recorded_batch(rt, tenant_id, run_id, key, mode, embedding_model, embedded_before, total)
+    recorded = _recorded_batch(rt, ctx)
     if recorded is not None:
         return recorded
     try:
         batch = store.next_unembedded_batch(
-            tenant_id, kb_id, generation, **scope, max_chunks=_batch_chunks(), max_tokens=DEFAULT_BATCH_TOKENS
+            ctx.tenant_id, ctx.kb_id, ctx.generation, **ctx.scope,
+            max_chunks=_batch_chunks(), max_tokens=DEFAULT_BATCH_TOKENS,
         )
         if not batch:
-            return {"status": "done", "embedded": embedded_before, "total": total, "written": 0, "filled": 0, "tokens": 0}
-        filled = store.fill_cached_embeddings(tenant_id, kb_id, generation, [c.id for c in batch])
+            return {
+                "status": "done", "embedded": ctx.embedded_before, "total": ctx.total,
+                "written": 0, "filled": 0, "tokens": 0,
+            }
+        filled = store.fill_cached_embeddings(ctx.tenant_id, ctx.kb_id, ctx.generation, [c.id for c in batch])
     except (KnowledgeBaseNotFound, GenerationNotWritable) as exc:
-        return _gone_outcome(exc, mode)
+        return _gone_outcome(exc, ctx.mode)
     return {"status": "pending", "batch": [c for c in batch if c.id not in filled], "filled": len(filled)}
 
 
@@ -1108,53 +1153,51 @@ async def _call_provider(
 
 
 def _record_refusal(
-    rt: Any, *, run_id: str, tenant_id: str, mode: str, embedding_model: str, index: int,
-    event_data: dict[str, Any], usage: dict[str, Any], reason: str, embedded: int, total: int,
+    rt: Any, ctx: EmbedBatchCtx, *, event_data: dict[str, Any], usage: dict[str, Any], reason: str, embedded: int,
 ) -> dict[str, Any]:
     """The provider call was made (and is charged) but its vectors are not stored: record its usage
     as an `embedding` event under the batch's key, `{phase: refused, refused: <reason>}`, with its
     run_model_requests row in ONE transaction (first write wins, so a re-execution never records it
     twice). The event also makes a re-execution replay this refusal without another provider call."""
-    key = batch_request_key(index)
     rt.event_log.append(
-        tenant_id, UUID(str(run_id)), key, _embeddings.EMBEDDING_EVENT_TYPE,
-        {**event_data, "phase": "refused", "batch": index, "refused": reason}, usage=usage,
+        ctx.tenant_id, UUID(str(ctx.run_id)), ctx.key, _embeddings.EMBEDDING_EVENT_TYPE,
+        {**event_data, "phase": "refused", "batch": ctx.index, "refused": reason}, usage=usage,
     )
-    return refusal_outcome(reason, mode, embedding_model, embedded, total)
+    return refusal_outcome(reason, ctx.mode, ctx.embedding_model, embedded, ctx.total)
 
 
 def _drop_images(
-    store: KnowledgeStore, *, tenant_id: str, kb_id: str, generation: int, batch: list[Any],
-    failure: dict[str, Any], embedded: int, total: int, run_id: str,
+    store: KnowledgeStore, ctx: EmbedBatchCtx, *, batch: list[Any], failure: dict[str, Any],
 ) -> dict[str, Any]:
     """An image batch the provider did not embed, in an ingest: the batch's document goes on with its
     text alone. {"status": "images_dropped", "embedded", "total", "warning"}."""
     document_id, version = batch[0].document_id, batch[0].doc_version
     try:
-        store.drop_image_chunks(tenant_id, document_id, version, generation)
+        store.drop_image_chunks(ctx.tenant_id, document_id, version, ctx.generation)
     except (DocumentNotFound, KnowledgeBaseNotFound, GenerationNotWritable) as exc:
         return _gone_outcome(exc, "ingest")
-    progress = store.embedding_progress(tenant_id, kb_id, generation, document_id=document_id, doc_version=version)
-    log.warning("kb_ingest run %s: images dropped, their embedding failed (%s)", run_id, failure["code"])
+    progress = store.embedding_progress(
+        ctx.tenant_id, ctx.kb_id, ctx.generation, document_id=document_id, doc_version=version
+    )
+    log.warning("kb_ingest run %s: images dropped, their embedding failed (%s)", ctx.run_id, failure["code"])
     return {
         "status": "images_dropped", "embedded": progress.embedded, "total": progress.total, "warning": failure["code"],
     }
 
 
 def _write_batch(
-    rt: Any, store: KnowledgeStore, *, run_id: str, tenant_id: str, kb_id: str, mode: str, generation: int,
-    embedding_model: str, index: int, embedded_before: int, total: int, vectors: dict[str, Any], filled: int,
-    tokens: int, event_data: dict[str, Any], usage: dict[str, Any], requests: int,
+    rt: Any, store: KnowledgeStore, ctx: EmbedBatchCtx, *, vectors: dict[str, Any], filled: int, tokens: int,
+    event_data: dict[str, Any], usage: dict[str, Any], requests: int,
 ) -> dict[str, Any]:
     """ONE transaction: the vectors, the usage row and the batch's `ingest_progress` event
     (write_embeddings); or, when the store refuses the vectors, the usage with an `embedding`
     refusal event. Database errors propagate (the step's DBOS retry)."""
-    key = batch_request_key(index)
-    expected = embedded_before + filled + len(vectors)
+    mode, total = ctx.mode, ctx.total
+    expected = ctx.embedded_before + filled + len(vectors)
     data = {
         **event_data,
         "phase": "embedding",
-        "batch": index,
+        "batch": ctx.index,
         "chunks": len(vectors),
         "filled": filled,
         "written": len(vectors),
@@ -1165,14 +1208,14 @@ def _write_batch(
     }
 
     def refused(reason: str) -> dict[str, Any]:
-        return _record_refusal(rt, run_id=run_id, tenant_id=tenant_id, mode=mode, embedding_model=embedding_model,
-                               index=index, event_data=event_data, usage=usage, reason=reason,
-                               embedded=embedded_before + filled, total=total)
+        return _record_refusal(
+            rt, ctx, event_data=event_data, usage=usage, reason=reason, embedded=ctx.embedded_before + filled
+        )
 
     try:
         result = store.write_embeddings(
-            tenant_id, kb_id, generation, vectors, embedding_model=embedding_model, run_id=run_id,
-            event_key=key, event_type=INGEST_PROGRESS, event_data=data, usage=usage,
+            ctx.tenant_id, ctx.kb_id, ctx.generation, vectors, embedding_model=ctx.embedding_model,
+            run_id=ctx.run_id, event_key=ctx.key, event_type=INGEST_PROGRESS, event_data=data, usage=usage,
         )
     except KnowledgeBaseNotFound:
         return refused("knowledge_base_deleted")
@@ -1183,25 +1226,13 @@ def _write_batch(
     except EmbeddingDimensionMismatch:
         return refused("embedding_dimension_mismatch")
     return {
-        "status": "embedded", "embedded": embedded_before + filled + result.written, "total": total,
+        "status": "embedded", "embedded": ctx.embedded_before + filled + result.written, "total": total,
         "written": result.written, "filled": filled, "tokens": tokens, "requests": requests,
     }
 
 
 @DBOS.step(name="eap.kb_embed_batch", should_retry=_transient, **STEP_RETRY)
-async def kb_embed_batch_step(
-    run_id: str,
-    tenant_id: str,
-    kb_id: str,
-    mode: str,
-    generation: int,
-    embedding_model: str,
-    index: int,
-    embedded_before: int,
-    total: int,
-    document_id: str | None = None,
-    doc_version: int | None = None,
-) -> dict[str, Any]:
+async def kb_embed_batch_step(ctx: EmbedBatchCtx) -> dict[str, Any]:
     """Embed the next batch of the scope (one document version, or the whole reindex generation).
     Used by runs enqueued WITHOUT `embed_split` (before P1.C5); new runs use eap.kb_embed_call and
     eap.kb_embed_write, so a database retry of the write never calls the provider again.
@@ -1220,45 +1251,32 @@ async def kb_embed_batch_step(
     distinct text once), which the workflow adds to the run's spent budget."""
     rt = get_runtime()
     store = _store()
-    key = batch_request_key(index)
-    scope = _scope(mode, document_id, doc_version)
-    prepared = await asyncio.to_thread(
-        lambda: _prepare_batch(
-            rt, store, run_id=run_id, tenant_id=tenant_id, kb_id=kb_id, mode=mode, generation=generation,
-            embedding_model=embedding_model, key=key, embedded_before=embedded_before, total=total, scope=scope,
-        )
-    )
+    key = ctx.key
+    prepared = await asyncio.to_thread(lambda: _prepare_batch(rt, store, ctx))
     if prepared["status"] != "pending":
         return prepared
     batch, filled = prepared["batch"], prepared["filled"]
     if not batch:  # all from the cache: nothing to embed, no event, no usage
         return {
-            "status": "embedded", "embedded": embedded_before + filled, "total": total,
+            "status": "embedded", "embedded": ctx.embedded_before + filled, "total": ctx.total,
             "written": 0, "filled": filled, "tokens": 0,
         }
     texts, slot, tokens = _batch_texts(batch)
     images = batch[0].kind == CHUNK_KIND_IMAGE
     call, failure = await _call_provider(
-        rt, run_id=run_id, tenant_id=tenant_id, key=key, embedding_model=embedding_model, texts=texts,
-        images_of=kb_id if images else None,
+        rt, run_id=ctx.run_id, tenant_id=ctx.tenant_id, key=key, embedding_model=ctx.embedding_model, texts=texts,
+        images_of=ctx.kb_id if images else None,
     )
     if failure is not None:
-        if images and mode == "ingest":
-            return await asyncio.to_thread(
-                lambda: _drop_images(
-                    store, tenant_id=tenant_id, kb_id=kb_id, generation=generation, batch=batch, failure=failure,
-                    embedded=embedded_before + filled, total=total, run_id=run_id,
-                )
-            )
-        return {**failure, "embedded": embedded_before + filled, "total": total}
+        if images and ctx.mode == "ingest":
+            return await asyncio.to_thread(lambda: _drop_images(store, ctx, batch=batch, failure=failure))
+        return {**failure, "embedded": ctx.embedded_before + filled, "total": ctx.total}
     crash_point("kb_batch_before_commit", event_key=key)
     vectors = {c.id: call.vectors[slot[c.embed_text_hash]] for c in batch}
     result = await asyncio.to_thread(
         lambda: _write_batch(
-            rt, store, run_id=run_id, tenant_id=tenant_id, kb_id=kb_id, mode=mode, generation=generation,
-            embedding_model=embedding_model, index=index, embedded_before=embedded_before, total=total,
-            vectors=vectors, filled=filled, tokens=tokens, event_data=call.event_data, usage=call.usage,
-            requests=call.requests,
+            rt, store, ctx, vectors=vectors, filled=filled, tokens=tokens, event_data=call.event_data,
+            usage=call.usage, requests=call.requests,
         )
     )
     if result["status"] == "embedded":
@@ -1298,19 +1316,7 @@ def unpack_vectors(blob: bytes, dims: int) -> list[list[float]]:
 
 
 @DBOS.step(name="eap.kb_embed_call", should_retry=_transient, **STEP_RETRY)
-async def kb_embed_call_step(
-    run_id: str,
-    tenant_id: str,
-    kb_id: str,
-    mode: str,
-    generation: int,
-    embedding_model: str,
-    index: int,
-    embedded_before: int,
-    total: int,
-    document_id: str | None = None,
-    doc_version: int | None = None,
-) -> dict[str, Any]:
+async def kb_embed_call_step(ctx: EmbedBatchCtx) -> dict[str, Any]:
     """The first half of a batch (runs with `embed_split`): select it, fill it from the cache, and
     make the ONE provider call (retrying retryable provider errors itself, like eap.kb_embed_batch).
     Database work happens only before the call, so a DBOS retry of this step (40P01, 40001, a lost
@@ -1322,37 +1328,26 @@ async def kb_embed_call_step(
     "tokens"}, which the workflow hands to eap.kb_embed_write. No chunk text."""
     rt = get_runtime()
     store = _store()
-    key = batch_request_key(index)
-    scope = _scope(mode, document_id, doc_version)
-    prepared = await asyncio.to_thread(
-        lambda: _prepare_batch(
-            rt, store, run_id=run_id, tenant_id=tenant_id, kb_id=kb_id, mode=mode, generation=generation,
-            embedding_model=embedding_model, key=key, embedded_before=embedded_before, total=total, scope=scope,
-        )
-    )
+    key = ctx.key
+    prepared = await asyncio.to_thread(lambda: _prepare_batch(rt, store, ctx))
     if prepared["status"] != "pending":
         return prepared
     batch, filled = prepared["batch"], prepared["filled"]
     if not batch:  # all from the cache: nothing to embed, no event, no usage
         return {
-            "status": "embedded", "embedded": embedded_before + filled, "total": total,
+            "status": "embedded", "embedded": ctx.embedded_before + filled, "total": ctx.total,
             "written": 0, "filled": filled, "tokens": 0,
         }
     texts, slot, tokens = _batch_texts(batch)
     images = batch[0].kind == CHUNK_KIND_IMAGE
     call, failure = await _call_provider(
-        rt, run_id=run_id, tenant_id=tenant_id, key=key, embedding_model=embedding_model, texts=texts,
-        images_of=kb_id if images else None,
+        rt, run_id=ctx.run_id, tenant_id=ctx.tenant_id, key=key, embedding_model=ctx.embedding_model, texts=texts,
+        images_of=ctx.kb_id if images else None,
     )
     if failure is not None:
-        if images and mode == "ingest":
-            return await asyncio.to_thread(
-                lambda: _drop_images(
-                    store, tenant_id=tenant_id, kb_id=kb_id, generation=generation, batch=batch, failure=failure,
-                    embedded=embedded_before + filled, total=total, run_id=run_id,
-                )
-            )
-        return {**failure, "embedded": embedded_before + filled, "total": total}
+        if images and ctx.mode == "ingest":
+            return await asyncio.to_thread(lambda: _drop_images(store, ctx, batch=batch, failure=failure))
+        return {**failure, "embedded": ctx.embedded_before + filled, "total": ctx.total}
     try:
         blob, dims = pack_vectors(call.vectors)
     except ValueError:
@@ -1360,9 +1355,8 @@ async def kb_embed_call_step(
         # is recorded with the refusal, as the write's EmbeddingDimensionMismatch would.
         return await asyncio.to_thread(
             lambda: _record_refusal(
-                rt, run_id=run_id, tenant_id=tenant_id, mode=mode, embedding_model=embedding_model, index=index,
-                event_data=dict(call.event_data), usage=dict(call.usage), reason="embedding_dimension_mismatch",
-                embedded=embedded_before + filled, total=total,
+                rt, ctx, event_data=dict(call.event_data), usage=dict(call.usage),
+                reason="embedding_dimension_mismatch", embedded=ctx.embedded_before + filled,
             )
         )
     crash_point("kb_embed_after_call", event_key=key)
@@ -1382,18 +1376,7 @@ async def kb_embed_call_step(
 
 
 @DBOS.step(name="eap.kb_embed_write", should_retry=_transient, **STEP_RETRY)
-async def kb_embed_write_step(
-    run_id: str,
-    tenant_id: str,
-    kb_id: str,
-    mode: str,
-    generation: int,
-    embedding_model: str,
-    index: int,
-    embedded_before: int,
-    total: int,
-    called: dict[str, Any],
-) -> dict[str, Any]:
+async def kb_embed_write_step(ctx: EmbedBatchCtx, called: dict[str, Any]) -> dict[str, Any]:
     """The second half of a batch (runs with `embed_split`): ONE transaction with the vectors of
     `called` (eap.kb_embed_call's checkpointed output), the usage row and the `ingest_progress`
     event, both under `embed:batch:{index}`; or the refusal path (usage with an `embedding` event,
@@ -1402,19 +1385,17 @@ async def kb_embed_write_step(
     (its event exists) answers its recorded counts. Returns the eap.kb_embed_batch outcome shape."""
     rt = get_runtime()
     store = _store()
-    key = batch_request_key(index)
+    key = ctx.key
     crash_point("kb_batch_before_commit", event_key=key)
 
     def work() -> dict[str, Any]:
-        recorded = _recorded_batch(rt, tenant_id, run_id, key, mode, embedding_model, embedded_before, total)
+        recorded = _recorded_batch(rt, ctx)
         if recorded is not None:
             return recorded
         rows = unpack_vectors(called["vectors"], int(called["dimensions"]))
         vectors = {cid: rows[i] for cid, i in zip(called["chunk_ids"], called["slots"], strict=True)}
         return _write_batch(
-            rt, store, run_id=run_id, tenant_id=tenant_id, kb_id=kb_id, mode=mode, generation=generation,
-            embedding_model=embedding_model, index=index, embedded_before=embedded_before, total=total,
-            vectors=vectors, filled=int(called["filled"]), tokens=int(called["tokens"]),
+            rt, store, ctx, vectors=vectors, filled=int(called["filled"]), tokens=int(called["tokens"]),
             event_data=called["event_data"], usage=called["usage"], requests=int(called["requests"]),
         )
 
@@ -1424,62 +1405,45 @@ async def kb_embed_write_step(
     return result
 
 
-async def embed_batch(
-    split: bool, run_id: str, tenant_id: str, kb_id: str, mode: str, generation: int, embedding_model: str,
-    index: int, embedded_before: int, total: int, document_id: str | None, doc_version: int | None,
-) -> dict[str, Any]:
+async def embed_batch(ctx: EmbedBatchCtx, *, split: bool) -> dict[str, Any]:
     """Workflow code: one batch, with the split steps (`embed_split` runs) or eap.kb_embed_batch."""
     if not split:
-        return await kb_embed_batch_step(
-            run_id, tenant_id, kb_id, mode, generation, embedding_model, index, embedded_before, total,
-            document_id, doc_version,
-        )
-    called = await kb_embed_call_step(
-        run_id, tenant_id, kb_id, mode, generation, embedding_model, index, embedded_before, total,
-        document_id, doc_version,
-    )
+        return await kb_embed_batch_step(ctx)
+    called = await kb_embed_call_step(ctx)
     if called["status"] != "called":
         return called
-    return await kb_embed_write_step(
-        run_id, tenant_id, kb_id, mode, generation, embedding_model, index, embedded_before, total, called,
-    )
+    return await kb_embed_write_step(ctx, called)
 
 
 @DBOS.step(name="eap.kb_finalize", should_retry=_transient, **STEP_RETRY)
 async def kb_finalize_step(
-    run_id: str,
-    tenant_id: str,
-    kb_id: str,
-    mode: str,
-    generation: int,
-    embedding_model: str,
-    round_: int,
-    document_id: str | None = None,
-    doc_version: int | None = None,
+    ctx: IngestRunCtx, *, generation: int, embedding_model: str, round_: int
 ) -> dict[str, Any]:
     """The atomic switch. Returns {"status": switched | already_active | incomplete | superseded |
     stale_generation | missing, "chunk_count", "pending"}."""
     store = _store()
     key = f"finalize:{round_}"
+    ingest = ctx.mode == "ingest"
     data: dict[str, Any] = {"phase": "finalized", "generation": generation}
-    if mode == "ingest":
-        data.update(document_id=document_id, doc_version=doc_version)
+    if ingest:
+        data.update(document_id=ctx.document_id, doc_version=ctx.doc_version)
 
     def work() -> dict[str, Any]:
         crash_point("kb_before_finalize")
         try:
-            if mode == "ingest":
+            if ingest:
                 result = store.finalize_document(
-                    tenant_id, str(document_id), int(doc_version or 0), generation, embedding_model=embedding_model,
-                    run_id=run_id, event_key=key, event_type=INGEST_PROGRESS, event_data=data,
+                    ctx.tenant_id, str(ctx.document_id), int(ctx.doc_version or 0), generation,
+                    embedding_model=embedding_model, run_id=ctx.run_id, event_key=key,
+                    event_type=INGEST_PROGRESS, event_data=data,
                 )
             else:
                 result = store.finalize_reindex(
-                    tenant_id, kb_id, generation, embedding_model=embedding_model,
-                    run_id=run_id, event_key=key, event_type=INGEST_PROGRESS, event_data=data,
+                    ctx.tenant_id, ctx.kb_id, generation, embedding_model=embedding_model,
+                    run_id=ctx.run_id, event_key=key, event_type=INGEST_PROGRESS, event_data=data,
                 )
         except GenerationModelMismatch:
-            return {"status": "stale_generation" if mode == "ingest" else "missing", "chunk_count": 0, "pending": 0}
+            return {"status": "stale_generation" if ingest else "missing", "chunk_count": 0, "pending": 0}
         crash_point("kb_finalize")
         return {"status": result.status, "chunk_count": result.chunk_count, "pending": result.pending}
 
@@ -1488,15 +1452,7 @@ async def kb_finalize_step(
 
 @DBOS.step(name="eap.kb_mark_failed", should_retry=_transient, **STEP_RETRY)
 async def kb_mark_failed_step(
-    run_id: str,
-    tenant_id: str,
-    kb_id: str,
-    mode: str,
-    code: str,
-    generation: int | None,
-    document_id: str | None = None,
-    doc_version: int | None = None,
-    message: str | None = None,
+    ctx: IngestRunCtx, *, code: str, generation: int | None, message: str | None = None
 ) -> dict[str, Any]:
     """Record the failure on the document ('failed', "<code>: N of M sections embedded") or the
     knowledge base ('reindex_failed'). The active version or generation stays searchable. Returns
@@ -1510,19 +1466,19 @@ async def kb_mark_failed_step(
     def work() -> dict[str, Any]:
         g = generation
         if g is None:
-            kb = store.get_knowledge_base(tenant_id, kb_id)
+            kb = store.get_knowledge_base(ctx.tenant_id, ctx.kb_id)
             if kb is None:
                 return {"embedded": 0, "total": 0, "marked": False}
             g = kb["active_generation"]
         try:
-            progress = store.embedding_progress(tenant_id, kb_id, g, **_scope(mode, document_id, doc_version))
+            progress = store.embedding_progress(ctx.tenant_id, ctx.kb_id, g, **ctx.scope)
         except KnowledgeBaseNotFound:
             return {"embedded": 0, "total": 0, "marked": False}
         error = f"{code}: {message}" if message else f"{code}: {progress_message(progress.embedded, progress.total)}"
-        if mode == "ingest":
-            marked = store.mark_document_failed(tenant_id, str(document_id), int(doc_version or 0), error)
+        if ctx.mode == "ingest":
+            marked = store.mark_document_failed(ctx.tenant_id, str(ctx.document_id), int(ctx.doc_version or 0), error)
         else:
-            marked = store.mark_reindex_failed(tenant_id, kb_id, g, error)
+            marked = store.mark_reindex_failed(ctx.tenant_id, ctx.kb_id, g, error)
         return {"embedded": progress.embedded, "total": progress.total, "marked": marked}
 
     return await asyncio.to_thread(work)
@@ -1706,8 +1662,13 @@ async def _drive(run_id: str, tenant_id: str, kb_id: str, ctx: _Ctx, start: dict
                 stale = False
                 while True:
                     out = await embed_batch(
-                        ctx.embed_split, run_id, tenant_id, kb_id, ctx.mode, int(ctx.generation or 0), model,
-                        index, embedded, total, ctx.document_id, ctx.doc_version,
+                        EmbedBatchCtx(
+                            run_id=run_id, tenant_id=tenant_id, kb_id=kb_id, mode=ctx.mode,
+                            document_id=ctx.document_id, doc_version=ctx.doc_version,
+                            generation=int(ctx.generation or 0), embedding_model=model,
+                            index=index, embedded_before=embedded, total=total,
+                        ),
+                        split=ctx.embed_split,
                     )
                     _raise_failure(out)
                     if out["status"] == "stale":
@@ -1744,8 +1705,11 @@ async def _drive(run_id: str, tenant_id: str, kb_id: str, ctx: _Ctx, start: dict
             # prep["status"] == "already_active": straight to the (idempotent) finalisation
         skip_chunking = False
         fin = await kb_finalize_step(
-            run_id, tenant_id, kb_id, ctx.mode, int(ctx.generation or 0), model, round_,
-            ctx.document_id, ctx.doc_version,
+            IngestRunCtx(
+                run_id=run_id, tenant_id=tenant_id, kb_id=kb_id, mode=ctx.mode,
+                document_id=ctx.document_id, doc_version=ctx.doc_version,
+            ),
+            generation=int(ctx.generation or 0), embedding_model=model, round_=round_,
         )
         if fin["status"] in ("switched", "already_active"):
             # The final counts come from the database (finalize's chunk_count: every chunk is
@@ -1822,15 +1786,16 @@ async def _fail(run_id: str, tenant_id: str, kb_id: str, ctx: _Ctx, exc: BaseExc
     counts: dict[str, Any] = {}
     if failure.code != INGEST_CANCELLED and (ctx.mode == "reindex" or ctx.document_id is not None):
         try:
+            scope = IngestRunCtx(
+                run_id=run_id, tenant_id=tenant_id, kb_id=kb_id, mode=ctx.mode,
+                document_id=ctx.document_id, doc_version=ctx.doc_version,
+            )
             if failure.reason is not None:  # a sandbox extraction failure: its fixed message on the document
                 counts = await kb_mark_failed_step(
-                    run_id, tenant_id, kb_id, ctx.mode, failure.code, ctx.generation, ctx.document_id,
-                    ctx.doc_version, failure.message,
+                    scope, code=failure.code, generation=ctx.generation, message=failure.message
                 )
             else:
-                counts = await kb_mark_failed_step(
-                    run_id, tenant_id, kb_id, ctx.mode, failure.code, ctx.generation, ctx.document_id, ctx.doc_version
-                )
+                counts = await kb_mark_failed_step(scope, code=failure.code, generation=ctx.generation)
         except Exception as mark_exc:  # noqa: BLE001 - the run must still end failed
             log_failure(log, "kb_ingest mark-failed failed", mark_exc, code="kb_mark_failed_failed",
                         run_id=run_id, tenant_id=tenant_id)

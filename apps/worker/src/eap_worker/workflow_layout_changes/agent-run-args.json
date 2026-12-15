@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "A refactor of how eap.agent_run is started: the six positional arguments are built by eap_schemas.agent_run.AgentRunArgs(...).positional() in the same order as before (a test holds agent_run's signature to it), start_run_step and _run_body are called with keywords, and RunLink only types the eap.start_run result. No recorded operation, step name, step order, workflow input or recorded value changes."
+}

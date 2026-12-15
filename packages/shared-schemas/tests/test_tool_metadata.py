@@ -3,7 +3,11 @@ declared with the tool; and what a created agent is never offered because only a
 
 from __future__ import annotations
 
+import hashlib
+import json
+
 import pytest
+from pydantic import ValidationError
 
 from eap_schemas.architect import (
     WORKFLOW_ONLY_TOOL_IDS,
@@ -18,9 +22,12 @@ from eap_schemas.architect import (
 from eap_schemas.architect_seed import filter_draft
 from eap_schemas.tools import (
     HIDDEN_TOOL_DECLARATIONS,
+    MAX_TOOL_INTEGRATION_CHARS,
     MAX_TOOL_SUMMARY_CHARS,
     TOOL_CATEGORIES,
     TOOL_DECLARATIONS,
+    ClockNowInput,
+    ToolDeclaration,
 )
 
 ALL = {**TOOL_DECLARATIONS, **HIDDEN_TOOL_DECLARATIONS}
@@ -82,3 +89,45 @@ def test_a_created_agent_is_never_granted_a_workflow_only_tool(tool_id: str) -> 
 
 def test_unsafe_is_a_category_and_the_last_one() -> None:
     assert TOOL_CATEGORIES[0] == "general" and TOOL_CATEGORIES[-1] == "unsafe"
+
+
+def declared(integration: object) -> ToolDeclaration:
+    return ToolDeclaration(
+        id="acme.post", title="Post", description="Posts.", side_effect=False, external_idempotent=False,
+        input_model=ClockNowInput, integration=integration,  # type: ignore[arg-type]
+    )
+
+
+def test_an_integration_is_optional_and_names_one_service() -> None:
+    assert declared(None).integration is None
+    assert declared("Acme Mail").integration == "Acme Mail"
+
+
+@pytest.mark.parametrize("value", ["", " Acme", "Acme ", "Ac\nme", "x" * (MAX_TOOL_INTEGRATION_CHARS + 1)])
+def test_an_integration_is_a_short_single_line(value: str) -> None:
+    with pytest.raises(ValidationError):
+        declared(value)
+
+
+def test_only_the_single_service_tools_name_an_integration() -> None:
+    assert {i: d.integration for i, d in ALL.items() if d.integration} == {"atproto.richtext": "Bluesky"}
+
+
+def test_the_post_formatter_is_named_for_people_and_unchanged_for_workflows_and_models() -> None:
+    declaration = TOOL_DECLARATIONS["atproto.richtext"]
+    assert declaration.title == "Format Bluesky post: hashtags and links"
+    assert "does not post" in declaration.summary and "rich text" in declaration.summary
+    assert declaration.category == "integrations"
+    # The id, the arguments and what a model reads are a contract with stored definitions.
+    schema = json.dumps(declaration.input_json_schema(), sort_keys=True)
+    assert hashlib.sha256(declaration.description.encode()).hexdigest() == (
+        "4ac1559150ea2facea832fef83c796de226d223d5d2ce91e83b221c7b62cd27c"
+    )
+    assert hashlib.sha256(schema.encode()).hexdigest() == (
+        "f5a45b4105ff4bbc0eeb825c21cecee522a0f260245825054f4b33723c221bb8"
+    )
+
+
+def test_an_allowlist_entry_names_the_integration_of_its_declaration() -> None:
+    entries = {t.id: t.integration for t in offered("clock.now", "atproto.richtext").tools}
+    assert entries == {"clock.now": None, "atproto.richtext": "Bluesky"}

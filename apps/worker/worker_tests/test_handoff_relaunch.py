@@ -25,6 +25,7 @@ from eap_worker.run_handoff import enqueue_request, hand_off
 from eap_worker.stranded_runs import stranded_runs
 from worker_tests.conftest import APP_VERSION, enqueue_run, event_rows, wait_for, wait_terminal
 from worker_tests.workflow_run_helpers import agent_spec, cleanup_definitions, publish_agent, publish_workflow
+from eap_schemas.run_options import RunOptions
 
 CONTEXT = {
     "grace_seconds": 300, "missing_grace_seconds": 900, "limit": 1000,
@@ -142,7 +143,7 @@ def test_a_recorded_workflow_run_and_a_tool_run_are_launched_too(worker, tenant,
 def test_a_draft_test_run_is_launched_from_its_recorded_snapshot(worker, tenant, agent, age):
     spec = agent_spec(name="Draft")
     run_id = uuid.uuid4()
-    worker.run_store.create_run(tenant, uuid.UUID(agent), None, "hi", run_id, draft_spec=spec)
+    worker.run_store.create_run(tenant, uuid.UUID(agent), None, "hi", run_id, options=RunOptions(draft_spec=spec))
     age(run_id)
     assert sweep()["relaunched"] == 1
     assert wait_terminal(worker.run_store, tenant, run_id)["status"] == "completed"

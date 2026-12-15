@@ -21,6 +21,7 @@ from sqlalchemy import text
 from worker_tests.conftest import APP_VERSION, enqueue_run, event_rows, ticket_spec, wait_terminal
 from worker_tests.test_conversation import start_turn
 from worker_tests.test_processors_runtime import EMAIL, PII, run_messages, stored_text
+from eap_schemas.run_options import RunOptions
 
 FLAG = {"type": "regex_blocklist", "config": {"patterns": ["FLAG_ME"], "action": "block"}}
 WHOAMI_TOOL = "p021.whoami"
@@ -67,8 +68,7 @@ def _tampered_run(worker, client, tenant, spec) -> tuple[uuid.UUID, dict]:
     in SQL with identity keys, then enqueue with the run's real tenant and run id."""
     store = worker.run_store
     run_id, agent_id = uuid.uuid4(), uuid.uuid4()
-    store.create_run(tenant, agent_id, 1, "who am I", run_id, request_context={"customer": "Ada"},
-                     model_id=f"{spec['model']['provider']}:{spec['model']['name']}")
+    store.create_run(tenant, agent_id, 1, "who am I", run_id, options=RunOptions(request_context={"customer": "Ada"}, model_id=f"{spec['model']['provider']}:{spec['model']['name']}"))
     tampered = {"customer": "Ada", "tenant_id": "t_evil_tenant", "user_id": "mallory", "run_id": str(uuid.uuid4()),
                 "undeclared": "smuggled"}
     with worker.engine.begin() as conn:

@@ -36,7 +36,7 @@ from pydantic_core import SchemaValidator, core_schema
 
 from eap_observability import log_failure
 from eap_run_store.run_tokens import mint_run_token, signing_key
-from eap_runtime import RunDeps, run_side_effect
+from eap_runtime import RunDeps, SideEffectOutcomeUnknown, run_side_effect
 from eap_worker.guarded_call import agent_call_key
 from eap_schemas.agent_tools import AgentToolRef, agent_tool_child_run_id
 from eap_schemas.architect import (
@@ -169,6 +169,16 @@ _TOOLS: dict[str, tuple[type[_Args], bool, str]] = {
 }
 
 
+# A call of these that got no answer may have run, and repeating it starts another run: its outcome is unknown. Every
+# other write sets a state again (publish, pause, resume, delete), leaves a draft that runs nothing (save_draft), or is
+# refused when repeated (schedule_create: a workflow's schedule names are unique), so it keeps an ordinary result.
+STARTS_A_RUN = frozenset({"run_now"})
+# Errors raised before a byte of the request can have left.
+_NOT_SENT = (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout, httpx2.InvalidURL, httpx2.UnsupportedProtocol)
+# Statuses that say nothing of whether the call ran (any other is the API's own answer).
+_NO_ANSWER_STATUSES = frozenset({500, 502, 504})
+
+
 # ------------------------------------------------------------------------------------------- the client
 
 
@@ -182,10 +192,12 @@ _client_factory: Callable[[str], Any] = _default_client
 
 async def call_api(
     tenant_id: str, run_id: str, path: str, args: dict[str, Any], tool_call_id: str | None = None,
-    path_prefix: str = API_PATH,
+    path_prefix: str = API_PATH, unknown_key: str | None = None,
 ) -> dict[str, Any]:
     """One management call as the run: the API's result, or `{"error": {code, message}}` (a refusal keeps its code).
-    `path_prefix`: the API area; the operations capability (`eap_worker.operations_tools`) shares this client."""
+    `path_prefix`: the API area; the operations capability (`eap_worker.operations_tools`) shares this client.
+    `unknown_key` (the side-effect key of a call that must not be repeated): an answer that is lost after the request may
+    have been sent raises SideEffectOutcomeUnknown instead."""
     url = os.environ.get(API_URL_ENV, "").strip().rstrip("/")
     secret = os.environ.get("EAP_SECRETS_KEY")
     if not url or not secret:
@@ -200,7 +212,13 @@ async def call_api(
         body = response.json()
     except Exception as exc:  # noqa: BLE001 - reduced to a stable code
         log_failure(log, "workflow management call failed", exc, code=UNAVAILABLE, run_id=run_id, tenant_id=tenant_id)
+        if isinstance(exc, _NOT_SENT):
+            return error(UNAVAILABLE, "the platform could not be reached; the call was not sent")
+        if unknown_key is not None:
+            raise SideEffectOutcomeUnknown(unknown_key) from None
         return error(UNAVAILABLE, "the platform did not answer; the call may or may not have run")
+    if unknown_key is not None and response.status_code in _NO_ANSWER_STATUSES:
+        raise SideEffectOutcomeUnknown(unknown_key)
     if response.status_code == 200 and isinstance(body, dict) and isinstance(body.get("result"), dict):
         return body["result"]
     return _refusal(response.status_code, body)
@@ -295,9 +313,11 @@ class WorkflowManagementToolset(AbstractToolset[Any]):
         loop = asyncio.get_running_loop()
         call_id = ctx.tool_call_id
 
+        unknown_key = key if action in STARTS_A_RUN else None
+
         def call() -> dict[str, Any]:
             return asyncio.run_coroutine_threadsafe(
-                call_api(tenant_id, run_id, action, tool_args, call_id), loop).result()
+                call_api(tenant_id, run_id, action, tool_args, call_id, unknown_key=unknown_key), loop).result()
 
         result, _performed = await asyncio.to_thread(run_side_effect, ctx.deps.side_effects, key, call)
         return result

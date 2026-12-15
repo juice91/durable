@@ -34,7 +34,7 @@ export interface OAuthGrant {
 
 /** What each scope lets the chat product do, in the words the consent card shows. */
 export const SCOPE_TEXT: Record<string, string> = {
-  architect: "Talk to the Architect, read this workspace (agents, workflows, runs with their input and output, knowledge, shared memory and approvals), and approve the publish cards of workflows designed in this chat",
+  architect: "Talk to the Architect, read this workspace (agents, workflows, runs with their input and output, knowledge, shared memory and approvals), approve the publish cards of workflows designed in this chat, and start published workflows or change schedules after you approve each one",
   mcp: "Read what you can read in this workspace through the MCP endpoint",
   manage: "Create and change drafts, and start runs, through the MCP endpoint",
 };

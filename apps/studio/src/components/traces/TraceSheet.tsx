@@ -23,6 +23,7 @@ import { useKnowledgeBaseNames } from "@/components/knowledge/useKnowledgeBaseNa
 import { runKind } from "@/components/runs/RunSubject";
 import type { RunKind } from "@/lib/runs";
 import { RecoveredBadge } from "@/components/runs/RecoveredBadge";
+import { ChildAttentionNotice } from "@/components/runs/ChildAttentionNotice";
 import { StatusPill } from "@/components/runs/StatusPill";
 import { TraceLogsPanel } from "./TraceLogsPanel";
 import { TraceSheetFrameContext } from "./TraceLink";
@@ -281,6 +282,8 @@ function TraceSheetBody({ runId, initialSpanId, tab, onTabChange, navigation, ex
             ) : null}
           </div>
         ) : null}
+
+        <ChildAttentionNotice childRunId={run?.child_attention_run_id} />
 
         {run ? (
           <div className="flex min-w-0 flex-col gap-3">

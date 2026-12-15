@@ -89,7 +89,10 @@ instructions: ...
 - `outcome` is the run's output (the `workflow.return` value): the JSON it holds, or text. Over 8 KiB it is cut,
   ends with `...[truncated]`, and `outcome_truncated` is `true`. A failed or cancelled run has no outcome.
 - `error` is `{code, message}` for a failed or cancelled run, at most 2 KiB. Text that looks like a credential is
-  replaced with `[redacted]` in the outcome and the error.
+  replaced with `[redacted]` in the outcome and the error. For a run that ended `needs_attention`, the message begins:
+  "The outcome is unknown: a change outside the platform may or may not have been made. A person must check the external
+  system. Do not start it again." The woken agent is told this; nothing blocks it from starting the work again, so give
+  it only the tools it needs.
 - `cost_usd` is left out when it is unknown. The whole input is at most 24 KiB.
 - `<` and `>` are escaped inside the block, so nothing a run produced can close it.
 
