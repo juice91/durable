@@ -226,7 +226,7 @@ Studio (`apps/studio`) is a separate pnpm workspace. It talks to the API only th
 
 **CI**: the workflows in `.github/workflows` run these checks.
 
-- `ci.yml`, on pushes to main and on pull requests, selected by the changed files: import contracts, undefined names, the generated-file and workflow-layout checks, DB-free unit tests of selected packages and plug-ins, Studio lint, type check, build and tests, manifest, script and deployment tests, and the website build. It uses GitHub-hosted runners unless the repository variable `CI_RUNNER` names others. Its jobs are skipped for pull requests from forks.
+- `ci.yml`, on pushes to main and on pull requests, selected by the changed files: import contracts, undefined names, the generated-file and workflow-layout checks, DB-free unit tests of selected packages and plug-ins, Studio lint, type check, build and tests, manifest, script and deployment tests, and the website build. It uses GitHub-hosted runners unless the repository variable `CI_RUNNER` names others. A pull request from a fork always runs on GitHub-hosted runners, and its jobs are skipped when `CI_RUNNER` is set.
 - `crash-tests.yml`: the crash tests in `tests/recovery` on GitHub-hosted runners, on pushes to main and on pull requests (also from forks) that change the Python code, the migrations or these tests, nightly and by hand. The two upgrade tests are skipped here, because the older builds they start are not in this repository's history.
 - `compose.yml`: the Compose quick start end to end.
 - `security.yml` and `codeql.yml`: secret, dependency, code and container scans.
