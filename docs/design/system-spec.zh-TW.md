@@ -109,7 +109,7 @@
 | FR-5.12 | 發布工作流時可在同一交易內一併發布其中尚未發布的 Agent。未選此選項時拒絕發布並列出名稱 | `GET /workflows/{id}/publish-check`、`publish_agents` |
 | FR-5.13 | 列出、讀取、比較、還原工作流版本；封存與取消封存工作流 | `/workflows/{id}/versions`、`POST /workflows/{id}/versions/{n}/restore`、`POST /workflows/{id}/archive` |
 | FR-5.14 | 內建範本建立 Agent、工作流與評測集的草稿。不發布、不排程 | `GET /workflow-templates`、`POST /workflow-templates/{id}/use` |
-| FR-5.15 | 把 n8n 工作流或 Dify 應用匯入為草稿，提供預覽與未轉換項目報告 | `POST /workflow-imports/preview`、`POST /workflow-imports` |
+| FR-5.15 | 把 n8n 工作流或 Dify 應用匯入為草稿，提供預覽與未轉換項目報告。出錯後繼續、但會寫入外部系統的步驟會列入報告（`lost_write_stops_run`），因為回應遺失時執行會在那裡停下 | `POST /workflow-imports/preview`、`POST /workflow-imports` |
 | FR-5.16 | 請模型以一般語言說明某個已發布的工作流版本 | `/workflows/{id}/explanation` |
 | FR-5.17 | 在單一收件匣列出待審批項目。Agent 受管制的工具呼叫也在此等待，預設 24 小時；超時視為拒絕 | `GET /approvals`、`POST /runs/{id}/tool-approvals/{tool_call_id}/approve`、`.../deny` |
 
@@ -234,7 +234,7 @@
 | 編號 | 需求 | 驗證方式 |
 | --- | --- | --- |
 | NFR-1 持久性 | 每次執行是一個 DBOS 工作流，id 等於 run id。Worker 在任一步驟被 `kill -9` 停止後，同 executor id 的 Worker 會完成該執行；某個 executor 持續無回應（預設 180 秒）時，同版本的另一個 Worker 會接手。已記錄的步驟不重執行；沒有記錄到輸出的步驟會重新執行。已記錄但未交給佇列的執行，稍後由掃除工作啟動 | `tests/recovery` 崩潰矩陣；`eap_worker.executor_takeover`、`stranded_runs` |
-| NFR-2 崩潰後的副作用 | 外部副作用以 `run_id:tool_call_id` 預留；中斷在呼叫與完成之間時，執行結束在 `needs_attention`，不會自動再呼叫。宣告為冪等的工具可能以同一鍵再次呼叫，唯讀呼叫會重做。錯誤結果（例如 `http.request` 逾時）會記錄為該次呼叫的結果：執行不會因此結束在 `needs_attention`，且該呼叫可能再次發出 | 假外部服務以冪等鍵去重並計算呼叫次數；各情境斷言預期的效果數與呼叫數 |
+| NFR-2 崩潰後的副作用 | 外部副作用以 `run_id:tool_call_id` 預留；中斷在呼叫與完成之間時，執行結束在 `needs_attention`，不會自動再呼叫。宣告為冪等的工具可能以同一鍵再次呼叫，唯讀呼叫會重做。會改變外部狀態的呼叫（`GET` 以外的 `http.request`，或會改變狀態的 MCP 工具）可能已送出、回應卻遺失時，執行同樣結束在 `needs_attention`，該呼叫不會再送。確定沒有送出的請求和失敗的 `GET` 是一般的錯誤結果。等待中的子執行若以這種方式結束，等待它的執行也會結束在 `needs_attention` | 假外部服務以冪等鍵去重並計算呼叫次數；各情境斷言預期的效果數與呼叫數 |
 | NFR-3 事件完整性 | `seq` 在列鎖下配號，連續、無重複。重放的 append 回傳既有列。SSE 重放與資料庫一致 | 崩潰矩陣斷言；API 套件 |
 | NFR-4 決定性重放 | 時鐘、版本解析、環境上限與審批期限在被記錄的步驟裡讀一次。步驟內的例外可 pickle，重放時型別與訊息不變 | Worker 套件 |
 | NFR-5 租戶隔離 | 跨租戶讀取回 404。日誌搜尋不跨租戶。保留上下文欄位不接受客戶端輸入 | API 套件的跨租戶情境 |
@@ -261,7 +261,7 @@
 | Agent | `POST/GET /agents`、`GET/PATCH /agents/{id}`、`POST /agents/{id}/archive`、`POST /agents/{id}/unarchive`、`GET /agents/{id}/secrets-used`、`GET /agents/{id}/publish-grants` | 草稿與生命週期 |
 | 版本 | `POST/GET /agents/{id}/versions`、`GET /agents/{id}/versions/{n}`、`GET /agents/{id}/versions/compare`、`POST /agents/{id}/versions/{n}/restore`、`GET /definitions/{kind}/{id}/provenance` | 發布、比較、還原 |
 | 執行選項 | `GET /models`、`GET /providers`、`POST /providers/{id}/test`、`GET /agents/{id}/request-context`、`POST /agents/{id}/request-context/validate` | 模型與上下文欄位 |
-| 執行 | `POST /agents/{id}/runs`、`GET /runs`、`GET /runs/histogram`、`GET /runs/{id}`、`GET /runs/{id}/events`、`GET /runs/{id}/stream`、`GET /runs/{id}/trace`、`GET /runs/{id}/children`、`GET /runs/{id}/messages`、`POST /runs/{id}/score`、`POST /runs/{id}/cancel` | 啟動回 201，相同請求再送回 200，同一 `run_id` 但輸入不同回 409。取消回 202，該執行及其子執行以 `failed`（`run_cancelled`）結束；仍有預留中副作用的執行因結果不明，結束在 `needs_attention`。已送出的呼叫不會收回。知識導入執行、父執行正在等待的子 Agent、工具或評測執行，以及已經結束的執行回 409 |
+| 執行 | `POST /agents/{id}/runs`、`GET /runs`、`GET /runs/histogram`、`GET /runs/{id}`、`GET /runs/{id}/events`、`GET /runs/{id}/stream`、`GET /runs/{id}/trace`、`GET /runs/{id}/children`、`GET /runs/{id}/messages`、`POST /runs/{id}/score`、`POST /runs/{id}/cancel` | 啟動回 201，相同請求再送回 200，同一 `run_id` 但輸入不同回 409。取消回 202，該執行及其子執行以 `failed`（`run_cancelled`）結束；仍有預留中副作用的執行因結果不明，結束在 `needs_attention`。已送出的呼叫不會收回。取消記錄下來之後，該執行及其子執行不會再開始任何會改變外部狀態的呼叫。知識導入執行、父執行正在等待的子 Agent、工具或評測執行，以及已經結束的執行回 409 |
 | 對話 | `POST /agents/{id}/conversations`、`GET /conversations`、`GET/PATCH/DELETE /conversations/{id}`、`POST /conversations/{id}/runs`、`POST /conversations/{id}/clone`、`GET /conversations/{id}/feedback`、`PUT/DELETE /conversations/{id}/messages/{message_id}/feedback` | 回合走 `eap.agent_run` |
 | 附件 | `POST /attachments`、`GET/DELETE /attachments/{id}` | 聊天檔案 |
 | 工具 | `GET /tools`、`GET /tools/{id}`、`POST /tools/{id}/runs` | 單工具測試執行 |

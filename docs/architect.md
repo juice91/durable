@@ -82,6 +82,17 @@ the environment variable or header names and every secret the call uses. It neve
 An install names the entry version the person saw: if the catalog moved on in between, the call is refused
 (`catalog_changed`). Disabling a managed server does not stop its pod (`stop` does).
 
+A turn of a [connected chat product](mcp-control.md#connect-an-oauth-client-chatgpt), or of any API key without
+`manage`, raises **no card** for the three changing tools: the Architect says that MCP servers are added and changed in
+Studio, not from this chat, and offers to go on once it is done. The two read tools work as usual.
+
+Installing and connecting are what the [tier 3 operations](agents/operations.md#tier-3-and-the-interactive-person)
+`mcp_server.install` and `mcp_server.connect` do, so approving either call needs an **interactive person**, signed in to
+Studio or the Bot app, who has `approve` on the run's agent or workflow: an OAuth connection, any API key (a personal one
+too) and a service get 403 `tier3_needs_person` with the card's Studio link. Denying needs what it always did. It need not
+be the person the run acts for, and the card does not expire after an hour. `set_mcp_server_state` has no tier 3
+operation and is approved like the Architect's other cards.
+
 The Architect cannot delete a server, never reads or writes a secret value (a missing credential is asked for with
 `secrets.request`), reaches only the run's tenant with the rights of the person it acts for, and cannot give itself
 tools. After a server is live it may add the server's tools to a **draft** agent or workflow (each granted MCP tool asks a
@@ -129,6 +140,13 @@ A person is never asked to approve something that would be refused:
 Operations that cannot be checked beforehand (schedule changes, and any check that could not run) raise their card as
 before. If the draft changes while a card waits, approving it can still be refused.
 
+## Changing a schedule from the chat
+
+The Architect creates, pauses, resumes and deletes schedules of the workflows it made with `set_workflow_schedule`. To
+change an existing schedule's time, timezone or input it uses the `workflow.schedule.set` control tool with the
+schedule's id, behind an approval card that shows old -> new. `input` replaces the whole stored input, so it reads the
+current one first. A [connected chat product](mcp-control.md#connect-an-oauth-client-chatgpt) can ask for the same.
+
 ## Running a workflow from the chat
 
 Ask the Architect to run or try a published workflow and it starts the run itself with the `workflow.run.start`
@@ -141,6 +159,10 @@ run under it) waits for also appear in the same conversation, and can be decided
 listing them. A conversation watches its five latest started runs. Only a published version runs, and a person with
 read access only cannot start one.
 
+A [connected chat product](mcp-control.md#connect-an-oauth-client-chatgpt) can ask for the same: the card is raised, the
+person confirms it in the chat (or approves it in Studio), and the run starts. What the started run then asks a person
+for is decided in Studio, not from the chat product.
+
 ## What a save keeps
 
 The Architect, in chat and on its page, writes an agent in a small format. A save over an existing draft writes what that
@@ -149,7 +171,7 @@ format states and keeps the rest of the draft:
 | Part of the draft | On a save |
 | --- | --- |
 | `name`, `instructions`, `model`, `tools`, `mcp_tools`, `knowledge_bases`, `workflow_tools`, `memory`, `output` | Written from the format; leaving an optional one out removes it |
-| Settings inside those that the format has no field for (a knowledge base's `top_k`, the memory configuration, `top_p` and other model settings, a workflow tool's version and limits, the output's name and retries) | Kept while the entry stays |
+| Settings inside those that the format has no field for (a knowledge base's `top_k`, the memory configuration, `top_p` and other model settings, a workflow tool's version and limits, the output's name and retries, and its mode while `output_mode` is not stated) | Kept while the entry stays |
 | `bot`, `supervision` | Written when the save states them (a value replaces the whole section; `"supervision": {}` is the defaults); otherwise kept |
 | Every other section (processors, request context, limits, fallback models, agent tools, permissions and any added later) | Kept |
 | A tool the Architect may not grant, such as `workflows.manage`, that the draft already lists | Kept; the Architect can never add it |

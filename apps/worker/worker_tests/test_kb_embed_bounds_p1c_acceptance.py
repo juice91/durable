@@ -79,9 +79,10 @@ def test_the_checkpoint_of_a_fresh_call_step_pickles_within_the_bound(worker, kb
     worker.run_store.create_kb_ingest_run(kb_tenant, kb_id, split_input(doc_id, version), run_id)
     chunked = asyncio.run(kb_ingest.kb_chunk_step(str(run_id), kb_tenant, kb_id, doc_id, version))
     assert chunked["total"] >= 64, chunked
-    out = asyncio.run(kb_ingest.kb_embed_call_step(
-        str(run_id), kb_tenant, kb_id, "ingest", chunked["generation"], "test:hash", 0, 0, chunked["total"],
-        document_id=doc_id, doc_version=version))
+    out = asyncio.run(kb_ingest.kb_embed_call_step(kb_ingest.EmbedBatchCtx(
+        run_id=str(run_id), tenant_id=kb_tenant, kb_id=kb_id, mode="ingest", generation=chunked["generation"],
+        embedding_model="test:hash", index=0, embedded_before=0, total=chunked["total"],
+        document_id=doc_id, doc_version=version)))
     assert out["status"] == "called" and len(out["chunk_ids"]) == 64
     pickled = pickle.dumps(out)
     assert len(pickled) <= PICKLED_MAX and len(base64.b64encode(pickled)) <= STORED_MAX

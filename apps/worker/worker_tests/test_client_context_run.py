@@ -17,6 +17,7 @@ from sqlalchemy import text
 from eap_schemas.client_context import CLIENT_CONTEXT_OPEN, client_context_text, render_client_context
 from eap_worker.client_context import strip_client_context, with_client_context
 from worker_tests.conftest import APP_VERSION, DBOS_DB_URL, enqueue_run, event_rows, ticket_spec, wait_terminal
+from eap_schemas.run_options import RunOptions
 
 ENTRIES = [{"description": "cart", "value": "Zq9Cart"}]
 BLOCK = render_client_context(client_context_text(ENTRIES))
@@ -29,7 +30,7 @@ def spec_of(model: str, **extra: Any) -> dict[str, Any]:
 def turn(worker, client, tenant, conv, input_text: str, spec, *, entries=ENTRIES, **options) -> uuid.UUID:
     """What the AG-UI route does: the numbered turn with its client context, then the hand-off."""
     run_id, created = worker.run_store.create_turn(
-        tenant, conv["id"], 1, input_text, uuid.uuid4(), client_context=entries, **options
+        tenant, conv["id"], 1, input_text, uuid.uuid4(), options=RunOptions(client_context=entries, **options)
     )
     assert created
     enqueue_run(client, worker.run_store, tenant_id=tenant, spec=spec, input_text=input_text,
@@ -303,7 +304,7 @@ def test_a_recovered_run_gets_the_same_prompt(worker, tenant, crash_schema, tmp_
     # With processors, the recorded (redacted) text is what a recovered run must send.
     entries = [{"description": "owner", "value": MAIL}] if processing else ENTRIES
     block = render_client_context("owner: [REDACTED:email]") if processing else BLOCK
-    run_id, _ = store.create_turn(tenant, conv["id"], 1, "hi", uuid.uuid4(), client_context=entries)
+    run_id, _ = store.create_turn(tenant, conv["id"], 1, "hi", uuid.uuid4(), options=RunOptions(client_context=entries))
     client = DBOSClient(system_database_url=DBOS_DB_URL, dbos_system_schema=crash_schema)
     executor_id = f"ctx-crash-{uuid.uuid4().hex[:8]}"
     procs: list[WorkerProcess] = []

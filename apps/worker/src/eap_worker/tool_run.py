@@ -214,7 +214,11 @@ def call_tool_guarded(
     policy = replace(ToolPolicy.of(rt.registry, tool_id), side_effect=side_effect)
     ledger = None
     if policy.needs_ledger(args):
-        ledger = Ledger(PostgresSideEffectStore(rt.engine, tenant_id), guard_key, external_idempotent=False)
+        store = PostgresSideEffectStore(rt.engine, tenant_id, run_id=run_id)
+        ledger = Ledger(store, guard_key, external_idempotent=False)
+        # The reservation above admits this call. A tool that reserves a key of its own (`own_ledger`) is not
+        # asked again: a cancel between the two would leave the first one open although nothing was sent.
+        deps = replace(deps, side_effects=PostgresSideEffectStore(rt.engine, tenant_id, run_id=None))
     return guarded_call(
         tenant_id=tenant_id, run_id=deps.run_id, policy=policy, args=args, invoke=invoke, authored=authored,
         engine=rt.engine, ledger=ledger,

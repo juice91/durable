@@ -113,8 +113,10 @@ A non-2xx answer is a result, not an error, so `login_gate` decides:
 A refused login (a wrong handle or password answers 401) goes to `ret_login_failed`, which ends the run with the
 stable code `bluesky_auth_failed`. `workflow.return` returns its input unchanged; a tool that returns
 `{"error": {"code", "message"}}` fails the tool step, and so the run, with that code (the same convention as
-`kb-source-sync`). Network failures end the run with the tool's own codes: `http_timeout`,
-`http_connect_failed`, `outbound_blocked`, `secret_not_found` (the secret is not stored; nothing is sent).
+`kb-source-sync`). A failure before a request is sent ends the run with the tool's own codes: `http_timeout`,
+`http_connect_failed`, `outbound_blocked`, `secret_not_found` (the secret is not stored; nothing is sent). When a
+`POST` may have arrived and its answer is lost, the run ends `needs_attention` instead (see
+[When the answer is lost](../tools/http-request.md#when-the-answer-is-lost)).
 
 `workflow.return` also takes an optional `outcome`, `"completed"` (the default) or `"skipped"`. A run that ends
 through a `workflow.return` with `"outcome": "skipped"` has the terminal status `skipped` instead of `completed`:

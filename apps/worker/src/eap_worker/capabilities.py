@@ -534,8 +534,8 @@ def _control_binding(tenant_id: str, data: dict[str, Any]) -> dict[str, str] | N
 
 
 def _enriched_summary(tenant_id: str, data: dict[str, Any], run_id: str | None = None) -> str | None:
-    """The Architect's gated tools (and its control-plane run start) word their approval card with facts read from the database (publish
-    warnings, versions, referencing workflows, schedules). The registry summariser is pure and has no
+    """The Architect's gated tools (and its control-plane run start and schedule change) word their approval card
+    with facts read from the database (publish warnings, versions, referencing workflows, schedules). The registry summariser is pure and has no
     tenant, so those facts are read here, inside the begin step: its recorded result keeps the wording
     stable across a replay. None for any other tool, or when the facts cannot be read (the registry's
     summary then stands)."""
@@ -548,12 +548,16 @@ def _enriched_summary(tenant_id: str, data: dict[str, Any], run_id: str | None =
             return None if shown is None else shown.summary
         except Exception:  # noqa: BLE001 - a summary is a courtesy, never a reason to fail the run
             return None
-    if data.get("tool_name") == CONTROL_TOOL_PREFIX + "workflow_run_start":  # the workflow's name, version and input
+    name = data.get("tool_name")
+    if str(name).startswith(CONTROL_TOOL_PREFIX + "workflow_"):  # a start or a schedule: what it will do, by name
         try:
-            from eap_worker.control_bridge import run_start_summary
+            from eap_worker import control_bridge as bridge
 
+            summaries = {bridge.RUN_START_TOOL_NAME: bridge.run_start_summary,
+                         bridge.SCHEDULE_SET_TOOL_NAME: bridge.schedule_set_summary}
             args = data.get("args")
-            return run_start_summary(rt.engine, tenant_id, args if isinstance(args, dict) else {})
+            if name in summaries:
+                return summaries[name](rt.engine, tenant_id, args if isinstance(args, dict) else {})
         except Exception:  # noqa: BLE001 - a summary is a courtesy, never a reason to fail the run
             return None
     tool_id = rt.registry.tool_id_for_name(str(data.get("tool_name", "")))

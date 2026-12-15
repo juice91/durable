@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "An optional output_mode on the Architect's agent format: a save that does not state it compiles to the same spec as before; the list and guidance tools add text that an older run replays from its record. No step is added, removed or reordered."
+}

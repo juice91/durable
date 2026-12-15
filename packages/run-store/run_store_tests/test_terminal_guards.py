@@ -194,11 +194,11 @@ def test_cancel_tree_ends_root_and_children(run_store, event_log, tenant, engine
     done = _child(run_store, tenant, root, "s2")
     event_log.append(tenant, done, "end", "run_completed", {"output": "fine"})
     assert run_store.set_status(tenant, done, "completed", "fine")
-    PostgresSideEffectStore(engine, tenant).reserve(f"{child}:call_1")  # outcome unknown
+    PostgresSideEffectStore(engine, tenant, run_id=None).reserve(f"{child}:call_1")  # outcome unknown
 
     result = run_store.cancel_run_tree(tenant, root)
-    assert result.status == "failed"
-    assert result.statuses == {str(root): "failed", str(child): "needs_attention", str(done): "completed"}
+    assert result.status == "needs_attention"  # its child's open write leaves the root's outcome unknown too
+    assert result.statuses == {str(root): "needs_attention", str(child): "needs_attention", str(done): "completed"}
     assert set(result.ended) == {str(root), str(child)}
     end = event_log.get_event(tenant, root, "end")
     assert end.type == "run_failed" and end.data["error_code"] == "run_cancelled"

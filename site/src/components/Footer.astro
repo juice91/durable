@@ -1,0 +1,8 @@
+---
+// Starlight's footer with the current release under it.
+import Default from "@astrojs/starlight/components/Footer.astro";
+import ReleaseLink from "./ReleaseLink.astro";
+---
+
+<Default><slot /></Default>
+<p class="release"><ReleaseLink /></p>

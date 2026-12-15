@@ -83,6 +83,7 @@ const PAUSED_EVENTS = [
 const TOOLS = [
   { id: "http.get", title: "HTTP GET", description: "Fetch a URL.", side_effect: false, external_idempotent: true, input_schema: { type: "object", properties: { url: { type: "string" } }, required: ["url"] }, allowed: true },
   { id: "clock.now", title: "Current time", description: "The current time.", side_effect: false, external_idempotent: true, input_schema: { type: "object", properties: {} }, allowed: true },
+  { id: "atproto.richtext", title: "Format Bluesky post", integration: "Bluesky", description: "Text and facets of a post.", side_effect: false, external_idempotent: false, input_schema: { type: "object", properties: {} }, allowed: true },
 ];
 
 const MCP_SERVER = {
@@ -244,7 +245,7 @@ export function respond(url: URL): unknown {
   if (/^\/workflows\/w1\/versions\/\d+$/.test(p)) return { workflow_id: "w1", version: 1, spec: demoSpec, spec_hash: "wh1", created_at: T0, created_by: "dev" };
   if (p === "/runs") {
     if (url.searchParams.get("workflow_id") || url.searchParams.get("kind") === "workflow") return { items: [WORKFLOW_RUN], next_before: null };
-    return { items: [run("r1"), run("r2", { status: "failed", display_status: "failed", error: "Tool failed" })], next_before: null };
+    return { items: [run("r1"), run("r2", { status: "failed", display_status: "failed", error: "Tool failed", child_attention_run_id: "r1" })], next_before: null };
   }
   if (p === "/runs/histogram") return { interval: "day", buckets: [{ start: T0, runs: 3, failed: 1 }, { start: T1, runs: 5, failed: 0 }] };
   if (p === "/spans") return { items: [{ run_id: "r1", span_id: "s1", parent_id: null, kind: "tool_call", name: "lookup", start: T0, end: T1, status: "ok", agent_id: "a1", workflow_id: null, model: null }], next_before: null };

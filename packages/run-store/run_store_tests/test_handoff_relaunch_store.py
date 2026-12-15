@@ -12,6 +12,7 @@ from sqlalchemy import text
 from eap_db.testing import delete_tenant_rows
 from eap_run_store import CANCEL_EVENT_KEY
 from eap_run_store.handoff_relaunch import DRAFT_HANDOFF_VERSION, RELAUNCH_AUDIT_ACTION, HandoffStore
+from eap_schemas.run_options import RunOptions
 
 GRACE, UNTIL = timedelta(seconds=60), timedelta(seconds=900)
 SPEC = {"spec_version": 1, "name": "A", "instructions": "x", "model": {"provider": "test", "name": "echo"}}
@@ -51,7 +52,7 @@ def claim(store, tenant, run_id, attempts: int = 3):
 def test_the_kinds_an_api_request_hands_off_are_candidates_with_what_their_hand_off_needs(run_store, store, engine, tenant):
     draft, tool, eval_run, ingest = (uuid4() for _ in range(4))
     kb = uuid4()
-    run_store.create_run(tenant, uuid4(), None, "hi", draft, traceparent="00-aa-bb-01", draft_spec=SPEC)
+    run_store.create_run(tenant, uuid4(), None, "hi", draft, traceparent="00-aa-bb-01", options=RunOptions(draft_spec=SPEC))
     run_store.create_tool_run(tenant, "clock.now", "{}", tool)
     with engine.begin() as conn:  # the snapshot is validated by create_eval_run; the hand-off carries it as it is
         conn.execute(

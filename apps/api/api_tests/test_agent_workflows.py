@@ -21,6 +21,7 @@ from eap_run_store.run_tokens import mint_run_token, signing_key
 from .iam_model_engine import ModelServer
 from .mcp_control_helpers import secrets_key, world  # noqa: F401 - fixtures
 from .run_helpers import requires_pg
+from eap_schemas.run_options import RunOptions
 
 pytestmark = requires_pg
 
@@ -389,7 +390,7 @@ def test_a_draft_test_run_asks_for_every_change(trusted):
     draft = trusted.world.sql("SELECT spec FROM agent_versions WHERE agent_id = :a", a=trusted.agent_id)[0][0]
     run_id = uuid.uuid4()
     RunStore(trusted.world.app.state.database_engine).create_run(
-        trusted.tenant, trusted.agent_id, None, "hi", run_id, draft_spec=draft, actor=ALICE)  # type: ignore[arg-type]
+        trusted.tenant, trusted.agent_id, None, "hi", run_id, options=RunOptions(draft_spec=draft), actor=ALICE)  # type: ignore[arg-type]
     found = trusted.ok("publish/assess", {"workflow_id": wid}, call="d1", run_id=str(run_id))
     assert found["needs_approval"] is True
 

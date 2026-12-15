@@ -95,6 +95,15 @@ describe("WorkflowImport", () => {
     expect(posts()[0].body).toEqual({ content: '{"nodes": []}', file_name: "flow.json" });
   });
 
+  it("says in words what a write that keeps continue on error does not cover", async () => {
+    previewAnswer = { status: 200, body: { ...preview, report: { ...report, warnings: [{ code: "lost_write_stops_run", step_id: "request_1", source_node_type: "n8n-nodes-base.httpRequest", detail: null }] } } };
+    render(<WorkflowImport />);
+    choose("flow.json", "{\"nodes\": []}");
+    const shown = await screen.findByRole("region", { name: "Conversion report" });
+    expect(shown).toHaveTextContent("request_1: If this write is sent and no clear answer comes back, the run stops for a person to check, even with continue on error.");
+    expect(shown).not.toHaveTextContent("lost write stops run");
+  });
+
   it("creates drafts only after the person attests, and links to them", async () => {
     render(<WorkflowImport />);
     choose("flow.json", "{}");

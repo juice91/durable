@@ -93,13 +93,14 @@ def state(principal: PrincipalDep, service: ArchitectServiceDep) -> JSONResponse
 @router.get("/options")
 def options(principal: PrincipalDep, service: ArchitectServiceDep) -> JSONResponse:
     """The allowlist for the page: `{tools: [{id, title, description, requires_approval, summary, category,
-    usable_in}], mcp_servers:
+    usable_in, integration}], mcp_servers:
     [{id, name, tools: [name]}], knowledge_bases: [{id, name}], models: [{id, provider, capabilities:
     {image, pdf, source}}], agents: [{id (slug), name}] (Architect-made, draft or published, not archived: what a
     workflow step may run), default_model}`. Tools exclude the platform and host tools; a tool marked
     `requires_approval` is gated when granted (the save writes the approvals entry). `category` and `summary` group
     and describe a tool in pickers; one with `usable_in: workflow` is for workflow tool steps, and neither the agent
-    form, the drafter nor an agent save offers it. MCP tools of a server
+    form, the drafter nor an agent save offers it. `integration` names the outside service a tool is for (null: a
+    general tool). MCP tools of a server
     that does not answer are not listed."""
     return JSONResponse(content=service.build_allowlist(principal.tenant_id).model_dump(mode="json"))
 

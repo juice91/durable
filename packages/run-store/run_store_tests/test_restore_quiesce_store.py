@@ -69,7 +69,7 @@ def test_unfinished_runs_need_attention_and_finished_ones_are_left_alone(engine,
     running = _run(engine, test_tenant)
     done = _run(engine, test_tenant)
     RunStore(engine).finish_with_end(test_tenant, uuid.UUID(done), "completed", output="ok")
-    PostgresSideEffectStore(engine, test_tenant).reserve(f"{running}:post:1")
+    PostgresSideEffectStore(engine, test_tenant, run_id=None).reserve(f"{running}:post:1")
     before = _events(engine, test_tenant, done)
 
     report = _quiesce(quiesce, test_tenant)

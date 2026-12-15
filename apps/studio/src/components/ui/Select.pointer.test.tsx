@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Select } from "./Select";
@@ -111,5 +111,24 @@ describe("Select selection, real-browser event timing", () => {
     act(() => option.focus());
     await user.keyboard("{Enter}");
     expect(onChange).toHaveBeenCalledWith("plan");
+  });
+});
+
+describe("Select option groups", () => {
+  it("draws an <optgroup> as a labelled group and picks from it", async () => {
+    const onChange = vi.fn();
+    render(
+      <Select aria-label="Tool" value="" onValueChange={onChange}>
+        <option value="">Choose a tool</option>
+        <optgroup label="Integrations: Acme">
+          <option value="acme.post">Post</option>
+        </optgroup>
+      </Select>,
+    );
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("combobox", { name: "Tool" }));
+    const group = await screen.findByRole("group", { name: "Integrations: Acme" });
+    await user.click(within(group).getByRole("option", { name: "Post" }));
+    expect(onChange).toHaveBeenCalledWith("acme.post");
   });
 });

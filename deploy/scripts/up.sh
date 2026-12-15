@@ -6,6 +6,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "${SCRIPT_DIR}/lib.sh"
 # shellcheck source=deploy/scripts/worker-sets.sh
 source "${SCRIPT_DIR}/worker-sets.sh"
+# shellcheck source=deploy/scripts/image-cleanup.sh
+source "${SCRIPT_DIR}/image-cleanup.sh"
 
 SECRETS_ENV=""
 while (($#)); do
@@ -1413,5 +1415,9 @@ fi
 
 printf 'Application version %s (statefulset/%s) takes new runs.\n' "$target_version" "$target_set"
 printf 'Deployed %s and %s to %s.\n' "$python_image" "$studio_image" "$EXPECTED_CONTEXT"
+# Only here, after every rollout succeeded: a failed deploy's restore needs the old images. The MCP runner images are
+# left alone (tagged by content, started on demand). In a subshell: a problem here is a warning, never a failed deploy.
+(remove_old_images "api=${python_image}" "studio=${studio_image}") \
+  || printf 'Warning: removing old images failed; the deploy itself succeeded.\n' >&2
 # Last, so it is on screen: how to create the admin account, while there is none.
 if [[ -n "$local_admin" ]]; then print_cluster_setup; fi

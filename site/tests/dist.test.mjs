@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { beaconProblems, htmlFiles } from "../scripts/beacon.mjs";
+import { readRelease } from "../scripts/changelog.mjs";
 import { BASE, SITE_URL } from "../scripts/config.mjs";
 import { sitemapUrl } from "../scripts/seo.mjs";
 
@@ -26,4 +27,19 @@ test("the build publishes robots.txt and a sitemap at the site's address", { ski
     assert.ok(loc.startsWith(`${SITE_URL}${BASE}/`), loc);
     assert.ok(fs.existsSync(`${dist}/${loc.slice(`${SITE_URL}${BASE}/`.length)}`), `${loc} is not in dist/`);
   }
+});
+
+test("the landing and documentation pages show the newest release, linked to its notes", { skip }, () => {
+  const { version, date } = readRelease(fileURLToPath(new URL("../../CHANGELOG.md", import.meta.url)));
+  for (const page of ["index.html", "docs/index.html", "docs/comparison/index.html"]) {
+    const html = fs.readFileSync(`${dist}/${page}`, "utf8");
+    const link = new RegExp(`<a[^>]*href="[^"]*/releases/tag/v${version.replaceAll(".", "\\.")}"[^>]*>([\\s\\S]*?)</a>`).exec(html);
+    assert.ok(link, `${page} has no link to the release notes`);
+    assert.ok(link[1].includes(version) && link[1].includes(date), `${page}: ${link[1]}`);
+  }
+});
+
+test("the landing page links the comparison page once", { skip }, () => {
+  const html = fs.readFileSync(`${dist}/index.html`, "utf8");
+  assert.equal(html.split(`href="${BASE}/docs/comparison/"`).length - 1, 1);
 });

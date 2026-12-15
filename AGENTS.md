@@ -45,7 +45,7 @@ pnpm install --frozen-lockfile         # Studio
 
 | Task | Command |
 |---|---|
-| Import contracts | `uv run lint-imports` (35 contracts, all must be kept) |
+| Import contracts | `uv run lint-imports` (all contracts must be kept) |
 | Undefined names (CI gate) | `uvx pyflakes==3.2.0 apps/*/src packages/*/src plugins/*/src \| grep 'undefined name'` must print nothing (other pyflakes warnings are tolerated) |
 | Python, DB-free (what PR CI runs) | `uv run pytest -p no:eap_db -q packages/pricing` (any paths) |
 | Python, one plugin | `uv run pytest -q -p no:eap_db plugins/iam-zitadel` (tests live in `plugins/<name>/<pkg>_tests/`) |
@@ -131,7 +131,7 @@ credential or a response body that may carry one. Use obviously fake values in t
 
 ## Tests and CI
 
-- **PR CI runs only affected tests; `main` runs everything.** `scripts/ci/affected.py` maps changed files to
+- **PR CI runs only affected tests; `main` runs every suite that `ci.yml` has.** `scripts/ci/affected.py` maps changed files to
   workspace members plus their dependents; Studio uses `vitest run --changed`. Root `pyproject.toml`, `uv.lock`,
   `conftest.py`, `scripts/ci/`, `packages/db`, unknown paths and most of `tests/` force a full run; docs-only
   changes run no tests. Add the `ci:full` label and re-run to force a full PR run. Details: [docs/ci.md](docs/ci.md).
@@ -139,8 +139,11 @@ credential or a response body that may carry one. Use obviously fake values in t
   `studio-guards` runs on every PR (`bash scripts/ci/studio-guards.sh`: the Studio tests that scan the source tree). A
   skipped job is normal. A red `changes` job is the path filter failing, not your tests: read its log and rerun.
   The `labeler.yml` workflow (job `label`) only sets the release-notes label; if it fails, set the label by hand.
-  `ci-heavy.yml` runs the Postgres-backed package, run-store and API suites on a self-hosted runner for
-  same-repository PRs; the worker and recovery suites are nightly. The deploy gate trusts only full runs.
+  `crash-tests.yml` runs the crash tests (`tests/recovery`) on hosted runners. No other job runs a test suite
+  against a database: the other Postgres-backed suites, the two upgrade tests in `tests/recovery` and the real
+  OpenFGA and ZITADEL tests run only in the maintainer's own CI. When your change touches what they cover, run
+  them locally against the dev database (above). A pull request from a fork runs on hosted runners too;
+  `labeler.yml` skips it. See [docs/ci.md](docs/ci.md).
 - **Tolerate a loaded runner.** No tight timing caps, no sleeps that race. Vitest uses 15 s test timeouts and 8 s
   for `findBy`/`waitFor`; do not lower them. Poll for a condition instead of waiting a fixed time.
 - **Every behaviour change needs a test**, in the package that owns the behaviour. Fix the cause of a flaky test;
@@ -153,7 +156,7 @@ credential or a response body that may carry one. Use obviously fake values in t
 - Titles are conventional commits: `feat(scope): ...`, `fix(scope): ...`, `docs: ...`, `test(scope): ...`,
   `chore:`, `ci:`, `deploy:`. The prefix drives the release-notes label (`feature`, `fix`, `security`, `docs`,
   `infra`, `internal`) set by the labeler; change the label by hand if it guesses wrong.
-- Version bumps are not part of a normal PR: `Release PR` does it (`scripts/release/bump.py`). Do not hand-edit
+- Version bumps are not part of a normal PR: releases are cut upstream and arrive with a sync. Do not hand-edit
   versions; CI runs `bump.py --check`. See [docs/releasing.md](docs/releasing.md).
 - Every commit ends with `Co-Authored-By: <model name> <noreply@anthropic.com>`. An orchestrated worker also adds the
   dispatch trailer its orchestrator asks for (for example `Orca-Dispatch: <id>`). PR bodies end with the generator line your tool specifies.

@@ -21,6 +21,7 @@ from sqlalchemy import text
 
 from eap_schemas.run_queue import run_queue_target
 from worker_tests.conftest import wait_for
+from eap_schemas.run_options import RunOptions
 
 
 def canonical(value: Any) -> str:
@@ -107,7 +108,7 @@ def enqueue_workflow_run(
     run_id = run_id or uuid.uuid4()
     input_json = canonical(input_value)
     run_store.create_workflow_run(
-        tenant_id, workflow_id, version, input_json, run_id, pause_after_each_step=pause_after_each_step
+        tenant_id, workflow_id, version, input_json, run_id, options=RunOptions(pause_after_each_step=pause_after_each_step)
     )
     client.enqueue(
         {

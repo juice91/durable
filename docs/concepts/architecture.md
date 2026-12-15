@@ -1,17 +1,18 @@
 # How Durable works
 
-Durable is three processes and one database.
+Durable is three processes and one Postgres server.
 
 | Part | What it does |
 | --- | --- |
 | **Studio** | The web console (Next.js). It talks only to the API. |
 | **API** | The control plane (FastAPI). It validates and stores definitions, authorises callers, records runs and puts them on a queue. It never runs an agent itself. |
 | **Worker** | Executes agents, tool calls, workflows, schedules and document ingest as durable workflows (DBOS and Pydantic AI). |
-| **Postgres** | Everything that must survive: definitions, runs, events, queues, workflow checkpoints and, through pgvector, embeddings. |
+| **Postgres** | The records: definitions, runs, events, queues, workflow checkpoints and, through pgvector, embeddings. Uploaded files are kept in a directory or in S3-compatible storage. |
 
 The API and the worker never call each other. They meet in Postgres: the API writes the run and enqueues it, the worker
 picks it up and writes events, and the API streams those events to whoever asks. A run is recorded before it is
-queued, so a crash between the two leaves it recorded; the worker's sweep then starts it as recorded
+queued, in two separate writes: the run is in the application database, the queue and the workflow state are in the DBOS
+system database. A crash between the two leaves the run recorded; a retry of the request or the worker's sweep then starts it as recorded
 ([Durable execution](durable-execution.md#starting-a-run-recorded-first-then-handed-over)).
 
 ## Definitions are versioned

@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "http.request keeps an answer it read and treats refused headers as not sent, and an Architect reference text gained a sentence: both are inside steps whose recorded results a replay uses; no operation is added, removed or reordered by them (the new child-run behaviour is behind the child-unknown-outcome patch marker)"
+}

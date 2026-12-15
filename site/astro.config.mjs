@@ -23,6 +23,7 @@ export default defineConfig({
       favicon: "/favicon.svg",
       logo: { src: "./src/mark.svg" },
       social: [{ icon: "github", label: "GitHub", href: REPO_URL }],
+      components: { Footer: "./src/components/Footer.astro" },
       customCss: ["./src/styles/fonts.css", "./src/styles/tokens.css", "./src/styles/docs.css"],
       sidebar: sidebar(apiPages),
       lastUpdated: false,

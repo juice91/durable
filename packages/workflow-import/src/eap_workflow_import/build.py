@@ -55,6 +55,7 @@ MAX_NESTING = 4  # loops inside loops
 MAX_AGENTS = 20
 MAX_NOTES = 200
 UNBOUND = "mcp_server_unbound"  # an `mcp_tool` step whose server a person has to choose
+LOST_WRITE = "lost_write_stops_run"  # `on_error: continue` does not keep a write with no complete answer
 COSMETIC = frozenset({"noOp", "stickyNote"})
 _ANY_MODEL = AllowlistModel(id="import:none", provider="import")
 PLACEHOLDER = re.compile(r"\{\{ ((?:input|steps|loop)[A-Za-z0-9_.-]*) \}\}")
@@ -167,6 +168,8 @@ class Context:
         if tool not in self.offered:
             self.warn("tool_not_offered", step_id, node_type, tool)
             return self.todo(node_type, "unmapped_node", step_id)
+        if tool == "http.request" and params["method"] != "GET":
+            self._lost_write(step_id, node_type, extra)
         return {"kind": "tool", "id": step_id, "tool": tool, "params": params, **extra}
 
     def mcp_tool(
@@ -176,7 +179,14 @@ class Context:
         and until then the open item stands and publishing is refused."""
         self.open_items.append(OpenItem(code=UNBOUND, step_id=step_id, source_node_type=node_type))
         self.connect("mcp_server", service, step_id)
+        self._lost_write(step_id, node_type, extra)  # nothing says the tool only reads, so it counts as a write
         return {"kind": "mcp_tool", "id": step_id, "tool": tool, "params": params, **extra}
+
+    def _lost_write(self, step_id: str, node_type: str, extra: dict[str, Any]) -> None:
+        """A write that was sent and got no complete answer ends the run `needs_attention`; `continue` keeps only
+        an error (eap_worker.http_tool, eap_worker.workflow_mcp), so the file's workflow would have gone on."""
+        if extra.get("on_error") == "continue":
+            self.warn(LOST_WRITE, step_id, node_type)
 
     def tool_name(self, value: Any) -> str | None:
         """A tool name the file writes out, as a step may hold it; None for an expression or anything unusual."""
@@ -617,7 +627,9 @@ def bundle(context: Context, workflows: list[ArchitectWorkflowSpec]) -> ImportBu
         RequiredConnection(kind=kind, service=service, used_by=tuple(users))
         for (kind, service), users in context._connections.items()
     )
-    warnings = tuple(context._warnings)
+    # not for a step the layout dropped or replaced with an open item
+    written = {s.id for w in workflows for s in _walk(w.steps) if getattr(s, "kind", None) in ("tool", "mcp_tool")}
+    warnings = tuple(w for w in context._warnings if w.code != LOST_WRITE or w.step_id in written)
     sources = tuple(
         StepSource(source_node_type=s.source_node_type, step_id=s.step_id if s.step_id in present or not workflows else None)
         for s in context.sources

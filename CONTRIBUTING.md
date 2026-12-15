@@ -75,8 +75,9 @@ No workflow here runs the other suites that need Postgres (API, run store, Worke
 tests), the two upgrade tests, or the tests against real OpenFGA and ZITADEL servers; they run only in the maintainer's
 own CI. If your change touches what they cover, run them locally.
 
-A pull request from a fork gets no jobs from `ci.yml` or `compose.yml`; the other workflows above do run for it. GitHub
-may hold the runs of a first-time contributor until a maintainer approves them.
+A pull request from a fork runs the workflows above on GitHub-hosted runners. A repository that sets the variable
+`CI_RUNNER` skips the jobs of `ci.yml` and `compose.yml` for such a pull request, so that it never reaches a self-hosted
+runner. GitHub may hold the runs of a first-time contributor until a maintainer approves them.
 
 These are the main commands to run before pushing; `ci.yml` has the full list of suites.
 

@@ -175,7 +175,7 @@ def call_mcp_tool(
 
     ledger = None
     if not pin["read_only"]:
-        ledger = Ledger(PostgresSideEffectStore(rt.engine, tenant_id), key, wrap=False)
+        ledger = Ledger(PostgresSideEffectStore(rt.engine, tenant_id, run_id=run_id), key, wrap=False)
     policy = ToolPolicy(side_effect=not pin["read_only"], secrets=MCP_POLICY.secrets)
     return guarded_call(
         tenant_id=tenant_id, run_id=run_id, policy=policy, args=args, invoke=invoke, authored=authored,

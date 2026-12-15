@@ -15,11 +15,31 @@ export function canonicalJson(value: unknown, indent?: number): string {
   return JSON.stringify(sort(value), null, indent);
 }
 
+function stepsWithoutPins(steps: WorkflowStep[]): WorkflowStep[] {
+  return steps.map((step) => {
+    const copy = { ...step } as WorkflowStep & { pin?: unknown; body?: { steps?: WorkflowStep[] } };
+    if (copy.type === "mcp_tool") delete copy.pin;
+    if (copy.body?.steps) copy.body = { ...copy.body, steps: stepsWithoutPins(copy.body.steps) };
+    return copy;
+  });
+}
+
+/** The spec without the `pin` publish writes on `mcp_tool` steps, at every depth: a draft has none, so it is not a
+ *  change (the backend's `drop_pins`). A copy; the input is left alone. */
+export function withoutPins(spec: WorkflowSpec): WorkflowSpec {
+  return spec.steps ? { ...spec, steps: stepsWithoutPins(spec.steps) } : spec;
+}
+
+/** True when the spec has an `mcp_tool` step at any depth. */
+export function hasMcpToolStep(spec: WorkflowSpec | null | undefined): boolean {
+  return [...stepsById(spec).values()].some((step) => step.type === "mcp_tool");
+}
+
 /** True when the draft differs from the latest published spec (a missing side counts as different). */
 export function draftDiffers(draft: WorkflowSpec | null | undefined, live: WorkflowSpec | null | undefined): boolean {
   if (!draft) return false;
   if (!live) return true;
-  return canonicalJson(draft) !== canonicalJson(live);
+  return canonicalJson(withoutPins(draft)) !== canonicalJson(withoutPins(live));
 }
 
 /** Every step of a spec by id, loop bodies included. */
@@ -74,8 +94,8 @@ function fieldDiffs(before: object, after: object): string[] {
 
 /** Steps added, removed and changed (by step id), and the spec-level fields that changed. */
 export function summarizeChanges(live: WorkflowSpec | null | undefined, draft: WorkflowSpec): WorkflowChanges {
-  const before = stepsById(live);
-  const after = stepsById(draft);
+  const before = stepsById(live ? withoutPins(live) : live);
+  const after = stepsById(withoutPins(draft));
   const added = [...after.keys()].filter((id) => !before.has(id));
   const removed = [...before.keys()].filter((id) => !after.has(id));
   const changed: StepChange[] = [];

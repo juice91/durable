@@ -9,7 +9,9 @@ export const NAV = [
     label: "Getting started",
     items: [
       page("overview.md", "", "Overview"),
+      page("comparison.md", "comparison", "Comparison"),
       page("quickstart-compose.md", "quickstart", "Quick start"),
+      page("demo.md", "demo", "Demo"),
       page("admin-account.md", "admin-account", "Admin account"),
       page("expose.md", "expose", "Expose Studio and the API"),
     ],
@@ -97,10 +99,14 @@ export const NAV = [
           page("tools/html-extract.md", "reference/tools/html-extract", "html.extract"),
           page("tools/json-query.md", "reference/tools/json-query", "json.query"),
           page("tools/text-check.md", "reference/tools/text-check", "text.check"),
-          page("tools/atproto-richtext.md", "reference/tools/atproto-richtext", "atproto.richtext"),
           page("tools/workflow-history.md", "reference/tools/workflow-history", "workflow.history"),
           page("tools/clock.md", "reference/tools/clock", "clock"),
         ],
+      },
+      {
+        label: "Integrations: Bluesky",
+        collapsed: true,
+        items: [page("tools/atproto-richtext.md", "reference/tools/atproto-richtext", "atproto.richtext")],
       },
       // Replaced by the pages generated from the API's OpenAPI schema (scripts/openapi.mjs).
       { api: true, label: "HTTP API", collapsed: true },

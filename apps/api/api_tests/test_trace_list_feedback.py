@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 
 from .test_evals_api import API, _agent, _suite, api, fake, pg  # noqa: F401 - fixtures
+from eap_schemas.run_options import RunOptions
 
 
 def _run(app, tenant, agent_id, text, *, context=None, model_id="test:echo", draft=None):
@@ -13,8 +14,7 @@ def _run(app, tenant, agent_id, text, *, context=None, model_id="test:echo", dra
     store = RunStore(app.state.database_engine)
     rid = uuid.uuid4()
     store.create_run(
-        tenant, uuid.UUID(agent_id), None if draft else 1, text, rid, request_context=context,
-        draft_spec=draft, model_id=model_id,
+        tenant, uuid.UUID(agent_id), None if draft else 1, text, rid, options=RunOptions(request_context=context, draft_spec=draft, model_id=model_id),
     )
     return str(rid)
 

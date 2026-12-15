@@ -25,11 +25,12 @@ from api_tests.conftest import dev_auth_mode, get_auth_header  # noqa: E402,F401
 from api_tests.mcp_control_helpers import AGENT_SPEC, secrets_key, world  # noqa: E402,F401 - fixtures
 from api_tests.run_helpers import cleanup_tenant  # noqa: E402
 from api_tests.test_architect_control_seam import cleanup_agents, seed_architect  # noqa: E402,F401
-from eap_runtime import InMemorySideEffectStore, ToolRegistry
+from eap_runtime import InMemorySideEffectStore, SideEffectOutcomeUnknown, ToolRegistry
 from eap_schemas.architect import CONTROL_LIST_TOOL_ID, CONTROL_TOOL_PREFIX, control_tool_name
 from eap_schemas.architect_seed import architect_agent_spec
 from eap_worker import control_bridge as bridge
 from eap_worker.platform_read_tools import register_platform_read_tools
+from worker_tests.lost_answer_server import refusing_port
 
 
 @pytest.fixture
@@ -397,3 +398,79 @@ async def test_every_control_tool_the_instructions_name_is_in_the_catalog(seam):
     offered = set(await tools_of(seam))
     assert "control__workflow_run_start" in named
     assert named - offered == set()
+
+
+# ------------------------------------------------------------------------------------------ a lost answer
+
+
+class _LostClient:
+    """The real client, whose answer to a call never arrives (the control plane has handled it)."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+
+    async def __aenter__(self):
+        await self.inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc):
+        return await self.inner.__aexit__(*exc)
+
+    async def list_tools(self):
+        return await self.inner.list_tools()
+
+    async def call_tool(self, *args, **kw):
+        await self.inner.call_tool(*args, **kw)
+        raise ConnectionError("connection lost")
+
+
+def lose_answers(monkeypatch) -> None:
+    real = bridge._client_factory
+    monkeypatch.setattr(bridge, "_client_factory", lambda url, token, timeout: _LostClient(real(url, token, timeout)))
+
+
+async def control(seam, name: str, args: dict[str, Any], store: Any, call_id: str = "call_1") -> Any:
+    toolset = bridge.ControlToolset()
+    ctx = ctx_for(seam, call_id, store)
+    tool = (await toolset.get_tools(ctx))[control_tool_name(name)]
+    return await toolset.call_tool(tool.tool_def.name, args, ctx, tool)
+
+
+def started_runs(seam, workflow_id: str) -> int:
+    return seam.world.sql(
+        "SELECT count(*) FROM runs WHERE tenant_id = :t AND workflow_id = :w AND kind = 'workflow'",
+        t=seam.tenant, w=workflow_id)[0][0]
+
+
+@pytest.mark.asyncio
+async def test_a_run_start_whose_answer_is_lost_is_an_unknown_outcome(seam, publish, monkeypatch):
+    workflow_id = publish()
+    lose_answers(monkeypatch)
+    store = InMemorySideEffectStore()
+    args = {"workflow_id": workflow_id, "input": {"q": "hi"}}
+    with pytest.raises(SideEffectOutcomeUnknown):
+        await control(seam, "workflow.run.start", args, store)
+    with pytest.raises(SideEffectOutcomeUnknown):  # a replay sends nothing
+        await control(seam, "workflow.run.start", args, store)
+    assert started_runs(seam, workflow_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_run_start_that_was_never_sent_is_an_ordinary_error(seam, publish, monkeypatch):
+    workflow_id = publish()
+    store = InMemorySideEffectStore()
+    toolset = bridge.ControlToolset()
+    ctx = ctx_for(seam, "call_1", store)
+    tool = (await toolset.get_tools(ctx))[bridge.RUN_START_TOOL_NAME]
+    monkeypatch.setenv(bridge.API_URL_ENV, f"http://127.0.0.1:{refusing_port()}")
+    result = await toolset.call_tool(tool.tool_def.name, {"workflow_id": workflow_id}, ctx, tool)
+    assert result["error"]["code"] == "control_unavailable" and "not sent" in result["error"]["message"]
+    assert started_runs(seam, workflow_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_change_that_is_safe_to_repeat_keeps_an_ordinary_result(seam, monkeypatch):
+    lose_answers(monkeypatch)
+    result = await control(seam, "scorer.create", {"name": "s", "evaluator": {"type": "contains", "value": "x"}},
+                           InMemorySideEffectStore())
+    assert result["error"]["code"] == "control_unavailable"

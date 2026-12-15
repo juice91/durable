@@ -134,6 +134,17 @@ class InvalidRequest(ValueError):
     """The run request is not acceptable: the run ends `failed` with `invalid_request`."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class SyncRunCtx:
+    """What every step of one source sync addresses: the run, the tenant and the source. A plain value built
+    inside a step or workflow code from arguments that are already recorded; it is never a workflow or
+    child-workflow argument."""
+
+    run_id: str
+    tenant_id: str
+    source_id: str
+
+
 @dataclass(frozen=True)
 class SyncRequest:
     mode: str
@@ -538,17 +549,18 @@ async def start_step(run_id: str, tenant_id: str, source_id: str, request_json: 
 
 @DBOS.step(name=SEGMENT_STEP, should_retry=_transient, **STEP_RETRY)
 async def segment_step(
-    run_id: str, tenant_id: str, source_id: str, n: int, ctx: dict[str, Any], mode: str, cursor: dict[str, Any],
+    run: SyncRunCtx, *, n: int, ctx: dict[str, Any], mode: str, cursor: dict[str, Any],
     part_numbers: list[str], page_budget: int, call_budget: int,
 ) -> dict[str, Any]:
     """One bounded segment. Returns only `{"next_cursor", "complete", "counters", "errors", "calls_used"}`,
     or `{"fatal": code, "message", "counters", "errors"}` (deterministic, checkpointed, never raised)."""
     counters = SegmentCounters()
+    tenant_id, source_id = run.tenant_id, run.source_id
     secrets = WorkerSecretResolver(tenant_id)
     try:
         adapter = adapter_for(ctx["kind"], ctx["provider"])
         policy = DocumentPolicy.from_json(ctx["document_policy"])
-        facade = await asyncio.to_thread(WorkerStoreFacade, tenant_id, source_id, ctx["kb_id"], run_id, policy)
+        facade = await asyncio.to_thread(WorkerStoreFacade, tenant_id, source_id, ctx["kb_id"], run.run_id, policy)
         request = SyncSegmentRequest(
             source_id=source_id, mode=mode, cursor=cursor, part_numbers=tuple(part_numbers), page_budget=page_budget,
             call_budget=call_budget, config={**ctx["connection"]["config"], **ctx["source_config"]}, document_policy=policy,
@@ -610,12 +622,16 @@ async def segment_workflow(
     part_numbers: list[str], page_budget: int, call_budget: int,
 ) -> dict[str, Any]:
     """The child workflow `{run_id}:seg:{n}`: one segment step; returns its bounded result."""
-    return await segment_step(run_id, tenant_id, source_id, n, ctx, mode, cursor, part_numbers, page_budget, call_budget)
+    return await segment_step(
+        SyncRunCtx(run_id=run_id, tenant_id=tenant_id, source_id=source_id),
+        n=n, ctx=ctx, mode=mode, cursor=cursor, part_numbers=part_numbers, page_budget=page_budget,
+        call_budget=call_budget,
+    )
 
 
 @DBOS.step(name=CHECKPOINT_STEP, should_retry=_transient, **STEP_RETRY)
 async def checkpoint_step(
-    run_id: str, tenant_id: str, source_id: str, n: int, cursor: dict[str, Any] | None, counters: dict[str, int],
+    run: SyncRunCtx, *, n: int, cursor: dict[str, Any] | None, counters: dict[str, int],
     errors: list[dict[str, str]], started_at: str, max_segments: int, max_seconds: int, complete: bool,
     idle: bool = False,
 ) -> dict[str, Any]:
@@ -625,12 +641,13 @@ async def checkpoint_step(
 
     def work() -> dict[str, Any]:
         rt = get_runtime()
+        tenant_id, run_id = run.tenant_id, run.run_id
         _sync_store().update_progress(
             tenant_id, run_id, checkpoint={"cursor": cursor, "segments": n}, counters=counters,
             bounded_errors=errors[:MAX_SEGMENT_ERRORS],
         )
         if cursor is not None:
-            SourceStore(rt.engine).set_checkpoint(tenant_id, source_id, {"cursor": cursor}, completed=False)
+            SourceStore(rt.engine).set_checkpoint(tenant_id, run.source_id, {"cursor": cursor}, completed=False)
         rt.event_log.append(
             tenant_id, UUID(run_id), f"sync:segment:{n}", "ingest_progress", {"phase": "sync_segment", "segment": n, **counters}
         )
@@ -671,7 +688,7 @@ def _report(state: dict[str, Any], status: str, now: datetime) -> dict[str, Any]
 
 
 @DBOS.step(name=FINALIZE_STEP, should_retry=_transient, **STEP_RETRY)
-async def finalize_step(run_id: str, tenant_id: str, source_id: str, state: dict[str, Any]) -> dict[str, Any]:
+async def finalize_step(run: SyncRunCtx, state: dict[str, Any]) -> dict[str, Any]:
     """The report (an `end` event and the run's output), the sync row, and the source's
     `last_successful_sync_at` when the sync is complete. A run that stopped early (budget, max
     segments, seconds) completes with `complete=false` and its cursor."""
@@ -679,6 +696,7 @@ async def finalize_step(run_id: str, tenant_id: str, source_id: str, state: dict
 
     def work() -> dict[str, Any]:
         rt = get_runtime()
+        run_id, tenant_id, source_id = run.run_id, run.tenant_id, run.source_id
         st = dict(state)
         counters = st["counters"]
         if st["complete"] and st["mode"] == "full" and st.get("sweep_ok", True) and st.get("walk_started_at"):
@@ -712,15 +730,14 @@ async def finalize_step(run_id: str, tenant_id: str, source_id: str, state: dict
 
 
 @DBOS.step(name=MARK_FAILED_STEP, should_retry=_transient, **STEP_RETRY)
-async def mark_failed_step(
-    run_id: str, tenant_id: str, source_id: str, code: str, message: str, state: dict[str, Any]
-) -> dict[str, Any]:
+async def mark_failed_step(run: SyncRunCtx, *, code: str, message: str, state: dict[str, Any]) -> dict[str, Any]:
     """A deterministic failure ends the run `failed`; unknown authentication (`connection_auth_failed`,
     `secret_missing`) ends it `needs_attention`; a cancel ends it `failed` with `run_cancelled`. The
     cursor of the last finished segment stays on the source."""
 
     def work() -> dict[str, Any]:
         rt = get_runtime()
+        run_id, tenant_id = run.run_id, run.tenant_id
         status = "needs_attention" if code in NEEDS_ATTENTION_CODES else "failed"
         report = _report(state, status, _now())
         report["error_code"] = code
@@ -757,11 +774,12 @@ def _empty_state(source_id: str, mode: str | None, started_at: str) -> dict[str,
 @DBOS.workflow(name=WORKFLOW_NAME)
 async def kb_source_sync(run_id: str, tenant_id: str, source_id: str, request_json: str) -> dict[str, Any]:
     with log_context(tenant_id=tenant_id, run_id=run_id):
+        run = SyncRunCtx(run_id=run_id, tenant_id=tenant_id, source_id=source_id)
         state = _empty_state(source_id, None, "")
         try:
             request = parse_request(request_json)
         except InvalidRequest as exc:
-            return await _fail(run_id, tenant_id, source_id, INVALID_REQUEST, str(exc), state)
+            return await _fail(run, INVALID_REQUEST, str(exc), state)
         state["mode"] = request.mode
         try:
             begin = await start_step(
@@ -770,25 +788,25 @@ async def kb_source_sync(run_id: str, tenant_id: str, source_id: str, request_js
             )
         except Exception as exc:  # noqa: BLE001
             log_failure(log, "kb_source_sync could not start", exc, code=INTERNAL_ERROR, run_id=run_id, tenant_id=tenant_id)
-            return await _fail(run_id, tenant_id, source_id, INTERNAL_ERROR, "the sync could not start", state)
+            return await _fail(run, INTERNAL_ERROR, "the sync could not start", state)
         if begin.get("stopped"):
             return {"status": begin.get("status") or "failed", "error": begin.get("error"), "error_code": "run_ended"}
         state["started_at"] = begin.get("started_at") or _now().isoformat()
         if begin.get("fatal"):
-            return await _fail(run_id, tenant_id, source_id, begin["fatal"], begin.get("message", ""), state)
+            return await _fail(run, begin["fatal"], begin.get("message", ""), state)
         heartbeat = asyncio.create_task(_heartbeat(run_id, tenant_id))
         try:
-            return await _drive(run_id, tenant_id, source_id, request, begin, state)
+            return await _drive(run, request, begin, state)
         except Exception as exc:  # noqa: BLE001 - the run always ends with a recorded outcome
             log_failure(log, "kb_source_sync failed", exc, code=INTERNAL_ERROR, run_id=run_id, tenant_id=tenant_id)
-            return await _fail(run_id, tenant_id, source_id, INTERNAL_ERROR, "the sync failed with an internal error", state)
+            return await _fail(run, INTERNAL_ERROR, "the sync failed with an internal error", state)
         finally:
             heartbeat.cancel()
 
 
-async def _fail(run_id: str, tenant_id: str, source_id: str, code: str, message: str, state: dict[str, Any]) -> dict[str, Any]:
+async def _fail(run: SyncRunCtx, code: str, message: str, state: dict[str, Any]) -> dict[str, Any]:
     try:
-        report = await mark_failed_step(run_id, tenant_id, source_id, code, message, state)
+        report = await mark_failed_step(run, code=code, message=message, state=state)
     except Exception:  # noqa: BLE001 - the answer below is the outcome either way
         report = {}
     status = "needs_attention" if code in NEEDS_ATTENTION_CODES else "failed"
@@ -796,7 +814,7 @@ async def _fail(run_id: str, tenant_id: str, source_id: str, code: str, message:
 
 
 async def _drive(
-    run_id: str, tenant_id: str, source_id: str, request: SyncRequest, begin: dict[str, Any], state: dict[str, Any]
+    run: SyncRunCtx, request: SyncRequest, begin: dict[str, Any], state: dict[str, Any]
 ) -> dict[str, Any]:
     ctx = begin["ctx"]
     targeted = request.mode == "targeted"
@@ -823,9 +841,9 @@ async def _drive(
     while stop is None:
         n += 1
         slice_ = parts[(n - 1) * TARGETED_SEGMENT_PARTS : n * TARGETED_SEGMENT_PARTS] if targeted else []
-        with SetWorkflowID(f"{run_id}:seg:{n}"):
+        with SetWorkflowID(f"{run.run_id}:seg:{n}"):
             handle = await DBOS.start_workflow_async(
-                segment_workflow, run_id, tenant_id, source_id, n, ctx, request.mode, cursor, slice_,
+                segment_workflow, run.run_id, run.tenant_id, run.source_id, n, ctx, request.mode, cursor, slice_,
                 request.page_budget, request.call_budget,
             )
         out = await handle.get_result()
@@ -837,7 +855,7 @@ async def _drive(
         state["segments"] = n
         _merge_diagnostics(state, out.get("diagnostics"))
         if out.get("fatal"):
-            return await _fail(run_id, tenant_id, source_id, out["fatal"], out.get("message", ""), state)
+            return await _fail(run, out["fatal"], out.get("message", ""), state)
         state["calls_used"] += out["calls_used"]
         complete = (n * TARGETED_SEGMENT_PARTS >= len(parts)) if targeted else bool(out["complete"])
         if out["next_cursor"] is not None:
@@ -857,15 +875,16 @@ async def _drive(
         if complete and not targeted:
             state["source_revision"] = out.get("source_revision")
         decision = await checkpoint_step(
-            run_id, tenant_id, source_id, n, state["cursor"], state["counters"], state["errors"],
-            state["started_at"], request.max_segments, request.max_seconds, complete,
-            not complete and out["calls_used"] == 0 and out["counters"]["discovered"] == 0 and out["counters"]["failed"] == 0,
+            run, n=n, cursor=state["cursor"], counters=state["counters"], errors=state["errors"],
+            started_at=state["started_at"], max_segments=request.max_segments, max_seconds=request.max_seconds,
+            complete=complete,
+            idle=not complete and out["calls_used"] == 0 and out["counters"]["discovered"] == 0 and out["counters"]["failed"] == 0,
         )
         if not decision["continue"]:
             stop = decision["reason"]
     state["stop_reason"] = None if stop == "complete" else stop
     state["complete"] = stop == "complete"
     if stop == "cancelled":
-        return await _fail(run_id, tenant_id, source_id, RUN_CANCELLED, "the sync was cancelled", state)
-    report = await finalize_step(run_id, tenant_id, source_id, state)
+        return await _fail(run, RUN_CANCELLED, "the sync was cancelled", state)
+    report = await finalize_step(run, state)
     return {"status": "completed", "error_code": None, "error": None, "report": report}

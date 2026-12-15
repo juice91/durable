@@ -63,7 +63,7 @@ describe("oauthConsent", () => {
   });
 
   it("words the architect scope as the consent card must and passes unknown scopes through", () => {
-    expect(scopeText("architect")).toBe("Talk to the Architect, read this workspace (agents, workflows, runs with their input and output, knowledge, shared memory and approvals), and approve the publish cards of workflows designed in this chat");
+    expect(scopeText("architect")).toBe("Talk to the Architect, read this workspace (agents, workflows, runs with their input and output, knowledge, shared memory and approvals), approve the publish cards of workflows designed in this chat, and start published workflows or change schedules after you approve each one");
     expect(scopeText("future")).toBe("future");
   });
 

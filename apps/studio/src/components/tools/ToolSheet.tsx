@@ -52,9 +52,9 @@ export function ToolSheet({ name, server, row, loading, tab, onTabChange, onOpen
   const activeTab: ToolTab = runnable ? tab : "overview";
   const title = row?.title ?? name ?? "";
   const description = row
-    ? row.source.kind === "builtin"
-      ? <span className="font-mono">{row.name}</span>
-      : <>MCP tool on <span className="font-mono">{row.source.server}</span></>
+    ? row.source.kind === "mcp"
+      ? <>MCP tool on <span className="font-mono">{row.source.server}</span></>
+      : <span className="font-mono">{row.name}</span>
     : loading ? "Loading…" : null;
   // Built-in tools come from the catalog, MCP tools from the agents scan: when the one that would
   // hold this tool failed to load, say so (with Retry) instead of claiming it does not exist.
@@ -71,7 +71,7 @@ export function ToolSheet({ name, server, row, loading, tab, onTabChange, onOpen
           <SheetHeader
             title={title}
             description={description ?? (failure ? "Couldn't load" : "Not found")}
-            actions={row ? <Badge variant={row.source.kind === "builtin" ? "neutral" : "info"} className="hidden sm:inline-flex">{sourceLabel(row.source)}</Badge> : null}
+            actions={row ? <Badge variant={row.source.kind === "mcp" ? "info" : "neutral"} className="hidden sm:inline-flex">{sourceLabel(row.source)}</Badge> : null}
           />
           <SheetBody className="min-w-0 space-y-4">
             <RunsStartedElsewhere />

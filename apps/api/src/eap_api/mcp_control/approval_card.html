@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Approval</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; padding: 12px; font: 14px/1.5 system-ui, sans-serif; color: light-dark(#1a1a1a, #ececec); }
+  section { border: 1px solid light-dark(#d4d4d4, #444); border-radius: 8px; padding: 12px; margin-bottom: 8px; }
+  p { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  p:empty { display: none; }
+  div { display: flex; flex-wrap: wrap; gap: 8px; }
+  button { font: inherit; color: inherit; background: transparent; border: 1px solid light-dark(#8a8a8a, #777);
+    border-radius: 6px; padding: 4px 14px; cursor: pointer; }
+  button:focus-visible { outline: 2px solid light-dark(#1d4ed8, #93c5fd); outline-offset: 2px; }
+  button:disabled { opacity: 0.5; cursor: default; }
+</style>
+</head>
+<body>
+<main></main>
+<script>
+// The approval card of a chat product (MCP Apps). It draws what approvals.show returns and has no rule of its own.
+(() => {
+  const main = document.querySelector("main");
+  const waiting = new Map(); // request id -> what to do with its answer
+  let lastId = 0;
+
+  const send = (message) => window.parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
+  const notify = (method, params) => send({ method, params });
+  const request = (method, params, answered = () => {}) => {
+    waiting.set(++lastId, answered);
+    send({ id: lastId, method, params });
+  };
+
+  const add = (parent, tag, text = "") => {
+    const element = parent.appendChild(document.createElement(tag));
+    element.textContent = text;
+    return element;
+  };
+
+  // A tool result's data: the structured form, else the JSON (or the plain words) of its text form.
+  const dataOf = (result) => {
+    if (result.structuredContent) return result.structuredContent;
+    const text = result.content?.[0]?.text ?? "";
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { error: { message: text } };
+    }
+  };
+  const wordsOf = (result) => dataOf(result).error?.message ?? "The request failed.";
+
+  function drawItem(item) {
+    const section = add(main, "section");
+    add(section, "p", item.text);
+    const outcome = add(section, "p");
+    outcome.setAttribute("role", "status");
+    const actions = add(section, "div");
+    const button = (label, pressed) => {
+      const element = add(actions, "button", label);
+      element.type = "button";
+      element.addEventListener("click", pressed);
+      return element;
+    };
+    const decisions = [];
+    const decide = (decision) => {
+      decisions.forEach((b) => (b.disabled = true));
+      outcome.textContent = "";
+      const args = { run_id: item.run_id, kind: item.kind, key: item.key, decision };
+      if (decision === "approve" && item.card_hash) args.card_hash = item.card_hash;
+      request("tools/call", { name: "approvals.decide", arguments: args }, ({ result, error }) => {
+        if (error) {
+          outcome.textContent = "The decision was not sent. Try again.";
+          decisions.forEach((b) => (b.disabled = false));
+          return;
+        }
+        decisions.forEach((b) => b.remove());
+        if (result.isError) {
+          outcome.textContent = wordsOf(result);
+          return;
+        }
+        const [shown, told] = decision === "approve" ? ["Approved", "approved"] : ["Denied", "denied"];
+        outcome.textContent = shown;
+        const text = `I ${told} the request on the card. Check the run and go on.`;
+        request("ui/message", { role: "user", content: [{ type: "text", text }] });
+      });
+    };
+    if (item.can_approve) decisions.push(button("Approve", () => decide("approve")));
+    decisions.push(button("Deny", () => decide("deny")));
+    button("Open in Studio", () => request("ui/open-link", { url: item.studio_url }));
+  }
+
+  function draw(result) {
+    main.textContent = "";
+    const data = dataOf(result);
+    if (result.isError || !data.items) add(main, "p", wordsOf(result)).setAttribute("role", "status");
+    else if (!data.items.length) add(main, "p", "Nothing is waiting for approval.").setAttribute("role", "status");
+    else data.items.forEach(drawItem);
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window.parent) return;
+    const message = event.data;
+    if (message?.jsonrpc !== "2.0") return;
+    if (message.method === "ui/notifications/tool-result") draw(message.params);
+    else if (!message.method && waiting.has(message.id)) {
+      const answered = waiting.get(message.id);
+      waiting.delete(message.id);
+      answered(message);
+    }
+  });
+
+  request(
+    "ui/initialize",
+    { protocolVersion: "2026-01-26", appInfo: { name: "approval-card", version: "1" }, appCapabilities: {} },
+    () => {
+      notify("ui/notifications/initialized");
+      // The host sizes the frame from this. The observer also reports once as soon as it starts.
+      if (window.ResizeObserver) {
+        new ResizeObserver(() => {
+          const { scrollWidth: width, scrollHeight: height } = document.body;
+          notify("ui/notifications/size-changed", { width, height });
+        }).observe(document.body);
+      }
+    },
+  );
+})();
+</script>
+</body>
+</html>

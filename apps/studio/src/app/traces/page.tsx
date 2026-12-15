@@ -4,6 +4,7 @@ import { TRACE_COLUMNS_STORAGE_KEY } from "@/lib/traces";
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatCost, formatTokens } from "@/lib/format";
 import { useSearchParams } from "next/navigation";
+import { TriangleAlert } from "lucide-react";
 import { StatusPill } from "@/components/runs/StatusPill";
 import { buildTraceLink, buildLogsLink } from "@/lib/grafana";
 import { api } from "@/lib/api";
@@ -222,7 +223,20 @@ function TracesList() {
         </span>
       ),
     },
-    { id: "status", header: "Status", cell: (run) => <StatusPill status={run.display_status} /> },
+    {
+      id: "status",
+      header: "Status",
+      cell: (run) => (
+        <span className="inline-flex items-center gap-1">
+          <StatusPill status={run.display_status} />
+          {run.child_attention_run_id ? (
+            <Badge variant="warning" role="img" aria-label="A child run needs attention" title="A child run needs attention">
+              <TriangleAlert aria-hidden="true" />
+            </Badge>
+          ) : null}
+        </span>
+      ),
+    },
     {
       id: "tags",
       header: "Tags",

@@ -41,6 +41,8 @@ export interface ArchitectToolOption {
   category?: ArchitectToolCategory;
   /** A `workflow` tool only works as a workflow tool step: no agent is offered it. */
   usable_in?: "agent" | "workflow" | "both";
+  /** The outside service the tool is for; null or absent: a general tool. */
+  integration?: string | null;
 }
 
 export interface ArchitectOptions {
@@ -73,8 +75,10 @@ export interface ArchitectAgentSpec {
   workflow_tools?: ArchitectWorkflowTool[];
   memory?: boolean;
   model_settings?: { temperature?: number; max_tokens?: number };
-  /** The form has no fields for these three: it carries them, so a draft or a save keeps them. null: not stated. */
+  /** The form has no fields for these four: it carries them, so a draft or a save keeps them. null: not stated. */
   output_schema?: Record<string, unknown> | null;
+  /** How the model gives the `output_schema` answer; null keeps what the stored draft has. */
+  output_mode?: "tool" | "native" | "prompted" | null;
   /** The Bot mark; null keeps what the stored draft has. */
   bot?: BotSection | null;
   /** `spec.supervision`; null keeps what the stored draft has. */
@@ -158,6 +162,8 @@ export const saveAgent = (spec: ArchitectAgentSpec, options: { publish: boolean;
 
 // ------------------------------------------------------------------------------------- form
 
+type Carried = Pick<ArchitectAgentSpec, "output_schema" | "output_mode" | "bot" | "supervision">;
+
 export interface AgentFormValues {
   name: string;
   id: string;
@@ -171,7 +177,7 @@ export interface AgentFormValues {
   memory: boolean;
   temperature: string;
   max_tokens: string;
-  carried: Pick<ArchitectAgentSpec, "output_schema" | "bot" | "supervision">;
+  carried: Carried;
 }
 
 export const EMPTY_FORM: AgentFormValues = {
@@ -191,8 +197,13 @@ export const EMPTY_FORM: AgentFormValues = {
 };
 
 /** The carried keys of a spec that states them. */
-function carriedOf({ output_schema, bot, supervision }: Pick<ArchitectAgentSpec, "output_schema" | "bot" | "supervision">): AgentFormValues["carried"] {
-  return { ...(output_schema ? { output_schema } : {}), ...(bot ? { bot } : {}), ...(supervision ? { supervision } : {}) };
+function carriedOf({ output_schema, output_mode, bot, supervision }: Carried): Carried {
+  return {
+    ...(output_schema ? { output_schema } : {}),
+    ...(output_mode ? { output_mode } : {}),
+    ...(bot ? { bot } : {}),
+    ...(supervision ? { supervision } : {}),
+  };
 }
 
 export function specToForm(spec: ArchitectAgentSpec): AgentFormValues {
@@ -243,6 +254,7 @@ export function storedSpecToArchitect(
   workflowIds: ReadonlyMap<string, string> = new Map(),
 ): ArchitectAgentSpec {
   const model = stored.model as { provider?: string; name?: string } | undefined;
+  const output = stored.output as { json_schema?: Record<string, unknown>; mode?: Carried["output_mode"] } | undefined;
   const settings = stored.model_settings as { temperature?: number | null; max_tokens?: number | null } | undefined;
   return {
     name: String(stored.name ?? ""),
@@ -257,7 +269,8 @@ export function storedSpecToArchitect(
       ? (stored.knowledge_bases as (string | { id: string })[]).map((ref) => (typeof ref === "string" ? ref : ref.id))
       : [],
     ...carriedOf({
-      output_schema: (stored.output as { json_schema?: Record<string, unknown> } | undefined)?.json_schema,
+      output_schema: output?.json_schema,
+      output_mode: output?.mode,
       bot: stored.bot as BotSection | undefined,
       supervision: stored.supervision as SupervisionValue | undefined,
     }),

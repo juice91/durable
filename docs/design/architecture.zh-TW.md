@@ -227,7 +227,7 @@ Studio（`apps/studio`）是獨立的 pnpm 工作區，只透過 HTTP 與 SSE �
 
 **CI**：`.github/workflows` 裡的工作流程執行下列檢查。
 
-- `ci.yml`：在 push main 與 pull request 時，依變更的檔案挑選執行：import 契約、未定義名稱、產生檔與工作流佈局檢查、部分套件與插件的 DB-free 單元測試、Studio 的 lint、型別檢查、建置與測試、manifest、腳本與部署測試，以及網站建置。預設使用 GitHub 託管的 runner，版本庫變數 `CI_RUNNER` 可指定其他 runner。來自 fork 的 pull request 會跳過它的工作。
+- `ci.yml`：在 push main 與 pull request 時，依變更的檔案挑選執行：import 契約、未定義名稱、產生檔與工作流佈局檢查、部分套件與插件的 DB-free 單元測試、Studio 的 lint、型別檢查、建置與測試、manifest、腳本與部署測試，以及網站建置。預設使用 GitHub 託管的 runner，版本庫變數 `CI_RUNNER` 可指定其他 runner。來自 fork 的 pull request 一律在 GitHub 託管的 runner 上執行；設定了 `CI_RUNNER` 時，則跳過它的工作。
 - `crash-tests.yml`：在 GitHub 託管的 runner 上執行 `tests/recovery` 的崩潰測試；觸發時機是 push main、改到 Python 程式、遷移或這些測試的 pull request（來自 fork 的也會執行）、每晚排程與手動執行。兩個升級測試在這裡會跳過，因為它們要啟動的舊版本不在本版本庫的歷史裡。
 - `compose.yml`：端到端跑一次 Compose 快速啟動。
 - `security.yml` 與 `codeql.yml`：秘密、相依套件、程式碼與容器掃描。

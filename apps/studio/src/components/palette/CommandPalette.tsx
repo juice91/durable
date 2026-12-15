@@ -260,19 +260,23 @@ export function CommandPalette() {
     const Icon = ENTITY_ICONS[source.kind];
     const shown = searching ? state.items : state.items.slice(0, PALETTE_ENTITY_LIMIT);
     if (shown.length < state.items.length) capped.push({ kind: source.kind, total: state.items.length, noun: source.noun });
-    sections.push({
-      id: source.kind,
-      title: source.title,
-      rows: shown.map((entity) => ({
-        value: `${entity.kind}:${entity.id}`,
-        keywords: [entity.label],
-        icon: <Icon {...iconProps} />,
-        label: entity.label,
-        detail: entity.detail,
-        onSelect: () => go(entity.href),
-        attrs: { "data-palette-entity": `${entity.kind}:${entity.id}` },
-      })),
-    });
+    // The source's own section first, then one per group an entity names.
+    const groups = [...new Set(shown.map((entity) => entity.group ?? ""))].sort((a, b) => a.localeCompare(b));
+    for (const group of groups) {
+      sections.push({
+        id: group ? `${source.kind}:${group}` : source.kind,
+        title: group || source.title,
+        rows: shown.filter((entity) => (entity.group ?? "") === group).map((entity) => ({
+          value: `${entity.kind}:${entity.id}`,
+          keywords: [entity.label, ...(entity.keywords ?? [])],
+          icon: <Icon {...iconProps} />,
+          label: entity.label,
+          detail: entity.detail,
+          onSelect: () => go(entity.href),
+          attrs: { "data-palette-entity": `${entity.kind}:${entity.id}` },
+        })),
+      });
+    }
   }
   if (scopeShows(scope, "commands")) {
     sections.push({

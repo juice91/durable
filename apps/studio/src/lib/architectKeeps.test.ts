@@ -45,4 +45,17 @@ describe("the Architect form", () => {
     const saved = formToSpec(specToForm({ name: "P", instructions: "x", bot: null, supervision: null, output_schema: null }));
     for (const key of ["bot", "supervision", "output_schema"]) expect(saved).not.toHaveProperty(key);
   });
+
+  it("reads and saves back the structured output mode of a stored spec", () => {
+    const stored = { ...STORED, output: { json_schema: SCHEMA, mode: "prompted" } };
+    const spec = storedSpecToArchitect(stored, "news");
+    expect(spec.output_mode).toBe("prompted");
+    expect(formToSpec(specToForm(spec)).output_mode).toBe("prompted");
+  });
+
+  it("states no output mode when none is set, or a drafter answers null", () => {
+    expect(formToSpec(specToForm(storedSpecToArchitect(STORED, "news")))).not.toHaveProperty("output_mode");
+    const drafted = { name: "P", instructions: "x", output_schema: SCHEMA, output_mode: null };
+    expect(formToSpec(specToForm(drafted))).not.toHaveProperty("output_mode");
+  });
 });

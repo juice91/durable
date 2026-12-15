@@ -1,6 +1,9 @@
-# `atproto.richtext`
+# Format Bluesky post: hashtags and links
 
-`atproto.richtext` builds the text and the facets of a Bluesky post. It is pure (no I/O, no secrets), needs no
+`atproto.richtext` formats the text of a Bluesky post so its hashtags and links work; it does not connect to Bluesky
+or post anything.
+
+It returns the final text and its facets. It is pure (no I/O, no secrets), needs no
 approval, and is in `EAP_ALLOWED_TOOLS` and the Architect's tool list.
 
 On Bluesky a hashtag is only a real tag (clickable, searchable), and a URL only a real link, when the record carries

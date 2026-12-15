@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import uuid
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -77,6 +78,14 @@ def test_every_declared_side_effect_tool_has_a_step_call():
     assert sorted(STEP_ARGS) == sorted(t for t, d in TOOL_DECLARATIONS.items() if d.side_effect)
 
 
+@dataclass(frozen=True)
+class _Deps:
+    """What the call takes of `RunDeps`."""
+
+    run_id: str
+    side_effects: Any = None
+
+
 @pytest.mark.parametrize("tool_id", sorted(STEP_ARGS))
 def test_a_workflow_steps_side_effect_call_is_on_the_ledger(tool_id, monkeypatch):
     registry = default_registry()
@@ -90,9 +99,9 @@ def test_a_workflow_steps_side_effect_call_is_on_the_ledger(tool_id, monkeypatch
     _func, declaration, metadata = registry._tools[tool_id]
     registry._tools[tool_id] = (stub, declaration, metadata)
     store = InMemorySideEffectStore()
-    runtime = SimpleNamespace(registry=registry, engine=None, tool_deps_for=lambda r, t: SimpleNamespace(run_id=r))
+    runtime = SimpleNamespace(registry=registry, engine=None, tool_deps_for=lambda r, t: _Deps(run_id=r))
     monkeypatch.setattr(tool_run, "get_runtime", lambda: runtime)
-    monkeypatch.setattr(tool_run, "PostgresSideEffectStore", lambda engine, tenant_id: store)
+    monkeypatch.setattr(tool_run, "PostgresSideEffectStore", lambda engine, tenant_id, *, run_id: store)
 
     async def twice():
         loop = asyncio.get_running_loop()

@@ -4,8 +4,9 @@ One FastMCP server per process, stateless (every request is authenticated again;
 transport). `McpControlASGI` authenticates each HTTP request from `Authorization: Bearer` (a tenant API
 key, or the dev bearer in dev mode), then hands the request to FastMCP with the principal in the ASGI
 scope. `register` wraps every tool and resource: it reads the principal, enforces the `manage` scope
-on mutations, takes a per-key concurrency slot, writes the audit record and turns every refusal into
-`{error: {code, message}}` with MCP isError. A tool body is validation plus one call into the shared
+on mutations (`may_call_change` holds the one exception, for the Architect's run of a connected chat product), takes a
+per-key concurrency slot, writes the audit record and turns every refusal into `{error: {code, message}}` with MCP
+isError. A tool body is validation plus one call into the shared
 service (`eap_api.mcp_control.routing`).
 """
 
@@ -18,6 +19,7 @@ from contextvars import ContextVar
 from typing import Any, Callable
 
 from fastmcp import FastMCP
+from fastmcp.apps import AppConfig
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from fastmcp.exceptions import ResourceError
 from fastmcp.server.dependencies import get_http_request
@@ -39,6 +41,7 @@ from eap_api.mcp_control.auth import (
     authenticate,
     has_manage,
     is_architect_only,
+    is_architect_scoped_run,
     is_connection_without_manage,
 )
 from eap_api.mcp_control.instructions import ARCHITECT_INSTRUCTIONS
@@ -48,6 +51,9 @@ from eap_api.deps import mcp_limiter_of
 log = logging.getLogger("eap_api.mcp_control")
 
 DENIED_CODES = frozenset({"scope_required", "human_only", "forbidden"})
+# The changing tools the Architect's run of an `architect` key may call, after its card (`may_call_change`). The guard
+# checks nothing about the person behind the connection: a tool named here must check that person itself.
+ARCHITECT_RUN_CHANGES = frozenset({"workflow.run.start", "workflow.schedule.set"})
 
 MOUNT_PATH = "/api/v1/mcp"
 # A result or resource is cut to this many bytes (the shared bound; tools bound their own lists further).
@@ -72,6 +78,15 @@ def _bound(data: Any) -> Any:
     if len(text.encode("utf-8")) <= MAX_RESULT_BYTES:
         return data
     return {"truncated": True, "bytes": len(text.encode("utf-8")), "preview": text[:2000]}
+
+
+def may_call_change(principal: Any, name: str) -> bool:
+    """Who may call the tool `name` that changes things (`manage`). A principal with `manage`. And, for a tool in
+    `ARCHITECT_RUN_CHANGES`, the Architect's own run of an `architect` key (a connected chat product's turn): the worker
+    sends such a call only after a person approved its card, and the tool then checks the person behind the connection.
+    The key itself may not call it. Every other changing tool is refused to that run and not listed for it
+    (`ArchitectSurface`), so no card is raised that cannot succeed."""
+    return has_manage(principal) or (name in ARCHITECT_RUN_CHANGES and is_architect_scoped_run(principal))
 
 
 class _Guard:
@@ -100,7 +115,7 @@ class _Guard:
         if not self.architect and (architect_only or is_connection_without_manage(principal)):
             audit_call(principal=principal, tool=self.name, tenant_id=ctx.tenant_id, principal_id=who, outcome="denied", code="scope_required")
             raise McpToolError("scope_required", f"{self.name} is not available to a connected chat product")
-        if self.manage and not architect_only and not has_manage(principal):
+        if self.manage and not architect_only and not may_call_change(principal, self.name):
             audit_call(principal=principal, tool=self.name, tenant_id=ctx.tenant_id, principal_id=who, outcome="denied", code="scope_required")
             raise McpToolError("scope_required", f"{self.name} needs an API key with the manage scope")
         lease = await mcp_limiter_of(app).acquire_async(f"{ctx.tenant_id}:{who}")
@@ -115,7 +130,7 @@ def register(mcp: FastMCP) -> Callable[..., Callable[[Callable[..., Any]], Calla
 
     def tool(
         name: str, *, manage: bool = False, description: str | None = None, human_only: bool = False,
-        internal: bool = False, architect: bool | None = None,
+        internal: bool = False, architect: bool | None = None, app: AppConfig | None = None,
     ):
         """`human_only` keeps the tool away from the Architect's own `control__*` bridge (tag `human_only`).
         `internal` keeps it away from the Architect's model but lets the worker's own code call it as the
@@ -142,9 +157,12 @@ def register(mcp: FastMCP) -> Callable[..., Callable[[Callable[..., Any]], Calla
                 token = _ctx.set(ctx)
                 bind_agui_actor(ctx.principal)  # a run this tool starts names who started it
                 try:
-                    if manage and ctx.principal.kind == "architect_run":
+                    if manage and ctx.principal.kind == "architect_run" and not is_architect_scoped_run(ctx.principal):
                         # Design 8: the Architect acts with the requesting user's rights and never more. A viewer's
                         # Architect turn gets the read tools only; the services check each resource for the same user.
+                        # The run of an `architect` key without `manage` is not covered: it names no tenant writer to
+                        # check, only the person behind the connection, and the one kind of tool it reaches here
+                        # (`ARCHITECT_RUN_CHANGES`) checks that person itself.
                         if not await run_in_threadpool(ctx.access.allowed, "write", "tenant", None):
                             raise McpToolError("forbidden", f"{name} changes things, and the person this turn acts for may only read")
                     data = await fn(*args, **kwargs)
@@ -173,7 +191,7 @@ def register(mcp: FastMCP) -> Callable[..., Callable[[Callable[..., Any]], Calla
 
             mcp.tool(name=name, description=description or (fn.__doc__ or "").strip() or None, output_schema=None,
                      tags=({"manage"} if manage else {"read"}) | ({"human_only"} if human_only else set())
-                     | ({"internal"} if internal else set()) | ({"architect"} if connected else set()))(wrapper)
+                     | ({"internal"} if internal else set()) | ({"architect"} if connected else set()), app=app)(wrapper)
             return wrapper
 
         return decorate
@@ -229,8 +247,9 @@ def _principal_of_request() -> Any:
 
 class ArchitectSurface(Middleware):
     """What an architect-only key sees: the tools and resources tagged `architect` (the reads, plus the two ways it may
-    cause a change), and the role statement as the `initialize` instructions. Everyone else sees the endpoint as it was.
-    The guard enforces the same list on every call."""
+    cause a change), and the role statement as the `initialize` instructions. The Architect's run of a key without
+    `manage` is listed no changing tool it may not call (`may_call_change`). Everyone else sees the endpoint as it was.
+    The guard enforces the same lists on every call."""
 
     @staticmethod
     def _only(principal: Any) -> bool:
@@ -238,7 +257,13 @@ class ArchitectSurface(Middleware):
 
     async def on_list_tools(self, context: MiddlewareContext, call_next: Any) -> Any:
         tools = await call_next(context)
-        return [t for t in tools if "architect" in (t.tags or ())] if self._only(_principal_of_request()) else tools
+        principal = _principal_of_request()
+        if principal is not None and principal.kind == "architect_run":
+            return [
+                t for t in tools
+                if "manage" not in (t.tags or ()) or may_call_change(principal, t.name)
+            ]
+        return [t for t in tools if "architect" in (t.tags or ())] if self._only(principal) else tools
 
     async def on_list_resources(self, context: MiddlewareContext, call_next: Any) -> Any:
         found = await call_next(context)
@@ -290,7 +315,7 @@ class McpControlASGI:
 
 def build_server() -> FastMCP:
     from eap_api.mcp_control import (
-        resources, tools_evals, tools_manage, tools_read, tools_run_subscriptions, tools_runs, tools_webhooks,
+        approval_card, resources, tools_evals, tools_manage, tools_read, tools_run_subscriptions, tools_runs, tools_webhooks,
     )
 
     mcp = FastMCP("PydanticOS", instructions=INSTRUCTIONS, middleware=[ArchitectSurface()])
@@ -302,6 +327,7 @@ def build_server() -> FastMCP:
     tools_webhooks.register_tools(tool)
     tools_run_subscriptions.register_tools(tool)
     resources.register_resources(resource)
+    approval_card.register(mcp, tool)
     return mcp
 
 

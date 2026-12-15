@@ -15,7 +15,7 @@ from eap_schemas.memory import DEFAULT_SHARED_RECALL_K
 
 from eap_api.mcp_control.helpers import (
     DEFAULT_PAGE, MAX_REPORT_BYTES, MAX_WAIT_SECONDS, clip, page, require_agent, require_workflow,
-    run_message_service, run_service, schedules, approvals, tenant_run, uid, wait_for_run,
+    run_message_service, run_service, schedules, approvals, tenant_run, uid, wait_for_run, with_studio_url,
 )
 from eap_api.mcp_control.routing import McpToolError, call_service, call_service_async, translate
 from eap_api.mcp_control.server import current_ctx
@@ -177,13 +177,16 @@ def register_tools(tool: Any) -> None:
     @tool("workflow.run.get")
     async def workflow_run_get(run_id: str) -> dict[str, Any]:
         """Status of a workflow run: status, display_status (waiting_approval, sleeping, recovering, ...),
-        wake_at (a sleeping run's next wake-up), error, usage."""
+        wake_at (a sleeping run's next wake-up), error, usage. child_attention_run_id names a child run that needs
+        attention (null while this run has not ended, and when it needs attention itself): check it before starting
+        the work again."""
         ctx = current_ctx()
         run = await tenant_run(ctx, run_id, kind="workflow")
         wake_at = run.get("wake_at")
         return {k: run.get(k) for k in ("status", "display_status")} | {
             "error": mask_value(run.get("error")), "run_id": str(run["id"]), "workflow_id": run.get("workflow_id"),
-            "wake_at": wake_at.isoformat() if wake_at is not None else None}
+            "wake_at": wake_at.isoformat() if wake_at is not None else None,
+            "child_attention_run_id": run.get("child_attention_run_id")}
 
     @tool("workflow.run.wait")
     async def workflow_run_wait(run_id: str, timeout_seconds: float = 30) -> dict[str, Any]:
@@ -205,7 +208,8 @@ def register_tools(tool: Any) -> None:
     @tool("workflow.schedule.list")
     async def workflow_schedule_list(workflow_id: str | None = None, limit: int = 50) -> dict[str, Any]:
         """The tenant's schedules (of one workflow when given), newest first; `next_before` pages. Secrets in `input`
-        are masked: to keep a schedule's input, leave `input` out of workflow.schedule.set."""
+        are masked: to keep a schedule's input, leave `input` out of workflow.schedule.set. A connected chat product asks
+        the Architect, through agent.chat, to change a schedule."""
         ctx = current_ctx()
         limit = max(1, min(limit, 100))
         wid = None
@@ -461,7 +465,8 @@ def register_tools(tool: Any) -> None:
     @tool("approvals.list")
     async def approvals_list(status: Literal["pending", "decided"] = "pending", kind: Literal["tool", "step"] | None = None,
                              agent_id: str | None = None, limit: int = 50, cursor: str | None = None) -> dict[str, Any]:
-        """The tenant's approvals (gated tool calls and workflow approval steps): {items, next_cursor}."""
+        """The tenant's approvals (gated tool calls and workflow approval steps): {items, next_cursor}. Each item's
+        `studio_url` is the card's page in Studio."""
         ctx = current_ctx()
         if agent_id is not None:
             require_agent(ctx, agent_id)
@@ -470,6 +475,7 @@ def register_tools(tool: Any) -> None:
                 ctx.tenant_id, status=status, kind=kind, agent_id=str(uid(agent_id, "agent_id")) if agent_id else None,
                 cursor=cursor, limit=max(1, min(limit, 100)), masked=True),
         )
-        out["items"] = [i for i in out["items"] if (i.get("agent_id") is None or ctx.agent_allowed(str(i["agent_id"])))
+        out["items"] = [with_studio_url(i) for i in out["items"]
+                        if (i.get("agent_id") is None or ctx.agent_allowed(str(i["agent_id"])))
                         and (i.get("workflow_id") is None or ctx.workflow_allowed(str(i["workflow_id"])))]
         return out

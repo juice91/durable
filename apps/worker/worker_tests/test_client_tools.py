@@ -34,6 +34,7 @@ from worker_tests.conftest import APP_VERSION, enqueue_run, event_rows, ticket_s
 from worker_tests.test_conversation import step_names
 from worker_tests.test_telemetry import telemetry  # noqa: F401 - fixture
 from worker_tests.test_tool_approval import TICKET_ARGS, decide, wait_waiting
+from eap_schemas.run_options import RunOptions
 
 WEATHER = {
     "name": "get_weather",
@@ -62,7 +63,7 @@ def client_turn(worker, client, tenant, conv_id, input_text, spec, *, tools=None
     store = worker.run_store
     conv = store.get_conversation(tenant, conv_id)
     run_id, created = store.create_turn(
-        tenant, conv_id, 1, input_text, uuid.uuid4(), client_tools=tools, client_tool_results=results
+        tenant, conv_id, 1, input_text, uuid.uuid4(), options=RunOptions(client_tools=tools, client_tool_results=results)
     )
     assert created
     enqueue_run(client, store, tenant_id=tenant, spec=spec, input_text=input_text, app_version=APP_VERSION,

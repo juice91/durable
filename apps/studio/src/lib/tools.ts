@@ -20,6 +20,8 @@ export interface ToolDefinition {
   description: string;
   /** One line for people (at most 120 characters); absent from an older API. */
   summary?: string;
+  /** The outside service the tool is for ("Integrations"); null or absent: a general tool. */
+  integration?: string | null;
   side_effect: boolean;
   external_idempotent: boolean;
   input_schema: JsonSchema;

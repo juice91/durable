@@ -7,6 +7,7 @@ read-only `RunDeps.request_context`; a draft run (hand-off version 0) runs its s
 
 from __future__ import annotations
 
+from eap_schemas.run_options import RunOptions
 import json
 import pickle
 import uuid
@@ -40,7 +41,7 @@ RENDERED = "Greet Ada on the pro plan. Literal {{context.unknown}} stays."
 
 def _create(store, tenant, spec, input_text, *, version=1, **options):
     run_id, agent_id = uuid.uuid4(), uuid.uuid4()
-    store.create_run(tenant, agent_id, version, input_text, run_id, **options)
+    store.create_run(tenant, agent_id, version, input_text, run_id, options=RunOptions(**options))
     return run_id, agent_id
 
 

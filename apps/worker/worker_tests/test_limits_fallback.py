@@ -226,7 +226,7 @@ def test_fallback_off_the_allowlist_fails_closed_at_run_start(worker, client, te
 def test_override_disables_fallback(worker, client, tenant):
     spec = spec_with(model="echo", fallback_models=fallbacks("history"))
     run_id, agent_id = uuid.uuid4(), uuid.uuid4()
-    worker.run_store.create_run(tenant, agent_id, 1, "hi", run_id, model_id="test:fail-503", model_overridden=True)
+    worker.run_store.create_run(tenant, agent_id, 1, "hi", run_id, options=RunOptions(model_id="test:fail-503", model_overridden=True))
     run_id, row = run(worker, client, tenant, spec, run_id=run_id, agent_id=agent_id, create_row=False)
     assert row["status"] == "failed", row
     events = events_by_key(worker.engine, run_id)
@@ -292,6 +292,7 @@ from worker_tests.test_retrieve import PRINTER, ingest, kb_tenant, make_kb, rag_
 from worker_tests.test_semantic_recall import recall_spec  # noqa: E402
 from worker_tests.test_step_layout_ac import mem_tenant  # noqa: E402,F401 - fixture
 from worker_tests.test_working_memory import conversation, turn  # noqa: E402
+from eap_schemas.run_options import RunOptions
 
 CALL_TOOL = "eap-agent__dynamic_toolset__eap-spec-tools.call_tool"
 HANDLER = "eap-agent__event_stream_handler"

@@ -7,6 +7,7 @@ model and context; context values never reach spans or logs.
 
 from __future__ import annotations
 
+from eap_schemas.run_options import RunOptions
 import dataclasses
 import json
 import logging
@@ -38,7 +39,8 @@ CONTEXT_SPEC = {
 
 def _create(store, tenant, input_text="hi", **options):
     run_id, agent_id = uuid.uuid4(), uuid.uuid4()
-    store.create_run(tenant, agent_id, options.pop("version", 1), input_text, run_id, **options)
+    store.create_run(tenant, agent_id, options.pop("version", 1), input_text, run_id,
+                     options=RunOptions(**options))
     return run_id, agent_id
 
 

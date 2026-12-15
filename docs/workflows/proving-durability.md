@@ -1,7 +1,8 @@
 # Proving durability: a run survives a worker restart
 
-Runs are DBOS workflows (the run id is the DBOS workflow id), so a worker crash or a deploy does not lose a
-run: DBOS resumes it on another worker and skips the steps that already completed. Studio shows it.
+Runs are DBOS workflows (the run id is the DBOS workflow id). After a worker crash or a deploy, a worker resumes
+the run and skips the steps that already completed; [Durable execution](../concepts/durable-execution.md) says what
+happens to the step that was in progress. Studio shows the recovery.
 
 ## Try it
 

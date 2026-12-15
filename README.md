@@ -31,6 +31,11 @@ docker compose exec api setup-link
 
 Open the printed link, choose a username and password, and you are in Studio.
 
+**See it work without a model key.** `python3 scripts/demo/demo.py` starts Durable with Docker Compose. It runs a
+workflow with an approval, kills the worker in the middle of it, uses one agent at a pinned version in two workflows,
+drops an answer from an outside service, and then checks each result. The model's answers are scripted. See
+[the demo](./docs/demo.md).
+
 [docs/quickstart-compose.md](./docs/quickstart-compose.md) covers model providers, upgrades, backups and
 reset. To change the code instead, use the [development setup](#development-setup).
 
@@ -38,7 +43,7 @@ reset. To change the code instead, use the [development setup](#development-setu
 
 | Problem | How Durable handles it |
 | --- | --- |
-| An agent dies mid-run, and the retry sends the e-mail again or places the order twice. | Every step is persisted, and a run resumes from its last completed step. External actions follow reserve, call, complete: a crash between call and complete ends the run in `needs_attention` instead of repeating the call ([limits](#what-happens-after-a-crash)). |
+| An agent dies mid-run, and the retry sends the e-mail again or places the order twice. | Every step is persisted, and a run resumes from its last completed step. External actions follow reserve, call, complete: a crash between call and complete, or an answer lost on the way back, ends the run in `needs_attention` instead of repeating the call ([limits](#what-happens-after-a-crash)). |
 | A workflow waits hours or days for a human approval and breaks when the server restarts. | The wait state lives in Postgres. Approvals survive worker restarts, and approve, reject and timeout race for one key so exactly one wins. |
 | Several customers or departments share one platform. | Every row and query is tenant-scoped; an id that belongs to another tenant answers 404. |
 | Nobody can see what an agent did or what it cost. | One OpenTelemetry trace per run, and token usage and cost recorded per model request. |
@@ -54,10 +59,17 @@ reset. To change the code instead, use the [development setup](#development-setu
 - **An outside action is not repeated blindly.** For MCP tools and for `http.request` and `http.request_unsafe` (every
   method but `GET`), a worker that stops after the call and before the result is saved leaves the run in
   `needs_attention`, and the call is not sent again. A tool declared idempotent may be called again with the same key.
-- **A lost answer is not a crash.** When `http.request` times out or the connection drops while the worker keeps running,
-  the tool returns an error result, although the other side may have done the work. A workflow step then fails, or goes
-  on with `on_error: continue`; an agent's model sees the error and may send the request again. A lost answer from an
-  MCP tool that changes something ends the run in `needs_attention`.
+- **A lost answer stops the run too.** When `http.request` (every method but `GET`) or an MCP tool that changes
+  something may have been sent and its answer never arrives, the run ends in `needs_attention` and the call is not sent
+  again, also with `on_error: continue`. A request that was certainly not sent, any answer that arrived and a failed
+  `GET` are ordinary results ([details](./docs/concepts/durable-execution.md#timeouts-and-dropped-connections)).
+- **A run that waits for another run stops with it.** If an agent or workflow waits for another run whose change to an
+  outside system may or may not have happened, it stops with `needs_attention` too, instead of letting the model try
+  again. A background run cannot be stopped this way: the agent is told that the outcome is unknown, which is an
+  instruction, not a block ([details](./docs/concepts/durable-execution.md#child-runs-with-an-unknown-outcome)).
+- **A cancel stops new writes.** Once a cancel is recorded, the run and every run under it start no new call that
+  changes something, even from a step that was already running. A call already sent cannot be called back, and a read
+  such as a `GET` can still go out ([details](./docs/workflows/loops.md#cancel)).
 - **This holds within one run.** Running a workflow again, or a model that decides to call a tool again, is a new call.
 
 The [Crash tests workflow](https://github.com/juice91/durable/actions/workflows/crash-tests.yml) kills real API and
@@ -107,7 +119,7 @@ Design rules the code enforces:
 
 - **One run, one DBOS workflow.** The workflow id is the run id. Recovery uses the result of a recorded step instead of running it again; a step with no recorded result runs again.
 - **Events are idempotent and gap-free.** Each event has a unique key; `seq` is assigned under a row lock.
-- **Side effects are reserve, call, complete.** A crash between call and complete ends the run in `needs_attention` and the call is not sent again, unless the tool is declared safe to repeat.
+- **Side effects are reserve, call, complete.** A crash between call and complete, or a lost answer, ends the run in `needs_attention` and the call is not sent again, unless the tool is declared safe to repeat.
 - **Non-determinism is recorded.** Clocks, "latest version" lookups and deadlines are read once inside a step.
 - **Package boundaries are build failures.** The import-linter contracts in `pyproject.toml` keep, for example, the API from importing the worker, the agent runtime or Pydantic AI, and allow only `eap_observability` to import OpenTelemetry.
 - **Alembic owns the schema.** The API and worker refuse to start unless the database is at the latest migration.
@@ -375,6 +387,8 @@ AG-UI, the Architect, and the crash-injection suite.
 
 ## FAQ
 
+A longer comparison, with Dify, n8n and durable execution engines, is in [docs/comparison.md](./docs/comparison.md).
+
 **Why not Temporal?**
 Temporal is a general-purpose durable execution platform: you write workflows as code with its SDKs, and your workers
 connect to a Temporal Service that you host yourself or use as Temporal Cloud. If you need durable execution for your
@@ -403,7 +417,7 @@ workflow as a graph but has no drag-and-drop editor. The differences that may ma
   [retry](https://docs.n8n.io/build/understand-workflows/understand-executions/view-all-executions) of a failed execution
   keeps the results of completed nodes and runs the failed node again on all its items, so an external call can be
   repeated unless the flow guards against it. Durable continues a run by itself after a crash, and stops at an outside
-  action the crash left unknown.
+  action whose outcome a crash or a lost answer left unknown.
 
 **Why a declarative workflow interpreter instead of Python code?**
 A workflow is data: it can be validated before it is published, versioned, compared, shown as a

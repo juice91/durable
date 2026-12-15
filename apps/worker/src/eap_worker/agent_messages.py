@@ -57,6 +57,7 @@ from eap_schemas.agent_messages import (
     messages_prompt,
     reply_topic,
 )
+from eap_schemas.agent_run import AgentRunArgs
 from eap_schemas.approvals import DEFAULT_APPROVAL_TIMEOUT_HOURS
 from eap_worker.db_retry import DB_STEP_RETRY
 from eap_worker import run_queue
@@ -559,7 +560,10 @@ async def agent_messages_tick(scheduled_at: datetime, context: Any) -> dict[str,
     for turn in result["start"]:
         await run_queue.start_run(
             agent_run, turn["run_id"], turn["tenant_id"],
-            turn["run_id"], turn["tenant_id"], turn["agent_id"], turn["version"], turn["spec_json"], turn["input"],
+            *AgentRunArgs(
+                run_id=turn["run_id"], tenant_id=turn["tenant_id"], agent_id=turn["agent_id"],
+                version=turn["version"], spec_json=turn["spec_json"], input_text=turn["input"],
+            ).positional(),
         )
     counts = result["counts"]
     if any(counts.values()) or result["start"]:

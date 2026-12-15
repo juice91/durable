@@ -44,7 +44,7 @@ CLEAN = frozenset({
     # a turn's own input, history and bookkeeping
     "eap.start_run", "eap.input_processors", "eap.load_history", "eap.append_event", "eap.finish_run",
     "eap.check_budget", "eap.record_spans", "eap.workflow_clock", "eap.workflow_pause_cancel_check",
-    "eap.eval_agent_archived", "eap.eval_workflow_archived",
+    "eap.eval_agent_archived", "eap.eval_workflow_archived", "eap.child_outcome",
     "eap.kb_mark_failed", "eap.kb_source_checkpoint", "eap.kb_source_finalize", "eap.kb_source_mark_failed",
     "eap.kb_source_start",
     # sweeps and ticks: ids and counts

@@ -258,11 +258,11 @@ def test_hnsw_settings_apply_inside_the_search_transaction_only(tenant):
         ingest(store, tenant, kb, "d", ["one"], hot=[1])
         event.listen(eng, "after_cursor_execute", probe)
         try:
-            assert len(search(store, tenant, [kb["id"]], vec(1536, 1), top_k=20)) == 1
+            assert len(search(store, tenant, [kb["id"]], vec(1536, 1), top_k=30)) == 1
             assert len(search(store, tenant, [kb["id"]], vec(1536, 1), top_k=5)) == 1
         finally:
             event.remove(eng, "after_cursor_execute", probe)
-        assert seen == [("80", "relaxed_order"), ("40", "relaxed_order")]  # max(40, 4 * top_k)
+        assert seen == [("120", "relaxed_order"), ("100", "relaxed_order")]  # max(100, 4 * top_k)
         with eng.connect() as conn:  # the same pooled connection, after the search committed
             after = conn.execute(text(
                 "SELECT current_setting('hnsw.ef_search'), current_setting('hnsw.iterative_scan')"

@@ -402,7 +402,9 @@ def test_start_run_reads_resource_id_only_for_memory_specs(worker, mem_tenant):
     conv = conversation(worker, mem_tenant, agent)
     for spec, expected in ((ticket_spec(tools=(), model="echo"), None), (memory_spec(working={}), "user-1")):
         run_id, _ = worker.run_store.create_turn(mem_tenant, conv["id"], 1, "x", uuid.uuid4())
-        link = asyncio.run(start_run_step(str(run_id), mem_tenant, str(agent), 1, "x", spec))
+        link = asyncio.run(start_run_step(
+            run_id=str(run_id), tenant_id=mem_tenant, agent_id=str(agent), version=1, input_text="x", spec_json=spec
+        ))
         assert link["resource_id"] == expected and link["conversation_id"] == conv["id"]
         worker.run_store.finish_with_end(mem_tenant, run_id, "completed", "x", None)
 

@@ -8,7 +8,14 @@ from uuid import uuid4
 
 import pytest
 
-from eap_run_store import ConversationIdConflict, ConversationNotFound, RunIdConflict, RunNotFound, TurnInProgress
+from eap_run_store import (
+    ConversationIdConflict,
+    ConversationNotFound,
+    RunCancelled,
+    RunIdConflict,
+    RunNotFound,
+    TurnInProgress,
+)
 
 RUN_ID = uuid4()
 
@@ -19,6 +26,7 @@ RUN_ID = uuid4()
     (ConversationNotFound("t1", RUN_ID), ("tenant_id", "conversation_id")),
     (ConversationIdConflict(RUN_ID), ("conversation_id",)),
     (TurnInProgress("c1", "r1", "running"), ("conversation_id", "run_id", "status")),
+    (RunCancelled("t1", "r1", "cancel"), ("tenant_id", "run_id", "reason")),
 ])
 def test_round_trip(exc, fields):
     restored = pickle.loads(pickle.dumps(exc))

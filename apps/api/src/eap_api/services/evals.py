@@ -74,6 +74,7 @@ from eap_run_store.evals import (  # noqa: F401 - the limits and the dumper are 
 from eap_schemas import AgentSpec
 from eap_schemas.evals import EvalSuiteInvalid, EvalSuiteSnapshot
 from eap_schemas.models_policy import ModelNotAllowed, ModelPolicy
+from eap_schemas.run_options import RunOptions
 from eap_schemas.tools import TOOL_DECLARATIONS
 from eap_schemas.workflows import WorkflowSpec
 
@@ -649,7 +650,8 @@ class EvalService(AccessBound):
             try:
                 new_id, created = self.run_store.create_eval_run(
                     tenant_id, agent_id, target.version, suite_id, snapshot.canonical_json(), run_id,
-                    trace_id=trace_id, traceparent=traceparent, draft_spec=target.draft_spec,
+                    trace_id=trace_id, traceparent=traceparent,
+                    options=RunOptions(draft_spec=target.draft_spec),
                 )
             except RunIdConflict:
                 raise Conflict(RUN_ID_IN_USE) from None

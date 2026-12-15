@@ -10,6 +10,8 @@ import uuid
 
 import pytest
 
+from eap_run_store import RunStore
+
 from .mcp_control_helpers import secrets_key, world  # noqa: F401 - fixtures
 from .run_helpers import requires_pg
 
@@ -95,6 +97,25 @@ def test_workflow_tools_and_run_reads(world):
     assert result.data["status"] == "completed"
     assert len(result.data["output"]) == 32 * 1024 and result.data["output_truncated"] is True
     assert result.data["input"] == '{"q":"hi"}' and result.data["input_truncated"] is False
+
+
+def test_workflow_run_get_names_a_child_run_that_needs_attention(world):
+    _, h = world.tenant_of()
+    key = world.make_key(h)
+    agent_id = world.publish_agent(h)
+    wid = world.publish_workflow(h, agent_id)
+    run_id, child = str(uuid.uuid4()), str(uuid.uuid4())
+    with world.rest() as c:
+        assert c.post(f"/workflows/{wid}/runs", json={"input": {"q": "hi"}, "run_id": run_id}, headers=h).status_code == 202
+    assert world.call(key, "workflow.run.get", {"run_id": run_id}).data["child_attention_run_id"] is None
+
+    tenant = world.sql("SELECT tenant_id FROM runs WHERE id = :r", r=run_id)[0][0]
+    store = RunStore(world.app.state.database_engine)
+    store.create_child_agent_run(tenant, uuid.UUID(agent_id), 1, "hi", uuid.UUID(child), run_id, "ask")
+    world.sql("UPDATE runs SET status='needs_attention' WHERE id = :r", r=child)
+    world.sql("UPDATE runs SET status='failed' WHERE id = :r", r=run_id)
+    got = world.call(key, "workflow.run.get", {"run_id": run_id})
+    assert (got.data["status"], got.data["child_attention_run_id"]) == ("failed", child)
 
 
 def test_schedules_kb_connections_mcp_and_approvals_answer_empty_for_a_new_tenant(world):

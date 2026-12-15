@@ -37,13 +37,16 @@ repr). The answer is bounded at 32 KiB: a longer text, or an object whose JSON i
 its JSON text) with a `[output truncated: N bytes omitted]` marker. `run_id` is the child run. Nothing else crosses: the child gets the `input` string and none of the
 caller's request context, conversation, attachments or model override.
 
-A call that cannot give an answer is a **tool error** the model can read, never a run failure:
+A call that cannot give an answer is a **tool error** the model can read, not a run failure. The exception is a child
+whose outcome is unknown: it ended `needs_attention`, or it was stopped while a change outside the platform had no
+recorded result. Then the calling run ends `needs_attention` too, with `side_effect_outcome_unknown` naming the tool and
+the child run ([child runs](../concepts/durable-execution.md#child-runs-with-an-unknown-outcome)).
 
 | Code | When |
 |---|---|
 | `agent_tool_max_calls` | the run already made `max_calls_per_run` calls of this tool |
 | `agent_tool_depth_exceeded` | the call would nest deeper than `EAP_AGENT_TOOL_MAX_DEPTH` (default 3) |
-| `agent_tool_timeout` | the child did not finish in `timeout_seconds`; it was cancelled |
+| `agent_tool_timeout` | the child did not finish in `timeout_seconds`; it was cancelled, with no change outside the platform left open |
 | `agent_tool_failed` | the child run failed (its own error code is in the message) |
 | `derived_run_mismatch` | the call's child run id already names a different run (for example a tool call id the model used twice with other input) |
 | `agent_tool_unknown_agent`, `agent_tool_agent_archived`, `agent_tool_not_published`, `agent_tool_version_not_found` | the target changed after publish |
@@ -64,13 +67,15 @@ DBOS workflow `eap.agent_run` whose workflow id is the child run id,
 - The child is its own run: its own events, trace, usage, cost, approvals and recovery. It runs **its own
   published spec** (its tools, processors, approvals, model allowlist).
 - A worker kill while the child runs resumes both workflows. The child id is deterministic and DBOS records
-  the start, so the child is never started twice, and the child's side effects keep their own once-only guards.
+  the start, so the child is never started twice, and the child's side effects keep their own
+  [guards](../concepts/durable-execution.md#calls-with-side-effects-reserve-call-complete).
   A kill after the child finished and before the caller recorded the result replays the recorded result: one
   child run, one `agent_tool_completed`, one `tool_result`.
 - `latest` is resolved once, in the `eap.agent_tool_resolve` step that also creates the child row; a replay
   reads the recorded version, and a re-executed step reloads the version the child row names.
 - An approval inside the child makes the child wait, and so the caller waits, bounded by `timeout_seconds`.
-  The timeout cancels the child (its run ends `failed` with `run_cancelled`, its open approvals are closed).
+  The timeout cancels the child (its run ends `failed` with `run_cancelled`, or `needs_attention` when a change outside
+  the platform had no recorded result, and its open approvals are closed).
   A child of an eval run, or of a workflow loop body, never waits for a person, as for any agent run there.
 
 ## Guards

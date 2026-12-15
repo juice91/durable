@@ -13,6 +13,7 @@ import { describeUsage, usageCountLabel, useAgentLatestSpecs, type AgentUsage } 
 import { navCrumb } from "@/lib/nav";
 import type { ToolTab } from "@/lib/routes/tools";
 import { CHANGES_VIA_APPROVAL } from "@/lib/toolEffects";
+import { INTEGRATIONS_TITLE } from "@/lib/toolIntegrations";
 import { listTools, type ToolDefinition } from "@/lib/tools";
 
 // DataList renders this on each row as data-testid (named `testId` so the test-id inventory sees it).
@@ -106,10 +107,10 @@ function ToolsPageContent() {
       id: "source",
       header: "Source",
       sortable: true,
-      sortValue: (row) => (row.source.kind === "builtin" ? "" : row.source.server),
+      sortValue: (row) => (row.source.kind === "mcp" ? row.source.server : ""),
       className: "whitespace-nowrap",
       cell: (row) => (
-        <span data-testid="tool-source" className={row.source.kind === "builtin" ? "text-muted-foreground" : "font-mono text-caption text-foreground"}>
+        <span data-testid="tool-source" className={row.source.kind === "mcp" ? "font-mono text-caption text-foreground" : "text-muted-foreground"}>
           {sourceLabel(row.source)}
         </span>
       ),
@@ -153,7 +154,7 @@ function ToolsPageContent() {
     <>
       <PageHeader crumbs={[navCrumb("tools", { current: true })]} />
       <div className="mx-auto flex w-full min-w-0 max-w-7xl flex-col gap-4 px-4 py-6">
-        <p className="text-body text-muted-foreground">The platform&apos;s built-in tools and the MCP tools agents use. Open one to see its schema and who uses it, or to run it.</p>
+        <p className="text-body text-muted-foreground">The platform&apos;s tools and the MCP tools agents use. Open one to see its schema and who uses it, or to run it.</p>
         {sheet.isOpen ? null : <RunsStartedElsewhere />}
         <DataList
           label="Tool catalog"
@@ -161,6 +162,7 @@ function ToolsPageContent() {
           rows={rows}
           columns={columns}
           getRowId={(row) => row.key}
+          getRowGroup={(row) => (row.source.kind === "integration" ? [INTEGRATIONS_TITLE, row.source.service] : [])}
           onRowOpen={openRow}
           selectedRowId={selected?.key ?? null}
           getRowLabel={(row) => `${row.title}, ${sourceLabel(row.source)}`}
@@ -169,7 +171,8 @@ function ToolsPageContent() {
           searchLabel="Search tools"
           filterRow={(row, query) => {
             const q = query.toLowerCase();
-            return `${row.title} ${row.name} ${row.description} ${sourceLabel(row.source)}`.toLowerCase().includes(q);
+            const group = row.source.kind === "integration" ? INTEGRATIONS_TITLE : "";
+            return `${row.title} ${row.name} ${row.definition?.summary ?? ""} ${row.description} ${group} ${sourceLabel(row.source)}`.toLowerCase().includes(q);
           }}
           noMatchText="No tools match your search."
           loading={loading}
