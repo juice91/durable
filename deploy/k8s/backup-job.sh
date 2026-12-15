@@ -14,15 +14,35 @@ backup_dir=${BACKUP_DIR:-/backups}
 # only ever remove its own: deleting every *.partial made both jobs fail on 2026-11-26. The pod name is the hostname.
 run_id=${BACKUP_RUN_ID:-$(hostname)-$$}
 
+# A VM file share can keep a deleted file's space until the guest forgets the file; emptying it first frees the space
+# now. Use these for every backup file that is being deleted, never for one that is kept. A file with other hard links
+# is only unlinked, so another copy keeps its data.
+remove_file() { # FILE
+  if [ -n "$(find "$1" -maxdepth 0 -type f -links 1 2>/dev/null)" ]; then (: >"$1") 2>/dev/null || true; fi
+  rm -f -- "$1"
+}
+remove_tree() { # PATH: a file or a directory
+  if [ -d "$1" ]; then
+    find "$1" -type f -links 1 | while IFS= read -r inner; do (: >"$inner") 2>/dev/null || true; done
+    rm -rf -- "$1"
+  else
+    remove_file "$1"
+  fi
+}
+
 # This run's partials, and those a killed run left behind (not written to for a day).
 cleanup() {
   for path in "$backup_dir"/*.dump."$run_id".partial "$backup_dir"/cluster-*.tar."$run_id".partial \
     "$backup_dir"/cluster-*.tar."$run_id".partial.d; do
     [ -e "$path" ] || continue
-    rm -rf -- "$path"
+    remove_tree "$path"
   done
-  find "$backup_dir" -maxdepth 1 -type f -name '*.partial' -mmin +1440 -exec rm -f -- {} +
-  find "$backup_dir" -maxdepth 1 -type d -name 'cluster-*.partial.d' -mmin +1440 -exec rm -rf -- {} +
+  find "$backup_dir" -maxdepth 1 -type f -name '*.partial' -mmin +1440 | while IFS= read -r stale; do
+    remove_file "$stale"
+  done
+  find "$backup_dir" -maxdepth 1 -type d -name 'cluster-*.partial.d' -mmin +1440 | while IFS= read -r stale; do
+    remove_tree "$stale"
+  done
 }
 
 # up.sh mounts the ConfigMap deploy-in-progress here while it deploys. A dump holds ACCESS SHARE on every table, which
@@ -132,7 +152,7 @@ publish_cluster() {
     --pgdata="$work" --format=tar --wal-method=stream --compress=client-gzip:1 --checkpoint=fast --no-password || rc=$?
   if [ "$rc" -ne 0 ]; then
     printf 'pg_basebackup failed (exit %s); its own message is above. "no pg_hba.conf entry" means up.sh has not run since this backup was added.\n' "$rc" >&2
-    rm -rf -- "$work"
+    remove_tree "$work"
     return "$rc"
   fi
   for part in "$work"/*; do
@@ -140,14 +160,14 @@ publish_cluster() {
       base.tar.gz|pg_wal.tar.gz)
         gzip -t "$part" || {
           printf '%s of the cluster backup does not read back; not publishing it.\n' "${part##*/}" >&2
-          rm -rf -- "$work"
+          remove_tree "$work"
           return 1
         }
         ;;
       backup_manifest) ;;
       *)
         printf 'pg_basebackup wrote %s: a tablespace, which the restore does not handle; not publishing the backup.\n' "${part##*/}" >&2
-        rm -rf -- "$work"
+        remove_tree "$work"
         return 1
         ;;
     esac
@@ -155,10 +175,10 @@ publish_cluster() {
   # tar fails on a missing part, so a published archive always has all three.
   if ! tar -cf "$partial" -C "$work" base.tar.gz pg_wal.tar.gz backup_manifest || ! listable_cluster "$partial"; then
     printf 'Could not assemble the cluster backup; not publishing it.\n' >&2
-    rm -rf -- "$work" "$partial"
+    remove_tree "$work"; remove_tree "$partial"
     return 1
   fi
-  rm -rf -- "$work"
+  remove_tree "$work"
   mv -- "$partial" "$final"
 }
 
@@ -215,7 +235,7 @@ retain() {
       if [ -n "$keep" ] && [ "$old" = "$keep" ]; then
         continue
       fi
-      rm -f -- "$old"
+      remove_file "$old"
     done
   done
 }

@@ -267,7 +267,7 @@ function SettingsNav({ visible, current }: { visible: SettingsTab[]; current: Se
         const titleId = `settings-group-${group.id}`;
         return (
           <div key={group.id} className="flex min-w-0 flex-col gap-0.5">
-            <span id={titleId} className="px-2 pb-1 pt-2 text-caption font-medium text-muted-foreground">
+            <span id={titleId} className="px-2 pb-1 pt-3 text-caption font-semibold uppercase tracking-wide text-muted-foreground">
               {group.title}
             </span>
             <ul aria-labelledby={titleId} className="flex flex-wrap gap-0.5 md:flex-col md:flex-nowrap">
@@ -279,9 +279,9 @@ function SettingsNav({ visible, current }: { visible: SettingsTab[]; current: Se
                     aria-current={id === current ? "page" : undefined}
                     data-testid={`settings-tab-${id}`}
                     className={cn(
-                      "flex h-sidebar-item min-w-0 items-center rounded-md px-2 text-label font-medium text-muted-foreground transition-colors motion-reduce:transition-none",
-                      "hover:bg-fill-hover hover:text-foreground",
-                      id === current && "bg-fill-selected text-foreground",
+                      "flex h-sidebar-item min-w-0 items-center rounded-md px-2 text-label font-medium text-foreground transition-colors motion-reduce:transition-none",
+                      "hover:bg-fill-hover",
+                      id === current && "bg-fill-selected",
                       focusRing,
                     )}
                   >
