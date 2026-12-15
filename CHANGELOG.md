@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-15
+
+### Fixes
+
+- **deploy:** Empty backup files before deleting them
+- **studio:** Connected accounts calls go to /api/v1
+- **studio:** Settings group titles look like headings, not links
+
+### Documentation
+
+- **evals:** How to read an eval run
+
 ## [0.9.0] - 2026-12-15
 
 ### Features
@@ -440,7 +452,8 @@ All notable changes to this project are documented here. The format follows
 - Fix k3s-secrets-encryption.sh: server port and status wait
 - Stop Studio vitest shard timeouts: cap workers per CI shard
 
-[Unreleased]: https://github.com/juice91/durable/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/juice91/durable/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/juice91/durable/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/juice91/durable/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/juice91/durable/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/juice91/durable/compare/v0.6.0...v0.7.0
