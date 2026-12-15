@@ -19,7 +19,7 @@ import { SupervisionSection, supervisionFieldId } from "./SupervisionSection";
 import { supervisionProblems } from "../supervision";
 import { useShownOnce } from "./knowledgeMemoryFields";
 import { fieldClass } from "./fieldStyles";
-import { builtinItems, BuiltinToolsSection } from "../toolsPicker/BuiltinToolsSection";
+import { builtinItems, BuiltinToolsSection, IntegrationToolsSection } from "../toolsPicker/BuiltinToolsSection";
 import { knowledgeItems, KnowledgeBasesSection } from "../toolsPicker/KnowledgeBasesSection";
 import { ASKS_A_PERSON, matchesQuery, mcpRisk, type PickerItem } from "../toolsPicker/model";
 import { SelectedBar, type SelectedChip } from "../toolsPicker/SelectedBar";
@@ -27,7 +27,8 @@ import { useListWhen } from "../toolsPicker/useListWhen";
 import type { EditorStepDefinition, MissingField, StepProps } from "./types";
 
 /**
- * Step 3: what the agent can call, in five collapsible sections: built-in tools (`spec.tools`), MCP tools
+ * Step 3: what the agent can call, in collapsible sections: built-in tools and, when there are any, integration tools
+ * (both `spec.tools`), MCP tools
  * (`spec.mcp_tools`), knowledge bases, agents as tools (`spec.agent_tools`) and workflows as tools
  * (`spec.workflow_tools`), under a search box and a summary of the selection. A selected tool's row carries its
  * "Require approval" toggle (AC.13: `spec.approvals`, edited through `onSpecChange`); the approval timeout follows
@@ -68,18 +69,26 @@ export function ToolsStep({ draft, spec, onChange, onSpecChange }: StepProps) {
     setToolLists(next, draft.mcpTools);
   };
 
-  const builtin = builtinItems(tools.items ?? (tools.error ? [] : null), draft.tools);
+  const platform = builtinItems(tools.items ?? (tools.error ? [] : null), draft.tools);
+  const builtin = platform.filter((item) => !item.tool?.integration);
+  const integration = platform.filter((item) => item.tool?.integration);
+  // No empty section: none offered by the platform and none selected.
+  const hasIntegrations = integration.some((item) => item.checked || !item.disabled);
   const groups = mcpGroups(draft.mcpTools, mcp);
   const knowledge = knowledgeItems(bases.items, knowledgeRefs);
   const agentRows = agentItems(agents.items, agentRefs, selfId);
   const workflowRows = workflowItems(workflows.items, workflowRefs);
   const matching = <T extends PickerItem>(items: T[]) => (searching ? items.filter((item) => matchesQuery(item, q)) : items);
   const shownBuiltin = matching(builtin);
+  // A search for the service finds its tools.
+  const shownIntegration = searching
+    ? integration.filter((item) => matchesQuery({ name: `${item.name} ${item.tool?.integration}`, summary: item.summary }, q))
+    : integration;
   const shownKnowledge = matching(knowledge);
   const shownAgents = matching(agentRows);
   const shownWorkflows = matching(workflowRows);
   const mcpMatches = !searching || groups.some((group) => mcpGroupMatches(group, q));
-  const nothing = searching && !mcpMatches && [shownBuiltin, shownKnowledge, shownAgents, shownWorkflows].every((list) => list.length === 0);
+  const nothing = searching && !mcpMatches && [shownBuiltin, hasIntegrations ? shownIntegration : [], shownKnowledge, shownAgents, shownWorkflows].every((list) => list.length === 0);
 
   const toolById = new Map((tools.items ?? []).map((tool) => [tool.id, tool]));
   const mcpItemByKey = new Map(groups.flatMap((group) => group.items).map((item) => [item.key, item]));
@@ -162,6 +171,12 @@ export function ToolsStep({ draft, spec, onChange, onSpecChange }: StepProps) {
           onApproval={setApproval}
         />
       </div>
+
+      {hasIntegrations ? (
+        <div hidden={searching && shownIntegration.length === 0}>
+          <IntegrationToolsSection items={integration} shown={shownIntegration} searching={searching} gated={gated} onSelect={selectBuiltin} onApproval={setApproval} />
+        </div>
+      ) : null}
 
       <McpToolPicker
         value={draft.mcpTools}

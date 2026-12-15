@@ -46,7 +46,7 @@ This lists the settings declared in the registry. Variables the code reads that 
 
 | Variable | Read by | Default | Value | Purpose |
 | --- | --- | --- | --- | --- |
-| `EAP_KB_EXACT_SEARCH_MAX_CHUNKS` | API, worker | `20000` | a whole number, 0 or more | Largest knowledge base searched exactly when the index returns too little (0 turns this off). |
+| `EAP_KB_EXACT_SEARCH_MAX_CHUNKS` | API, worker | `20000` | a whole number, 0 or more | A knowledge search that can return at most this many chunks is exact; above it the vector index answers, which is approximate (0 turns exact search off). |
 
 ### MCP servers
 

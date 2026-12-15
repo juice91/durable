@@ -155,3 +155,119 @@ describe("WorkflowDraftBar", () => {
     expect(fetchMock.mock.calls.some(([, i]) => i?.method === "POST")).toBe(false);
   });
 });
+
+const PIN = { server_id: "srv1", schema_hash: "abc", read_only: true };
+const mcpStep = (id: string, over: Record<string, unknown> = {}) => ({ id, type: "mcp_tool", server: "docs", tool: "search", input: {}, next: null, ...over });
+const loopOf = (inner: object) => ({ id: "each", type: "foreach", items: { $ref: "input.items" }, body: { start: "outer", steps: [{ id: "outer", type: "loop", body: { start: "look", steps: [inner] } }] }, next: null });
+/** A spec with an MCP step at the top and one two loops deep; `pinned` is what publish stores. */
+const mcpSpec = (pinned: boolean, over: { input?: Record<string, unknown>; tool?: string } = {}) => {
+  const step = (id: string) => mcpStep(id, { ...over, ...(pinned ? { pin: PIN } : {}) });
+  return spec({ start: "find", steps: [step("find"), loopOf(step("look"))] });
+};
+
+describe("publish pins are not part of the draft", () => {
+  it("finds no difference and no changes, in loop bodies too", () => {
+    expect(draftDiffers(mcpSpec(false), mcpSpec(true))).toBe(false);
+    expect(draftDiffers(mcpSpec(true), mcpSpec(false))).toBe(false);
+    expect(summarizeChanges(mcpSpec(true), mcpSpec(false)).total).toBe(0);
+  });
+
+  it("does not mutate its input", () => {
+    const live = mcpSpec(true);
+    const before = JSON.stringify(live);
+    draftDiffers(mcpSpec(false), live);
+    summarizeChanges(live, mcpSpec(false));
+    expect(JSON.stringify(live)).toBe(before);
+  });
+
+  it("still counts an input field named pin", () => {
+    const draft = mcpSpec(false, { input: { pin: "2" } });
+    const live = mcpSpec(true, { input: { pin: "1" } });
+    expect(draftDiffers(draft, live)).toBe(true);
+    expect(summarizeChanges(live, draft).changed.map((c) => c.id)).toEqual(["find", "look"]);
+  });
+
+  it("lists only the real change next to a pin, in the summary and the raw diff", async () => {
+    render(<WorkflowDraftBar workflow={wf(mcpSpec(false, { tool: "lookup" }))} live={version(mcpSpec(true))} onChanged={vi.fn()} />);
+    expect(screen.getByTestId("workflow-draft-notice")).toHaveTextContent("unpublished changes");
+    fireEvent.click(screen.getByTestId("workflow-review-changes"));
+    const sheet = await screen.findByTestId("workflow-review-sheet");
+    expect(within(sheet).getAllByTestId("workflow-changes-changed").map((e) => e.textContent)).toEqual([
+      "Changed: find (tool search → lookup)",
+      "Changed: look (tool search → lookup)",
+    ]);
+    fireEvent.click(within(sheet).getByTestId("workflow-raw-toggle"));
+    const raw = within(sheet).getByTestId("workflow-raw-diff");
+    expect(raw).toHaveTextContent("lookup");
+    expect(raw).not.toHaveTextContent("schema_hash");
+  });
+});
+
+describe("publishing an unchanged workflow again", () => {
+  const bar = (over: Partial<React.ComponentProps<typeof WorkflowDraftBar>> = {}) =>
+    render(<WorkflowDraftBar workflow={wf(mcpSpec(false))} live={version(mcpSpec(true))} onChanged={vi.fn()} {...over} />);
+  const api = (post: () => Promise<Response>) =>
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (init?.method === "POST") return post();
+      return String(url).endsWith("/publish-check") ? json(200, { unpublished_agents: [], unpublished_agent_drafts: [] }) : json(200, wf(mcpSpec(false)));
+    });
+
+  it("shows a quiet line instead of the warning, and its button publishes", async () => {
+    const onChanged = vi.fn();
+    api(() => json(201, version(mcpSpec(true), 4)));
+    bar({ onChanged });
+    expect(screen.queryByTestId("workflow-draft-notice")).toBeNull();
+    expect(screen.queryByTestId("workflow-review-changes")).toBeNull();
+    expect(screen.getByTestId("workflow-republish-note")).toHaveTextContent(
+      "No unpublished changes. If a tool of an MCP server changed, publish again to use its new schema.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Publish again" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("The draft has no changes since v3");
+    expect(dialog).not.toHaveTextContent("0 added");
+    expect(dialog).not.toHaveTextContent("No step or spec changes");
+    await confirmPublish();
+    await waitFor(() => expect(onChanged).toHaveBeenCalled());
+    expect(screen.getByTestId("workflow-published-notice")).toHaveTextContent("Published v4");
+  });
+
+  it("finds an MCP step inside loop bodies only", () => {
+    const only = spec({ start: "each", steps: [loopOf(mcpStep("look"))] });
+    bar({ workflow: wf(only), live: version(only) });
+    expect(screen.getByTestId("workflow-republish-note")).toBeInTheDocument();
+  });
+
+  it("shows nothing without an MCP step", () => {
+    bar({ workflow: wf(spec()), live: version(spec()) });
+    expect(screen.queryByTestId("workflow-republish-note")).toBeNull();
+    expect(screen.queryByTestId("workflow-draft-notice")).toBeNull();
+  });
+
+  it("shows nothing without the right to publish, or when archived", () => {
+    bar({ canPublish: false });
+    expect(screen.queryByTestId("workflow-republish-note")).toBeNull();
+    cleanup();
+    bar({ workflow: wf(mcpSpec(false), { archived: true }) });
+    expect(screen.queryByTestId("workflow-republish-note")).toBeNull();
+  });
+
+  it("says plainly that nothing changed on a 409", async () => {
+    const onChanged = vi.fn();
+    api(() => json(409, { detail: "no changes since version 3" }));
+    bar({ onChanged });
+    fireEvent.click(screen.getByRole("button", { name: "Publish again" }));
+    await confirmPublish();
+    expect(await screen.findByTestId("workflow-publish-notice")).toHaveTextContent(
+      "Nothing was published: nothing changed since v3, neither in the draft nor in the tools of the MCP servers.",
+    );
+    expect(onChanged).toHaveBeenCalled();
+  });
+
+  it("does not claim the tools are unchanged when another 409 refuses it", async () => {
+    api(() => json(409, { detail: "concurrent publish, retry" }));
+    bar();
+    fireEvent.click(screen.getByRole("button", { name: "Publish again" }));
+    await confirmPublish();
+    expect(await screen.findByTestId("confirm-dialog-error")).toHaveTextContent("Could not publish: concurrent publish, retry");
+  });
+});

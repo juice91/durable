@@ -72,6 +72,7 @@ def tool_response(declaration: ToolDeclaration, allowed_tools: frozenset[str] | 
         "title": declaration.title,
         "description": declaration.description,
         "summary": tool_summary(declaration.description, declaration.summary),
+        "integration": declaration.integration,
         "side_effect": declaration.side_effect,
         "external_idempotent": declaration.external_idempotent,
         "input_schema": declaration.input_json_schema(),

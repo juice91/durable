@@ -3,8 +3,7 @@
 A release is a **named snapshot** of `main`: a version, a git tag `vX.Y.Z`, a CHANGELOG section and a GitHub
 Release. It is decoupled from deploys. Every merge to `main` can still be deployed on its own; a release only
 names a commit that was good enough to point at. Nothing in the release workflows deploys anything, and a deploy
-does not wait for a release. The deploy workflow records the version it deployed (`<version>+<commit>`, the same
-string as `platform_version`) in its run summary.
+does not wait for a release.
 
 ## Version policy
 
@@ -49,6 +48,9 @@ OWNER/NAME` (a dry run that prints the plan) and again with `--apply`. It uses `
 decision for titles no rule can classify, and is safe to re-run.
 
 ## The steps
+
+Releases are cut in the private upstream repository and arrive here with a sync; see
+[The public mirror](#the-public-mirror). The `Release PR` and `Tag release` workflows named below are upstream only.
 
 1. **Pick the level.** Look at what merged since the last tag (the Compare view, or `git log vX.Y.Z..main`).
 2. **Run the `Release PR` workflow** (Actions, from `main`, as the repository owner) with a `level` (minor or patch)
@@ -113,6 +115,9 @@ A release is only a tag and a text, so rolling back is about the deployment, not
 - **Deployed a bad commit:** deploy the previous good commit from `main` (the deploy workflow takes any commit of
   `main`; `rollout undo` cannot recover a schema change, so a migration needs its own forward fix). The version
   line in the deploy summary tells you what is running.
+  `deploy/scripts/up.sh` keeps the images of the running version and of the two that ran before it, so those can be
+  put back at once (`kubectl set image`, only when no migration lies between). An older version is removed after a
+  successful deploy and has to be built again, by deploying its commit.
 - **A bad release:** do not delete or move the tag. Mark the GitHub Release as a pre-release (or edit its notes to
   say what is wrong), fix on `main`, and cut a patch release (`0.2.1`) the same way. A tag that was already
   published stays, because someone may have pinned it.

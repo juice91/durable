@@ -16,6 +16,7 @@ import { navCrumb } from "@/lib/nav";
 import { routes } from "@/lib/routes";
 import { Badge } from "@/components/ui/Badge";
 import { RecoveredBadge } from "@/components/runs/RecoveredBadge";
+import { ChildAttentionNotice } from "@/components/runs/ChildAttentionNotice";
 import { IconButton } from "@/components/ui/IconButton";
 import { CopyableText } from "@/components/ui/CopyableText";
 import { Sheet, SheetBody, SheetContent, SheetHeader } from "@/components/ui/Sheet";
@@ -516,6 +517,7 @@ export function WorkflowRunView({
                     {view.runError?.error ? <p className="mt-1 whitespace-pre-wrap text-caption">{view.runError.error}</p> : null}
                   </div>
                 ) : null}
+                <ChildAttentionNotice childRunId={run?.child_attention_run_id} />
                 {cancelledPlain ? (
                   <div role="status" data-testid="workflow-run-cancelled-notice" className="rounded-md border border-border bg-muted/40 p-2 text-label text-foreground">
                     <p className="font-semibold">Cancelled{view.cancelRequestedBy ? <> by <span className="font-mono">{view.cancelRequestedBy}</span></> : null}</p>

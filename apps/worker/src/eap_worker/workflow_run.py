@@ -221,7 +221,10 @@ state (RunStore.cancel_run_tree: `end` run_failed `run_cancelled` and `failed`, 
 (eap_worker.cancel_reconcile) finishes a cancel the API did not. DBOS stops a cancelled workflow at
 its next operation: a step already running completes first, and the store's terminal guards drop
 its late events and refuse its late status (append_event_step and finish_run_step treat that as
-success). A run cancelled before a worker started it is never started (`started` above). The
+success). Such a step starts no new side effect: once the request is recorded, or the run has
+ended, the side-effect ledger reserves no new key for the run or its descendants
+(PostgresSideEffectStore.reserve raises `RunCancelled`); a call already sent is not called back.
+A run cancelled before a worker started it is never started (`started` above). The
 cooperative path (LP.11): the loop tick sees `cancel_requested` without any DBOS cancel (the API
 died before its cascade) and fails the step about to start with `run_cancelled`, so the run ends
 `run_failed` `run_cancelled` through the worker's own events, with no further iteration.
@@ -277,6 +280,7 @@ from eap_run_store.sub_workflows import (
     workflow_version,
 )
 from eap_schemas import settings as platform_settings
+from eap_schemas.agent_run import AgentRunArgs
 from eap_schemas.architect import RETURN_TOOL_ID
 from eap_schemas.limits import RunBudgetExceeded
 from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
@@ -337,6 +341,7 @@ from eap_schemas.workflows import (
     sub_workflow_refs,
     walk_steps,
 )
+from eap_worker.child_outcome import PATCH, child_unknown_step
 from eap_worker.db_retry import DB_STEP_RETRY
 from eap_worker import run_queue
 from eap_worker.config import (
@@ -1716,7 +1721,11 @@ class _Interpreter:
         run_queue.link_child(child, self.run_id)
         with SetWorkflowID(child):
             handle = await DBOS.start_workflow_async(
-                agent_run, child, self.tenant_id, str(step.agent_id), found["version"], found["spec_json"], prompt
+                agent_run,
+                *AgentRunArgs(
+                    run_id=child, tenant_id=self.tenant_id, agent_id=str(step.agent_id), version=found["version"],
+                    spec_json=found["spec_json"], input_text=prompt,
+                ).positional(),
             )
         result = await handle.get_result()
         if result.get("status") != "completed":
@@ -1793,6 +1802,8 @@ class _Interpreter:
                 result = await handle.get_result(polling_interval_sec=CHILD_POLL_SECONDS)
             except DBOSAwaitedWorkflowCancelledError:  # only the child was cancelled
                 result = {"status": "failed", "error_code": "run_cancelled"}
+                if await DBOS.patch_async(PATCH) and await child_unknown_step(self.tenant_id, child):
+                    result["status"] = "needs_attention"
         status = result.get("status")
         if status in ("completed", "skipped"):
             self._child_status = status

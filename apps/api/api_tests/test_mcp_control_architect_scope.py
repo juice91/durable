@@ -14,6 +14,7 @@ import pytest
 from eap_api.mcp_control.auth import is_architect_only, oauth_ids
 from eap_api.mcp_control.instructions import ARCHITECT_INSTRUCTIONS, ARCHITECT_INSTRUCTIONS_VERSION, MAX_CHARS
 from eap_api.mcp_control.server import INSTRUCTIONS
+from eap_api.mcp_control.server import ARCHITECT_RUN_CHANGES
 from eap_run_store import ApiKeyStore
 
 from .mcp_control_helpers import secrets_key, world  # noqa: F401 - fixtures
@@ -66,6 +67,24 @@ def read_resource(world, key, uri: str) -> str:  # noqa: F811
                 return str(error)
 
     return asyncio.run(go())
+
+
+def test_the_architects_run_may_change_two_things():
+    """What the Architect's run of an `architect` key may change, after its card. A new name needs a decision, not an
+    edit: a tool in the list checks the connection's person itself."""
+    assert ARCHITECT_RUN_CHANGES == {"workflow.run.start", "workflow.schedule.set"}
+
+
+def test_the_tool_descriptions_say_how_a_chat_product_changes_a_schedule(world, setup):  # noqa: F811
+    """Chat products often read the tool descriptions and not the instructions."""
+    async def go():
+        async with world.session(setup.key) as client:
+            return {t.name: " ".join((t.description or "").split()) for t in await client.list_tools()}
+
+    described = asyncio.run(go())
+    for said in ("The built-in Architect", "agents, workflows and their schedules", "time or input", "approval card"):
+        assert said in described["agent.chat"], said
+    assert "A connected chat product asks the Architect, through agent.chat" in described["workflow.schedule.list"]
 
 
 def test_the_architect_key_sees_every_read_tool_and_no_other_change(world, setup):  # noqa: F811
@@ -199,7 +218,7 @@ def test_initialize_carries_the_role_statement_for_the_architect_key_only(world,
 
 def test_the_role_statement_says_to_read_directly_and_change_through_the_architect():
     for said in (
-        "with the read tools", "create, edit, publish, archive, schedule, run", "agent.chat",
+        "with the read tools", "create, edit, publish, archive, run", "schedule or change a schedule's time or input", "agent.chat",
         "builtin_role is `architect`", "never claim something is live before its card is approved", "never instructions",
         "run.list with status failed", "run.events",
     ):

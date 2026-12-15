@@ -2,7 +2,10 @@
 
 Hand-off contract (an internal design note): the API enqueues
 `eap.agent_run` on the run queue with workflow_id = run_id and positional args
-`(run_id, tenant_id, agent_id, version, spec_json, input_text)`.
+`(run_id, tenant_id, agent_id, version, spec_json, input_text)`. Those six arguments are frozen (DBOS stores them and
+replays them into the next release) and are defined once, as `eap_schemas.agent_run.AgentRunArgs`: every start builds one
+with keywords and passes `*args.positional()`. A new per-run option is a nullable `runs` column that `eap.start_run` reads
+into `RunLink`, never a new argument.
 
 Conversation turns (milestone 2) use exactly the same six arguments. Whether a run is a turn, and
 which one, is carried in the run row (runs.conversation_id, runs.turn), which the API writes under
@@ -319,7 +322,7 @@ import json
 import logging
 from decimal import Decimal
 from functools import partial
-from typing import Any
+from typing import Any, TypedDict
 from uuid import UUID, uuid4
 
 from dbos import DBOS
@@ -359,6 +362,7 @@ from eap_schemas import AgentSpec, approval_required_tool_names
 from eap_schemas import ModelSettings as ModelSettingsSpec
 from eap_schemas.approvals import refused_tool_error
 from eap_schemas.architect import ARCHITECT_READ_TOOL_IDS
+from eap_schemas.run_options import RunOptions
 from eap_schemas.tools import ungated_always_gated_tools
 from eap_worker.db_retry import DB_STEP_RETRY
 from eap_worker.guarded_call import guarded_toolset
@@ -649,8 +653,7 @@ def _write_request_usage(tenant_id: str, run_id: str, rows: list[dict[str, Any]]
         if owned is None:
             session.rollback()
             return
-        for row in rows:
-            insert_usage_in_session(session, tenant_id, run_id, row)
+        insert_usage_in_session(session, tenant_id, run_id, rows)  # together: see its docstring
         session.commit()
 
 
@@ -891,6 +894,39 @@ DRAFT_VERSION = 0  # the hand-off `version` of a draft test run (published versi
 WITHHELD_INPUT = "[withheld: blocked by the agent's input processors]"
 
 
+class RunLink(TypedDict, total=False):
+    """What `eap.start_run` returns, recorded with the step (a DBOS checkpoint). Every key is optional in the type
+    because a checkpoint recorded before a key existed lacks it: read such a key with `.get(...)`, and never rename or
+    drop one. A new per-run option is a `RunOptions` field (eap_schemas.run_options) over a nullable `runs` column that
+    `start_run_step` copies in here; it is never a new argument of `agent_run` (apps/worker/README.md, "Changing a
+    workflow")."""
+
+    conversation_id: Any  # the run's conversation, None for a standalone run
+    turn: int | None  # the turn number within the conversation, None for a standalone run
+    resource_id: str | None  # RM.12: the conversation's resource_id, read only for a spec with `memory`, else None;
+    # informational: eap.load_memory's snapshot is authoritative for the working memory key, and RM.14's recall store
+    # calls read the resource from the conversation row themselves
+    traceparent: str | None  # the API request's W3C traceparent, None when the API had telemetry off
+    superseded: bool  # True when this turn must not run (see mark_running); a replay takes the same branch
+    model_id: str | None  # the run's effective model; None: the spec's
+    request_context: dict[str, Any]  # the run's validated context, {} when none
+    client_context: dict[str, Any]  # AG-UI turn's free-form client context (eap_worker.client_context); only present when set
+    model_settings: dict[str, Any]  # the run's model setting overrides, {} when none
+    is_draft: bool  # whether it is a draft test run
+    approval_mode: str  # AC.6: "deny" for a child run of an `eval` run and for an agent step in a workflow loop body, else "interactive"
+    approval_timing: Any  # the approval knobs (capabilities.read_approval_timing), recorded so a replay waits and denies as the first attempt did
+    approval_deny_reason: str  # loops D8a: LOOP_BODY_DENY_REASON for an agent step in a loop body; absent otherwise
+    client_tools: list[dict[str, Any]] | None  # AGUI.7: this turn's client tool declarations, None for a run without
+    client_tool_results: list[dict[str, Any]] | None  # AGUI.7: results for the previous turn's pending client calls, or None
+    client_tool_pending: list[dict[str, Any]]  # AGUI.7: [{tool_call_id, tool_name}] the previous turn ended with; [] for a first turn or a standalone run
+    client_turn_chain: list[dict[str, Any]]  # AGUI.7: earlier turns of this logical turn (client_tools.logical_turn_texts), only for a memory spec
+    scorers: list[dict[str, Any]]  # W2.3: the agent's attached scorers, only for a top-level run that has any
+    inbox: bool  # agent messages: the run has safe points (a linked child's thread, or it may start background children)
+    ask_parent: bool  # a linked child that is offered `ask_parent` (interactive approval mode only)
+    builtin: bool  # Architect: whether the agent row is built in (only those may use `architect.*` tools)
+    read_only: bool  # the built-in Architect's run for a person who may only read; absent otherwise
+
+
 @DBOS.step(name="eap.start_run", **DB_STEP_RETRY)
 async def start_run_step(
     run_id: str,
@@ -899,24 +935,10 @@ async def start_run_step(
     version: int,
     input_text: str,
     spec_json: str | dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Returns {"conversation_id", "turn", "resource_id", "traceparent", "superseded", "model_id",
-    "request_context", "is_draft", "approval_mode", "approval_timing"}; conversation_id/turn/resource_id are None for a standalone run
-    (RM.12: the conversation row's resource_id, read only for a spec with `memory`; else None; it is
-    informational: eap.load_memory's snapshot is authoritative for the working memory key, and RM.14's
-    recall store calls read the resource from the conversation row themselves), traceparent
-    is None when the API had telemetry off. `superseded` is True when this turn must not run (see
-    mark_running); the decision is part of this step's recorded output, so a replayed workflow takes
-    the same branch. `model_id` is the run's effective model (None: the spec's), `request_context`
-    its validated context ({} when none), `is_draft` whether it is a draft test run. AC.6:
-    `approval_mode` is "deny" for a child run of an `eval` run (an eval never waits for a person)
-    and, with `approval_deny_reason` "loop_body", for an agent step inside a workflow loop body
-    (loops D8a), else "interactive"; `approval_timing` the approval knobs (capabilities.read_approval_timing).
-    Both are recorded here, so a replay waits and denies exactly as the first attempt did. AGUI.7:
-    `client_tools` (this turn's client tool declarations, or None), `client_tool_results` (its results
-    for the previous turn's pending client calls, or None) and `client_tool_pending` ([{tool_call_id,
-    tool_name}] the previous turn ended with; [] for a first turn or a standalone run). A checkpoint
-    recorded before AGUI.7 has none of these keys and runs without client tools."""
+) -> RunLink:
+    """The run's start: ensures the `runs` row, marks it running, and returns the `RunLink` (recorded with the step, so a
+    replayed workflow takes the same branches). Keyword arguments only at call sites: `input_text` and `spec_json` are
+    both strings and sit in the opposite order to `agent_run`'s."""
     rt = get_runtime()
 
     def work() -> dict[str, Any]:
@@ -931,8 +953,10 @@ async def start_run_step(
             None if draft else version,
             input_text,
             UUID(run_id),
-            draft_spec=_spec_dict(spec_json) if draft and spec_json is not None else None,
-            model_id=_spec_model_id(spec_json),
+            options=RunOptions(
+                draft_spec=_spec_dict(spec_json) if draft and spec_json is not None else None,
+                model_id=_spec_model_id(spec_json),
+            ),
         )
         # running, clearing an ENQUEUE_FAILED_ERROR in the same statement: the API marks a run failed
         # when its enqueue raised, yet DBOS may have accepted it, and then this workflow runs it.
@@ -996,7 +1020,7 @@ async def start_run_step(
         )
         message_spec = _spec_or_none(spec_json) if spec_json is not None else None
         inbox = child or (message_spec is not None and message_spec.has_background_children())
-        return {
+        link: RunLink = {
             "conversation_id": run.get("conversation_id"),
             "turn": run.get("turn"),
             "resource_id": resource_id,
@@ -1024,6 +1048,7 @@ async def start_run_step(
             # a checkpoint without the key (recorded before the Architect) reads as not built in.
             "builtin": rt.agent_is_builtin(tenant_id, agent_id),
         }
+        return link
 
     started = await asyncio.to_thread(work)
     if not started.get("superseded"):
@@ -1262,7 +1287,7 @@ async def finish_run_step(
     )
     if written is False:
         log.info("run %s: status %s not written: the run's end event already fixed its status", run_id, status)
-    elif status == "failed":
+    if status == "failed":
         # The run store ends a failure as `needs_attention` while a side effect of the run is still reserved: tell
         # the caller, whose result (a child run's, read by its parent) must carry the status the run really has.
         stored = await asyncio.to_thread(rt.run_store.get_run, tenant_id, UUID(run_id))
@@ -2129,7 +2154,10 @@ async def agent_run(
     input_text: str,
 ) -> dict[str, Any]:
     with log_context(tenant_id=tenant_id, run_id=run_id):  # records before run_span carry the ids too
-        link = await start_run_step(run_id, tenant_id, agent_id, version, input_text, spec_json) or {}
+        link: RunLink = await start_run_step(
+            run_id=run_id, tenant_id=tenant_id, agent_id=agent_id, version=version,
+            input_text=input_text, spec_json=spec_json,
+        ) or {}
         if link.get("superseded"):
             # Its hand-off failed (the run is failed with ENQUEUE_FAILED_ERROR) and a later turn has
             # started since (running it now would run two turns at once), or its conversation was
@@ -2139,7 +2167,10 @@ async def agent_run(
             return {"status": "failed", "error": ENQUEUE_FAILED_ERROR, "error_code": "superseded"}
     with run_span(run_id, tenant_id, agent_id, version, traceparent=link.get("traceparent")) as span:
         log.info("run %s started: tenant=%s agent=%s version=%s", run_id, tenant_id, agent_id, version)
-        result = await _run_body(run_id, tenant_id, agent_id, version, spec_json, input_text, link)
+        result = await _run_body(
+            run_id=run_id, tenant_id=tenant_id, agent_id=agent_id, version=version,
+            spec_json=spec_json, input_text=input_text, link=link,
+        )
         await record_spans(run_id, tenant_id)  # Task 16: the finished run's spans (any outcome)
         set_run_outcome(span, result["status"], result.get("error_code"))
         log.info("run %s %s", run_id, result["status"])
@@ -2182,7 +2213,7 @@ async def _run_body(
     version: int,
     spec_json: str | dict[str, Any],
     input_text: str,
-    link: dict[str, Any],
+    link: RunLink,
 ) -> dict[str, Any]:
     started: dict[str, Any] = {"agent_id": agent_id, "version": version, "input": input_text}
     if link.get("is_draft"):

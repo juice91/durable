@@ -109,6 +109,12 @@ Nothing is evaluated: only plain references to an earlier step's output are kept
 service nodes become **open items**: a step that does nothing, shown on the draft, which publishing refuses until you
 replace it. (An `mcp_tool` step without a server is an open item too, finished by choosing the server.) Many real files come out partly converted.
 
+**Continue on error.** The source's setting becomes `on_error: continue`, which keeps an error but not a lost answer: a
+write (an `http.request` with any method but `GET`, or an `mcp_tool` step) that was sent and got no complete answer ends
+the run `needs_attention`, where n8n or Dify would have gone on. The report warns `lost_write_stops_run` on each such
+step, so the outcome is at most `partial`. An `mcp_tool` step is warned because the file does not say whether the tool
+only reads; a tool pinned as read-only at publish does not stop the run this way.
+
 | Report outcome | Means |
 |---|---|
 | Converted (`lossless`) | everything has an equivalent |

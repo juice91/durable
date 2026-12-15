@@ -12,11 +12,13 @@ from __future__ import annotations
 import uuid
 from typing import Any, Literal
 
+from eap_iam import acting_key
+
 from eap_api.mcp_control.helpers import (
-    MAX_WAIT_SECONDS, approvals, clip, guard_json, not_found, refuse_masked, require_agent, require_unrestricted, require_workflow,
-    run_service, schedules, tenant_run, uid, wait_for_run, workflow_runs,
+    MAX_WAIT_SECONDS, approvals, clip, guard_json, not_found, pending_approval, refuse_masked, require_agent, require_unrestricted, require_workflow,
+    run_service, schedules, tenant_run, uid, wait_for_run, with_approval_link, workflow_runs,
 )
-from eap_api.mcp_control.auth import is_architect_only, oauth_ids
+from eap_api.mcp_control.auth import is_architect_only, is_architect_scoped_run, oauth_ids
 from eap_api.mcp_control.routing import McpToolError, call_service, call_with_revision, revision_reader, translate
 from eap_api.mcp_control.server import current_ctx
 from eap_api.ports import TERMINAL_RUN_STATUSES
@@ -40,6 +42,18 @@ async def _with_publish_refusals(ctx: Any, agent: dict[str, Any]) -> dict[str, A
 
     warnings = await call_service(ctx, AgentService, lambda s: s.draft_refusals(ctx.tenant_id, agent["id"]))
     return {**agent, "warnings": warnings} if warnings else agent
+
+
+async def require_connection_person(ctx: Any, workflow_id: str) -> None:
+    """The person behind the connection whose Architect run starts or schedules `workflow_id` is still allowed to run
+    it (refused as `forbidden`, or `not_found` for a workflow they may not see)."""
+    from eap_api.service_deps.architect_run_start import build_architect_run_start_service
+
+    wid = str(uid(workflow_id, "workflow_id"))
+    key_id = None if ctx.principal.iam is None else acting_key(ctx.principal.iam)
+    await call_service(
+        ctx, lambda _db: build_architect_run_start_service(ctx.app),
+        lambda s: s.require_person(ctx.tenant_id, str(key_id), ctx.principal.scopes, wid))
 
 
 def register_tools(tool: Any) -> None:
@@ -163,10 +177,13 @@ def register_tools(tool: Any) -> None:
         """One turn with an agent (its latest published version, for example the built-in Architect). Starts a
         turn in a conversation (a new one unless `conversation_id` continues one), waits at most
         `wait_seconds` (<= 300) and returns {text, run_id, conversation_id, status, display_status, done,
-        pending_approvals}. A run that waits for approval is not done: decide each pending approval with
+        pending_approvals} (each has `studio_url`, its page in Studio, and `grants.can_approve` false when this
+        connection cannot approve it). A run that waits for approval is not done: decide each pending approval with
         approvals.decide, then read the finished run at pydanticos://runs/{run_id}/report (or send the next
         message on the same conversation once it is done). `done` false otherwise means the run goes on.
-        Secrets in what comes back are masked."""
+        Secrets in what comes back are masked. The built-in Architect makes the changes to agents, workflows and their
+        schedules (also an existing schedule's time or input); publishing and schedule changes each wait behind an
+        approval card."""
         from eap_api.schemas import ConversationCreate, TurnCreate
         from eap_api.service_deps.agents import build_conversation_service
         from eap_api.services.agents import AgentService
@@ -226,9 +243,7 @@ def register_tools(tool: Any) -> None:
                                  masked=True))
             for item in listed["items"]:
                 if str(item["run_id"]) == str(run_id):
-                    fields = ("kind", "approval_key", "tool_name", "prompt", "args", "deadline", "on_timeout",
-                              "timeout_next", "deadline_reason", "reminded_at")
-                    pending.append({k: item[k] for k in fields} | {"run_id": run_id})
+                    pending.append(pending_approval(item, run_id))
         return {
             "text": text, "text_truncated": truncated, "run_id": run_id, "conversation_id": conversation_id,
             "status": run["status"], "display_status": run["display_status"], "done": terminal,
@@ -303,6 +318,8 @@ def register_tools(tool: Any) -> None:
         from eap_api.bodies import WorkflowRunCreate
 
         ctx = current_ctx()
+        if is_architect_scoped_run(ctx.principal):  # `ARCHITECT_RUN_CHANGES`: this tool checks the person itself
+            await require_connection_person(ctx, workflow_id)
         require_workflow(ctx, workflow_id)
         guard_json(input, "input", max_bytes=32 * 1024)
         refuse_masked(input=input)
@@ -327,7 +344,7 @@ def register_tools(tool: Any) -> None:
 
     @tool("workflow.schedule.set", manage=True)
     async def workflow_schedule_set(workflow_id: str, name: str | None = None, cron: str | None = None,
-                                    timezone: str = "UTC", input: dict[str, Any] | None = None,
+                                    timezone: str | None = None, input: dict[str, Any] | None = None,
                                     schedule_id: str | None = None, active: bool | None = None) -> dict[str, Any]:
         """Create a schedule (name and cron required; it runs the latest version with `input`), or with
         `schedule_id` change that schedule's fields or pause/resume it with `active`. Reads mask secrets, and an `input`
@@ -335,6 +352,8 @@ def register_tools(tool: Any) -> None:
         from eap_schemas.workflows import WorkflowScheduleSpec, WorkflowScheduleUpdate
 
         ctx = current_ctx()
+        if is_architect_scoped_run(ctx.principal):  # `ARCHITECT_RUN_CHANGES`: this tool checks the person itself
+            await require_connection_person(ctx, workflow_id)
         require_workflow(ctx, workflow_id)
         if input is not None:
             guard_json(input, "input", max_bytes=32 * 1024)
@@ -342,16 +361,15 @@ def register_tools(tool: Any) -> None:
         if schedule_id is None:
             if name is None or cron is None:
                 raise McpToolError("invalid", "name and cron are required to create a schedule")
-            body = _model(WorkflowScheduleSpec, name=name, cron=cron, timezone=timezone, input=input or {})
+            body = _model(WorkflowScheduleSpec, name=name, cron=cron, timezone=timezone or "UTC", input=input or {})
             wid = str(uid(workflow_id, "workflow_id"))
             created, _revision = await call_service(
                 ctx, schedules(ctx), lambda s: s.create(
                     ctx.tenant_id, wid, name=body.name, cron=body.cron, timezone_name=body.timezone,
                     input=body.input))
             return created
-        given = {k: v for k, v in (("name", name), ("cron", cron), ("input", input), ("active", active)) if v is not None}
-        if timezone != "UTC":
-            given["timezone"] = timezone
+        given = {k: v for k, v in (("name", name), ("cron", cron), ("timezone", timezone), ("input", input),
+                                   ("active", active)) if v is not None}
         sid = str(uid(schedule_id, "schedule_id"))
         existing, _revision = await call_service(ctx, schedules(ctx), lambda s: s.get(ctx.tenant_id, sid))
         if existing["workflow_id"] != str(uid(workflow_id, "workflow_id")):
@@ -587,7 +605,9 @@ def register_tools(tool: Any) -> None:
         has `operation`, what the change came to); 409 when already decided. A card that asks the person for input
         (a secret, a pick, a typed name, a file) is not approved here: the answer is `approve_in_studio` with the
         link. `inputs` is never accepted: a value is typed on the card, never sent through a tool.
-        Tier 3 cards need the person they act for, signed in; a key gets `tier3_needs_person`."""
+        Tier 3 cards need the person they act for, signed in; a key gets `tier3_needs_person`, and so does approving a
+        call that connects or installs an MCP server. A refusal a person
+        can settle in Studio names the card's `studio_url` in its message."""
         from eap_api.bodies import ApprovalDecision, ResumeSubmission, ToolApprovalDecision
 
         if inputs is not None:  # refused before anything is read, and never repeated
@@ -598,22 +618,24 @@ def register_tools(tool: Any) -> None:
         rid = uid(run_id, "run_id")
         if kind == "tool":
             body = _model(ToolApprovalDecision, comment=comment, card_hash=card_hash)
-            return await call_service(
-                ctx, approvals(ctx), lambda s: s.decide_tool(
-                    ctx.tenant_id, ctx.actor.user_id, rid, key, "approved" if decision == "approve" else "denied",
-                    body.comment, body.card_hash))
-        if resume_data is not None:
+            record = lambda s: s.decide_tool(
+                ctx.tenant_id, ctx.actor.user_id, rid, key, "approved" if decision == "approve" else "denied",
+                body.comment, body.card_hash)
+        elif resume_data is not None:
             guard_json(resume_data, "resume_data", max_bytes=32 * 1024)
             refuse_masked(resume_data=resume_data)
             answer = _model(ResumeSubmission, data=resume_data, comment=comment)
-            return await call_service(
-                ctx, approvals(ctx),
-                lambda s: s.resume_step(ctx.tenant_id, ctx.actor.user_id, rid, key, answer.data, answer.comment))
-        answer = _model(ApprovalDecision, comment=comment)
-        return await call_service(
-            ctx, approvals(ctx), lambda s: s.decide_step(
+            record = lambda s: s.resume_step(
+                ctx.tenant_id, ctx.actor.user_id, rid, key, answer.data, answer.comment)
+        else:
+            verdict = _model(ApprovalDecision, comment=comment)
+            record = lambda s: s.decide_step(
                 ctx.tenant_id, ctx.actor.user_id, rid, key, "approved" if decision == "approve" else "rejected",
-                answer.comment))
+                verdict.comment)
+        try:
+            return await call_service(ctx, approvals(ctx), record)
+        except McpToolError as exc:
+            raise await with_approval_link(ctx, exc, rid, kind, key) from None
 
 
 def _architect_ctx(tool_name: str) -> Any:

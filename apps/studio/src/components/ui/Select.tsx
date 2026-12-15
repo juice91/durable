@@ -16,23 +16,37 @@ export interface SelectOptionData {
   value: string;
   label: React.ReactNode;
   disabled: boolean;
+  /** The `<optgroup label>` it was written under. */
+  group?: string;
 }
 
-/** Reads `<option>` children (fragments and arrays included) into a flat list. */
+/** Reads `<option>` children (fragments, arrays and `<optgroup>`s included) into a flat list. */
 export function readOptions(children: React.ReactNode): SelectOptionData[] {
   const out: SelectOptionData[] = [];
-  const visit = (node: React.ReactNode) => {
+  const visit = (node: React.ReactNode, group?: string) => {
     React.Children.forEach(node, (child) => {
       if (!React.isValidElement(child)) return;
-      const props = child.props as { value?: string | number; disabled?: boolean; children?: React.ReactNode };
-      if (child.type === React.Fragment) return visit(props.children);
+      const props = child.props as { value?: string | number; disabled?: boolean; children?: React.ReactNode; label?: string };
+      if (child.type === React.Fragment) return visit(props.children, group);
+      if (child.type === "optgroup") return visit(props.children, props.label);
       if (child.type === "option") {
         const label = props.children ?? "";
-        out.push({ value: String(props.value ?? textOf(label)), label, disabled: Boolean(props.disabled) });
+        out.push({ value: String(props.value ?? textOf(label)), label, disabled: Boolean(props.disabled), ...(group ? { group } : {}) });
       }
     });
   };
   visit(children);
+  return out;
+}
+
+/** Consecutive options of one `<optgroup>` together. */
+function grouped(options: readonly SelectOptionData[]): { group?: string; items: SelectOptionData[] }[] {
+  const out: { group?: string; items: SelectOptionData[] }[] = [];
+  for (const option of options) {
+    const last = out[out.length - 1];
+    if (last && last.group === option.group) last.items.push(option);
+    else out.push({ group: option.group, items: [option] });
+  }
   return out;
 }
 
@@ -124,6 +138,25 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
     });
   };
   const selected = value === undefined ? undefined : options.find((option) => option.value === value);
+  const renderItem = (option: SelectOptionData) => (
+    <SelectPrimitive.Item
+      key={option.value}
+      value={toInternal(option.value)}
+      data-value={option.value}
+      disabled={option.disabled}
+      onPointerUp={markUserAction}
+      onClick={markUserAction}
+      onKeyDown={markUserAction}
+      className="relative flex min-h-7 cursor-default select-none items-center gap-2 rounded-sm py-1 pl-7 pr-2 outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[highlighted]:bg-fill-active"
+    >
+      <span className="absolute left-2 flex size-icon items-center justify-center">
+        <SelectPrimitive.ItemIndicator>
+          <Check className="size-icon" strokeWidth={ICON_STROKE_WIDTH} aria-hidden="true" />
+        </SelectPrimitive.ItemIndicator>
+      </span>
+      <SelectPrimitive.ItemText>{option.label}</SelectPrimitive.ItemText>
+    </SelectPrimitive.Item>
+  );
   return (
     <SelectPrimitive.Root
       value={value === undefined ? undefined : toInternal(value)}
@@ -147,7 +180,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
         value={value}
         data-value={value}
         data-select-trigger=""
-        data-options={JSON.stringify(options.map((option) => ({ value: option.value, label: textOf(option.label), disabled: option.disabled })))}
+        data-options={JSON.stringify(options.map((option) => ({ value: option.value, label: textOf(option.label), disabled: option.disabled, group: option.group })))}
         onBlur={onBlur}
         onKeyDown={markUserAction}
         className={cn(
@@ -178,25 +211,17 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
           )}
         >
           <SelectPrimitive.Viewport className="max-h-[min(24rem,var(--radix-select-content-available-height))] overflow-y-auto p-1">
-            {options.map((option) => (
-              <SelectPrimitive.Item
-                key={option.value}
-                value={toInternal(option.value)}
-                data-value={option.value}
-                disabled={option.disabled}
-                onPointerUp={markUserAction}
-                onClick={markUserAction}
-                onKeyDown={markUserAction}
-                className="relative flex min-h-7 cursor-default select-none items-center gap-2 rounded-sm py-1 pl-7 pr-2 outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[highlighted]:bg-fill-active"
-              >
-                <span className="absolute left-2 flex size-icon items-center justify-center">
-                  <SelectPrimitive.ItemIndicator>
-                    <Check className="size-icon" strokeWidth={ICON_STROKE_WIDTH} aria-hidden="true" />
-                  </SelectPrimitive.ItemIndicator>
-                </span>
-                <SelectPrimitive.ItemText>{option.label}</SelectPrimitive.ItemText>
-              </SelectPrimitive.Item>
-            ))}
+            {grouped(options).map(({ group, items }, index) => {
+              const rendered = items.map(renderItem);
+              return group ? (
+                <SelectPrimitive.Group key={`${index}:${group}`}>
+                  <SelectPrimitive.Label className="py-1 pl-2 pr-2 text-caption font-medium text-muted-foreground">{group}</SelectPrimitive.Label>
+                  {rendered}
+                </SelectPrimitive.Group>
+              ) : (
+                <React.Fragment key={index}>{rendered}</React.Fragment>
+              );
+            })}
           </SelectPrimitive.Viewport>
         </SelectPrimitive.Content>
       </SelectPrimitive.Portal>

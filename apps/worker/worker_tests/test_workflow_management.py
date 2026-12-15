@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx2
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "api"))
@@ -19,13 +20,14 @@ from api_tests.conftest import dev_auth_mode  # noqa: E402,F401 - autouse fixtur
 from api_tests.mcp_control_helpers import secrets_key, world  # noqa: E402,F401 - fixtures
 from eap_run_store import AgentSupervisionStore, RunStore
 from eap_run_store.actor import RunActor
-from eap_runtime import InMemorySideEffectStore, ToolRegistry
+from eap_runtime import InMemorySideEffectStore, SideEffectOutcomeUnknown, ToolRegistry
 from eap_schemas import AgentSpec
 from eap_schemas.architect import Allowlist, AllowlistTool, ArchitectWorkflowSpec, compile_workflow
 from eap_schemas.supervision import WORKFLOW_MANAGEMENT_TOOL_NAMES
 from eap_worker import workflow_management as management
 from eap_worker.platform_tools import register_platform_tools
 from worker_tests.conftest import APP_VERSION, enqueue_run, event_rows, wait_terminal
+from worker_tests.lost_answer_server import refusing_port
 from worker_tests.test_tool_approval import decide, wait_waiting
 from worker_tests.workflow_run_helpers import enqueue_workflow_run
 
@@ -362,3 +364,87 @@ def test_publish_with_draft_agents_interrupts_and_a_run_uses_the_published_agent
     finish(seam, worker, started)
     used = seam.world.sql("SELECT agent_id, agent_version FROM runs WHERE parent_run_id = :r", r=str(started))
     assert [(str(r[0]), r[1]) for r in used] == [(writer, 1)]
+
+
+# ------------------------------------------------------------------------------- a lost answer
+
+
+class LostAfterSending(httpx2.AsyncHTTPTransport):
+    """The API handles the request; its answer never arrives."""
+
+    async def handle_async_request(self, request):
+        response = await super().handle_async_request(request)
+        if request.url.path.endswith("/assess"):  # asking whether to show a card changes nothing
+            return response
+        await response.aread()
+        raise httpx2.ReadError("connection lost")
+
+
+def lose_answers(monkeypatch) -> None:
+    monkeypatch.setattr(management, "_client_factory", lambda url: httpx2.AsyncClient(
+        base_url=url, transport=LostAfterSending(), trust_env=False))
+
+
+def api_is_down(monkeypatch) -> None:
+    monkeypatch.setenv("EAP_API_INTERNAL_URL", f"http://127.0.0.1:{refusing_port()}")
+
+
+def runs_of(seam, wid: str) -> int:
+    return seam.world.sql(
+        "SELECT count(*) FROM runs WHERE tenant_id = :t AND workflow_id = :w AND kind = 'workflow'",
+        t=seam.tenant, w=wid)[0][0]
+
+
+@pytest.fixture
+def live_workflow(seam, worker):
+    wid = drafted(seam)
+    published(seam, worker, wid)
+    return wid
+
+
+@pytest.mark.asyncio
+async def test_run_now_whose_answer_is_lost_is_an_unknown_outcome(seam, live_workflow, monkeypatch):
+    lose_answers(monkeypatch)
+    store = InMemorySideEffectStore()
+    args = {"workflow_id": live_workflow, "input": {"input": "hi"}}
+    with pytest.raises(SideEffectOutcomeUnknown):
+        await call(seam, "run_now", args, "now_1", store)
+    with pytest.raises(SideEffectOutcomeUnknown):  # a replay of the call sends nothing
+        await call(seam, "run_now", args, "now_1", store)
+    assert runs_of(seam, live_workflow) == 1
+
+
+@pytest.mark.asyncio
+async def test_run_now_that_was_never_sent_is_an_ordinary_error(seam, live_workflow, monkeypatch):
+    api_is_down(monkeypatch)
+    refused = await call(seam, "run_now", {"workflow_id": live_workflow, "input": {"input": "hi"}})
+    assert refused["error"]["code"] == "management_unavailable" and "not sent" in refused["error"]["message"]
+
+
+@pytest.mark.parametrize("action", ["save_draft", "schedule_pause"])
+@pytest.mark.asyncio
+async def test_a_write_the_api_recognises_keeps_an_ordinary_result(seam, engine_for_allowlist, monkeypatch, action):
+    lose_answers(monkeypatch)
+    args = {"spec": DRAFT} if action == "save_draft" else {"schedule_id": str(uuid.uuid4())}
+    result = await call(seam, action, args)
+    assert result["error"]["code"] == "management_unavailable"
+
+
+def test_a_run_that_loses_the_answer_of_run_now_needs_attention_and_the_conversation_goes_on(
+    seam, durable, worker, client, live_workflow, monkeypatch
+):
+    lose_answers(monkeypatch)
+    conversation = worker.run_store.create_conversation(seam.tenant, uuid.UUID(seam.agent_id))[0]["id"]
+
+    def turn(n: int, prompt: str) -> uuid.UUID:
+        run_id = uuid.uuid4()
+        worker.run_store.create_turn(seam.tenant, conversation, n, prompt, run_id, actor=ALICE)
+        return enqueue_run(client, worker.run_store, tenant_id=seam.tenant, spec=bot_spec(), input_text=prompt,
+                           app_version=APP_VERSION, run_id=run_id, agent_id=uuid.UUID(seam.agent_id), create_row=False)
+
+    first = turn(1, json.dumps({"tool": "workflows__run_now", "args": {"workflow_id": live_workflow, "input": {"input": "hi"}}}))
+    run = wait_terminal(worker.run_store, seam.tenant, first)
+    assert run["status"] == "needs_attention", run
+    assert runs_of(seam, live_workflow) == 1
+    second = turn(2, json.dumps({"tool": "workflows__list", "args": {}}))
+    assert finish(seam, worker, second)["output"]

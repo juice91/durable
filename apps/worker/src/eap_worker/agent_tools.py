@@ -24,6 +24,8 @@ numbering. Steps of one call, in order (a spec without `agent_tools` has none of
 The tool result is `{"output": <child's final output, cut at MAX_OUTPUT_BYTES with a marker>, "run_id":
 <child run id>}`. A refused call (depth, max calls, unknown or archived target), a failed child and a
 timeout are model-visible tool errors (ToolFailed with a stable code in the message), never a run failure.
+A child with a write of unknown outcome is the exception: it ends the caller `needs_attention`
+(eap_worker.child_outcome), and the model gets no result.
 
 Guards: depth (EAP_AGENT_TOOL_MAX_DEPTH, default 3: a run's depth is the number of agent runs above it
 linked by agent-tool calls); `max_calls_per_run` per ref (the child rows of this run for that agent); the
@@ -74,7 +76,9 @@ from eap_schemas.agent_tools import (
     agent_tool_child_run_id,
     agent_tool_default_name,
 )
+from eap_schemas.agent_run import AgentRunArgs
 from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
+from eap_worker.child_outcome import PATCH, child_unknown_step, unknown_child
 from eap_worker.db_retry import DB_STEP_RETRY
 from eap_worker import run_queue
 from eap_worker.crash import crash_point
@@ -392,7 +396,7 @@ async def agent_tool_cancel_step(tenant_id: str, child_run: str) -> dict[str, An
             tenant_id, uuid.UUID(child_run), CANCEL_EVENT_KEY, "cancel_requested", {"requested_by": "agent_tool"}
         )
         result = rt.run_store.cancel_run_tree(tenant_id, uuid.UUID(child_run))
-        return {"status": result.status}
+        return {"status": result.status, "unknown": "needs_attention" in result.statuses.values()}
 
     return await asyncio.to_thread(work)
 
@@ -457,8 +461,11 @@ async def call_agent(
     if background:
         # Queued like any run (its own slot in the tenant's partition): the caller neither waits for it nor lends it one.
         await run_queue.start_run(
-            agent_run, child, tenant_id, child, tenant_id, ref.agent_id, found["version"], spec_json,
-            input_text,
+            agent_run, child, tenant_id,
+            *AgentRunArgs(
+                run_id=child, tenant_id=tenant_id, agent_id=ref.agent_id, version=found["version"],
+                spec_json=spec_json, input_text=input_text,
+            ).positional(),
         )
         crash_point("after_agent_tool_start", event_key=f"{key}:started")
         await append_event_step(
@@ -472,7 +479,11 @@ async def call_agent(
     run_queue.link_child(child, run_id)
     with SetWorkflowID(child), SetWorkflowTimeout(ref.timeout_seconds):
         handle = await DBOS.start_workflow_async(
-            agent_run, child, tenant_id, ref.agent_id, found["version"], spec_json, input_text
+            agent_run,
+            *AgentRunArgs(
+                run_id=child, tenant_id=tenant_id, agent_id=ref.agent_id, version=found["version"],
+                spec_json=spec_json, input_text=input_text,
+            ).positional(),
         )
     crash_point("after_agent_tool_start", event_key=f"{key}:started")
     result: dict[str, Any] | None = None
@@ -490,18 +501,24 @@ async def call_agent(
             cancelled = True
     except DBOSAwaitedWorkflowCancelledError:
         cancelled = True  # the timeout (or an outside cancel) stopped the child
+    except Exception:  # the child's workflow ended in an error instead of returning
+        if await DBOS.patch_async(PATCH) and await child_unknown_step(tenant_id, child):
+            raise unknown_child(name, child) from None
+        raise
     finally:
         if not waiting.done():
             waiting.cancel()
     crash_point("after_agent_tool_result", event_key=f"{key}:started")
     if cancelled or result is None:
         await _stop_child(child, tenant_id)
-        await agent_tool_cancel_step(tenant_id, child)
+        closed = await agent_tool_cancel_step(tenant_id, child)
         code = AGENT_TOOL_TIMEOUT
         await append_event_step(
             run_id, tenant_id, f"{key}:completed", "agent_tool_completed",
             {"tool_call_id": call_id, "tool_name": name, "child_run_id": child, "status": "timeout", "error_code": code},
         )
+        if closed.get("unknown") and await DBOS.patch_async(PATCH):
+            raise unknown_child(name, child)
         raise _failed(
             code, f"The agent did not finish within {ref.timeout_seconds} seconds and was cancelled.", child
         )
@@ -512,6 +529,8 @@ async def call_agent(
             run_id, tenant_id, f"{key}:completed", "agent_tool_completed",
             {"tool_call_id": call_id, "tool_name": name, "child_run_id": child, "status": status, "error_code": code},
         )
+        if status == "needs_attention" and await DBOS.patch_async(PATCH):
+            raise unknown_child(name, child)
         detail = str(result.get("error") or "the run did not complete")
         raise _failed(AGENT_TOOL_FAILED, f"The agent run {status}: {detail} ({code})", child)
     # A structured child (output.json_schema) reports its validated object as `output_json` (`output` is its

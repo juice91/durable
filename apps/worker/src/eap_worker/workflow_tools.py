@@ -19,7 +19,8 @@ without `workflow_tools` has none of them):
 
 `wait` returns `{run_id, status: completed|skipped, output}` (output bounded as an agent tool's); `background` returns
 `{run_id, status: "started"}` right after the start. A refused call, a failed or cancelled child and a timeout are
-model-visible tool errors (ToolFailed with a stable code), never a run failure. Approvals and inputs inside the child
+model-visible tool errors (ToolFailed with a stable code), never a run failure, except a child with a write of unknown
+outcome, which ends the caller `needs_attention` (eap_worker.child_outcome). Approvals and inputs inside the child
 make it wait, and so the caller (inbox rows are the child's; the caller's run shows them as its own tree's).
 
 Authorization: publishing the agent asked for `run` on the workflow (API); the child acts for the caller's person and,
@@ -74,6 +75,7 @@ from eap_schemas.workflow_tools import (
     workflow_tool_default_name,
 )
 from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
+from eap_worker.child_outcome import PATCH, child_unknown_step, unknown_child
 from eap_worker.db_retry import DB_STEP_RETRY
 from eap_worker import run_queue
 from eap_worker.agent_tools import GRACE_SECONDS, bounded_output
@@ -327,7 +329,8 @@ async def workflow_tool_cancel_step(tenant_id: str, child_run: str) -> dict[str,
         rt.event_log.append(
             tenant_id, uuid.UUID(child_run), CANCEL_EVENT_KEY, "cancel_requested", {"requested_by": "workflow_tool"}
         )
-        return {"status": rt.run_store.cancel_run_tree(tenant_id, uuid.UUID(child_run)).status}
+        result = rt.run_store.cancel_run_tree(tenant_id, uuid.UUID(child_run))
+        return {"status": result.status, "unknown": "needs_attention" in result.statuses.values()}
 
     return await asyncio.to_thread(work)
 
@@ -407,6 +410,10 @@ async def run_workflow_tool(
             timed_out = True
     except DBOSAwaitedWorkflowCancelledError:  # the deadline, or a cancel of the child alone
         cancelled = True
+    except Exception:  # the child's workflow ended in an error instead of returning
+        if await DBOS.patch_async(PATCH) and await child_unknown_step(tenant_id, child):
+            raise unknown_child(name, child) from None
+        raise
     finally:
         if not waiting.done():
             waiting.cancel()
@@ -415,14 +422,16 @@ async def run_workflow_tool(
     crash_point("after_workflow_tool_result", event_key=f"{key}:started")
     if timed_out or cancelled or result is None:
         await _stop_child(child)
-        await workflow_tool_cancel_step(tenant_id, child)
+        closed = await workflow_tool_cancel_step(tenant_id, child)
+        outcome, code = ("timeout", WORKFLOW_TOOL_TIMEOUT) if timed_out else ("cancelled", WORKFLOW_TOOL_CANCELLED)
+        await completed(outcome, child_run_id=child, error_code=code)
+        if closed.get("unknown") and await DBOS.patch_async(PATCH):
+            raise unknown_child(name, child)
         if timed_out:
-            await completed("timeout", child_run_id=child, error_code=WORKFLOW_TOOL_TIMEOUT)
             raise _failed(
                 WORKFLOW_TOOL_TIMEOUT,
                 f"The workflow did not finish within {ref.timeout_seconds} seconds and was cancelled.", child,
             )
-        await completed("cancelled", child_run_id=child, error_code=WORKFLOW_TOOL_CANCELLED)
         raise _failed(WORKFLOW_TOOL_CANCELLED, "The workflow run was cancelled.", child)
     status = str(result.get("status") or "failed")
     if status not in ("completed", "skipped"):
@@ -430,6 +439,8 @@ async def run_workflow_tool(
         stopped = child_code in _CHILD_CANCELLED_CODES
         code = WORKFLOW_TOOL_CANCELLED if stopped else WORKFLOW_TOOL_FAILED
         await completed("cancelled" if stopped else "failed", child_run_id=child, error_code=code)
+        if status == "needs_attention" and await DBOS.patch_async(PATCH):
+            raise unknown_child(name, child)
         detail = str(result.get("error") or "the run did not complete")[:500]
         raise _failed(code, f"The workflow run {status}: {detail} ({child_code})", child)
     raw = result.get("output")

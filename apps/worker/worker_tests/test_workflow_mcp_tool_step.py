@@ -220,7 +220,7 @@ def test_an_unknown_outcome_of_a_read_only_tool_is_an_ordinary_failure(worker, c
 def test_a_call_whose_reservation_was_left_open_is_never_repeated(worker, client, tenant, defs, local_mcp_server):
     ids = publish(worker, tenant, local_mcp_server)
     run_id = uuid.uuid4()
-    PostgresSideEffectStore(worker.engine, tenant).reserve(f"{run_id}:act")  # what a worker that died mid-call leaves
+    PostgresSideEffectStore(worker.engine, tenant, run_id=None).reserve(f"{run_id}:act")  # what a worker that died mid-call leaves
     start(worker, client, tenant, ids, run_id=run_id)
     run = wait_terminal(worker.run_store, tenant, run_id)
     assert run["status"] == "needs_attention", run["error"]

@@ -94,8 +94,10 @@ from sqlalchemy import text
 from eap_observability import log_context, log_failure, run_span, set_run_outcome
 from eap_run_store import DerivedRunMismatch
 from eap_run_store.evals import CaseResultWrite, EvalStore, judge_request_key
+from eap_schemas.agent_run import AgentRunArgs
 from eap_schemas.evals import EvalSuiteSnapshot, JudgeVerdict
 from eap_schemas.run_ids import DERIVED_RUN_MISMATCH
+from eap_schemas.run_options import RunOptions
 from eap_worker.db_retry import DB_STEP_RETRY
 from eap_worker import run_queue
 from eap_worker.crash import crash_point
@@ -275,7 +277,7 @@ async def create_children_step(
             try:
                 rt.run_store.create_eval_child_run(
                     tenant_id, run_id, case["id"], agent_id, agent_version, case["input"], uuid.UUID(child),
-                    draft_spec=draft_spec, traceparent=traceparent,
+                    options=RunOptions(draft_spec=draft_spec), traceparent=traceparent,
                 )
             except DerivedRunMismatch:
                 raise EvalRunError(DERIVED_RUN_MISMATCH) from None
@@ -586,7 +588,11 @@ async def _run_cases(
             with SetWorkflowID(child):
                 handles.append(
                     await DBOS.start_workflow_async(
-                        agent_run, child, tenant_id, link["agent_id"], version, spec_json, case.input
+                        agent_run,
+                        *AgentRunArgs(
+                            run_id=child, tenant_id=tenant_id, agent_id=link["agent_id"], version=version,
+                            spec_json=spec_json, input_text=case.input,
+                        ).positional(),
                     )
                 )
         for case, child, handle in zip(batch, children, handles):

@@ -3,6 +3,9 @@
 Try the whole platform on one machine: Postgres with pgvector, the API, the worker and Studio, no Kubernetes. You need
 Docker with Compose 2.24 or later, about 8 GB of memory for the first build and 5 GB of disk.
 
+To see it work first, without a model provider key or an account, run the [demo](demo.md): one command, in a stack of
+its own.
+
 ## Three steps
 
 1. Get the code.

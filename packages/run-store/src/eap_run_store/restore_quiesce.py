@@ -40,8 +40,8 @@ from eap_run_store.store import (
     _end_event,
     _finish_from_end_in_session,
     _finish_values,
-    _lock_run,
     append_event_in_session,
+    lock_run_for_append,
     notify_run_in_session,
 )
 
@@ -250,7 +250,7 @@ class RestoreQuiesceStore:
                 session.commit()
 
     def _flag_run(self, session, quiesce_id: int, tenant_id: str, run_id: str) -> None:
-        current = _lock_run(session, tenant_id, run_id)
+        current = lock_run_for_append(session, tenant_id, run_id)
         if current is None or current.status in TERMINAL_RUN_STATUSES:
             return
         end = _end_event(session, tenant_id, run_id)

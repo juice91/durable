@@ -34,6 +34,7 @@ class Smoke:
         self.project = project
         self.base = f"http://127.0.0.1:{port}"
         self.env = dict(os.environ, EAP_STUDIO_PORT=str(port))
+        self.compose_command = ["docker", "compose", "-p", project]
 
     def run(self, args: list[str], *, quiet: bool = False) -> str:
         done = subprocess.run(
@@ -46,16 +47,18 @@ class Smoke:
         return done.stdout
 
     def compose(self, *args: str, quiet: bool = False) -> str:
-        return self.run(["docker", "compose", "-p", self.project, *args], quiet=quiet)
+        return self.run([*self.compose_command, *args], quiet=quiet)
 
     def up(self, label: str, *extra: str) -> None:
         started = time.monotonic()
         self.compose("up", "-d", "--wait", "--wait-timeout", "600", *extra)
         print(f"TIMING {label}: {time.monotonic() - started:.0f}s", flush=True)
 
-    def http(self, path: str, body: dict | None = None, token: str | None = None) -> tuple[int, dict]:
+    def http(
+        self, path: str, body: dict | None = None, token: str | None = None, method: str | None = None
+    ) -> tuple[int, dict]:
         """Through Studio's port: the same origin and proxy the browser uses."""
-        request = urllib.request.Request(self.base + path, method="POST" if body is not None else "GET")
+        request = urllib.request.Request(self.base + path, method=method or ("POST" if body is not None else "GET"))
         data = None
         if body is not None:
             data = json.dumps(body).encode()

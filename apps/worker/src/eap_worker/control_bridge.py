@@ -14,7 +14,9 @@ and records the Architect run as the actor of every call (`architect-run:<run id
 this principal and hidden here.
 
 The catalog is the control plane's own registry: `tools/list` of that endpoint (name, description, the `manage`
-tag, the input schema from the tool's signature). Nothing here lists a tool by hand.
+tag, the input schema from the tool's signature). Nothing here lists a tool by hand. The list is the one the control
+plane answers this run: a run whose key may not change things is listed no `manage` tool it could not call (a connected
+chat product's: only `workflow.run.start` and `workflow.schedule.set`), so it is kept per run.
 
 Model-facing names: `eval.suite.create` is `control__eval_suite_create` (`eap_schemas.architect.control_tool_name`).
 The model never sees the dotted names except in `platform__list_capabilities`; a call maps back through the
@@ -34,6 +36,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import uuid
 from collections.abc import Callable
@@ -41,6 +44,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import anyio
+from pydantic import TypeAdapter, ValidationError
 from pydantic_ai import RunContext
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
@@ -49,11 +53,13 @@ from pydantic_core import SchemaValidator, core_schema
 from sqlalchemy.engine import Engine
 
 from eap_observability import log_failure
-from eap_run_store import platform_reads
+from eap_observability.redaction import redact
+from eap_run_store import ScheduleStore, platform_reads
 from eap_run_store.definitions import CHANGED_SINCE_APPROVAL
 from eap_run_store.run_tokens import mint_run_token, signing_key
-from eap_runtime import RunDeps, run_side_effect
+from eap_runtime import RunDeps, SideEffectOutcomeUnknown, run_side_effect
 from eap_schemas.secrets import SecretArguments
+from eap_secrets.redaction import mask_stored_value
 from eap_worker.card_binding import APPROVED_DRAFT_ARGUMENT, CONTROL_PUBLISH_TOOLS, UNBOUND_CARD_MESSAGE, approved_binding
 from eap_worker.guarded_call import agent_call_key
 from eap_schemas.architect import CONTROL_TOOL_PREFIX, control_tool_name
@@ -66,8 +72,13 @@ MCP_PATH = "/api/v1/mcp"
 LIST_TIMEOUT_S = 30.0
 CALL_TIMEOUT_S = 330.0  # workflow.run.wait waits up to 300 s inside the handler
 CATALOG_TTL_S = 60.0
+CATALOG_CACHE_MAX = 256
 MAX_RESULT_BYTES = 32 * 1024
 READ, MANAGE = "read", "manage"
+# A call of these that got no answer may have run, and repeating it starts another run: its outcome is unknown. Every
+# other `manage` tool sets a state again, or makes a record that is refused by name or runs nothing by itself (each call
+# also has its own approval card), so it keeps an ordinary result.
+STARTS_A_RUN = frozenset({"workflow.run.start", "eval.run.start"})
 
 _ANY_ARGS = SchemaValidator(core_schema.dict_schema(core_schema.str_schema(), core_schema.any_schema()))
 
@@ -137,10 +148,11 @@ def control_approval_summary(name: str, description: str | None, args: dict[str,
 
 def control_summary_for_call(tool_name: str, args: dict[str, Any]) -> str:
     """The card summary for a model-facing `control__*` call: the description from the catalog this process
-    listed for the run (a cold process after a restart has none and words it from the tool's name)."""
-    for tool in (_catalog_cache[1] if _catalog_cache else ()):
-        if tool.tool_name == tool_name:
-            return control_approval_summary(tool.name, tool.description, args)
+    listed for a run (a cold process after a restart has none and words it from the tool's name)."""
+    for _listed_at, tools in list(_catalog_cache.values()):
+        for tool in tools:
+            if tool.tool_name == tool_name:
+                return control_approval_summary(tool.name, tool.description, args)
     return control_approval_summary(tool_name[len(CONTROL_TOOL_PREFIX):], None, args)
 
 
@@ -173,6 +185,77 @@ def run_start_summary(engine: Engine, tenant_id: str, args: dict[str, Any]) -> s
     return f"Start a run of workflow '{found['name']}', {version}. Input: {shown}."
 
 
+SCHEDULE_SET_TOOL_NAME = control_tool_name("workflow.schedule.set")
+# What would end a code span, start a new line or reorder the text (json.dumps itself escapes the C0 controls).
+_UNSHOWABLE = re.compile("[`\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
+
+
+def _span(text: str) -> str:
+    """`text` (already on one line) as a code span it cannot break out of, cut at the summary's bound."""
+    text = _UNSHOWABLE.sub(lambda m: f"\\u{ord(m[0]):04x}", text)
+    if len(text) <= MAX_SUMMARY_INPUT_CHARS:
+        return f"`{text}`"
+    return f"`{text[:MAX_SUMMARY_INPUT_CHARS]}` (cut; {len(text)} characters in all)"
+
+
+def _word(value: Any) -> str:
+    return _span(json.dumps(str(value), ensure_ascii=False)[1:-1])
+
+
+def _masked(value: Any) -> Any:
+    """What a schedule read shows of `value` (the API's `mask_value`, which the worker cannot import)."""
+    if isinstance(value, str):
+        return redact(value, max_length=sys.maxsize)
+    if isinstance(value, dict):
+        return {k: _masked(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_masked(v) for v in value]
+    return value
+
+
+def _input(value: Any) -> str:
+    """A schedule's input, masked, as compact JSON: `{}` and `{"dry": true}` decide between a test and a live run."""
+    return _span(json.dumps(_masked(mask_stored_value(value)), ensure_ascii=False, separators=(",", ":")))
+
+
+def schedule_set_summary(engine: Engine, tenant_id: str, args: dict[str, Any]) -> str | None:
+    """The card of a gated `workflow.schedule.set` in the person's words: the workflow, the schedule and what the call
+    sets (old -> new for a change). A chat product's card is this text alone. It reads this tenant's rows (blocking:
+    call it in the approval's begin step); None when the ids match no schedule of that workflow, or the call is one the
+    tool refuses as it stands, so the generic summary stands."""
+    try:
+        workflow_id = str(uuid.UUID(str(args.get("workflow_id"))))
+        asked = args.get("schedule_id")
+        schedule_id = None if asked is None else str(uuid.UUID(str(asked)))
+        # Read as the tool reads it: "false" is false.
+        active = TypeAdapter(bool | None).validate_python(args.get("active"))
+    except (ValueError, ValidationError):
+        return None
+    workflow = platform_reads.get_workflow(engine, tenant_id, workflow_id)
+    if workflow is None:
+        return None
+    of = f"of workflow {_word(workflow['name'])}"
+    shown = {"cron": _word, "timezone": _word, "input": _input, "name": _word}
+    if schedule_id is None:
+        name, cron = args.get("name"), args.get("cron")
+        if name is None or cron is None:
+            return None
+        zone, value = args.get("timezone"), args.get("input")
+        return (f"Create schedule {_word(name)} {of}: cron {_word(cron)}, "
+                f"timezone {_word('UTC' if zone is None else zone)}, input {_input({} if value is None else value)}. "
+                "It is active and starts runs by itself.")
+    found = ScheduleStore(engine).get(tenant_id, schedule_id)
+    if found is None or found["workflow_id"] != workflow_id:
+        return None
+    changes = [f"{key} {show(found[key])} -> {show(args[key])}"
+               for key, show in shown.items() if args.get(key) is not None]
+    if active is not None:
+        changes.append(f"active {_span(json.dumps(found['active']))} -> {_span(json.dumps(active))}")
+    after = ("active afterwards and starts runs by itself" if (found["active"] if active is None else active)
+             else "paused afterwards and starts no runs until it is resumed")
+    return (f"Change schedule {_word(found['name'])} {of}: {'; '.join(changes) or 'no field changes'}. It is {after}.")
+
+
 # ------------------------------------------------------------------------------------------- the client
 
 
@@ -196,12 +279,22 @@ def _default_client(url: str, token: str, timeout: float) -> Any:
 
 # `(url, token, timeout) -> a FastMCP client`; replaced in tests to reach an in-process server.
 _client_factory: Callable[[str, str, float], Any] = _default_client
-_catalog_cache: tuple[float, list[ControlTool]] | None = None
+_catalog_cache: dict[tuple[str, str], tuple[float, list[ControlTool]]] = {}  # (tenant, run) -> (listed at, tools)
 
 
 def reset_cache() -> None:
-    global _catalog_cache
-    _catalog_cache = None
+    _catalog_cache.clear()
+
+
+def _cache(tenant_id: str, run_id: str, tools: list[ControlTool]) -> None:
+    now = time.monotonic()
+    if len(_catalog_cache) >= CATALOG_CACHE_MAX:
+        for key, (listed_at, _tools) in list(_catalog_cache.items()):
+            if now - listed_at >= CATALOG_TTL_S:
+                _catalog_cache.pop(key, None)
+        if len(_catalog_cache) >= CATALOG_CACHE_MAX:
+            _catalog_cache.clear()
+    _catalog_cache[(tenant_id, run_id)] = (now, tools)
 
 
 def _tags(tool: Any) -> set[str]:
@@ -226,29 +319,41 @@ def _from_listed(tool: Any) -> ControlTool | None:
         name=tool.name,
         description=(tool.description or "").strip(),
         kind=MANAGE if "manage" in tags else READ,
-        input_schema=_model_facing(schema) if isinstance(schema, dict) and schema else {"type": "object", "properties": {}},
+        input_schema=_model_facing(tool.name, schema) if isinstance(schema, dict) and schema else {"type": "object", "properties": {}},
         binds_draft=isinstance(schema, dict) and APPROVED_DRAFT_ARGUMENT in (schema.get("properties") or {}),
     )
 
 
-def _model_facing(schema: dict[str, Any]) -> dict[str, Any]:
-    """The tool's input schema without the argument the platform sets itself (the hash of the draft a publish card
-    showed): the model never passes it."""
+# Arguments of one tool the model is not offered. `run_id` of a start is a retry key for outside callers: the bridge
+# sends one approved call once (the side-effect ledger), and a model that invents one that is no UUID would fail the call
+# after its card was approved.
+_HIDDEN_ARGUMENTS: dict[str, tuple[str, ...]] = {"workflow.run.start": ("run_id",)}
+
+
+def _hidden(name: str) -> tuple[str, ...]:
+    """What the model never passes to the control tool `name`: what the platform sets itself (the hash of the draft a
+    publish card showed) and `_HIDDEN_ARGUMENTS`."""
+    return (APPROVED_DRAFT_ARGUMENT, *_HIDDEN_ARGUMENTS.get(name, ()))
+
+
+def _model_facing(name: str, schema: dict[str, Any]) -> dict[str, Any]:
+    """The tool's input schema without the arguments the model never passes (`_hidden`)."""
+    hidden = _hidden(name)
     properties = schema.get("properties")
-    if not isinstance(properties, dict) or APPROVED_DRAFT_ARGUMENT not in properties:
+    if not isinstance(properties, dict) or not set(hidden) & set(properties):
         return schema
     return {
         **schema,
-        "properties": {k: v for k, v in properties.items() if k != APPROVED_DRAFT_ARGUMENT},
-        "required": [r for r in schema.get("required", []) if r != APPROVED_DRAFT_ARGUMENT],
+        "properties": {k: v for k, v in properties.items() if k not in hidden},
+        "required": [r for r in schema.get("required", []) if r not in hidden],
     }
 
 
 async def fetch_catalog(tenant_id: str, run_id: str, *, refresh: bool = False) -> list[ControlTool] | dict[str, Any]:
-    """The control plane's tools the Architect may call (sorted by name), or an `{"error": ...}` dict."""
-    global _catalog_cache
-    if not refresh and _catalog_cache is not None and time.monotonic() - _catalog_cache[0] < CATALOG_TTL_S:
-        return _catalog_cache[1]
+    """The control plane's tools this Architect run may call (sorted by name), or an `{"error": ...}` dict."""
+    cached = _catalog_cache.get((tenant_id, run_id))
+    if not refresh and cached is not None and time.monotonic() - cached[0] < CATALOG_TTL_S:
+        return cached[1]
     url, token = api_url(), _token(tenant_id, run_id)
     if url is None or token is None:
         return error("control_unavailable", f"the control plane is not configured for this worker ({API_URL_ENV} and EAP_SECRETS_KEY)")
@@ -262,7 +367,7 @@ async def fetch_catalog(tenant_id: str, run_id: str, *, refresh: bool = False) -
         log_failure(log, "control catalog unavailable", exc, code="control_unavailable", run_id=run_id, tenant_id=tenant_id)
         return error("control_unavailable", "the platform control plane could not be reached; try again shortly")
     tools = sorted((t for t in map(_from_listed, listed) if t is not None), key=lambda t: t.name)
-    _catalog_cache = (time.monotonic(), tools)
+    _cache(tenant_id, run_id, tools)
     return tools
 
 
@@ -285,24 +390,33 @@ def _bound(data: Any, max_bytes: int = MAX_RESULT_BYTES) -> Any:
 
 
 async def call_control(
-    tenant_id: str, run_id: str, name: str, args: dict[str, Any], *, max_bytes: int = MAX_RESULT_BYTES
+    tenant_id: str, run_id: str, name: str, args: dict[str, Any], *, max_bytes: int = MAX_RESULT_BYTES,
+    unknown_key: str | None = None,
 ) -> dict[str, Any]:
     """One control tool call as the Architect's run: the tool's structured result, or `{"error": {code, message}}`
     (a refusal of the control plane keeps its own code and message). A result over `max_bytes` is replaced by a
     `truncated` preview: the default is what a model may be handed; a caller that parses the answer itself passes
-    the size it can take."""
+    the size it can take. `unknown_key` (the side-effect key of a call that must not be repeated): an answer lost after
+    the request may have been sent raises SideEffectOutcomeUnknown instead."""
     url, token = api_url(), _token(tenant_id, run_id)
     if url is None or token is None:
         return error("control_unavailable", f"the control plane is not configured for this worker ({API_URL_ENV} and EAP_SECRETS_KEY)")
     from fastmcp.telemetry import suppress_fastmcp_telemetry
 
+    sent, result = False, None
     try:
         with suppress_fastmcp_telemetry(), anyio.fail_after(CALL_TIMEOUT_S):
             async with _client_factory(url, token, CALL_TIMEOUT_S) as client:
+                sent = True
                 result = await client.call_tool(name, args, raise_on_error=False)
     except Exception as exc:  # noqa: BLE001
         log_failure(log, "control call failed", exc, code="control_unavailable", run_id=run_id, tenant_id=tenant_id, tool=name)
-        return error("control_unavailable", "the platform control plane did not answer; the call may or may not have run")
+        if result is None:  # else the answer arrived and only closing the session failed: keep it
+            if not sent:
+                return error("control_unavailable", "the platform control plane could not be reached; the call was not sent")
+            if unknown_key is not None:
+                raise SideEffectOutcomeUnknown(unknown_key) from None
+            return error("control_unavailable", "the platform control plane did not answer; the call may or may not have run")
     data = getattr(result, "structured_content", None)
     if data is None:
         data = _text_of(result)
@@ -414,7 +528,7 @@ class ControlToolset(AbstractToolset[Any]):
             raise ValueError("tool_call_id is required for a gated control call")
         key = agent_call_key(ctx, f"control:{run_id}:{ctx.tool_call_id}", "control")
         loop = asyncio.get_running_loop()
-        sent = {k: v for k, v in tool_args.items() if k != APPROVED_DRAFT_ARGUMENT}  # only the platform sets it
+        sent = {k: v for k, v in tool_args.items() if k not in _hidden(control_name)}  # not the model's to set
         if name in CONTROL_PUBLISH_TOOLS:
             # A publish publishes the draft its card showed (eap_worker.card_binding); the control plane compares.
             from eap_worker.runtime import get_runtime
@@ -427,8 +541,11 @@ class ControlToolset(AbstractToolset[Any]):
                 return error(CHANGED_SINCE_APPROVAL, UNBOUND_CARD_MESSAGE)
             sent[APPROVED_DRAFT_ARGUMENT] = shown
 
+        unknown_key = key if control_name in STARTS_A_RUN else None
+
         def call() -> dict[str, Any]:
-            return asyncio.run_coroutine_threadsafe(call_control(tenant_id, run_id, control_name, sent), loop).result()
+            return asyncio.run_coroutine_threadsafe(
+                call_control(tenant_id, run_id, control_name, sent, unknown_key=unknown_key), loop).result()
 
         result, _performed = await asyncio.to_thread(run_side_effect, ctx.deps.side_effects, key, call)
         return result

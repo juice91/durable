@@ -6,6 +6,45 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-15
+
+### Features
+
+- **tools:** List the Bluesky post formatter under an integration
+- **mcp-control:** Give the approval card's link to connected chat products
+- **mcp-control:** Approval card in ChatGPT and Claude
+- **demo:** Show what Durable does with no model key
+- **mcp-control:** Let a connected chat product change schedules through the Architect
+- **knowledge:** Use the vector index for large knowledge bases and exact search for small ones
+- **architect:** Set an agent's structured output mode
+- **workflow-import:** Warn when a write keeps "continue on error"
+
+### Fixes
+
+- **approvals:** Connecting an MCP server through the Architect needs an interactive person
+- **mcp-control:** A connected chat product's Architect can start a workflow after approval
+- **architect:** From a chat connection, MCP server changes are sent to Studio
+- **http:** A write whose answer is lost ends the run needs_attention
+- **worker:** A child run with an unknown outcome is not called again by its parent
+- **studio:** A published workflow with an MCP tool step shows no false unpublished changes
+- **runs:** Show a child run that needs attention instead of guessing at the parent's end
+- **runs:** A cancelled run starts no new side effect
+- **run-store:** One lock order for cancel and event appends
+
+### Security
+
+- **deps:** Close open advisories; docs: describe the public CI truthfully
+
+### Documentation
+
+- site: sitemap, robots.txt and Cloudflare Web Analytics
+- Add a comparison page, show the release on the website, correct durability claims
+
+### Infrastructure
+
+- Run fork pull requests on hosted runners; skip upgrade tests only without their commit
+- Remove old image versions after a successful rollout
+
 ## [0.8.0] - 2026-12-10
 
 ### Features
@@ -401,7 +440,8 @@ All notable changes to this project are documented here. The format follows
 - Fix k3s-secrets-encryption.sh: server port and status wait
 - Stop Studio vitest shard timeouts: cap workers per CI shard
 
-[Unreleased]: https://github.com/juice91/durable/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/juice91/durable/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/juice91/durable/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/juice91/durable/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/juice91/durable/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/juice91/durable/compare/v0.5.0...v0.6.0

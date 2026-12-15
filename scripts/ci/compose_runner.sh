@@ -36,6 +36,7 @@ cleanup() {
   local cap=$1 failed=0 cap_flag=--max-used-space
   # The stack and the images may not exist (the job can fail before it makes them).
   docker compose -p "${PROJECT:?}" down -v --remove-orphans || true
+  docker compose -p "${PROJECT}-demo" down -v --remove-orphans || true
   docker image rm "eap-python:${EAP_IMAGE_TAG:?}" || true
   docker image rm "eap-studio:${EAP_IMAGE_TAG}" || true
   # Which builder's cache is pruned, for the log.

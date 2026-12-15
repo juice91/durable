@@ -10,6 +10,7 @@ from sqlalchemy import text
 from eap_db.testing import delete_tenant_rows
 from eap_run_store import AgentSupervisionStore, Assessment, RunStore
 from eap_run_store.actor import RunActor
+from eap_schemas.run_options import RunOptions
 
 SPEC = {"name": "Bot", "tools": ["workflows.manage"]}
 ANN = RunActor(kind="user", subject="ann", on_behalf_of="ann", roles=("editor",))
@@ -24,7 +25,7 @@ def store(engine, test_tenant):
 
 def draft_run(engine, tenant: str, actor: RunActor | None = ANN) -> str:
     run_id = uuid.uuid4()
-    RunStore(engine).create_run(tenant, uuid.uuid4(), None, "hi", run_id, draft_spec=SPEC, actor=actor)
+    RunStore(engine).create_run(tenant, uuid.uuid4(), None, "hi", run_id, options=RunOptions(draft_spec=SPEC), actor=actor)
     return str(run_id)
 
 

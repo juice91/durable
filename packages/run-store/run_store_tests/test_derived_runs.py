@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import text
 
 from eap_run_store import DerivedRunMismatch, RunIdConflict, RunStore, is_transient, require_derived_run
+from eap_schemas.run_options import RunOptions
 
 
 @pytest.fixture
@@ -102,7 +103,7 @@ def test_an_eval_agent_case_that_differs_is_not_adopted(store, tenant, over):
 
     def create(v):
         return store.create_eval_child_run(
-            tenant, parent, case, v["agent"], v["version"], v["input"], child, draft_spec=v["draft"]
+            tenant, parent, case, v["agent"], v["version"], v["input"], child, options=RunOptions(draft_spec=v["draft"])
         )
 
     create(values)

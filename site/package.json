@@ -28,7 +28,8 @@
   "//": "cookie is listed for resolution only: Astro leaves it external in the prerender code, Node then looks for it from dist/ upwards, and without it here an older copy in a parent folder of the checkout can break the build. pnpm.overrides sharp: astro resolves an older sharp whose bundled librsvg has GHSA-wq5f-xc86-pv6w.",
   "pnpm": {
     "overrides": {
-      "sharp": "0.35.5"
+      "sharp": "0.35.5",
+      "css-what": "8.1.0"
     }
   }
 }

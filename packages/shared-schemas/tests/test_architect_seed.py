@@ -289,6 +289,22 @@ def test_the_architect_is_told_to_skip_items_its_own_recent_runs_rejected():
     ) in ARCHITECT_INSTRUCTIONS
 
 
+def test_the_architect_is_told_that_it_can_change_a_schedule():
+    from eap_schemas.architect_seed import ARCHITECT_INSTRUCTIONS
+
+    # Schedules are not among the things its own tools do not do.
+    missing = ARCHITECT_INSTRUCTIONS.split("your current tools do not do (", 1)[1].split(")", 1)[0]
+    assert "schedule" not in missing and "scorers" in missing
+    (bullet,) = [b for b in ARCHITECT_INSTRUCTIONS.split("\n- ") if b.startswith("Schedules:")]
+    for said in (
+        "create, pause, resume and delete with set_workflow_schedule",
+        "change an existing schedule's time, timezone or input use control__workflow_schedule_set with its schedule_id",
+        "never delete and create it again", "replaces the whole stored input", "control__workflow_schedule_list",
+        "leave out what stays", "The card is the confirmation",
+    ):
+        assert said in bullet, said
+
+
 def test_the_drafter_text_states_the_platform_step_cap():
     from eap_schemas.architect_seed import WORKFLOW_DRAFTER_INSTRUCTIONS
     from eap_schemas.workflows import MAX_STEPS

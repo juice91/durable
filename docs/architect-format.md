@@ -53,6 +53,7 @@ A definition never holds a database id. It names things by what the **allowlist*
 | `memory` | true or false (default) | the default memory configuration |
 | `model_settings` | `temperature` 0 to 2, `max_tokens` 1 to 200,000 | `model_settings` |
 | `output_schema` | a JSON Schema object | structured `output`; a workflow step then reads `steps.<id>.output.<field>` |
+| `output_mode` | `tool`, `native` or `prompted`; needs `output_schema`. Absent: a save keeps the draft's mode, and a new agent takes the default (`tool`) | `output.mode` |
 | `bot` | the [Bot](guides/agents.md#bots) mark | `bot` |
 | `supervision` | [supervision settings](agents/supervision.md) | `supervision` |
 

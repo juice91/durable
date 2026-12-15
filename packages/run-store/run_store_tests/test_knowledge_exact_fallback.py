@@ -1,5 +1,5 @@
 """KnowledgeStore.search: a small knowledge base in a large shared HNSW index still fills top_k
-(the exact-search fallback, RM checkpoint review)."""
+(it is searched exactly, RM checkpoint review)."""
 
 from __future__ import annotations
 
@@ -63,7 +63,8 @@ def crowded(isolated_store):
     # explicit sorts (this throwaway engine only) gives that plan here.
     store.engine.dispose()
     event.listen(store.engine, "connect", _no_sort)
-    plan = store.explain_search(ours, [kb["id"]], vec(DIMS, 1), embedding_model=MODEL, top_k=5, disable_seqscan=False)
+    plan = store.explain_search(ours, [kb["id"]], vec(DIMS, 1), embedding_model=MODEL, top_k=5, disable_seqscan=False,
+                                exact=False)
     assert f"ix_kb_chunks_embedding_{DIMS}" in plan, plan  # precondition: the ANN query walks the shared index
     return store, ours, kb
 
@@ -78,12 +79,12 @@ def test_small_kb_fills_top_k_in_a_crowded_index(crowded, monkeypatch):
     assert [h.distance for h in hits] == sorted(h.distance for h in hits)
 
 
-def test_no_fallback_above_the_exact_search_limit(crowded, monkeypatch):
+def test_no_exact_search_above_the_exact_search_limit(crowded, monkeypatch):
     store, tenant, kb = crowded
     monkeypatch.setattr(knowledge_module, "HNSW_MAX_SCAN_TUPLES", 200)
     monkeypatch.setenv("EAP_KB_EXACT_SEARCH_MAX_CHUNKS", "4")  # our 8 chunks count as "large"
     hits = store.search(tenant, [kb["id"]], vec(DIMS, 1), embedding_model=MODEL, top_k=5)
-    assert len(hits) < 5  # the ANN result as is: the fallback is only for small knowledge bases
+    assert len(hits) < 5  # the ANN result as is: exact search is only for small sets
 
 
 def test_exact_search_does_not_use_the_hnsw_index(crowded):
@@ -92,22 +93,27 @@ def test_exact_search_does_not_use_the_hnsw_index(crowded):
     assert f"ix_kb_chunks_embedding_{DIMS}" not in plan, plan
 
 
-def test_the_active_chunk_count_is_bounded_and_filters_by_tenant_and_kind(isolated_store):
+def test_the_chunk_count_is_bounded_and_filters_by_tenant_filter_and_kind(isolated_store):
     store = isolated_store
     tenant = f"kb_c_{uuid.uuid4().hex[:8]}"
     kb = make_kb(store, tenant, name="counted", model=MODEL, dims=DIMS)
     _ingest_many(store, tenant, kb, "doc", [vec(DIMS, i, 50 + i) for i in range(3)])
 
-    def count(limit, kind=None, as_tenant=tenant):
-        statements: list[str] = []
-        event.listen(store.engine, "before_cursor_execute", lambda *a: statements.append(a[2]))
+    def count(limit, metadata_filter=None, kind=None, as_tenant=tenant):
         with store.Session() as session:
-            found = store._active_chunk_count(session, {"t": as_tenant, "kb_ids": [kb["id"]]}, limit, kind)
-        return found, statements[-1]
+            prepared, _ = store._prepare_search(
+                session, as_tenant, [kb["id"]], vec(DIMS, 1), MODEL, 5, None, metadata_filter, kind,
+            )
+            if prepared is None:  # nothing of this tenant to search
+                return 0, []
+            _, _, counts, params = prepared
+            found = [session.execute(text(sql), {**params, "bound": limit + 1}).scalar_one() for sql in counts]
+        return found[-1], counts
 
-    assert count(10)[0] == 3
+    assert count(10)[0] == 3 and len(count(10)[1]) == 1
     assert count(1)[0] == 2  # counted up to limit + 1 only
     assert count(10, as_tenant="kb_other_tenant")[0] == 0
-    assert count(10, "image")[0] == 0
-    found, statement = count(10, "text")
-    assert found == 3 and "kind = 'text'" in statement  # in the statement itself: a kind's partial index can match
+    assert count(10, {"missing": "x"})[0] == 0
+    assert count(10, kind="image")[0] == 0
+    found, statements = count(10, kind="text")
+    assert found == 3 and "kind = 'text'" in statements[-1]  # in the statement itself: a kind's partial index can match

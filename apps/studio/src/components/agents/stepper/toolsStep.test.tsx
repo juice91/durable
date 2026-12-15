@@ -420,3 +420,73 @@ describe("Tools step spec", () => {
     await expectNoAxeViolations(container);
   }, AXE_TIMEOUT_MS);
 });
+
+describe("Tools step: integration tools", () => {
+  const BLUESKY = tool("atproto.richtext", "Format Bluesky post: hashtags and links", "Formats rich text for a Bluesky post.", { integration: "Bluesky" });
+  const withIntegration = (extra: Partial<ToolDefinition> = {}) => vi.mocked(listTools).mockResolvedValue([...TOOLS, { ...BLUESKY, ...extra }]);
+  const rows = (name: string) => within(section(name)).getAllByRole("checkbox").filter((c) => c.closest("li")).map((c) => c.getAttribute("aria-label"));
+
+  it("lists them in their own section under the service, not among the built-in tools", async () => {
+    withIntegration();
+    const view = await setup();
+    expect(rows("Integrations")).toEqual(["Format Bluesky post: hashtags and links (atproto.richtext)"]);
+    expect(within(section("Integrations")).getByRole("heading", { name: "Bluesky" })).toBeInTheDocument();
+    expect(rows("Built-in tools")).not.toContain("Format Bluesky post: hashtags and links (atproto.richtext)");
+    expect(count("Built-in tools")).toHaveTextContent("0 / 4 selected");
+    expect(count("Integrations")).toHaveTextContent("0 / 1 selected");
+    await expectNoAxeViolations(view.container);
+  }, AXE_TIMEOUT_MS);
+
+  it("selects each section on its own", async () => {
+    withIntegration();
+    await setup();
+    await click(box("Select all built-in tools"));
+    expect(count("Built-in tools")).toHaveTextContent("3 / 4 selected");
+    expect(count("Integrations")).toHaveTextContent("0 / 1 selected");
+    await click(box("Select all integration tools"));
+    expect(count("Integrations")).toHaveTextContent("1 / 1 selected");
+    expect(count("Built-in tools")).toHaveTextContent("3 / 4 selected");
+  });
+
+  it("shows, removes and saves a tool an agent already uses", async () => {
+    withIntegration();
+    const { saved } = await setup({ ...PLAIN, tools: ["atproto.richtext", "clock.now"] } as unknown as AgentSpec);
+    expect(box(/Format Bluesky post/).checked).toBe(true);
+    expect(count("Integrations")).toHaveTextContent("1 / 1 selected");
+    expect(count("Built-in tools")).toHaveTextContent("1 / 4 selected");
+    await save();
+    expect(saved[0].tools).toEqual(["atproto.richtext", "clock.now"]);
+    await click(screen.getByRole("button", { name: "Remove Format Bluesky post: hashtags and links from the selection" }));
+    expect(box(/Format Bluesky post/).checked).toBe(false);
+    await save();
+    expect(saved[1].tools).toEqual(["clock.now"]);
+  });
+
+  it("finds them by service, id and words of the summary", async () => {
+    withIntegration();
+    await setup();
+    for (const query of ["bluesky", "atproto", "rich text"]) {
+      search(query);
+      expect(box(/Format Bluesky post/)).toBeVisible();
+      expect(screen.queryByTestId("tool-search-empty")).not.toBeInTheDocument();
+    }
+    search("current time");
+    expect(screen.queryByRole("region", { name: "Integrations" })).not.toBeInTheDocument();
+  });
+
+  it("has no section when there is no integration tool, or none allowed and none selected", async () => {
+    const { unmount } = await setup();
+    expect(screen.queryByRole("region", { name: "Integrations" })).not.toBeInTheDocument();
+    unmount();
+    withIntegration({ allowed: false });
+    await setup();
+    expect(screen.queryByRole("region", { name: "Integrations" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: /Format Bluesky post/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps a selected tool that is no longer allowed", async () => {
+    withIntegration({ allowed: false });
+    await setup({ ...PLAIN, tools: ["atproto.richtext"] } as unknown as AgentSpec);
+    expect(box(/Format Bluesky post/).checked).toBe(true);
+  });
+});

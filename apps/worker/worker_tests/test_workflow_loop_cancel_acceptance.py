@@ -86,9 +86,8 @@ def _iteration_workflows(worker_settings, run_id, loop_id="lp"):
 
 
 def test_loop_cancel_stops_within_an_iteration_and_side_effects_stop(worker, client, tenant, defs, gate):
-    """The cancel lands during iteration 2's agent step. That iteration runs to its end (its
-    ticket is created: the tick runs between iterations, see the workflow_run docstring); the
-    tick before iteration 3 stops the run. Exactly 3 iterations and 3 tickets."""
+    """The cancel lands during iteration 2's agent step. That iteration's ticket is not created (a
+    cancelled run starts no new side effect), which stops the run. Exactly 3 iterations, 2 tickets."""
     agent_id = publish_agent(worker.engine, tenant, agent_spec())
     gate["cancel_at"] = 3
     run_id = _start(worker, client, tenant, _wf(_loop(_body(agent_id), max_iterations=50)), {}, before=gate["bind"])
@@ -96,7 +95,7 @@ def test_loop_cancel_stops_within_an_iteration_and_side_effects_stop(worker, cli
     assert run["status"] == "failed"
     events = _assert_cancelled(worker, run_id, "lp")
     assert _iteration_starts({e[1]: 1 for e in events}) == [0, 1, 2]
-    assert worker.tickets.call_count(tenant, f"{run_id}:") == 3
+    assert worker.tickets.call_count(tenant, f"{run_id}:") == 2
     assert gate["calls"] == 3
 
 
@@ -121,8 +120,8 @@ def test_foreach_window_cancel_awaits_started_items_and_starts_no_more(worker, c
 
 
 def test_nested_loop_cancel_ends_the_outer_run_with_no_further_iteration(worker, client, tenant, defs, gate):
-    """The cancel lands during the inner loop's iteration 2: the inner tick before in.3 stops the
-    inner loop, which fails outer iteration 0, and the outer loop starts no iteration 1."""
+    """The cancel lands during the inner loop's iteration 2: its ticket is refused, which stops the
+    inner loop and fails outer iteration 0, and the outer loop starts no iteration 1."""
     agent_id = publish_agent(worker.engine, tenant, agent_spec())
     inner = _loop(_body(agent_id), lid="in", max_iterations=30)
     gate["cancel_at"] = 3
@@ -134,7 +133,7 @@ def test_nested_loop_cancel_ends_the_outer_run_with_no_further_iteration(worker,
     assert "loop:out.1:started" not in keys
     inner_starts = [k for k in keys if k.startswith("loop:out.0/in.") and k.endswith(":started") and ":step:" not in k]
     assert sorted(inner_starts) == [f"loop:out.0/in.{i}:started" for i in range(3)], inner_starts
-    assert worker.tickets.call_count(tenant, f"{run_id}:") == 3
+    assert worker.tickets.call_count(tenant, f"{run_id}:") == 2
 
 
 def test_api_cancel_of_a_100_iteration_loop_starts_no_iteration_workflow_after(

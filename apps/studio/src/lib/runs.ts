@@ -72,6 +72,8 @@ export interface Run {
   display_status: RunStatus;
   /** A sleeping run's next wake-up (ISO 8601); null otherwise. */
   wake_at?: string | null;
+  /** A run below this one that ended `needs_attention`, set on a run that has ended otherwise; else null. */
+  child_attention_run_id?: string | null;
   /** How often DBOS resumed the run's workflow after a worker crash or a deploy (0 when never); `recovered` is `> 0`. */
   recovery_attempts?: number;
   recovered?: boolean;

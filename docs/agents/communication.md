@@ -108,7 +108,7 @@ turn input does); a body they block is not shown to the model.
   run its turn 1, so the turn has the child's history. It runs the same agent version, on the run queue. If the
   previous turn did not complete (its messages are not in the history), the turn's input repeats the original task.
 - A message that arrives while the child produces its final answer finds no further safe point: the tick delivers it
-  by reopening. Nothing is lost and nothing is delivered twice.
+  by reopening. A message is not delivered twice.
 - **Delivered means included in a model request** (or in a turn's input). If that run then fails, the message is not
   redelivered; the parent learns of the failure (escalation) and may send again.
 
@@ -150,7 +150,9 @@ permission check, one-turn-per-run guarantee, pending-while-busy rule, expiry an
 
 - The turn's input is a `<run_event>` block: `source.kind` `child_agent` or `child_workflow`, its run id, name and
   `run_status`; `status`; the bounded, redacted `outcome` or `error`. **done** is `completed` or `skipped`;
-  **escalation** is `failed` (also for `needs_attention`) or `cancelled`, with the error.
+  **escalation** is `failed` (also for `needs_attention`) or `cancelled`, with the error. For a child that ended
+  `needs_attention` the error message begins by saying that the outcome is unknown, that a person must check the
+  external system and that the work must not be started again. The platform does not block a new start.
 - It delivers for the parent's identity: the check asks whether it may still `run` the parent agent and `read` the
   agent or workflow the child ran. A refusal disables that subscription.
 - A child cancelled because its parent was cancelled wakes nobody (`skipped: parent_cancelled`). A child a person
@@ -192,7 +194,7 @@ messages and the log shows them once. They are allowed after a run's `end`.
 | Turns the platform starts in one conversation | 30 an hour (`EAP_AGENT_MESSAGE_MAX_TURNS_PER_HOUR`) | `undeliverable: rate_limited` |
 | Dispatcher tick | every 5 s (`EAP_AGENT_MESSAGES_TICK`, a DBOS cron, or `off`) | |
 
-## Exactly once, and recovery
+## Repeats and recovery
 
 - The message id is `uuid5(sender run id, tool call id)`: a replayed or retried send is the same message.
 - A safe point is one recorded step keyed by the run and the model request number. Claiming writes the request number

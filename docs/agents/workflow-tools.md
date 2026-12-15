@@ -40,7 +40,10 @@ the model can correct (paths and JSON Schema keywords only, never the values).
 Only the arguments cross into the child: none of the caller's request context, conversation, attachments or model
 override.
 
-A call that cannot give an answer is a **tool error**, never a run failure:
+A call that cannot give an answer is a **tool error**, not a run failure. The exception is a child whose outcome is
+unknown: it ended `needs_attention`, or it was stopped while a change outside the platform had no recorded result. Then
+the calling run ends `needs_attention` too, with `side_effect_outcome_unknown` naming the tool and the child run
+([child runs](../concepts/durable-execution.md#child-runs-with-an-unknown-outcome)).
 
 | Code | When |
 |---|---|
@@ -78,7 +81,8 @@ row with `parent_run_id` = the agent run and `parent_step_id` = the tool call id
 `eap.workflow_run` whose workflow id is the child run id, `uuid5("{run_id}:workflow_tool:{tool_call_id}")`.
 
 - A worker kill never starts a second child: the id is deterministic and DBOS records the start. Both workflows resume,
-  and the child's side effects keep their own once-only guards.
+  and the child's side effects keep their own
+  [guards](../concepts/durable-execution.md#calls-with-side-effects-reserve-call-complete).
 - The agent run awaits the child's DBOS workflow: no queue slot and no polling.
 - `latest` is resolved once, in the step that creates the child row; a replay reads the recorded version.
 - A run found under the child id that is not this call's child (another workflow, parent, version or input) is not used:

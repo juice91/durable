@@ -9,8 +9,9 @@ import json
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
-from eap_schemas import AgentSpec
+from eap_schemas import AgentSpec, canonical_spec_hash
 from eap_schemas.architect import (
     ARCHITECT_STATED_SECTIONS,
     ARCHITECT_WRITTEN_SECTIONS,
@@ -24,6 +25,7 @@ from eap_schemas.architect import (
     compile_agent,
 )
 from eap_schemas.architect_seed import drafter_output_schema, filter_draft
+from eap_schemas.output import OutputSpec
 
 KB = "00000000-0000-0000-0000-0000000000a1"
 WF = "00000000-0000-0000-0000-0000000000b1"
@@ -176,3 +178,44 @@ def test_the_drafter_may_answer_the_sections_and_filtering_keeps_them():
     spec = bare(bot={}, supervision={"change_approval": "first_publish"})
     cleaned, _dropped = filter_draft(spec, ALLOWLIST)
     assert cleaned.bot == spec.bot and cleaned.supervision == spec.supervision
+
+
+# ------------------------------------------------------------------------------------ output mode
+
+SCHEMA = RICH["output"]["json_schema"]
+
+
+def test_a_new_agent_without_a_mode_stores_none_and_hashes_as_before():
+    spec = compile_agent(bare(output_schema=SCHEMA), ALLOWLIST, None)
+    assert spec.model_dump(mode="json")["output"] == {"json_schema": SCHEMA}
+    hand_written = AgentSpec.model_validate({
+        "name": "News", "instructions": "Read the feeds.", "model": {"provider": "test", "name": "echo"},
+        "output": {"json_schema": SCHEMA},
+    })
+    assert canonical_spec_hash(spec) == canonical_spec_hash(hand_written)
+
+
+def test_a_stated_mode_is_written_to_a_new_agent():
+    after = saved(bare(output_schema=SCHEMA, output_mode="prompted"), None)
+    assert after["output"] == {"json_schema": SCHEMA, "mode": "prompted"}
+
+
+def test_a_save_without_a_mode_keeps_the_draft_one_and_a_value_replaces_it():
+    before = {**draft(), "output": {**RICH["output"], "mode": "native"}}
+    assert saved(restated(), before)["output"] == before["output"]
+    for mode in ("prompted", "tool"):  # "tool" is the way back to the default
+        assert saved(restated(output_mode=mode), before)["output"] == {**before["output"], "mode": mode}
+
+
+def test_a_mode_without_a_schema_is_refused_and_says_to_give_the_schema():
+    with pytest.raises(ValidationError, match="output_mode needs output_schema: give the schema as well"):
+        bare(output_mode="prompted")
+
+
+def test_the_drafter_may_leave_the_mode_null_or_answer_one():
+    schema = drafter_output_schema()
+    assert "output_mode" not in schema["required"]
+    mode = schema["properties"]["output_mode"]
+    OutputSpec(json_schema=schema, mode="tool")  # still inside the structured-output subset
+    assert mode["type"] == ["string", "null"]
+    assert mode["enum"] == ["tool", "native", "prompted", None]  # without None in the enum, null would not match

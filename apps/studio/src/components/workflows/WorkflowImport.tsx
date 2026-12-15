@@ -15,7 +15,7 @@ import { routes } from "@/lib/routes";
 import { listSecrets } from "@/lib/secrets";
 import { ImportConfirm, secretProblem, type SecretDraft } from "./ImportConfirm";
 import {
-  ASK_LABEL, askArchitect, codeText, createImport, getImportResolution, listImports, MAX_IMPORT_BYTES, OUTCOME_TEXT, previewImport,
+  ASK_LABEL, askArchitect, codeText, createImport, getImportResolution, listImports, MAX_IMPORT_BYTES, OUTCOME_TEXT, previewImport, WARNING_TEXT,
   type CreatedImport, type ImportFile, type ImportPreview, type PastImport,
 } from "@/lib/workflowImports";
 
@@ -65,7 +65,9 @@ function Report({ preview }: { preview: ImportPreview }) {
       ))} />
       <Listed title="Connections to set up" lines={report.required_connections.map((c) => `${codeText(c.kind)}: ${c.service}`)} />
       <Listed title="Check these" lines={report.warnings.map((w, i) => (
-        <React.Fragment key={i}>{codeText(w.code)}{w.detail ? <>: {mono(w.detail)}</> : null}{w.step_id ? <> at {mono(w.step_id)}</> : null}</React.Fragment>
+        WARNING_TEXT[w.code]
+          ? <React.Fragment key={i}>{w.step_id ? <>{mono(w.step_id)}: </> : null}{WARNING_TEXT[w.code]}</React.Fragment>
+          : <React.Fragment key={i}>{codeText(w.code)}{w.detail ? <>: {mono(w.detail)}</> : null}{w.step_id ? <> at {mono(w.step_id)}</> : null}</React.Fragment>
       ))} />
       <Listed title="Suggested triggers (not created)" lines={preview.suggested} />
       {report.review.length > 0 ? (

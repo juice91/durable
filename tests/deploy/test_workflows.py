@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -87,12 +88,18 @@ SAME_REPO_ONLY = (
 
 
 CI_RUNNER_EXPRESSION = "${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}"
+# These workflows also run a fork's pull request, always on a hosted runner: see test_a_forks_pull_request_runs_on_hosted_runners_only.
+FORK_PR_WORKFLOWS = ("ci.yml", "compose.yml")
+FORK_SAFE_RUNNER_EXPRESSION = (
+    "${{ (" + SAME_REPO_ONLY + ") && vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}"
+)
+SAME_REPO_OR_HOSTED = f"{SAME_REPO_ONLY} || !vars.CI_RUNNER"
 
 
 def _may_be_self_hosted(job: dict[str, Any]) -> bool:
     runs_on = job.get("runs-on", [])
     # ci.yml picks its runner from the CI_RUNNER variable, so any of its jobs may land on self-hosted.
-    return "self-hosted" in runs_on or runs_on == CI_RUNNER_EXPRESSION
+    return "self-hosted" in runs_on or runs_on in (CI_RUNNER_EXPRESSION, FORK_SAFE_RUNNER_EXPRESSION)
 
 
 def _guarded(job: dict[str, Any]) -> bool:
@@ -104,11 +111,53 @@ def _guarded(job: dict[str, Any]) -> bool:
 def test_ci_runs_on_defaults_to_hosted_and_reads_only_ci_runner():
     workflow = _load("ci.yml")
     for name, job in workflow["jobs"].items():
-        assert job["runs-on"] == CI_RUNNER_EXPRESSION, name
+        assert job["runs-on"] == FORK_SAFE_RUNNER_EXPRESSION, name
         assert "timeout-minutes" in job, name
     text = (WORKFLOW_DIR / "ci.yml").read_text()
     assert set(re.findall(r"\bvars\.(\w+)", text)) == {"CI_RUNNER"}
     assert text.count("|| 'ubuntu-latest' }}") == len(workflow["jobs"])
+
+
+def _evaluate(expression: str, *, event: str, fork: bool, ci_runner: str) -> Any:
+    """A runner or job condition of a workflow. GitHub's `&&` and `||` yield an operand, as Python's `and` and `or` do."""
+    text = " ".join(expression.split()).removeprefix("${{").removesuffix("}}").strip()
+    pull_request = event == "pull_request"
+    for old, new in (
+        (PULL_REQUEST_SAME_REPO, str(pull_request and not fork)),
+        ("github.event_name != 'pull_request'", str(not pull_request)),
+        ("github.event_name == 'pull_request'", str(pull_request)),
+        ("needs.changes.outputs.python == 'true'", "True"),
+        ("needs.changes.outputs.studio == 'true'", "True"),
+        ("needs.changes.outputs.deploy == 'true'", "True"),
+        ("needs.changes.outputs.site == 'true'", "True"),
+        ("!vars.CI_RUNNER", "(not CI_RUNNER)"),
+        ("vars.CI_RUNNER", "CI_RUNNER"),
+        ("&&", "and"),
+        ("||", "or"),
+    ):
+        text = text.replace(old, new)
+    return eval(text, {"__builtins__": {}, "CI_RUNNER": ci_runner, "fromJSON": json.loads})  # noqa: S307 - our own file
+
+
+def test_a_forks_pull_request_runs_on_hosted_runners_only():
+    """A fork's pull request runs when CI_RUNNER is not set, and never lands on the runner it names. GitHub does not
+    pass variables to such a run, so it can see CI_RUNNER as unset while the repository has a self-hosted runner:
+    the runner must not depend on what the variable looks like there."""
+    self_hosted = '["self-hosted","label"]'
+    jobs = {(name, job_name): job for name in FORK_PR_WORKFLOWS for job_name, job in _load(name)["jobs"].items()}
+    for (name, job_name), job in jobs.items():
+        for ci_runner in ("", self_hosted):
+            fork = {"event": "pull_request", "fork": True, "ci_runner": ci_runner}
+            assert _evaluate(job["runs-on"], **fork) == "ubuntu-latest", (name, job_name)
+            assert bool(_evaluate(job["if"], **fork)) is (not ci_runner), (name, job_name)
+            for event in ("push", "workflow_dispatch", "pull_request"):
+                own = {"event": event, "fork": False, "ci_runner": ci_runner}
+                expected = json.loads(ci_runner) if ci_runner else "ubuntu-latest"
+                assert _evaluate(job["runs-on"], **own) == expected, (name, job_name)
+                # studio-guards is for pull requests; main runs the same tests within studio-test.
+                runs = job_name != "studio-guards" or event == "pull_request"
+                assert bool(_evaluate(job["if"], **own)) is runs, (name, job_name)
+    assert {("ci.yml", "changes"), ("ci.yml", "studio-guards"), ("compose.yml", "quickstart")} <= set(jobs)
 
 
 def test_self_hosted_workflows_never_run_fork_code():
@@ -126,7 +175,8 @@ def test_self_hosted_workflows_never_run_fork_code():
             # branches of this repository. The labeler runs the base commit's script, not the pull request's.
             assert name in ("ci-heavy.yml", "ci.yml", "compose.yml", "labeler.yml", *OPERATOR_SECRETS), name
             for job in self_hosted:
-                assert _guarded(job), name
+                # FORK_PR_WORKFLOWS keep forks off self-hosted runners through runs-on, evaluated by the test below.
+                assert _guarded(job) or (name in FORK_PR_WORKFLOWS and job["runs-on"] == FORK_SAFE_RUNNER_EXPRESSION), name
         push = events.get("push")
         if isinstance(push, dict):
             assert push.get("branches") == ["main"], name
@@ -336,9 +386,9 @@ def test_hosted_path_filters_skip_unaffected_jobs():
     def condition(job: str) -> str:
         return " ".join(ci["jobs"][job]["if"].split())
 
-    assert condition("changes") == SAME_REPO_ONLY
+    assert condition("changes") == SAME_REPO_OR_HOSTED
     for job, output in (("python", "python"), ("studio", "studio"), ("studio-test", "studio"), ("deploy-checks", "deploy")):
-        assert condition(job) == f"({SAME_REPO_ONLY}) && needs.changes.outputs.{output} == 'true'", job
+        assert condition(job) == f"({SAME_REPO_OR_HOSTED}) && needs.changes.outputs.{output} == 'true'", job
     filters = ci["jobs"]["changes"]["steps"][1]["with"]["filters"]
     assert "packages/**" in filters
     assert "apps/studio/**" in filters
@@ -474,7 +524,8 @@ def test_studio_guard_tests_run_on_every_pull_request():
     """The tests `vitest --changed` cannot select run in their own job, behind no path filter."""
     job = _load("ci.yml")["jobs"]["studio-guards"]
     assert "needs" not in job
-    assert job["if"] == PULL_REQUEST_SAME_REPO  # false off pull requests, and for forks
+    # False off pull requests; a fork's runs only without CI_RUNNER, on a hosted runner.
+    assert job["if"] == f"github.event_name == 'pull_request' && ({PULL_REQUEST_SAME_REPO} || !vars.CI_RUNNER)"
     runs = [step.get("run", "") for step in job["steps"]]
     assert "pnpm install --frozen-lockfile" in runs and runs[-1] == "bash scripts/ci/studio-guards.sh"
     assert job["timeout-minutes"] == "15"

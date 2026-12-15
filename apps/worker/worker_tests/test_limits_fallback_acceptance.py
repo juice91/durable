@@ -15,6 +15,7 @@ from eap_schemas.limits import RunBudgetExceeded
 from worker_tests.conftest import APP_VERSION, enqueue_run, event_rows, wait_terminal
 from worker_tests.test_conversation import step_names
 from worker_tests.test_limits_fallback import events_by_key, fallbacks, run, spec_with, usage_rows
+from eap_schemas.run_options import RunOptions
 
 # test:priced: 1000 input + 500 output tokens and USD 0.02 per request.
 IN, OUT, TOTAL = 1000, 500, 1500
@@ -209,7 +210,7 @@ def test_each_member_is_checked_against_the_allowlist(worker, client, tenant):
 def test_override_to_the_fallback_model_runs_it_bare(worker, client, tenant):
     spec = spec_with(model="fail-503", fallback_models=fallbacks("echo"))
     run_id, agent_id = uuid.uuid4(), uuid.uuid4()
-    worker.run_store.create_run(tenant, agent_id, 1, "hi", run_id, model_id="test:echo", model_overridden=True)
+    worker.run_store.create_run(tenant, agent_id, 1, "hi", run_id, options=RunOptions(model_id="test:echo", model_overridden=True))
     run_id, row = run(worker, client, tenant, spec, run_id=run_id, agent_id=agent_id, create_row=False)
     assert row["status"] == "completed", row
     assert events_by_key(worker.engine, run_id)["start"][1]["fallback"] == "disabled_by_override"

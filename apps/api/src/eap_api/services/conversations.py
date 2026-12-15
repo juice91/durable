@@ -335,8 +335,9 @@ class ConversationService(AccessBound):
             try:
                 recorded_id, created = recording.create_turn(
                     tenant_id, conversation_id, options.target.version, input_text, uuid.UUID(str(run_id)),
-                    trace_id=trace_id, traceparent=traceparent, **options.store_kwargs(),
-                    client_tools=client_tools, client_tool_results=client_tool_results, ag_ui_run=ag_ui_run,
+                    trace_id=trace_id, traceparent=traceparent,
+                    options=options.stored(client_tools=client_tools, client_tool_results=client_tool_results),
+                    ag_ui_run=ag_ui_run,
                 )
             except ConversationNotFound:
                 raise NotFound(CONVERSATION_NOT_FOUND) from None

@@ -120,7 +120,7 @@ def test_a_superseded_turn_whose_enqueue_failed_is_a_conflict():
 def test_start_run_conflicts(monkeypatch):
     agent = MagicMock(archived=False)
     monkeypatch.setattr(runs_module, "lock_agent", lambda *a: agent)
-    monkeypatch.setattr(runs_module, "resolve_run_options", lambda *a, **k: MagicMock(store_kwargs=lambda: {}))
+    monkeypatch.setattr(runs_module, "resolve_run_options", lambda *a, **k: MagicMock(stored=lambda **more: None))
     store = run_store_mock()
     store.get_run.return_value = None
     store.create_run.side_effect = RunIdConflict("x")

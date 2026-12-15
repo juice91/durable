@@ -34,6 +34,15 @@ def fetched(fake) -> list[str]:
 # ------------------------------------------------------------------------------------ resume and restart
 
 
+def _segment(args):
+    """`sync.segment_step` for an (run_id, tenant, source, n, ctx, mode, cursor, parts, page_budget, call_budget) tuple."""
+    run_id, tenant_id, source_id, n, ctx, mode, cursor, parts, pages, calls = args
+    return sync.segment_step(
+        sync.SyncRunCtx(run_id=run_id, tenant_id=tenant_id, source_id=source_id), n=n, ctx=ctx, mode=mode,
+        cursor=cursor, part_numbers=parts, page_budget=pages, call_budget=calls,
+    )
+
+
 def test_a_three_page_catalogue_is_walked_over_two_runs_the_second_resumes_the_cursor(env, fake):
     _, first = start(env, {"mode": "full", "page_budget": 1, "max_segments": 2})
     rep = report(first)
@@ -142,7 +151,8 @@ def test_the_finalize_sweep_is_idempotent_on_replay(env, fake):
              "started_at": "2026-11-18T00:00:00+00:00", "walk_started_at": "2026-11-18T00:00:00+00:00",
              "sweep_ok": True, "removed": 0, "budget": None, "source_revision": None}
     before = scalar(env, "SELECT count(*) FROM kb_source_records WHERE tenant_id = :t AND source_id = :s AND status = 'removed'")
-    asyncio.run(sync.finalize_step(str(run_id), env.tenant, env.source.id, state))
+    asyncio.run(sync.finalize_step(
+        sync.SyncRunCtx(run_id=str(run_id), tenant_id=env.tenant, source_id=env.source.id), state))
     assert scalar(env, "SELECT count(*) FROM kb_source_records WHERE tenant_id = :t AND source_id = :s AND status = 'removed'") == before == 3
 
 
@@ -195,8 +205,8 @@ def test_a_replayed_segment_does_not_double_count_the_budget_or_the_cursor(env, 
     cursor = {"cursor": 5, "walk_started_at": "2026-11-18T00:00:00+00:00", "walk_mode": "full",
               "daily_budget": {"date": DAY.isoformat(), "used": {"product": 5}}}
     args = (run_id, env.tenant, env.source.id, 2, _ctx(env), "full", cursor, [], 1, 100)
-    one = asyncio.run(sync.segment_step(*args))
-    two = asyncio.run(sync.segment_step(*args))  # the crash replay: same input, nothing recorded yet
+    one = asyncio.run(_segment(args))
+    two = asyncio.run(_segment(args))  # the crash replay: same input, nothing recorded yet
     assert one["next_cursor"]["daily_budget"] == two["next_cursor"]["daily_budget"] == {"date": DAY.isoformat(), "used": {"product": 10}}
     assert one["budget"] == two["budget"] and one["calls_used"] == two["calls_used"] == 5
     assert (two["counters"]["inserted"], two["counters"]["updated"]) == (0, 0)

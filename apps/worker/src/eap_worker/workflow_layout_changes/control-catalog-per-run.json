@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "The control bridge adds, removes and reorders no step: the tool list is still read inside the recorded get_tools step (a replay uses what it recorded), now cached per run; run_id is only dropped from the offered schema and from the arguments of a call not yet sent, under the same side-effect key."
+}

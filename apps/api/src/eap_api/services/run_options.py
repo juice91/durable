@@ -23,6 +23,7 @@ from eap_schemas.client_context import DEFAULT_CLIENT_CONTEXT_MAX_BYTES, client_
 from eap_schemas.model_settings_support import merge_model_settings, unsupported_settings
 from eap_schemas.models_policy import ModelNotAllowed, ModelPolicy
 from eap_schemas.request_context import RequestContextError, validate_request_context
+from eap_schemas.run_options import RunOptions as StoredRunOptions
 
 DRAFT = "draft"
 # The hand-off `version` argument of a draft test run (published versions start at 1).
@@ -249,7 +250,7 @@ def check_model_override(
 
 @dataclass(frozen=True)
 class RunOptions:
-    """A new run's validated options; `store_kwargs()` are the run-store insert arguments."""
+    """A new run's validated options; `stored()` is the `eap_schemas.run_options.RunOptions` the run-store records."""
 
     target: RunTarget
     request_context: dict[str, Any]
@@ -259,15 +260,17 @@ class RunOptions:
     # An AG-UI turn's free-form client context (only RunStore.create_turn records one).
     client_context: list[dict[str, str]] | None = None
 
-    def store_kwargs(self) -> dict[str, Any]:
-        return {
-            **({"client_context": self.client_context} if self.client_context else {}),
-            "request_context": self.request_context,
-            "draft_spec": self.target.draft_spec,
-            "model_id": self.model_id,
-            "model_overridden": self.model_overridden,
-            "model_settings": self.model_settings,
-        }
+    def stored(self, **more: Any) -> StoredRunOptions:
+        """The options the run-store records; `more` adds those only some runs have (an AG-UI turn's client tools)."""
+        return StoredRunOptions(
+            client_context=self.client_context,
+            request_context=self.request_context,
+            draft_spec=self.target.draft_spec,
+            model_id=self.model_id,
+            model_overridden=self.model_overridden,
+            model_settings=self.model_settings,
+            **more,
+        )
 
 
 def resolve_run_options(

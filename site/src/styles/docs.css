@@ -44,3 +44,23 @@ h1[data-page-title] {
   border: 1px solid var(--sl-color-gray-5);
   border-radius: 6px;
 }
+
+.release {
+  margin-top: 1.5rem;
+  font-size: var(--sl-text-sm);
+  color: var(--sl-color-gray-3);
+}
+
+.release a {
+  color: inherit;
+}
+
+/* The comparison page's tables have a column per product: smaller type, so that they fit the text column on a desktop. */
+.sl-markdown-content:has(#durables-limits) table {
+  font-size: var(--sl-text-xs);
+}
+
+.sl-markdown-content:has(#durables-limits) table :is(th, td) {
+  padding-inline: 0.4rem;
+  vertical-align: top;
+}

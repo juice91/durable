@@ -350,10 +350,23 @@ AGENT_OUTPUT = {
     "[\"picks\"], \"additionalProperties\": false}); every answer then matches it",
     "reading": "a later step reads steps.<agent step id>.output.picks, or .picks.0 for the first element",
     "one_agent_per_shape": "the schema belongs to the agent, so two steps that need different answer shapes need two agents",
+    "output_mode": {
+        "tool": "the default: the model gives the object by calling the output tool",
+        "native": "the provider's JSON-schema response format: needs a model with JSON-schema output, or the run ends "
+        "output_mode_unsupported",
+        "prompted": "the model is told the schema and writes the JSON as its text answer",
+        "saving": "leave output_mode out to keep what the draft has; \"tool\" goes back to the default",
+    },
+    "output_invalid": "read the attempts with control__run_events (without failures_only; for an agent step, on its "
+    "child_run_id). Attempts that wrote the JSON as a model_message's text, not through the output tool: save_agent "
+    "with the whole definition (control__agent_get) and output_mode \"prompted\", then publish_agent (a card). If the "
+    "JSON itself breaks the schema, the mode is not the cause: fix the schema or the instructions",
 }
 RESULTS_AND_ERRORS = {
     "tool_error": "a tool that returns {error: {code, message}} fails the run with that code (for example "
-    "http_timeout, feed_invalid, expression_invalid)",
+    "http_timeout, feed_invalid, expression_invalid). An http.request write (any method but GET) that was sent and "
+    "got no complete answer returns no error: the run ends needs_attention, which on_error continue does not keep, and so "
+    "does a workflow or agent run that called it and waits for it",
     "workflow.return": "workflow.return {value} returns its value unchanged and, as the last step of a path, ends the run "
     "with it as the run's output; give it a value {error: {code: \"my_code\", message: ...}} to end the run failed "
     "with that stable code, or a shaped result such as {ended: \"nothing new\"} to end it normally. End a "
@@ -510,6 +523,7 @@ def _list_created(engine: Engine, tenant_id: str, kind: _Kind) -> list[dict[str,
             draft = row["draft_spec"] or {}
             out.append({
                 **{k: draft[k] for k in ARCHITECT_STATED_SECTIONS if k in draft},  # an agent's `bot`, `supervision`
+                **({"output_mode": mode} if (mode := (draft.get("output") or {}).get("mode")) else {}),
                 "id": row["slug"],
                 "uuid": str(row["id"]),
                 "name": row["name"],
@@ -664,7 +678,10 @@ def _save_once(
 
 
 async def list_approved_tools(engine: Engine, tenant_id: str) -> dict[str, Any]:
-    return (await approved_for_tenant(engine, tenant_id)).model_dump(mode="json")
+    # `integration` is for people's pickers only (ToolDeclaration.integration): the model is not sent it.
+    return (await approved_for_tenant(engine, tenant_id)).model_dump(
+        mode="json", exclude={"tools": {"__all__": {"integration"}}}
+    )
 
 
 async def list_created_agents(engine: Engine, tenant_id: str) -> dict[str, Any]:
@@ -1430,7 +1447,7 @@ async def _list_approved_tools(ctx: RunContext[RunDeps]) -> dict[str, Any]:
 
 
 async def _list_created_agents(ctx: RunContext[RunDeps]) -> dict[str, Any]:
-    """The agents the Architect made: id, name, versions, published_version (null = never published: a draft), draft_pending (the draft has changes the published version lacks), archived."""
+    """The agents the Architect made: id, name, versions, published_version (null = never published: a draft), draft_pending (the draft has changes the published version lacks), archived, and output_mode when the draft sets one."""
     return await list_created_agents(_engine(), ctx.deps.tenant_id)
 
 

@@ -70,7 +70,7 @@ without `part_numbers` (`sync_all`, `wait_all`, `report_all`), and a third with 
 }
 ```
 
-`sync_targeted` starts the sync exactly once per run and tool call, and answers `{run_id, status: "queued"}`.
+`sync_targeted` starts one sync run per run and tool call, also after a crash, and answers `{run_id, status: "queued"}`.
 
 <!-- example: kb-source-sync.json /spec/steps/6 -->
 ```json

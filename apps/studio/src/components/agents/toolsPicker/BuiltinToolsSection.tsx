@@ -1,8 +1,12 @@
 "use client";
 
-/** The Tools step's built-in tools (`spec.tools`): one row per catalogue tool, plus any selected id it no longer has. */
+/**
+ * The Tools step's platform tools (`spec.tools`): one row per catalogue tool, plus any selected id it no longer has.
+ * Built-in tools and integration tools (one outside service each, listed under it) are two sections of the same kind.
+ */
 import React from "react";
 import { CHANGES_VIA_APPROVAL, isReadOnlyTool } from "@/lib/toolEffects";
+import { byIntegration, INTEGRATIONS_TITLE } from "@/lib/toolIntegrations";
 import type { ToolDefinition } from "@/lib/tools";
 import { builtinApprovalSuggestion } from "../agentCapabilities";
 import { ApprovalToggle } from "../stepper/ApprovalToggles";
@@ -40,9 +44,10 @@ interface RowProps {
   gated: boolean;
   onToggle: () => void;
   onApproval: (on: boolean) => void;
+  testId: string;
 }
 
-function BuiltinRow({ item, hidden, gated, onToggle, onApproval }: RowProps) {
+function BuiltinRow({ item, hidden, gated, onToggle, onApproval, testId }: RowProps) {
   const { tool, key: id } = item;
   const title = tool?.title ?? id;
   const { button, panel } = useDetails(title, tool?.description, { footer: id });
@@ -52,7 +57,7 @@ function BuiltinRow({ item, hidden, gated, onToggle, onApproval }: RowProps) {
       label={item.name}
       title={title}
       hidden={hidden}
-      testId="builtin-tool-row"
+      testId={testId}
       toolId={id}
       onToggle={onToggle}
       note={tool && !tool.allowed ? "Disabled by platform policy" : null}
@@ -77,26 +82,36 @@ function BuiltinRow({ item, hidden, gated, onToggle, onApproval }: RowProps) {
   );
 }
 
-export function BuiltinToolsSection({
-  items,
-  shown,
-  searching,
-  loading,
-  error,
-  gated,
-  onSelect,
-  onApproval,
-}: {
+interface SectionProps {
   items: BuiltinItem[];
   shown: BuiltinItem[];
   searching: boolean;
-  loading: boolean;
-  error: string | null;
   gated: ReadonlySet<string>;
   onSelect: (ids: string[], select: boolean) => void;
   onApproval: (ref: string, on: boolean) => void;
-}) {
+}
+
+function Rows({ items, shown, gated, onSelect, onApproval, testId, label }: Omit<SectionProps, "searching"> & { testId: string; label?: string }) {
   const visible = new Set(shown.map((item) => item.key));
+  return (
+    <ul aria-label={label} className="min-w-0">
+      {items.map((item) => (
+        <BuiltinRow
+          key={item.key}
+          item={item}
+          hidden={!visible.has(item.key)}
+          gated={gated.has(item.key)}
+          testId={testId}
+          onToggle={() => onSelect([item.key], !item.checked)}
+          onApproval={(on) => onApproval(item.key, on)}
+        />
+      ))}
+    </ul>
+  );
+}
+
+export function BuiltinToolsSection({ loading, error, ...props }: SectionProps & { loading: boolean; error: string | null }) {
+  const { items, shown, searching, onSelect } = props;
   return (
     <SectionCard id="builtin-tools" title="Built-in tools" noun="built-in tools" items={items} shown={shown} searching={searching} forceOpen={error !== null} onSelect={onSelect}>
       {error ? (
@@ -109,18 +124,23 @@ export function BuiltinToolsSection({
           Loading tools…
         </p>
       ) : null}
-      <ul className="min-w-0">
-        {items.map((item) => (
-          <BuiltinRow
-            key={item.key}
-            item={item}
-            hidden={!visible.has(item.key)}
-            gated={gated.has(item.key)}
-            onToggle={() => onSelect([item.key], !item.checked)}
-            onApproval={(on) => onApproval(item.key, on)}
-          />
-        ))}
-      </ul>
+      <Rows {...props} testId="builtin-tool-row" />
+    </SectionCard>
+  );
+}
+
+/** The integration tools, under their service's name. */
+export function IntegrationToolsSection(props: SectionProps) {
+  const { items, shown, searching, onSelect } = props;
+  const visible = new Set(shown.map((item) => item.key));
+  return (
+    <SectionCard id="integration-tools" testId="integration-tools" title={INTEGRATIONS_TITLE} noun="integration tools" items={items} shown={shown} searching={searching} onSelect={onSelect}>
+      {byIntegration(items, (item) => item.tool?.integration).services.map(({ service, items: list }) => (
+        <div key={service} hidden={!list.some((item) => visible.has(item.key))}>
+          <h4 className="text-caption font-medium text-muted-foreground">{service}</h4>
+          <Rows {...props} items={list} label={service} testId="integration-tool-row" />
+        </div>
+      ))}
     </SectionCard>
   );
 }

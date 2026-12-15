@@ -7,7 +7,9 @@ reports deviations.
 
 A `workflow` step runs a published workflow as a child run, so a piece of work has one definition. Its id is a noun or
 verb like any other step (`collect`, `post_card`). Pin `version` when the parent must not follow new versions. See
-[Sub-workflows](sub-workflows.md) for version pinning, failure mapping and permissions.
+[Sub-workflows](sub-workflows.md) for version pinning, failure mapping and permissions. When the child's outcome is
+unknown (a change outside the platform may or may not have been made), the parent ends `needs_attention`, whatever
+`on_error` says; do not write a retry path for it.
 
 ## Publishing with draft agents
 
@@ -44,7 +46,8 @@ The step's output is the tool's structured content when the server sends it, els
 **Publishing** lists the server's tools at that moment and refuses when the server is missing, disabled or cannot be
 listed, when it has no such tool, or when a literal argument does not fit the tool's input schema. A value that comes
 from `$ref` or `$template` is checked when the step runs. Restoring a version lists again. When a server changes a
-tool, publish the unchanged draft again: that makes a new version built for the new schema.
+tool, publish the unchanged draft again: that makes a new version built for the new schema. In Studio, the workflow
+page offers **Publish again** for a workflow with an `mcp_tool` step and no unpublished changes.
 
 **Permissions.** The workflow needs the server's [grant](../iam.md#agent-and-workflow-grants): a publish that newly
 uses a server names it on the publish card, and an admin approves it. A `secret:<name>` written in `input` needs that

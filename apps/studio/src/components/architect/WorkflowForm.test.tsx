@@ -344,3 +344,23 @@ describe("publishing the draft agents with the workflow", () => {
     expect(screen.queryByRole("checkbox", { name: "Publish these agents too" })).toBeNull();
   });
 });
+
+describe("the tool step's picker", () => {
+  const withIntegration = {
+    ...options,
+    tools: [{ id: "atproto.richtext", title: "Format Bluesky post", requires_approval: false, integration: "Bluesky" }, ...options.tools],
+  };
+  const choices = () => JSON.parse(screen.getByRole("combobox", { name: "Tool" }).getAttribute("data-options")!) as { value: string; group?: string }[];
+  const initial = { spec: { ...spec, steps: [{ kind: "tool" as const, id: "stamp", tool: "atproto.richtext", params: {} }] }, version: null };
+
+  it("lists an integration's tools under its own heading, after the general ones", () => {
+    form({ options: withIntegration, initial });
+    expect(choices().map((o) => [o.value, o.group])).toEqual([["", undefined], ["clock.now", undefined], ["atproto.richtext", "Integrations: Bluesky"]]);
+    expect(screen.getByRole("combobox", { name: "Tool" })).toHaveTextContent("Format Bluesky post (atproto.richtext)");
+  });
+
+  it("has no heading without an integration", () => {
+    form({ initial: { spec: { ...spec, steps: [{ kind: "tool" as const, id: "stamp", tool: "clock.now", params: {} }] }, version: null } });
+    expect(choices().some((o) => o.group)).toBe(false);
+  });
+});
