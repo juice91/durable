@@ -145,17 +145,19 @@ What an operator must or may set. Internal knobs are in [Tuning settings](config
 | `EAP_ALLOWED_TOOLS` | API, worker | unset allows all of them | Built-in tools that may be used. Set and empty allows none. |
 | `EAP_HTTP_UNSAFE_ALLOW_HOSTS` | API, worker | unset: the tool does not exist | Hosts (`host` or `host:port`, comma-separated) the tool [`http.request_unsafe`](tools/http-request-unsafe.md) may reach, over http or https, private addresses included. **Credentials sent over http are plaintext.** Development and test deployments only. |
 
-### Attachment storage
+### Blob storage
 
 | Variable | Read by | Default | Purpose |
 | --- | --- | --- | --- |
-| `EAP_BLOB_BACKEND` | API, worker | `fs` | Where attachment bytes live. |
+| `EAP_BLOB_BACKEND` | API, worker | `fs` | Where the bytes live: chat attachments, knowledge base images and moved document originals. `fs` needs one directory that the API and the workers all see. |
 | `EAP_BLOB_DIR` | API, worker | `./.blobs` | `fs`: the directory. |
 | `EAP_BLOB_S3_ENDPOINT` | API, worker | unset | `s3`: the endpoint. |
 | `EAP_BLOB_S3_BUCKET` | API, worker | unset | `s3`: the bucket, which you create. |
 | `EAP_BLOB_S3_REGION` | API, worker | `us-east-1` | `s3`: the region. |
 | `EAP_BLOB_S3_ACCESS_KEY` | API, worker | unset | `s3`: access key. **Secret.** |
 | `EAP_BLOB_S3_SECRET_KEY` | API, worker | unset | `s3`: secret key. **Secret.** |
+| `EAP_KB_ORIGINAL_RETENTION_DAYS` | worker | `30` | Days a moved document original stays in the blob store after no document names it. It is not in database backups: keep it longer than the oldest backup you may restore. |
+| `EAP_KB_ORIGINAL_SWEEP_SCHEDULE` | worker | `0 45 3 * * *` | When those originals are deleted (seconds-first cron, UTC); `off` deletes none. |
 
 ### Inbound surfaces
 

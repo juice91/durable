@@ -101,7 +101,8 @@ The database is upgraded before the API starts. Back up first.
 ## Back up and restore
 
 Your data is in three volumes: `postgres_data` (the database), `secrets` (without `secrets_key` the stored secrets
-cannot be read) and `blobs` (chat attachments). Compose prefixes their names with the project name, `eap-quickstart`.
+cannot be read) and `blobs` (chat attachments, and the knowledge base document originals you have moved there; the database
+backup alone does not hold them, see [where originals live](knowledge/originals.md)). Compose prefixes their names with the project name, `eap-quickstart`.
 Stop the stack, then archive them:
 
 ```sh

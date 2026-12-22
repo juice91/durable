@@ -1,16 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  CHECK_CODE_TEXT,
   SYNC_WORKFLOW_NAME,
-  checkText,
-  connectionPayload,
-  createConnection,
   listAdapters,
   providerInfo,
   providerLabel,
   resetAdapterCache,
   type AdapterInfo,
-  deleteConnection,
   findSyncWorkflow,
   parseLines,
   parseMetadataMap,
@@ -19,7 +14,7 @@ import {
   REPOSITORY_PATTERN,
   repositoryConfig,
   reportSummary,
-  sourcesUsingConnection,
+  sourceKnowledgeBases,
   startSourceSync,
   syncInput,
 } from "./kbSources";
@@ -37,51 +32,6 @@ const GITHUB: AdapterInfo = { kind: "repository_docs", provider: "github", distr
 const PLUGIN: AdapterInfo = { kind: "product_catalog", provider: "acme", distribution: "eap-kb-sources-acme", display_name: "Acme Parts", connection_kind: "oauth2_client_credentials", base_url: null, token_url: null, config_schema: null };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 const urls = () => fetchMock.mock.calls.map(([url, init]) => `${(init?.method as string) ?? "GET"} ${String(url).replace(/^.*?\/api\/v1/, "")}`);
-
-describe("check codes", () => {
-  it("has a stable text for each connection check code", () => {
-    for (const code of ["connection_not_found", "connection_disabled", "secret_missing", "connection_auth_failed", "connection_unreachable", "connection_response_invalid"]) {
-      expect(CHECK_CODE_TEXT[code]).toBeTruthy();
-    }
-    expect(checkText({ ok: true, checked_at: "x", error_code: null })).toMatch(/ok/i);
-    expect(checkText({ ok: false, checked_at: "x", error_code: "secret_missing" })).toBe(CHECK_CODE_TEXT.secret_missing);
-    expect(checkText({ ok: false, checked_at: "x", error_code: "weird_code" })).toContain("weird_code");
-  });
-});
-
-describe("connectionPayload", () => {
-  it("sends refs, never values, and the token URL in config", () => {
-    const body = connectionPayload({ name: "vendor", provider: "acme", baseUrl: "https://api.acme.test", tokenUrl: "https://auth.acme.test/token", clientIdSecret: "conn-id", clientSecretSecret: "conn-secret", tokenSecret: "" });
-    expect(body).toEqual({
-      name: "vendor",
-      kind: "oauth2_client_credentials",
-      base_url: "https://api.acme.test",
-      config: { provider: "acme", token_url: "https://auth.acme.test/token" },
-      credential_refs: { client_id: "secret:conn-id", client_secret: "secret:conn-secret" },
-      enabled: true,
-    });
-  });
-  it("leaves an empty token URL out", () => {
-    const body = connectionPayload({ name: "vendor", provider: "acme", baseUrl: "https://x.test", tokenUrl: " ", clientIdSecret: "a", clientSecretSecret: "b", tokenSecret: "" });
-    expect(body.config).toEqual({ provider: "acme" });
-  });
-});
-
-describe("connectionPayload for an api_token provider", () => {
-  const form = { name: "repo", provider: "github", baseUrl: "https://api.github.com", tokenUrl: "", clientIdSecret: "", clientSecretSecret: "", tokenSecret: "" };
-  it("sends the optional token as one reference", () => {
-    expect(connectionPayload({ ...form, tokenSecret: "repo-token" }, true, [GITHUB])).toEqual({
-      name: "repo", kind: "api_token", base_url: "https://api.github.com", config: { provider: "github" },
-      credential_refs: { token: "secret:repo-token" }, enabled: true,
-    });
-  });
-  it("sends no reference when there is no token, and no OAuth fields", () => {
-    const body = connectionPayload({ ...form, clientIdSecret: "leftover", tokenUrl: "https://x.test" }, true, [GITHUB]);
-    expect(body.credential_refs).toEqual({});
-    expect(body.config).toEqual({ provider: "github" });
-    expect(body.kind).toBe("api_token");
-  });
-});
 
 describe("parseMetadataMap", () => {
   it("reads the importer's glob: {metadata} mapping in file order", () => {
@@ -132,15 +82,8 @@ describe("repository source config", () => {
   });
 });
 
-describe("connections client", () => {
-  it("maps API errors to their code text and names the sources of a connection in use", async () => {
-    fetchMock.mockResolvedValue(json({ detail: "a source refers to this connection", code: "connection_in_use" }, 409));
-    await expect(deleteConnection("c1")).rejects.toMatchObject({ status: 409, code: "connection_in_use" });
-    fetchMock.mockResolvedValue(json({ detail: "name", code: "connection_name_conflict" }, 409));
-    await expect(createConnection({ name: "vendor", kind: "oauth2_client_credentials", config: { provider: "x" }, credential_refs: {}, enabled: true })).rejects.toMatchObject({ code: "connection_name_conflict" });
-  });
-
-  it("finds the sources using a connection across knowledge bases", async () => {
+describe("sourceKnowledgeBases", () => {
+  it("maps each source to its knowledge base", async () => {
     fetchMock.mockImplementation(async (url: string) => {
       const p = String(url).replace(/^.*?\/api\/v1/, "");
       if (p === "/knowledge-bases") return json({ items: [{ id: "kb1", name: "Docs" }, { id: "kb2", name: "Parts" }], next_after: null });
@@ -148,7 +91,7 @@ describe("connections client", () => {
       if (p === "/knowledge-bases/kb2/sources") return json({ items: [{ id: "s2", name: "Acme parts", connection_id: "c1" }] });
       return json({}, 404);
     });
-    expect(await sourcesUsingConnection("c1")).toEqual([{ id: "s2", name: "Acme parts", knowledgeBaseId: "kb2", knowledgeBaseName: "Parts" }]);
+    expect(await sourceKnowledgeBases()).toEqual({ s1: "kb1", s2: "kb2" });
   });
 });
 

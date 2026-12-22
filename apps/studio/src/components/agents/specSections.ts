@@ -411,7 +411,8 @@ export function stepForErrorMessage(message: string): CoreStepId | null {
   if (/^(Value error, )?supervision(\.[a-z_]+)*[.:\s]/.test(message)) return "tools";
   if (isIdentityCapabilityError(message)) return "identity";
   if (/^(Value error, )?bot(\.[a-z_]+)*[.:\s]/.test(message)) return "identity";
-  if (/^(mcp_tools|tools)(\[\d+\])?[.:\s]/.test(message) || /^MCP server '[^']*'/.test(message) || /^(Value error, )?tool name '[^']*' is reserved/.test(message)) return "tools";
+  if (/^(Value error, )?(secrets|connections) /.test(message)) return "tools";
+  if (/^(mcp_tools|tools|secrets|connections)(\[\d+\])?[.:\s]/.test(message) || /^MCP server '[^']*'/.test(message) || /^(Value error, )?tool name '[^']*' is reserved/.test(message)) return "tools";
   if (/^(name|model|model_settings)(\.[a-z_]+)*[:\s]/.test(message) || /^Model [^\s]+ is not/.test(message)) return "identity";
   // The spec and ModelRef validators at save (pydantic "Value error, ..."): the agent's name, or the
   // model's provider or name.

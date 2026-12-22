@@ -13,6 +13,7 @@ members = [
     "eap-api",
     "eap-blob-store",
     "eap-connected-accounts",
+    "eap-connections",
     "eap-db",
     "eap-iam",
     "eap-iam-apikey",
@@ -839,7 +840,7 @@ wheels = [
 
 [[package]]
 name = "eap-agent-runtime"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/agent-runtime" }
 dependencies = [
     { name = "eap-schemas" },
@@ -854,13 +855,14 @@ requires-dist = [
 
 [[package]]
 name = "eap-api"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "apps/api" }
 dependencies = [
     { name = "ag-ui-protocol" },
     { name = "dbos" },
     { name = "eap-blob-store" },
     { name = "eap-connected-accounts" },
+    { name = "eap-connections" },
     { name = "eap-db" },
     { name = "eap-iam" },
     { name = "eap-inbound" },
@@ -899,6 +901,7 @@ requires-dist = [
     { name = "dbos", specifier = ">=3.5.0" },
     { name = "eap-blob-store", editable = "packages/blob-store" },
     { name = "eap-connected-accounts", editable = "packages/connected-accounts" },
+    { name = "eap-connections", editable = "packages/connections" },
     { name = "eap-db", editable = "packages/db" },
     { name = "eap-iam", editable = "packages/iam" },
     { name = "eap-inbound", editable = "packages/inbound-auth" },
@@ -934,7 +937,7 @@ dev = [
 
 [[package]]
 name = "eap-blob-store"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/blob-store" }
 dependencies = [
     { name = "aiobotocore" },
@@ -945,7 +948,7 @@ requires-dist = [{ name = "aiobotocore", specifier = "==3.10.0" }]
 
 [[package]]
 name = "eap-connected-accounts"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/connected-accounts" }
 dependencies = [
     { name = "anyio" },
@@ -963,8 +966,23 @@ requires-dist = [
 ]
 
 [[package]]
+name = "eap-connections"
+version = "0.10.0"
+source = { editable = "packages/connections" }
+dependencies = [
+    { name = "pydantic" },
+    { name = "pyyaml" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pydantic", specifier = ">=2" },
+    { name = "pyyaml", specifier = ">=6" },
+]
+
+[[package]]
 name = "eap-db"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/db" }
 dependencies = [
     { name = "alembic" },
@@ -985,7 +1003,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/iam" }
 dependencies = [
     { name = "pydantic" },
@@ -996,7 +1014,7 @@ requires-dist = [{ name = "pydantic", specifier = ">=2" }]
 
 [[package]]
 name = "eap-iam-apikey"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "plugins/iam-apikey" }
 dependencies = [
     { name = "eap-iam" },
@@ -1013,7 +1031,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-cfaccess"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "plugins/iam-cfaccess" }
 dependencies = [
     { name = "eap-iam" },
@@ -1028,7 +1046,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-devloopback"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "plugins/iam-devloopback" }
 dependencies = [
     { name = "eap-iam" },
@@ -1043,7 +1061,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-localadmin"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "plugins/iam-localadmin" }
 dependencies = [
     { name = "argon2-cffi" },
@@ -1064,7 +1082,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-oauthgrant"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "plugins/iam-oauthgrant" }
 dependencies = [
     { name = "eap-iam" },
@@ -1085,7 +1103,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-openaccess"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "plugins/iam-openaccess" }
 dependencies = [
     { name = "eap-iam" },
@@ -1096,7 +1114,7 @@ requires-dist = [{ name = "eap-iam", editable = "packages/iam" }]
 
 [[package]]
 name = "eap-iam-openfga"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "plugins/iam-openfga" }
 dependencies = [
     { name = "eap-iam" },
@@ -1113,7 +1131,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-webhook"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "plugins/iam-webhook" }
 dependencies = [
     { name = "eap-iam" },
@@ -1134,7 +1152,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-zitadel"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "plugins/iam-zitadel" }
 dependencies = [
     { name = "eap-iam" },
@@ -1151,7 +1169,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-inbound"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/inbound-auth" }
 dependencies = [
     { name = "pydantic" },
@@ -1162,9 +1180,10 @@ requires-dist = [{ name = "pydantic", specifier = ">=2" }]
 
 [[package]]
 name = "eap-kb-sources"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/kb-sources" }
 dependencies = [
+    { name = "eap-connections" },
     { name = "eap-knowledge" },
     { name = "eap-run-store" },
     { name = "eap-schemas" },
@@ -1173,6 +1192,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "eap-connections", editable = "packages/connections" },
     { name = "eap-knowledge", editable = "packages/knowledge" },
     { name = "eap-run-store", editable = "packages/run-store" },
     { name = "eap-schemas", editable = "packages/shared-schemas" },
@@ -1181,7 +1201,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-knowledge"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/knowledge" }
 dependencies = [
     { name = "cryptography" },
@@ -1206,7 +1226,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-mcp-runtime"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/mcp-runtime" }
 dependencies = [
     { name = "lightkube" },
@@ -1217,7 +1237,7 @@ requires-dist = [{ name = "lightkube", specifier = "==1.0.2" }]
 
 [[package]]
 name = "eap-oauth-server"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/oauth-server" }
 dependencies = [
     { name = "pydantic" },
@@ -1228,7 +1248,7 @@ requires-dist = [{ name = "pydantic", specifier = ">=2" }]
 
 [[package]]
 name = "eap-observability"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/observability" }
 dependencies = [
     { name = "eap-secrets" },
@@ -1257,7 +1277,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-pricing"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/pricing" }
 dependencies = [
     { name = "genai-prices" },
@@ -1272,7 +1292,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-processors"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/processors" }
 dependencies = [
     { name = "eap-schemas" },
@@ -1287,10 +1307,11 @@ requires-dist = [
 
 [[package]]
 name = "eap-run-store"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/run-store" }
 dependencies = [
     { name = "eap-connected-accounts" },
+    { name = "eap-connections" },
     { name = "eap-pricing" },
     { name = "eap-processors" },
     { name = "eap-schemas" },
@@ -1303,6 +1324,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "eap-connected-accounts", editable = "packages/connected-accounts" },
+    { name = "eap-connections", editable = "packages/connections" },
     { name = "eap-pricing", editable = "packages/pricing" },
     { name = "eap-processors", editable = "packages/processors" },
     { name = "eap-schemas", editable = "packages/shared-schemas" },
@@ -1314,7 +1336,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-schemas"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/shared-schemas" }
 dependencies = [
     { name = "jsonschema" },
@@ -1333,7 +1355,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-secrets"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/secrets" }
 dependencies = [
     { name = "anyio" },
@@ -1352,13 +1374,14 @@ requires-dist = [
 
 [[package]]
 name = "eap-worker"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "apps/worker" }
 dependencies = [
     { name = "dbos", extra = ["otel"] },
     { name = "defusedxml" },
     { name = "eap-agent-runtime" },
     { name = "eap-blob-store" },
+    { name = "eap-connections" },
     { name = "eap-db" },
     { name = "eap-iam" },
     { name = "eap-kb-sources" },
@@ -1397,6 +1420,7 @@ requires-dist = [
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "eap-agent-runtime", editable = "packages/agent-runtime" },
     { name = "eap-blob-store", editable = "packages/blob-store" },
+    { name = "eap-connections", editable = "packages/connections" },
     { name = "eap-db", editable = "packages/db" },
     { name = "eap-iam", editable = "packages/iam" },
     { name = "eap-kb-sources", editable = "packages/kb-sources" },
@@ -1431,7 +1455,7 @@ dev = [
 
 [[package]]
 name = "eap-workflow-import"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "packages/workflow-import" }
 dependencies = [
     { name = "eap-schemas" },
@@ -3230,7 +3254,7 @@ wheels = [
 
 [[package]]
 name = "pydanticos"
-version = "0.9.1"
+version = "0.10.0"
 source = { virtual = "." }
 dependencies = [
     { name = "eap-mcp-runtime" },

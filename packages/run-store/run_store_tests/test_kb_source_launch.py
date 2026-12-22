@@ -39,7 +39,7 @@ def world(engine):
     for t in tenants:
         kb = KnowledgeStore(engine).create_knowledge_base(t, name="kb", embedding_model="openai:m", dimensions=768)["id"]
         c = ConnectionStore(engine).create(
-            t, name="c", kind="oauth2_client_credentials", base_url="https://x.example", config={}, credential_refs=REFS
+            t, name="c", kind="oauth2_client_credentials", base_url="https://x.example", config={}, credential_refs=REFS, service="custom"
         )
         s = SourceStore(engine).create(
             t, knowledge_base_id=kb, connection_id=c.id, name="s", kind="product_catalog", provider="fake"

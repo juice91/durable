@@ -5,7 +5,7 @@ import { Plus } from "lucide-react";
 import { PageHeader } from "@/components/frame/PageHeader";
 import { CopyField } from "@/components/apiKeys/CopyField";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
-import { EmptyState } from "@/components/shared/EmptyState";
+import { DataList, type DataListColumn } from "@/components/shared/DataList";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/Dialog";
@@ -29,7 +29,6 @@ import { A2AEndpointSection } from "./A2AEndpointSection";
 import { alertClass, fieldClass, hintClass, labelClass, message } from "./styles";
 
 const warningClass = "rounded-md border border-warning/30 bg-warning/10 p-2 text-caption text-foreground";
-const rowButtonClass = "min-w-0 break-words text-left text-label font-medium text-foreground underline-offset-2 hover:underline";
 const KEY_DAYS = 90;
 
 function when(iso: string | null): string {
@@ -46,6 +45,25 @@ interface WorkflowOption {
 const StatusBadge = ({ enabled, testId }: { enabled: boolean; testId?: string }) => (
   <Badge variant={enabled ? "success" : "neutral"} data-testid={testId}>{enabled ? "Enabled" : "Disabled"}</Badge>
 );
+
+const matches = (query: string, fields: string[]) => fields.some((field) => field.toLowerCase().includes(query.toLowerCase()));
+
+const exportTarget = (e: WorkflowExport) =>
+  `${e.workflow_name ?? e.workflow_id} · ${e.version === "latest" ? "latest" : `v${e.version}`} · ${e.protocols.map((p) => p.toUpperCase()).join(", ")}`;
+
+const exportColumns: DataListColumn<WorkflowExport>[] = [
+  { id: "name", header: "Export", cell: (e) => <span className="break-words">{e.name}</span>, sortable: true, sortValue: (e) => e.name },
+  { id: "workflow", header: "Workflow", cell: (e) => <span className="text-muted-foreground">{exportTarget(e)}</span>, sortable: true, sortValue: exportTarget },
+  { id: "status", header: "Status", cell: (e) => <StatusBadge enabled={e.enabled} />, sortable: true, sortValue: (e) => (e.enabled ? "Enabled" : "Disabled") },
+];
+
+const activeKeys = (c: ExternalClient) => c.keys.filter((k) => k.status === "active").length;
+
+const clientColumns: DataListColumn<ExternalClient>[] = [
+  { id: "name", header: "Client", cell: (c) => <span className="break-words">{c.name}</span>, sortable: true, sortValue: (c) => c.name },
+  { id: "keys", header: "Active keys", cell: activeKeys, sortable: true },
+  { id: "status", header: "Status", cell: (c) => <StatusBadge enabled={c.enabled} />, sortable: true, sortValue: (c) => (c.enabled ? "Enabled" : "Disabled") },
+];
 
 /** What stands between the platform and an external agent, in the API's own terms. */
 function PlatformStatus({ settings }: { settings: ExternalSettings }) {
@@ -476,19 +494,18 @@ export function ExternalAccessPage() {
                 <Button variant="primary" size="sm" onClick={() => setCreating("export")} data-testid="external-export-create"><Plus strokeWidth={ICON_STROKE_WIDTH} aria-hidden="true" />Export a workflow</Button>
               </Can>
             </div>
-            {exports.length === 0 ? <EmptyState title="No workflow is exported" description="Export a published workflow to let an external agent run it." testId="external-exports-empty" /> : (
-              <ul className="divide-y divide-border rounded-md border border-border">
-                {exports.map((e) => (
-                  <li key={e.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-2.5" data-testid="external-export-row">
-                    <div className="flex min-w-0 flex-col gap-0.5">
-                      <button type="button" className={rowButtonClass} onClick={() => setOpenExport(e.id)}>{e.name}</button>
-                      <span className="text-caption text-muted-foreground">{e.workflow_name ?? e.workflow_id} · {e.version === "latest" ? "latest" : `v${e.version}`} · {e.protocols.map((p) => p.toUpperCase()).join(", ")}</span>
-                    </div>
-                    <StatusBadge enabled={e.enabled} />
-                  </li>
-                ))}
-              </ul>
-            )}
+            <DataList<WorkflowExport>
+              label="Workflow exports"
+              rows={exports}
+              columns={exportColumns}
+              getRowId={(e) => e.id}
+              getRowTestId={() => "external-export-row"}
+              onRowOpen={(e) => setOpenExport(e.id)}
+              searchPlaceholder={exports.length > 0 ? "Search by name, workflow or protocol" : undefined}
+              filterRow={(e, query) => matches(query, [e.name, exportTarget(e)])}
+              noMatchText="No export matches the search."
+              empty={{ testId: "external-exports-empty", title: "No workflow is exported", description: "Export a published workflow to let an external agent run it." }}
+            />
           </section>
         ) : null}
 
@@ -502,19 +519,19 @@ export function ExternalAccessPage() {
                 <Button variant="secondary" size="sm" onClick={() => setCreating("client")} data-testid="external-client-create"><Plus strokeWidth={ICON_STROKE_WIDTH} aria-hidden="true" />New client</Button>
               </Can>
             </div>
-            {clients.length === 0 ? <EmptyState title="No external client" description="Create a client for each external agent, then give it a key." testId="external-clients-empty" /> : (
-              <ul className="divide-y divide-border rounded-md border border-border">
-                {clients.map((c) => (
-                  <li key={c.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-2.5" data-testid="external-client-row">
-                    <div className="flex min-w-0 flex-col gap-0.5">
-                      <button type="button" className={rowButtonClass} onClick={() => setOpenClient(c.id)}>{c.name}</button>
-                      <span className="text-caption text-muted-foreground">{c.keys.filter((k) => k.status === "active").length} active keys</span>
-                    </div>
-                    <StatusBadge enabled={c.enabled} />
-                  </li>
-                ))}
-              </ul>
-            )}
+            <DataList<ExternalClient>
+              label="External clients"
+              rows={clients}
+              columns={clientColumns}
+              getRowId={(c) => c.id}
+              getRowTestId={() => "external-client-row"}
+              onRowOpen={(c) => setOpenClient(c.id)}
+              searchPlaceholder={clients.length > 0 ? "Search by name" : undefined}
+              filterRow={(c, query) => matches(query, [c.name])}
+              searchShortcut={false}
+              noMatchText="No client matches the search."
+              empty={{ testId: "external-clients-empty", title: "No external client", description: "Create a client for each external agent, then give it a key." }}
+            />
           </section>
         ) : null}
       </div>

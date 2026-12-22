@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "AgentSpec and ArchitectAgentSpec gain an optional connections field, absent from every stored spec; a run's grant set gains an optional connections key that is computed in the existing start step and is absent from stored sets, which then allow no connection. No step is added, removed or reordered."
+}

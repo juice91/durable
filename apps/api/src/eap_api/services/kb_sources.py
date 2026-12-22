@@ -26,7 +26,7 @@ from eap_kb_sources.registry import adapter_for, list_adapters
 from eap_run_store import RunStore
 from eap_run_store.definition_errors import DefinitionError
 from eap_run_store.kb_source_launch import LaunchFailed, SourceLaunchError, launch_sync, source_view
-from eap_run_store.kb_sources import SOURCE_KINDS, ConnectionStore, Source, SourceNameConflict, SourceStore, SyncStore
+from eap_run_store.kb_sources import SOURCE_KINDS, Connection, ConnectionStore, Source, SourceNameConflict, SourceStore, SyncStore
 from eap_run_store.knowledge import KnowledgeStore
 from eap_schemas.run_ids import ClientRunId
 from eap_run_store.platform_reads import sync_view  # the shape the Architect's platform.* tools return too
@@ -37,6 +37,7 @@ TEMPLATE_PATH = Path(
     or Path(__file__).resolve().parents[5] / "examples" / "workflows" / "kb-source-sync.json"
 )
 DEFAULT_CONNECTION_KIND = "oauth2_client_credentials"
+UNDECLARED_KINDS = (DEFAULT_CONNECTION_KIND, "api_token")
 SYNC_FINISHED = ("completed", "failed", "needs_attention")
 
 
@@ -125,6 +126,15 @@ def _launch_refusal(exc: SourceLaunchError) -> ServiceError:
     return kind(exc.message, code=exc.code)
 
 
+def _check_connection_fits(connection: Connection, kind: str, provider: str) -> None:
+    """A source reads through a connection of its own service and auth kind: connections of every kind share one list,
+    and an adapter would use another's credentials, or none."""
+    declared = getattr(adapter_for(kind, provider), "connection_kind", None)
+    # An adapter that declares none was written for one of the two kinds that sources have had.
+    if connection.service != provider or connection.kind not in ((declared,) if declared else UNDECLARED_KINDS):
+        raise InvalidInput("the connection is for another service or auth kind", code="connection_service_mismatch")
+
+
 def _validate_config(kind: str, provider: str, config: dict[str, Any]) -> None:
     try:
         load_providers()
@@ -207,11 +217,13 @@ class KbSourceService(AccessBound):
         """The new source's view and revision."""
         self._require_kb(tenant_id, kb_id, "edit")
         cid = parse_uuid(body.connection_id)
-        if cid is None or self.connections.get(tenant_id, cid) is None:
+        connection = self.connections.get(tenant_id, cid) if cid else None
+        if connection is None:
             raise NotFound("connection not found", code="connection_not_found")
         if body.kind not in SOURCE_KINDS:
             raise InvalidInput("unknown source kind", code="invalid_request")
         _validate_config(body.kind, body.provider, body.config)
+        _check_connection_fits(connection, body.kind, body.provider)
         try:
             made = self.sources.create(
                 tenant_id, knowledge_base_id=str(uuid.UUID(kb_id)), connection_id=cid, name=body.name,

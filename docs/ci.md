@@ -60,6 +60,11 @@ their own. See [What this repository's CI does not run](#what-this-repositorys-c
   `lint` and `tsc` run only when a Studio path changed (the `changes` filter), as before.
   On CI each shard runs vitest with `maxWorkers: 3` (override with `VITEST_MAX_WORKERS`).
   Test and hook timeouts are 15 s everywhere; `findBy`/`waitFor` use 8 s.
+- **Python tests that read Studio** (the `python` job): some Python tests read files under `apps/studio/` as
+  text (Studio's route table, its Next config, the public export scans), so a Studio-only change can break them.
+  `STUDIO_GUARD_TESTS` in `affected.py` lists them; any change under `apps/studio/` runs them without a database.
+  A new Python test that reads Studio goes in that list. One that needs Postgres cannot run there: the test that
+  compares `src/test/fixtures/apiErrors.json` with the API's error messages still runs only when the API changes.
 - **Studio guard tests** (`studio-guards`, every pull request, no path filter): the tests that read the source
   tree (hard-coded colours, accessibility timeouts, layout, route literals, the page list and the like) check files
   they do not import, so `--changed` misses them. `scripts/ci/studio-guards.sh` runs them: the quick files whole,
@@ -78,7 +83,7 @@ First match wins, per changed file:
 | --- | --- |
 | `examples/copilotkit-agui/scripts/` (not `*.md`) | The script tests. |
 | `docs/`, `apps/docs/`, `site/`, `examples/`, `spikes/`, `.planning/`, any `*.md` | No tests. The `site` job builds the website for `docs/` and `site/` changes. |
-| `apps/studio/`, `package.json`, `pnpm-*.yaml`, `.npmrc` | Studio tests only, no Python tests. |
+| `apps/studio/`, `package.json`, `pnpm-*.yaml`, `.npmrc` | Studio tests. A file under `apps/studio/` also selects the Python tests that read Studio as text (below); no other Python tests. |
 | `tests/deploy/`, `deploy/`, `compose.yaml`, `.dockerignore`, other `.github/` files | The deploy checks (their own `deploy-checks` job), no member tests. |
 | root `pyproject.toml`, `uv.lock`, `.github/workflows/ci*.yml`, `scripts/ci/`, any `conftest.py`, the rest of `tests/` | **Everything.** |
 | `packages/db` | Everything: its pytest plugin (`eap_db.testing`) loads in every session. |

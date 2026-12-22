@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "eap-worker"
-version = "0.9.1"
+version = "0.10.0"
 description = "Worker runtime for the Enterprise Agent Platform"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -28,6 +28,8 @@ dependencies = [
     "eap-knowledge",
     # Knowledge-base source adapters (eap.kb_source_sync drives them).
     "eap-kb-sources",
+    # Service connections: how a call through a connection is addressed and authenticated.
+    "eap-connections",
     # The model price override file and cost arithmetic (shared by the worker and the API).
     "eap-pricing",
     "pydantic-ai-slim[anthropic,dbos,openai]>=2.67.0",
@@ -80,5 +82,6 @@ eap-mcp-runtime = { workspace = true }
 eap-processors = { workspace = true }
 eap-knowledge = { workspace = true }
 eap-kb-sources = { workspace = true }
+eap-connections = { workspace = true }
 eap-api = { workspace = true }
 eap-pricing = { workspace = true }

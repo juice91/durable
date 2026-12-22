@@ -143,11 +143,20 @@ class FailureLine(_Shape):
     at: str | None = None
 
 
+class DesignKb(_Shape):
+    """The design knowledge base ("Durable platform docs") as its source last synced it: the public repository's
+    commit and when. Either is None when the source has not completed a sync."""
+
+    commit: str | None = None
+    synced_at: str | None = None
+
+
 class Policies(_Shape):
     approvals: tuple[str, ...] = ()  # tool ids that always ask a person
     permissions: str = "all"  # what the requesting principal may do ("all" until IAM P1)
     recent_failures: tuple[FailureLine, ...] = ()
     runtime: str = ""  # one line: providers, MCP servers, degraded probes
+    design_kb: DesignKb | None = None  # None: the tenant has no design knowledge base
 
 
 class ContextLayers(_Shape):
@@ -295,6 +304,11 @@ def _operational_layer(p: Policies, budget: int) -> tuple[str, bool]:
     fixed = [f"permissions of the requester: {safe_text(p.permissions, 120)}", f"always ask a person: {gated}"]
     if p.runtime:
         fixed.append(f"runtime: {safe_text(p.runtime, 200)}")
+    if p.design_kb is None:
+        fixed.append("design knowledge base: none")
+    else:
+        commit = safe_text(p.design_kb.commit or "unknown", 12)
+        fixed.append(f"design knowledge base: commit {commit}, synced {safe_text(p.design_kb.synced_at or 'never', 25)}")
     lines = fixed + (["recent failures (newest first):"] + fails if fails else ["recent failures: none"])
     kept, dropped = _fit(lines, budget, keep=len(fixed) + 1)
     return "\n".join(kept), dropped > 0 or len(p.recent_failures) > FAILURES_CAP
@@ -418,6 +432,7 @@ __all__ = [
     "CONTEXT_BUDGET_TOKENS",
     "CapabilityLine",
     "ContextLayers",
+    "DesignKb",
     "DraftProvenance",
     "FailureLine",
     "NAMES_CLOSE",

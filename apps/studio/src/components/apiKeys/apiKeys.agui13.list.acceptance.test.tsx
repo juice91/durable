@@ -218,8 +218,8 @@ describe("layout, axe, keyboard", () => {
     const all = Array.from(container.querySelectorAll<HTMLElement>("*"));
     expect(all.filter((el) => Array.from(el.classList).some((c) => /^(min-)?w-\[(\d+)px\]$/.test(c) && Number(/\[(\d+)px\]/.exec(c)![1]) > 375))).toEqual([]);
     expect(all.filter((el) => Number.parseFloat(el.style.minWidth) > 375 || Number.parseFloat(el.style.width) > 375)).toEqual([]);
-    const row = screen.getByTestId("api-key-row");
-    expect(row.className).toMatch(/min-w-0/);
+    // The table may scroll inside its own box; the long name wraps rather than stretching it.
+    expect(screen.getByText("N".repeat(120)).className).toMatch(/overflow-wrap:anywhere/);
     expect(screen.getByTestId("api-key-prefix").className).toMatch(/break-all/);
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(document.documentElement.clientWidth || 375);
   });

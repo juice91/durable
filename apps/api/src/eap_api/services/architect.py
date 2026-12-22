@@ -45,6 +45,7 @@ from eap_api.models import AgentModel, AgentVersionModel
 from eap_api.ports import RunStarter, RunWaitTimeout
 from eap_api.schemas import RunCreate
 from eap_api.services import access as acl
+from eap_api.services.kb_originals_guard import require_originals
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.agent_grants import PublishGrants
 from eap_api.services.agents import AgentService
@@ -1089,14 +1090,20 @@ class ArchitectService(AccessBound):
                 if kind is AGENTS:
                     require_workflow_tool_run(self._access, spec_json)
                 op = (functools.partial(definitions.publish_agent, tool_calling=tool_calling) if kind is AGENTS
-                      else functools.partial(definitions.publish_workflow, mcp_listings=mcp_listings,
-                                             publish_agent=with_agent if publish_agents else None))
+                      else functools.partial(
+                          definitions.publish_workflow, mcp_listings=mcp_listings,
+                          publish_agent=with_agent if publish_agents else None,
+                          originals_allowed=require_originals(self._access, self.engine, tenant_id, spec_json)))
                 result = op(conn, tenant_id, row_id, created_by=user_id, created_via=PAGE_MARKER)
                 warnings = result.warnings
             version = conn.execute(kind.latest(tenant_id, row_id)).scalar()
             revision = conn.execute(kind.revision(tenant_id, row_id)).scalar()
         if created:
             acl.register(self._access, kind.label, row_id)  # before the response: the creator owns what it made
+        if kind is AGENTS:
+            with Session(self.engine) as session:
+                grants = AgentService(session, self._access).access_grants(tenant_id)
+                warnings = warnings + grants.secret_warnings(tenant_id, row_id, spec_json)
         body = {
             "id": slug, f"{kind.label}_id": row_id, "version": version, "published": bool(publish),
             "warnings": warnings, "revision": revision,

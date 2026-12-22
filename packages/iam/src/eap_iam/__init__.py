@@ -88,6 +88,7 @@ from eap_iam.use_grants import (
     ACCESS_READ,
     ACCESS_USE,
     ACCESS_WRITE,
+    CONNECTION_KIND,
     MEMORY_ACCESS,
     MEMORY_STORE_KIND,
     ENFORCE_ENV,

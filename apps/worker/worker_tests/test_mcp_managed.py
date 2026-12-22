@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import anyio
 import pytest
-from eap_mcp_runtime import RuntimeHandle, RuntimeSpec, RuntimeStatus
+from eap_mcp_runtime import OperatorRuntime, RuntimeHandle, RuntimeSpec, RuntimeStatus
 from sqlalchemy import create_engine, text
 
 from eap_schemas import McpToolRef
@@ -206,6 +206,90 @@ def test_a_stopped_runtime_is_started_and_waited_for(engine):
     assert state_of(engine, rid).state == "running"
     with engine.connect() as c:
         assert c.execute(text("SELECT last_used_at FROM mcp_runtimes WHERE id = :i"), {"i": rid}).scalar() is not None
+
+
+class RollingKube:
+    """The reads `OperatorRuntime.status` makes, for a Ready MCPServer whose proxy Deployment is being replaced:
+    each pod listing returns the next step of the rollout (the last repeats)."""
+
+    def __init__(self) -> None:
+        def pod(name: str, checksum: str, ready: bool = True, deleting: bool = False) -> dict:
+            md = {"name": name, "labels": {"app": "mcpserver"},
+                  "annotations": {"toolhive.stacklok.dev/runconfig-checksum": checksum}}
+            if deleting:
+                md["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+            return {"metadata": md, "status": {"conditions": [{"type": "Ready", "status": str(ready)}]}}
+
+        self.steps = [
+            [pod("first", "old")],
+            [pod("first", "old"), pod("second", "new", ready=False)],
+            [pod("first", "old", deleting=True), pod("second", "new")],
+            [pod("second", "new")],
+        ]
+        self.listed: list[list[str]] = []
+
+    async def get(self, kind: str, namespace: str, name: str) -> dict:
+        if kind == "ConfigMap":
+            return {"metadata": {"annotations": {"toolhive.stacklok.dev/content-checksum": "new"}}}
+        return {"metadata": {}, "status": {"phase": "Ready"}}
+
+    async def pod_list(self, namespace: str, label_selector: str) -> list[dict]:
+        pods = self.steps.pop(0) if len(self.steps) > 1 else self.steps[0]
+        self.listed.append([p["metadata"]["name"] for p in pods])
+        return pods
+
+
+def test_a_start_waits_until_the_replaced_proxy_pod_is_gone(engine):
+    """The MCPServer is Ready from the first poll; a session opened then would die with that proxy pod."""
+    kube = RollingKube()
+    adapter = OperatorRuntime(kube, api_server_cidrs=())  # type: ignore[arg-type]
+
+    class Adapter(FakeRuntime):
+        async def status(self, handle: RuntimeHandle) -> RuntimeStatus:
+            return await adapter.status(handle)
+
+    _, rid = add_managed(engine, "t1", state="stopped")
+    fake = Adapter()
+    asyncio.run(ensure_managed_running(engine, "t1", conn_for(engine, fake), "read_graph", runtime=fake))
+    assert kube.listed[-1] == ["second"] and len(kube.listed) == 4
+    assert state_of(engine, rid)[0] == "running"
+
+
+class StoppingKube:
+    """What `OperatorRuntime.stop` touches: the MCPServer, no proxy pod left, and the backend's scale."""
+
+    def __init__(self, scale_error: Exception | None = None) -> None:
+        self.replicas = {"proxy": 1, "backend": 1}
+        self.scale_error = scale_error
+
+    async def get(self, kind: str, namespace: str, name: str) -> dict:
+        if kind == "StatefulSetScale":
+            return {"metadata": {"resourceVersion": "1"}, "spec": {"replicas": self.replicas["backend"]}}
+        return {"metadata": {}, "spec": {"replicas": self.replicas["proxy"]}, "status": {"phase": "Stopped"}}
+
+    async def pod_list(self, namespace: str, label_selector: str) -> list[dict]:
+        return []
+
+    async def merge_patch(self, kind: str, namespace: str, name: str, body: dict) -> None:
+        if kind == "StatefulSetScale":
+            if self.scale_error:
+                raise self.scale_error
+            self.replicas["backend"] = body["spec"]["replicas"]
+        else:
+            self.replicas["proxy"] = body["spec"]["replicas"]
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("cluster says no")])
+def test_the_idle_sweep_stops_the_servers_own_pod_or_records_why_not(engine, error):
+    kube = StoppingKube(error)
+    _, rid = add_managed(engine, "t1", state="running", used_ago=timedelta(minutes=45))
+    result = asyncio.run(sweep.sweep_runtimes(engine, OperatorRuntime(kube, api_server_cidrs=()), now=NOW))  # type: ignore[arg-type]
+    row = state_of(engine, rid)
+    if error is None:
+        assert result["stopped"] == 1 and row.state == "stopped" and kube.replicas == {"proxy": 0, "backend": 0}
+    else:
+        assert result["stop_failed"] == 1 and row.state == "failed" and row.last_error == "stop_failed: RuntimeError"
+        assert kube.replicas == {"proxy": 0, "backend": 1}
 
 
 def test_tool_call_during_cold_start_waits(engine):

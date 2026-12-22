@@ -59,3 +59,12 @@ describe("the Architect form", () => {
     expect(formToSpec(specToForm(drafted))).not.toHaveProperty("output_mode");
   });
 });
+
+describe("connections", () => {
+  it("carries a drafted spec's connections through the form, and states none when the spec states none", () => {
+    const drafted: ArchitectAgentSpec = { name: "P", instructions: "x", connections: ["crm"] };
+    expect(formToSpec(specToForm(drafted)).connections).toEqual(["crm"]);
+    expect(formToSpec(specToForm({ name: "P", instructions: "x", connections: [] })).connections).toEqual([]);
+    expect(formToSpec(specToForm({ name: "P", instructions: "x" }))).not.toHaveProperty("connections");
+  });
+});

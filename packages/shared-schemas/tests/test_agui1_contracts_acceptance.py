@@ -435,7 +435,7 @@ ROOTS = ["eap_schemas", "eap_runtime", "eap_run_store", "eap_api", "eap_worker",
          "eap_iam", "eap_iam_apikey", "eap_iam_cfaccess", "eap_iam_devloopback", "eap_iam_localadmin",
          "eap_iam_openaccess", "eap_iam_openfga", "eap_iam_oauthgrant",
          "eap_iam_webhook", "eap_iam_zitadel", "eap_inbound", "eap_oauth_server", "eap_connected_accounts",
-         "eap_workflow_import"]  # eap_pricing: the AC merge
+         "eap_workflow_import", "eap_connections"]  # eap_pricing: the AC merge
 
 
 def _agui_contract() -> dict:

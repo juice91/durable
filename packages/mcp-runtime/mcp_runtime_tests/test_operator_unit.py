@@ -8,7 +8,7 @@ import uuid
 import pytest
 from eap_mcp_runtime import OperatorRuntime, RuntimeSpec, handle_for
 from eap_mcp_runtime import k8s_models as m
-from eap_mcp_runtime.operator import PRIVATE_RANGES
+from eap_mcp_runtime.operator import PRIVATE_RANGES, mcpserver_doc
 
 from mcp_runtime_tests.fakes import FakeKube
 
@@ -37,6 +37,30 @@ def spec(**kw) -> RuntimeSpec:
 def runtime(api: FakeKube | None = None, **kw) -> tuple[OperatorRuntime, FakeKube]:
     api = api or FakeKube()
     return OperatorRuntime(api, api_server_cidrs=("10.43.0.1/32",), **kw), api
+
+
+def _proxy_pod(
+    name: str,
+    generation: int | None = None,
+    checksum: str | None = None,
+    *,
+    ready: bool = True,
+    deleting: bool = False,
+    waiting: str | None = None,
+    phase: str = "Running",
+) -> dict:
+    """The proxy runner's pod as the operator 0.65.0 creates it: `app=mcpserver`, the two template annotations."""
+    annotations = {}
+    if generation is not None:
+        annotations["toolhive.stacklok.dev/mcpserver-generation"] = str(generation)
+    if checksum is not None:
+        annotations["toolhive.stacklok.dev/runconfig-checksum"] = checksum
+    md: dict = {"name": name, "labels": {"app": "mcpserver"}, "annotations": annotations}
+    if deleting:
+        md["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+    cs: dict = {"name": "toolhive", "state": {"waiting": {"reason": waiting}} if waiting else {}, "lastState": {}}
+    conditions = [{"type": "Ready", "status": "True" if ready else "False"}]
+    return {"metadata": md, "status": {"phase": phase, "conditions": conditions, "containerStatuses": [cs]}}
 
 
 def test_names_are_deterministic_and_tenant_scoped() -> None:
@@ -139,7 +163,7 @@ async def test_secret_values_are_only_in_the_kubernetes_secret() -> None:
     assert cr["spec"]["secrets"] == [
         {"name": m.secret_name(h.cr_name), "key": "API_TOKEN", "targetEnvName": "API_TOKEN"}
     ]
-    assert cr["spec"]["env"] == [{"name": "LOG_LEVEL", "value": "info"}]
+    assert cr["spec"]["env"] == [{"name": "HOME", "value": "/tmp"}, {"name": "LOG_LEVEL", "value": "info"}]
     for key, doc in api.objects.items():
         text = json.dumps(doc)
         if key[0] == "Secret":
@@ -161,6 +185,26 @@ async def test_container_is_locked_down_and_limited() -> None:
     assert c["resources"]["limits"]["memory"] and c["resources"]["limits"]["cpu"]
     assert pod["volumes"][0]["emptyDir"]["medium"] == "Memory"
     assert not any(v.get("hostPath") for v in pod["volumes"])
+
+
+def _env(env: dict[str, str] | None = None, secret_names: tuple[str, ...] = ()) -> list[dict[str, str]]:
+    doc = mcpserver_doc(
+        "ns", "cr", image="mcp/everything", args=(), env=env or {}, secret_names=secret_names,
+        transport="stdio", port=None, display_name="Everything", tenant_id=TENANT, server_id=SERVER,
+    )
+    return doc["spec"].get("env", [])
+
+
+def test_the_container_home_is_the_writable_tmp_by_default() -> None:
+    assert _env() == [{"name": "HOME", "value": "/tmp"}]
+
+
+def test_the_servers_own_home_wins_over_the_default() -> None:
+    assert _env({"HOME": "/data", "X": "1"}) == [{"name": "HOME", "value": "/data"}, {"name": "X", "value": "1"}]
+
+
+def test_a_secret_home_gets_no_plain_default() -> None:
+    assert _env(secret_names=("HOME",)) == []
 
 
 async def test_network_policy_isolates_the_pod() -> None:
@@ -218,6 +262,7 @@ async def test_stop_of_a_missing_server_is_a_noop() -> None:
 async def test_status_maps_operator_phases() -> None:
     rt, api = runtime()
     h = await rt.start(spec())
+    api.pod_status[h.namespace] = [_proxy_pod("a", 1, "c1")]
     assert (await rt.status(h)).state == "starting"  # no status yet
     cr = api.objects[("MCPServer", h.namespace, h.cr_name)]
     for phase, state in [("Pending", "starting"), ("Ready", "running"), ("Failed", "failed"),
@@ -576,6 +621,7 @@ async def test_status_is_starting_until_the_operator_observed_the_latest_generat
     h = await rt.start(spec())
     cr = api.objects[("MCPServer", h.namespace, h.cr_name)]
     cr["metadata"]["generation"] = 3
+    api.pod_status[h.namespace] = [_proxy_pod("a", 3, "c1")]
     cr["status"] = {"phase": "Ready", "observedGeneration": 2}
     assert (await rt.status(h)).state == "starting"
     cr["status"]["observedGeneration"] = 3
@@ -747,3 +793,352 @@ async def test_a_restart_with_a_new_network_block_replaces_the_policy() -> None:
     await rt.start(spec(network=None))
     (rule,) = _egress_internet(api, h)
     assert rule["to"][0]["ipBlock"]["cidr"] == "0.0.0.0/0"
+
+
+# --- the proxy rollout: `running` only when the pod that will stay is the one serving ----------------
+
+
+async def _started(generation: int = 2, checksum: str | None = "new") -> tuple[OperatorRuntime, FakeKube, object]:
+    """A started server the operator calls Ready for `generation`, its run-config checksum being `checksum`."""
+    rt, api = runtime()
+    h = await rt.start(spec())
+    cr = api.objects[("MCPServer", h.namespace, h.cr_name)]
+    cr["metadata"]["generation"] = generation
+    cr["status"] = {"phase": "Ready", "observedGeneration": generation, "message": "MCP server is running"}
+    if checksum is not None:
+        api.objects[("ConfigMap", h.namespace, f"{h.cr_name}-runconfig")] = {
+            "metadata": {"annotations": {"toolhive.stacklok.dev/content-checksum": checksum}}
+        }
+    return rt, api, h
+
+
+async def test_a_start_is_running_only_once_the_second_proxy_pod_is_the_only_one() -> None:
+    # The operator's first Deployment write carries the run-config checksum of the previous configuration
+    # (read back from its cache); the next reconcile corrects it, which replaces the first proxy pod.
+    rt, api, h = await _started()
+    steps = [
+        [_proxy_pod("first", 2, "old")],  # Ready, and the MCPServer is Ready
+        [_proxy_pod("first", 2, "old"), _proxy_pod("second", 2, "new", ready=False)],
+        [_proxy_pod("first", 2, "old", deleting=True), _proxy_pod("second", 2, "new")],
+    ]
+    for pods in steps:
+        api.pod_status[h.namespace] = pods
+        assert (await rt.status(h)).state == "starting", [p["metadata"]["name"] for p in pods]
+    api.pod_status[h.namespace] = [_proxy_pod("second", 2, "new")]
+    assert (await rt.status(h)).state == "running"
+
+
+async def test_a_ready_proxy_pod_of_the_previous_generation_is_not_running() -> None:
+    rt, api, h = await _started(generation=3)
+    api.pod_status[h.namespace] = [_proxy_pod("old", 2, "new")]
+    assert (await rt.status(h)).state == "starting"
+
+
+@pytest.mark.parametrize("pods", [[], [_proxy_pod("a", 2, "new", ready=False)]], ids=["no pod", "not ready"])
+async def test_a_ready_server_without_a_ready_proxy_pod_is_still_starting(pods) -> None:
+    rt, api, h = await _started()
+    api.pod_status[h.namespace] = pods
+    assert (await rt.status(h)).state == "starting"
+
+
+async def test_a_steady_running_server_is_running_at_once_with_three_reads() -> None:
+    rt, api, h = await _started()
+    backend = {"metadata": {"name": f"{h.cr_name}-0", "labels": {"app": h.cr_name}}, "status": {"phase": "Running"}}
+    api.pod_status[h.namespace] = [backend, _proxy_pod("a", 2, "new")]
+    reads: list[str] = []
+    real_get, real_list = api.get, api.pod_list
+
+    async def get(kind, namespace, name):
+        reads.append(kind)
+        return await real_get(kind, namespace, name)
+
+    async def pod_list(namespace, selector):
+        reads.append("Pod")
+        return await real_list(namespace, selector)
+
+    api.get, api.pod_list = get, pod_list  # type: ignore[method-assign]
+    s = await rt.status(h)
+    assert (s.state, s.message) == ("running", "MCP server is running")
+    assert reads == ["MCPServer", "Pod", "ConfigMap"]
+
+
+async def test_an_evicted_proxy_pod_left_behind_does_not_hold_the_server_back() -> None:
+    rt, api, h = await _started()
+    api.pod_status[h.namespace] = [_proxy_pod("gone", 2, "new", ready=False, phase="Failed"), _proxy_pod("a", 2, "new")]
+    assert (await rt.status(h)).state == "running"
+
+
+async def test_a_stopped_server_is_stopped_without_looking_at_pods() -> None:
+    rt, api, h = await _started()
+    api.objects[("MCPServer", h.namespace, h.cr_name)]["status"]["phase"] = "Stopped"
+
+    async def no_pods(*a):
+        raise AssertionError("not needed")
+
+    api.pod_list = no_pods  # type: ignore[method-assign]
+    assert (await rt.status(h)).state == "stopped"
+
+
+async def test_a_crash_looping_second_proxy_pod_fails_the_server_with_the_reason() -> None:
+    rt, api, h = await _started()
+    api.pod_status[h.namespace] = [
+        _proxy_pod("first", 2, "old"),
+        _proxy_pod("second", 2, "new", ready=False, waiting="CrashLoopBackOff"),
+    ]
+    s = await rt.status(h)
+    assert s.state == "failed" and "CrashLoopBackOff (second/toolhive)" in s.message
+
+
+async def test_an_old_kill_of_another_pod_does_not_fail_a_rollout_in_progress() -> None:
+    rt, api, h = await _started()
+    backend = _pod(f"{h.cr_name}-0", terminated="OOMKilled")  # restarted long ago, and healthy since
+    api.pod_status[h.namespace] = [backend, _proxy_pod("first", 2, "old"), _proxy_pod("second", 2, "new", ready=False)]
+    assert (await rt.status(h)).state == "starting"
+
+
+@pytest.mark.parametrize(
+    "pod_annotations,checksum",
+    [((None, None), "new"), ((2, None), "new"), ((None, "new"), "new"), ((2, "new"), None), ((None, None), None)],
+    ids=["neither", "no pod checksum", "no pod generation", "no configmap", "nothing at all"],
+)
+async def test_an_operator_without_the_annotations_does_not_wait_for_ever(pod_annotations, checksum) -> None:
+    rt, api, h = await _started(checksum=checksum)
+    api.pod_status[h.namespace] = [_proxy_pod("a", *pod_annotations)]
+    assert (await rt.status(h)).state == "running"
+
+
+class _Refused(Exception):
+    def __init__(self, code: int) -> None:
+        super().__init__(f"HTTP {code}")
+        self.status = type("Status", (), {"code": code})()
+
+
+def _refuse_configmaps(api: FakeKube, code: int) -> None:
+    real_get = api.get
+
+    async def get(kind, namespace, name):
+        if kind == "ConfigMap":
+            raise _Refused(code)
+        return await real_get(kind, namespace, name)
+
+    api.get = get  # type: ignore[method-assign]
+
+
+async def test_without_the_configmap_grant_the_rest_of_the_check_still_applies(caplog) -> None:
+    # The code can be deployed before the ClusterRole: starting must not stop working.
+    rt, api, h = await _started()
+    _refuse_configmaps(api, 403)
+    api.pod_status[h.namespace] = [_proxy_pod("a", 2, "old"), _proxy_pod("b", 2, "new", ready=False)]
+    assert (await rt.status(h)).state == "starting"
+    api.pod_status[h.namespace] = [_proxy_pod("b", 2, "new")]
+    assert (await rt.status(h)).state == "running"
+    assert "rbac-mcp.yaml" in caplog.text
+
+
+async def test_another_error_reading_the_configmap_is_not_taken_for_running() -> None:
+    rt, api, h = await _started()
+    _refuse_configmaps(api, 500)
+    api.pod_status[h.namespace] = [_proxy_pod("a", 2, "new")]
+    with pytest.raises(_Refused):
+        await rt.status(h)
+
+
+async def test_wait_for_returns_running_when_the_rollout_has_finished() -> None:
+    rt, api, h = await _started()
+    api.pod_status[h.namespace] = [_proxy_pod("first", 2, "old")]
+    seen = 0
+    real_list = api.pod_list
+
+    async def pod_list(namespace, selector):
+        nonlocal seen
+        seen += 1
+        if seen == 2:
+            api.pod_status[h.namespace] = [_proxy_pod("second", 2, "new")]
+        return await real_list(namespace, selector)
+
+    api.pod_list = pod_list  # type: ignore[method-assign]
+    assert (await rt.wait_for(h, "running", timeout=30)).state == "running"
+    assert seen == 2
+
+
+# --- stop: the server's own pod -------------------------------------------------------------
+
+
+class ApiStatusError(Exception):
+    def __init__(self, code: int) -> None:
+        super().__init__(f"api {code}")
+        self.status = type("Status", (), {"code": code})()
+
+
+class StoppingKube(FakeKube):
+    """A started server with its backend StatefulSet, and an operator that needs `reconciles` reads of the MCPServer
+    to report a stop. The proxy pod stays listed for `proxy_listings` pod listings."""
+
+    def __init__(self, *, proxy_listings: int = 0, reconciles: int = 0) -> None:
+        super().__init__()
+        self.proxy_listings = proxy_listings
+        self.reconciles = reconciles
+        self.events: list[str] = []
+        self.version = 1
+
+    async def apply(self, doc):
+        await super().apply(doc)
+        if doc["kind"] == "MCPServer":  # the proxy runner this start creates applies the StatefulSet
+            self.set_backend(doc["metadata"]["namespace"], doc["metadata"]["name"], 1)
+
+    def set_backend(self, namespace: str, name: str, replicas: int) -> None:
+        self.version += 1
+        self.objects[("StatefulSetScale", namespace, name)] = {
+            "metadata": {"resourceVersion": str(self.version)}, "spec": {"replicas": replicas}}
+
+    def backend(self, h) -> int:
+        return self.objects[("StatefulSetScale", h.namespace, h.cr_name)]["spec"]["replicas"]
+
+    async def get(self, kind, namespace, name):
+        obj = await super().get(kind, namespace, name)
+        if kind == "MCPServer" and obj and obj["spec"]["replicas"] == 0 and self.reconciles > 0:
+            self.reconciles -= 1
+            obj["status"] = {"phase": "Ready"}
+        return obj
+
+    async def pod_list(self, namespace, label_selector):
+        if self.proxy_listings > 0:
+            self.proxy_listings -= 1
+            self.events.append("proxy listed")
+            return [_proxy_pod("a", 1, "c1", deleting=True)]
+        self.events.append("proxy gone")
+        return []
+
+    async def merge_patch(self, kind, namespace, name, body):
+        if kind == "StatefulSetScale":
+            current = self.objects[(kind, namespace, name)]["metadata"]["resourceVersion"]
+            if body.get("metadata", {}).get("resourceVersion", current) != current:
+                raise ApiStatusError(409)
+            self.events.append("backend scaled")
+        await super().merge_patch(kind, namespace, name, body)
+
+
+async def stoppable(api: StoppingKube):
+    rt = OperatorRuntime(api, api_server_cidrs=())
+    rt._poll_interval = 0
+    return rt, await rt.start(spec())
+
+
+async def test_stop_scales_the_backend_to_zero_after_the_proxy_pod_is_gone() -> None:
+    api = StoppingKube(proxy_listings=2)
+    rt, h = await stoppable(api)
+    await rt.stop(h)
+    assert api.backend(h) == 0
+    assert api.events == ["proxy listed", "proxy listed", "proxy gone", "backend scaled"]
+    assert (await rt.status(h)).state == "stopped"
+
+
+async def test_stop_waits_for_the_operator_to_report_it_even_with_no_proxy_pod() -> None:
+    """A stop just after a start: no proxy pod yet, and one made before the operator wrote the new run-config
+    would set the backend to 1 again."""
+    api = StoppingKube(reconciles=2)
+    rt, h = await stoppable(api)
+    await rt.stop(h)
+    assert api.backend(h) == 0 and api.reconciles == 0
+
+
+async def test_stop_fails_while_the_proxy_stays_and_a_second_stop_finishes() -> None:
+    api = StoppingKube(proxy_listings=10**9)
+    rt, h = await stoppable(api)
+    rt._stop_timeout = 0.05
+    with pytest.raises(TimeoutError):
+        await rt.stop(h)
+    assert api.backend(h) == 1
+    api.proxy_listings = 0
+    await rt.stop(h)
+    assert api.backend(h) == 0
+
+
+async def test_a_start_during_a_stop_keeps_its_backend() -> None:
+    api = StoppingKube(proxy_listings=10**9)
+    rt, h = await stoppable(api)
+    real = api.pod_list
+
+    async def start_while_waiting(namespace, label_selector):
+        api.pod_list = real
+        await rt.start(spec())
+        return await real(namespace, label_selector)
+
+    api.pod_list = start_while_waiting
+    await rt.stop(h)
+    assert api.backend(h) == 1 and "backend scaled" not in api.events
+
+
+async def test_a_statefulset_applied_between_the_read_and_the_scale_is_read_again() -> None:
+    """The scale carries the resourceVersion it was read at, so a runner's apply in between is not overwritten."""
+    api = StoppingKube()
+    rt, h = await stoppable(api)
+    real = api.pod_list
+
+    async def start_after_the_checks(namespace, label_selector):
+        api.pod_list = real
+        await rt.start(spec())
+        return []
+
+    api.pod_list = start_after_the_checks
+    await rt.stop(h)
+    assert api.backend(h) == 1 and "backend scaled" not in api.events
+
+
+async def test_an_unrelated_change_between_the_read_and_the_scale_does_not_fail_the_stop() -> None:
+    api = StoppingKube()
+    rt, h = await stoppable(api)
+    real = api.pod_list
+
+    async def status_update(namespace, label_selector):
+        api.pod_list = real
+        api.set_backend(h.namespace, h.cr_name, 1)
+        return []
+
+    api.pod_list = status_update
+    await rt.stop(h)
+    assert api.backend(h) == 0
+
+
+async def test_stop_of_a_server_with_no_statefulset_succeeds() -> None:
+    api = StoppingKube()
+    rt, h = await stoppable(api)
+    del api.objects[("StatefulSetScale", h.namespace, h.cr_name)]
+    await rt.stop(h)
+    assert ("patch", "StatefulSetScale", h.namespace, h.cr_name) not in api.calls
+
+
+async def test_stop_without_the_access_rule_stops_the_proxy_and_warns_once(caplog) -> None:
+    api = StoppingKube(proxy_listings=10**9)
+    rt, h = await stoppable(api)
+    real = api.get
+
+    async def forbidden(kind, namespace, name):
+        if kind == "StatefulSetScale":
+            raise ApiStatusError(403)
+        return await real(kind, namespace, name)
+
+    api.get = forbidden
+    await rt.stop(h)
+    assert api.objects[("MCPServer", h.namespace, h.cr_name)]["spec"]["replicas"] == 0
+    (warning,) = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert "rbac-mcp.yaml" in warning.getMessage()
+    assert "proxy listed" not in api.events  # nothing to wait for
+
+
+async def test_a_failed_scale_is_raised_and_a_second_stop_finishes() -> None:
+    api = StoppingKube()
+    rt, h = await stoppable(api)
+    real = api.merge_patch
+
+    async def broken(kind, namespace, name, body):
+        if kind == "StatefulSetScale":
+            raise ApiStatusError(500)
+        await real(kind, namespace, name, body)
+
+    api.merge_patch = broken
+    with pytest.raises(ApiStatusError):
+        await rt.stop(h)
+    api.merge_patch = real
+    await rt.stop(h)
+    assert api.backend(h) == 0

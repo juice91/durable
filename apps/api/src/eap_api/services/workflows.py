@@ -23,6 +23,7 @@ from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.agent_grants import AgentGrantService, PublishGrants
 from eap_api.services.agents import AgentService
+from eap_api.services.kb_originals_guard import originals_card, require_originals
 from eap_api.services.errors import Conflict, NotFound
 from eap_api.services.publish_agents import content_hash
 from eap_api.workflows.models import WorkflowModel, WorkflowVersionModel
@@ -259,7 +260,9 @@ class WorkflowService(AccessBound):
         """What publishing the draft would newly grant (the publish card's line), and whether the caller may approve it."""
         self._require("publish", workflow_id)
         plan = self._grants().plan("workflow", str(workflow_id), self._get(tenant_id, workflow_id).draft_spec)
-        return (plan or PublishGrants("workflow", str(workflow_id))).to_json()
+        card = (plan or PublishGrants("workflow", str(workflow_id))).to_json()
+        draft = self._get(tenant_id, workflow_id).draft_spec
+        return originals_card(self._access, self._db.get_bind(), tenant_id, [draft], card)
 
     def access_grants(self) -> AgentGrantService:
         return self._grants()
@@ -306,6 +309,7 @@ class WorkflowService(AccessBound):
         self._require("publish", workflow_id)
         draft = self._get(tenant_id, workflow_id).draft_spec
         self._require_children(draft)
+        originals = require_originals(self._access, self._db.get_bind(), tenant_id, draft)
         grants = self._grants()
         plan = grants.plan("workflow", str(workflow_id), draft)
         grants.require_approvable(plan)  # newly used secrets: an admin approves, and approving grants them
@@ -343,7 +347,7 @@ class WorkflowService(AccessBound):
             done = publish_workflow(
                 conn, tenant_id, str(workflow_id), created_by=user_id, created_via=created_via,
                 after_lock=lambda: unchanged(conn), publish_agent=with_agent if publish_agents else None,
-                mcp_listings=listings,
+                mcp_listings=listings, originals_allowed=originals,
                 expected_drafts=None if expected_draft_hash is None else {str(workflow_id): expected_draft_hash})
             # an expected agent that someone else published meanwhile was not published as approved either
             if expected_agents is not None and {a["agent_id"] for a in done.published_agents} != set(expected_agents):
@@ -371,13 +375,15 @@ class WorkflowService(AccessBound):
                     WorkflowVersionModel.version == version_num).first()
         )
         self._require_children(None if old is None else old.spec)
+        originals = require_originals(
+            self._access, self._db.get_bind(), tenant_id, None if old is None else old.spec)
         plan = grants.plan("workflow", str(workflow_id), None if old is None else old.spec)
         grants.require_approvable(plan)
         listings = self.mcp_listings(tenant_id, None if old is None else old.spec)
         result = self._run_op(
             lambda conn: restore_workflow_version(
                 conn, tenant_id, str(workflow_id), version_num, created_by=user_id, discard_draft=discard_draft,
-                mcp_listings=listings,
+                mcp_listings=listings, originals_allowed=originals,
             )
         )
         grants.apply(plan, f"restored version {version_num} as version {result.version['version']}")

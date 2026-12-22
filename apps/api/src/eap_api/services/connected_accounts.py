@@ -217,13 +217,14 @@ class AppService(AccessBound):
 
     def __init__(
         self, accounts: Accounts, secret_names: Callable[[str], set[str]], access: Access | None = None,
-        *, account_prefixes: Sequence[str] = (),
+        *, account_prefixes: Sequence[str] = (), connections_naming: Callable[[str, list[str]], dict[str, list[str]]],
     ) -> None:
         self._account_prefixes = tuple(account_prefixes)  # of the sign-ins whose people may hold accounts
         self._access = access
         self._accounts = accounts
         self._store = accounts.store
         self._secret_names = secret_names
+        self._connections_naming = connections_naming  # SecretStore.connections_naming (names only)
 
     def _admin(self, action: str = "manage_connections") -> Actor:
         acl.require(self._access, action, "tenant", None)
@@ -380,6 +381,14 @@ class AppService(AccessBound):
             raise InvalidInput("client_secret_ref must be 'secret:<name>'", code="secret_ref_required")
         if name not in self._secret_names(tenant_id):
             raise InvalidInput("no secret with this name", code="secret_not_found")
+        # The reference the client already has takes nothing new, so saving it again is never refused.
+        current = self._store.get_client(tenant_id, provider)
+        if current is None or current.client_secret_ref != body.client_secret_ref:
+            if used_by := self._connections_naming(tenant_id, [name]).get(name):
+                raise InvalidInput(
+                    f"secret `{name}` is used by connection `{used_by[0]}`; an OAuth client needs a secret of its own",
+                    code="secret_in_use",
+                )
         released = _released(definition)
         capabilities = released if body.capabilities is None else _check_capabilities(body.capabilities, released)
         try:

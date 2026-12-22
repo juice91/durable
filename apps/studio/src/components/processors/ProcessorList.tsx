@@ -98,7 +98,8 @@ export function ProcessorList({ items, usage, usageLoading, usageError, outcomeC
       getRowHref={(item) => routes.processor(item.id)}
       getRowLabel={(item) => item.title}
       getRowTestId={() => "processor-row"}
-      searchPlaceholder="Search processors"
+      searchPlaceholder="Search by title, id or description"
+      searchLabel="Search processors"
       filterRow={(item, query) => {
         const q = query.toLowerCase();
         return [item.title, item.id, item.description].some((text) => text.toLowerCase().includes(q));

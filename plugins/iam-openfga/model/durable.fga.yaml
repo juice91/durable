@@ -40,6 +40,8 @@ tuples:
   - {user: agent:acme/r1, relation: granted_to, object: mcp_server:acme/r1}
   - {user: agent:acme/r1, relation: granted_to, object: secret:acme/r1}
   - {user: workflow:acme/r1, relation: granted_to, object: secret:acme/r1}
+  - {user: agent:acme/r1, relation: granted_to, object: connection:acme/r1}
+  - {user: workflow:acme/r1, relation: granted_to, object: connection:acme/r1}
 tests:
   - name: "matrix agent: roles"
     check:
@@ -590,6 +592,20 @@ tests:
         assertions:
           can_use_as_agent:
             - mcp_server:acme/r1
+  - name: "grants: a granted agent and workflow use a connection, nobody else does"
+    check:
+      - {user: "agent:acme/r1", object: "connection:acme/r1", assertions: {can_use_as_agent: true}}
+      - {user: "workflow:acme/r1", object: "connection:acme/r1", assertions: {can_use_as_agent: true}}
+      - {user: "agent:acme/r2", object: "connection:acme/r1", assertions: {can_use_as_agent: false}}
+      - {user: "workflow:acme/r2", object: "connection:acme/r1", assertions: {can_use_as_agent: false}}
+      - {user: "agent:other/r9", object: "connection:acme/r1", assertions: {can_use_as_agent: false}}
+      - {user: "user:alice", object: "connection:acme/r1", assertions: {can_use_as_agent: false}}
+    list_objects:
+      - user: "agent:acme/r1"
+        type: connection
+        assertions:
+          can_use_as_agent:
+            - connection:acme/r1
   - name: "role grants: a role and the roles above it, on that resource only"
     tuples:
       - {user: "tenant:acme#viewer", relation: runner, object: workflow:acme/r2}

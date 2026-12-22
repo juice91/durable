@@ -392,6 +392,8 @@ def test_hosted_path_filters_skip_unaffected_jobs():
     filters = ci["jobs"]["changes"]["steps"][1]["with"]["filters"]
     assert "packages/**" in filters
     assert "apps/studio/**" in filters
+    # Python tests read Studio as text, so a Studio change has to start the python job too.
+    assert "apps/studio/**" in filters.split("studio:")[0]
     assert ".github/workflows/ci.yml" in filters  # a change to the studio gate runs the studio gate
     assert "deploy/**" in filters
     assert "tests/deploy/**" in filters
@@ -503,6 +505,11 @@ def test_ci_python_job_runs_the_selected_unit_paths():
     assert unit["env"]["TEST_PATHS"] == "${{ steps.select.outputs.unit_paths }}"
     assert "-p no:eap_db" in unit["run"]
     assert "No affected Python tests" in steps["No affected Python tests"]["run"]
+    assert 'studio_guards="$(python3 scripts/ci/affected.py --studio-guards)"' in select["run"]
+    guards = steps["Python tests that read Studio's sources"]
+    assert guards["if"] == "steps.select.outputs.studio_guards_run == 'true'"
+    assert guards["env"]["TEST_PATHS"] == "${{ steps.select.outputs.studio_guards_paths }}"
+    assert "-p no:eap_db" in guards["run"]
     # lint-imports always runs: an import-contract break does not depend on the selected tests.
     assert steps["uv run lint-imports"]["run"] == "uv run lint-imports"
 

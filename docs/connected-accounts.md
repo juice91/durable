@@ -4,6 +4,10 @@ Each person connects their own account at an app (Gmail, Google Calendar, Google
 access sealed. What is built today is the connection itself: connect, reconnect, check and disconnect. **Agents cannot
 use a connected account yet**; that is the next phase of the [design](design/connected-accounts.md).
 
+**Studio does not show these settings for now.** Until agents can use a connected account, Studio leaves out the
+**Settings → Apps** and **Settings → Connected accounts** tabs, and a link to either opens Appearance. The API and the
+stored apps, clients and connections stay as described below; the steps that name those tabs apply when they return.
+
 Nothing can be connected until an admin has done all of this.
 
 ## 1. Settings

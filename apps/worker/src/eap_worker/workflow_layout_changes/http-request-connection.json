@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "http.request gains optional connection and path: the same single step and result shape, and a call without them is recorded as before (the new fields are left out of a dump when unset). The connection is resolved inside the tool call; the guard also masks a secret without its trailing newline; a source sync notes the connection's last use inside its existing start step"
+}

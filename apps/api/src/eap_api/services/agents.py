@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from sqlalchemy import func
@@ -248,6 +248,11 @@ class AgentService(AccessBound):
     def _grants(self) -> AgentGrantService:
         return AgentGrantService(self.db, self._access, AuditStore(self.db.get_bind()) if self._access is not None else None)
 
+    def _with_warnings(self, tenant_id: str, agent: AgentModel, shape: dict) -> dict:
+        """`shape` with `warnings` about the draft's secrets, when there is any (the draft view and every save)."""
+        found = self._grants().secret_warnings(tenant_id, str(agent.id), agent.draft_spec)
+        return {**shape, "warnings": found} if found else shape
+
     def _run_definition_op(self, op: Callable[[Connection], Any]) -> Any:
         """Run one shared definition operation (eap_run_store.definitions) in the request's transaction:
         commit on success, roll back (releasing the row locks) on a refusal."""
@@ -286,7 +291,8 @@ class AgentService(AccessBound):
         self.db.commit()
         self.db.refresh(agent)
         acl.register(self._access, "agent", str(agent.id))  # before the response: the creator owns what it made
-        return {**agent_to_response(agent, None), "builtin_role": None}, agent.revision
+        shape = {**agent_to_response(agent, None), "builtin_role": None}
+        return self._with_warnings(tenant_id, agent, shape), agent.revision
 
     def list(
         self, tenant_id: str, *, archived: bool, include_system: bool, kind: Literal["bot"] | None = None
@@ -323,7 +329,7 @@ class AgentService(AccessBound):
     def get(self, tenant_id: str, agent_id: uuid.UUID) -> tuple[dict, int]:
         self._require("read", agent_id)
         agent = self.tenant_agent(tenant_id, agent_id)
-        return self._shape(agent), agent.revision
+        return self._with_warnings(tenant_id, agent, self._shape(agent)), agent.revision
 
     def patch(
         self, tenant_id: str, agent_id: uuid.UUID, spec: AgentSpec, expected_revision: int | None
@@ -349,7 +355,7 @@ class AgentService(AccessBound):
             self.db.rollback()
             raise stale_revision(expected_revision, *current()) from None
         self.db.refresh(agent)
-        return self._shape(agent), agent.revision
+        return self._with_warnings(tenant_id, agent, self._shape(agent)), agent.revision
 
     def set_archived(
         self, tenant_id: str, agent_id: uuid.UUID, archived: bool, force: bool = False
@@ -412,7 +418,8 @@ class AgentService(AccessBound):
                 resource_kind="agents", resource_id=str(agent_id), run_id=run_id,
                 detail={"name": created_via, **({"reason": reason} if reason else {})},
             ))
-        return result, plan
+        warnings = self._grants().secret_warnings(tenant_id, str(agent_id), result.version["spec"])
+        return (replace(result, warnings=result.warnings + warnings) if warnings else result), plan
 
     def publish(
         self, tenant_id: str, user_id: str, agent_id: uuid.UUID, *, expected_draft_hash: str | None = None,
@@ -434,7 +441,8 @@ class AgentService(AccessBound):
             )
         )
         grants.apply(plan, f"published version {result.version['version']}")
-        return {**version_dict_to_response(result.version), "warnings": result.warnings}, result.revision
+        warnings = result.warnings + grants.secret_warnings(tenant_id, str(agent_id), result.version["spec"])
+        return {**version_dict_to_response(result.version), "warnings": warnings}, result.revision
 
     def publish_view(self, tenant_id: str, agent_id: uuid.UUID) -> PublishView:
         """The agent's draft against its latest version, for a card about publishing it (`read`; 404 unknown)."""
@@ -460,7 +468,9 @@ class AgentService(AccessBound):
                 self.db.connection(), tenant_id, str(agent_id), created_by="preview", tool_calling=tool_calling)
         finally:
             self.db.rollback()
-        return [str(w.get("message") or w.get("code") or "") for w in result.warnings]
+        draft = self.tenant_agent(tenant_id, agent_id).draft_spec
+        found = result.warnings + self._grants().secret_warnings(tenant_id, str(agent_id), draft)
+        return [str(w.get("message") or w.get("code") or "") for w in found]
 
     def referencing_workflow_count(self, tenant_id: str, agent_id: uuid.UUID) -> int:
         """How many of the tenant's workflows have a published version that runs this agent (`read` on the agent)."""
@@ -490,13 +500,15 @@ class AgentService(AccessBound):
             )
         )
         grants.apply(plan, f"restored version {version_num} as version {result.version['version']}")
-        return {**version_dict_to_response(result.version), "warnings": result.warnings}, result.revision
+        warnings = result.warnings + grants.secret_warnings(tenant_id, str(agent_id), result.version["spec"])
+        return {**version_dict_to_response(result.version), "warnings": warnings}, result.revision
 
     def publish_grants(self, tenant_id: str, agent_id: uuid.UUID) -> dict:
         """What publishing the draft would newly grant (the publish card's line), and whether the caller may approve it."""
         self._require("publish", agent_id)
         plan = self._grants().plan("agent", str(agent_id), self.tenant_agent(tenant_id, agent_id).draft_spec)
-        return (plan or PublishGrants("agent", str(agent_id))).to_json()
+        # Not `plan or ...`: a plan that grants nothing is falsy and still carries its warnings.
+        return (plan if plan is not None else PublishGrants("agent", str(agent_id))).to_json()
 
     def access_grants(self, tenant_id: str) -> AgentGrantService:
         return self._grants()

@@ -3,6 +3,7 @@ import { PermissionNotice } from "@/components/access/PermissionNotice";
 import { useCan } from "@/lib/permissions";
 import { Suspense, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { Plus } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { api } from "@/lib/api";
 import type { Agent } from "@/lib/api";
@@ -13,6 +14,7 @@ import { routes } from "@/lib/routes";
 import { PageHeader } from "@/components/frame/PageHeader";
 import { navCrumb } from "@/lib/nav";
 import { Button } from "@/components/ui/Button";
+import { ICON_STROKE_WIDTH } from "@/lib/icons";
 import { useCreateAction } from "@/components/shortcuts/ShortcutsProvider";
 
 /** What "why can't I?" asks about on the list. */
@@ -74,7 +76,7 @@ function AgentsPageBody() {
         actions={
           mayCreate ? (
             <Button asChild variant="primary" size="sm">
-              <Link href={routes.agentNew()} aria-keyshortcuts="c">New agent</Link>
+              <Link href={routes.agentNew()} aria-keyshortcuts="c"><Plus strokeWidth={ICON_STROKE_WIDTH} aria-hidden="true" />New agent</Link>
             </Button>
           ) : null
         }

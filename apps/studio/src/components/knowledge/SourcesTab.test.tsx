@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   startSourceSync: vi.fn(),
 }));
 vi.mock("@/lib/kbSources", async (importOriginal) => ({ ...(await importOriginal<object>()), ...mocks }));
+vi.mock("@/lib/connections", async (importOriginal) => ({ ...(await importOriginal<object>()), listConnections: mocks.listConnections }));
 
 import { SourcesTab } from "./SourcesTab";
 import { KbSourceError } from "@/lib/kbSources";
@@ -62,7 +63,7 @@ afterEach(() => cleanup());
 
 async function ready() {
   render(<SourcesTab kbId="kb1" kbName="Parts" />);
-  return (await screen.findByText("Acme parts")).closest("li") as HTMLElement;
+  return (await screen.findByText("Acme parts")).closest("tr") as HTMLElement;
 }
 
 describe("SourcesTab", () => {
@@ -104,6 +105,22 @@ describe("SourcesTab", () => {
         enabled: true,
       },
     ]);
+  });
+
+  it("offers only connections of a provider that has a source adapter", async () => {
+    mocks.listConnections.mockResolvedValue([
+      { ...CONNECTION, service: "acme" },
+      { ...CONNECTION, id: "c5", name: "crm", kind: "api_token", service: "custom", config: { provider: "custom" } },
+      // a row whose config names another provider than its service: the service decides
+      { ...CONNECTION, id: "c6", name: "odd", service: "custom", config: { provider: "acme" } },
+    ]);
+    render(<SourcesTab kbId="kb1" kbName="Parts" />);
+    await screen.findByText("Acme parts");
+    fireEvent.click(screen.getByRole("button", { name: "Add source" }));
+    const sheet = await screen.findByRole("dialog");
+    await findSelectOption("ti-prod");
+    expect(getSelectOption("crm", sheet)).toBeUndefined();
+    expect(getSelectOption("odd", sheet)).toBeUndefined();
   });
 
   describe("repository sources", () => {
@@ -181,7 +198,7 @@ describe("SourcesTab", () => {
     it("runs a targeted sync of file paths", async () => {
       mocks.listSources.mockResolvedValue([REPO_SOURCE]);
       render(<SourcesTab kbId="kb1" kbName="Docs" />);
-      const row = (await screen.findByText("Acme docs")).closest("li") as HTMLElement;
+      const row = (await screen.findByText("Acme docs")).closest("tr") as HTMLElement;
       expect(within(row).getByText("GitHub")).toBeInTheDocument();
       fireEvent.click(within(row).getByRole("button", { name: "Run sync for Acme docs" }));
       const sheet = await screen.findByRole("dialog");
@@ -252,7 +269,7 @@ describe("SourcesTab", () => {
   it("lists the syncs with status, the report summary, stop reason and a run link", async () => {
     const row = await ready();
     fireEvent.click(within(row).getByRole("button", { name: "Show syncs for Acme parts" }));
-    const item = (await within(row).findByText("completed")).closest("li") as HTMLElement;
+    const item = (await screen.findByText("Completed")).closest("li") as HTMLElement; // the syncs open under the row
     await waitFor(() => expect(item.textContent).toMatch(/discovered 5/));
     for (const text of [/inserted 2/, /updated 1/, /unchanged 2/, /documents queued 3/, /failed 0/, /stopped: budget/]) expect(item.textContent).toMatch(text);
     expect(within(item).getByRole("link", { name: /Run/ })).toHaveAttribute("href", "/workflows/w1/runs/r-parent");
@@ -262,6 +279,22 @@ describe("SourcesTab", () => {
     const row = await ready();
     fireEvent.click(within(row).getByRole("button", { name: "Disable Acme parts" }));
     await waitFor(() => expect(mocks.updateSource).toHaveBeenCalledWith("kb1", "s1", { enabled: false }));
+  });
+
+  it("searches name and provider, and says when nothing matches", async () => {
+    mocks.listSources.mockResolvedValue([SOURCE, { ...SOURCE, id: "s3", name: "Docs", provider: "github", kind: "repository_docs" }]);
+    render(<SourcesTab kbId="kb1" kbName="Parts" />);
+    await screen.findByText("Docs");
+    const ids = () => [...document.querySelectorAll("[data-source]")].map((row) => row.getAttribute("data-source"));
+    const search = screen.getByRole("searchbox", { name: "Search sources" });
+    for (const [query, expected] of [["DOCS", ["s3"]], ["acme", ["s1"]], [" github ", ["s3"]]] as const) {
+      fireEvent.change(search, { target: { value: query } });
+      await waitFor(() => expect(ids()).toEqual(expected));
+    }
+    fireEvent.change(search, { target: { value: "nothing" } });
+    expect(await screen.findByTestId("datalist-no-match")).toHaveTextContent("No source matches the search.");
+    fireEvent.click(screen.getByRole("button", { name: "Clear search and show all rows" }));
+    await waitFor(() => expect(ids()).toEqual(["s1", "s3"]));
   });
 
   it("has no axe violations, with the run sheet open too", async () => {

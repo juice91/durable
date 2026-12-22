@@ -5,8 +5,9 @@ import { Plus } from "lucide-react";
 import { PageHeader } from "@/components/frame/PageHeader";
 import { CopyField } from "@/components/apiKeys/CopyField";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
-import { EmptyState } from "@/components/shared/EmptyState";
+import { DataList, type DataListColumn } from "@/components/shared/DataList";
 import { Badge, type BadgeProps } from "@/components/ui/Badge";
+import { DateTime } from "@/components/shared/DateTime";
 import { Button } from "@/components/ui/Button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/Dialog";
 import { Sheet, SheetBody, SheetContent, SheetHeader } from "@/components/ui/Sheet";
@@ -414,6 +415,12 @@ export function WebhooksPage() {
   const nameOf = (id: string) => workflows.find((w) => w.id === id)?.name ?? id;
   const replace = (t: WebhookTrigger) => setItems((current) => (current ?? []).some((i) => i.id === t.id) ? (current ?? []).map((i) => (i.id === t.id ? { ...i, ...t } : i)) : [t, ...(current ?? [])]);
   const opened = items?.find((i) => i.id === openId) ?? null;
+  const columns: DataListColumn<WebhookTrigger>[] = [
+    { id: "name", header: "Name", sortable: true, sortValue: (t) => t.name, cell: (t) => <span className="block min-w-32 text-left [overflow-wrap:anywhere]">{t.name}</span> },
+    { id: "target", header: "Target", cell: (t) => <span className="text-muted-foreground">{PRESET_LABELS[t.preset]} → {nameOf(t.workflow_id)}</span> },
+    { id: "delivery", header: "Last delivery", sortable: true, sortValue: (t) => t.last_delivery_at, cell: (t) => <DateTime iso={t.last_delivery_at} /> },
+    { id: "status", header: "Status", sortable: true, sortValue: (t) => STATUS_LABELS[t.status], cell: (t) => <Badge variant={STATUS_VARIANT[t.status]}>{STATUS_LABELS[t.status]}</Badge> },
+  ];
 
   return (
     <>
@@ -424,24 +431,30 @@ export function WebhooksPage() {
       } />
       <div className="mx-auto w-full max-w-5xl space-y-4 p-4" data-testid="webhooks-page">
         <p className={hintClass}>An outside system starts a published workflow with an HMAC-signed request. Each trigger is created disabled and enabled by a person.</p>
-        {error ? <p role="alert" className={alertClass} data-testid="webhooks-error">{error}</p> : null}
-        {items === null && !error ? <p className={hintClass}>Loading…</p> : null}
-        {items !== null && items.length === 0 ? (
-          <EmptyState title="No webhook triggers" description="Create a trigger to let GitHub, a payment provider or your own service start a workflow." testId="webhooks-empty" />
-        ) : null}
-        {items && items.length > 0 ? (
-          <ul className="divide-y divide-border rounded-md border border-border" data-testid="webhook-list">
-            {items.map((t) => (
-              <li key={t.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-2.5" data-testid="webhook-row" data-trigger={t.id}>
-                <div className="flex min-w-0 flex-col gap-0.5">
-                  <button type="button" onClick={() => setOpenId(t.id)} className="min-w-0 break-words text-left text-label font-medium text-foreground underline-offset-2 hover:underline">{t.name}</button>
-                  <span className="text-caption text-muted-foreground">{PRESET_LABELS[t.preset]} → {nameOf(t.workflow_id)} · last delivery {webhookWhen(t.last_delivery_at)}</span>
-                </div>
-                <Badge variant={STATUS_VARIANT[t.status]}>{STATUS_LABELS[t.status]}</Badge>
-              </li>
-            ))}
-          </ul>
-        ) : null}
+        <DataList<WebhookTrigger>
+          label="Webhook triggers"
+          testId="webhook-list"
+          rows={items ?? []}
+          columns={columns}
+          getRowId={(t) => t.id}
+          getRowTestId={() => "webhook-row"}
+          getRowProps={(t) => ({ "data-trigger": t.id })}
+          onRowOpen={(t) => setOpenId(t.id)}
+          getRowLabel={(t) => t.name}
+          selectedRowId={openId}
+          searchPlaceholder={(items ?? []).length > 0 && !error ? "Search by name or target" : undefined}
+          searchLabel="Search webhook triggers"
+          filterRow={(t, query) => {
+            const q = query.toLowerCase();
+            return [t.name, PRESET_LABELS[t.preset], nameOf(t.workflow_id)].some((text) => text.toLowerCase().includes(q));
+          }}
+          noMatchText="No webhook trigger matches the search."
+          loading={items === null && !error}
+          error={error}
+          errorTestId="webhooks-error"
+          onRetry={() => void load()}
+          empty={{ title: "No webhook triggers", description: "Create a trigger to let GitHub, a payment provider or your own service start a workflow.", testId: "webhooks-empty" }}
+        />
       </div>
       {creating ? <CreateDialog workflows={workflows} onCreated={replace} onClose={() => setCreating(false)} /> : null}
       {opened ? <Detail trigger={opened} workflowName={nameOf(opened.workflow_id)} onChanged={replace} onClose={() => setOpenId(null)} /> : null}

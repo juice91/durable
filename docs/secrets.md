@@ -5,9 +5,15 @@ servers, source connections, webhook triggers and OAuth clients refer to it as `
 at the moment of use and never shown again. A name is lowercase letters, digits, `_`, `.` and `-`, starts with a
 letter and is at most 64 characters.
 
+To call an outside service with a key, set up a [connection](connections.md): you type the key there, or choose a
+stored secret, and steps and agents name the connection. A connection's secret stays an ordinary secret. It may still
+be used as `secret:<name>`, and any stored secret except an OAuth client's may be chosen for a connection.
+
 ## Storing a secret
 
-In Studio, **Settings → Secrets** takes the name and a masked value. An agent can ask for one with the
+In Studio, **Settings → Secrets**: **Add secret** takes the name and a masked value, and never replaces an existing secret. To change a value, use **Replace
+value** on the secret's row; its tags and access stay, whereas deleting the secret also removes the access given to
+agents and workflows. An agent can ask for one with the
 `secrets.request` tool: the person types the value into the masked field of the approval card. Over the API:
 
 | Call | What it does |
@@ -15,7 +21,7 @@ In Studio, **Settings → Secrets** takes the name and a masked value. An agent 
 | `PUT /api/v1/secrets/{name}` `{"value": "...", "tags": [...], "create_only": false}` | Create or replace the value. `tags` left out are kept. With `create_only: true` it only creates: a name that exists is `409 secret_name_taken` and nothing is written |
 | `PUT /api/v1/secrets/{name}/tags` `{"tags": [...]}` | Replace the tags only |
 | `GET /api/v1/secrets` | Names, tags and dates, never a value |
-| `DELETE /api/v1/secrets/{name}` | Delete; refused while a managed MCP server or a webhook trigger uses it |
+| `DELETE /api/v1/secrets/{name}` | Delete; refused while a managed MCP server, a webhook trigger or a connection uses it |
 
 These routes take a signed-in person, not an API key. The value is encrypted with the platform key
 (`EAP_SECRETS_KEY`, see [Configuration](configuration.md)).
@@ -59,10 +65,10 @@ unused ones. Studio shows them as **Used by** on the Secrets page, with an **Unu
 
 | `kind` | What counts as a use |
 |---|---|
-| `agent`, `workflow` | `secret:<name>` in the draft or any published version, at any depth (nested steps, `http.request` headers, query, JSON and body). An agent's instructions and a definition's top-level description do not count. `draft` and `versions` say where |
+| `agent`, `workflow` | `secret:<name>` in the draft or any published version, at any depth (nested steps, `http.request` headers, query, JSON and body). Names in an agent's `secrets` list count too. An agent's instructions and a definition's top-level description do not count. `draft` and `versions` say where |
 | `agent`, `workflow` with `via` | The draft or latest version runs a published workflow (a `workflow` step, or an agent's workflow tool), at any depth, that refers to the secret |
 | `mcp_server` | A managed server's environment variable, or a registered server's header |
-| `connection` | A source connection's credential reference |
+| `connection` | A [connection](connections.md)'s credential reference |
 | `webhook_trigger` | A trigger that verifies signatures with it |
 | `oauth_client` | The client secret of a provider's OAuth client |
 
@@ -93,6 +99,33 @@ the workflow page and on the agent's Access tab.
 Each entry says whether it is in the `draft`, in the `published` version (`latest_version`), and through which child
 workflows (`via`). `exists` is false when no secret of that name is stored, and null when the caller may not read the
 secret. A child workflow the caller may not read contributes nothing.
+
+## Declaring the secrets an agent uses
+
+A secret that a tool call gets at run time, because the instructions or the input say to pass it, is not written anywhere
+in the specification as a `secret:<name>` reference. Name it in the agent's `secrets` list (names without `secret:`, at
+most 32, unique; Studio: **Secrets** on the editor's Tools step):
+
+```json
+{"tools": ["http.request"], "secrets": ["feed-token"], "instructions": "Call the feed with secret:feed-token."}
+```
+
+The list declares what the agent uses. It is not a grant and it does not limit a run: publishing it grants the names, as
+for any other reference ([Publish is the grant](iam.md)), and a call is allowed by the grant alone. Naming a secret only
+in the instructions gives the agent no access.
+
+Saving and reading a draft, the publish card and the Architect's save answer carry warnings. They never block, and they
+hold names only:
+
+| Code | When |
+|---|---|
+| `secret_only_in_instructions` | The instructions name `secret:<name>` and the agent neither declares it nor holds a grant for it. Only where grants are enforced |
+| `secret_not_found` | A declared or referenced name is not stored. Nothing is granted for it: create it, then publish again |
+| `secret_reserved` | The name is reserved for an OAuth client. It is never granted and never resolves in a run |
+
+A release from before this field cannot read a specification that uses `secrets`. After a rollback such an agent does not
+load or run until you roll forward again, or publish a version without the field. Agents that do not use it are
+unaffected.
 
 ## A card that replaces a secret
 

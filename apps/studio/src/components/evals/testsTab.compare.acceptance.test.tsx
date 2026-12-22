@@ -135,6 +135,29 @@ describe("compare", () => {
     expect(within(screen.getByText("Avg llm_judge").parentElement!).getByText(/0\.25/).closest("[data-tone]")).toHaveAttribute("data-tone", "worse");
   });
 
+  it("shows pass fractions per case, and no fixed or regressed count, when a side ran several trials", async () => {
+    const withTrials = (s: ReturnType<typeof side>, trials: number) => ({ ...s, aggregates: { ...s.aggregates, trials } });
+    fake.state.compare = compareOf({
+      base: withTrials(side(RUN_A, 1, false, 0.5), 1),
+      target: withTrials(side(RUN_B, 2, false, 0.8), 5),
+      summary: { ...compareOf().summary, fixed: 0, regressed: 0, changed: 1, unchanged: 1, added: 0, removed: 0 },
+      cases: [
+        { name: "a", base_case_id: "c1", target_case_id: "c1", base_status: "failed", target_status: "mixed", change: "changed", base_trials: 1, target_trials: 5, base_pass_fraction: 0, target_pass_fraction: 0.6, assertions: { equals_expected: { base: false, target: 0.6 } }, score_deltas: {}, duration_ms_delta: null, cost_usd_delta: null },
+        { name: "b", base_case_id: "c2", target_case_id: "c2", base_status: "passed", target_status: "passed", change: "unchanged", base_trials: 1, target_trials: 5, base_pass_fraction: 1, target_pass_fraction: 1, assertions: {}, score_deltas: {}, duration_ms_delta: null, cost_usd_delta: null },
+      ],
+    });
+    renderAt(compareHref());
+    const rows = await screen.findAllByTestId("eval-compare-row");
+    expect(within(rows[0]).getByTestId("eval-compare-fractions")).toHaveTextContent("0/1 → 3/5");
+    expect(within(rows[0]).getByTestId("eval-compare-change")).toHaveAttribute("data-change", "changed");
+    expect(within(rows[0]).getAllByTestId("eval-case-status").map((b) => b.getAttribute("data-status"))).toEqual(["failed", "mixed"]);
+    expect(within(rows[1]).getByTestId("eval-compare-fractions")).toHaveTextContent("1/1 → 5/5");
+    expect(screen.getByTestId("eval-compare-counts")).toHaveTextContent("Cases that changed");
+    expect(screen.getByTestId("eval-compare-trials-note")).toHaveTextContent("Runs per case: 1 → 5");
+    expect(screen.queryByText("Fixed · regressed")).not.toBeInTheDocument();
+    expect(rows[0]).toHaveTextContent("equals_expected: fail → 60%");
+  });
+
   it("a zero or absent delta is neutral", async () => {
     fake.state.compare = compareOf({ summary: { ...compareOf().summary, pass_rate_delta: 0, cost_usd_delta: null } });
     renderAt(compareHref());

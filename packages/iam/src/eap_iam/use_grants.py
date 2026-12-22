@@ -3,7 +3,7 @@ MCP server or a named secret. Pure data and the interface a grant-keeping policy
 plug-in imports.
 
 A grant is the stored tuple "agent/workflow S may use resource R". The platform asks the engine one question per run:
-which servers and secrets may S use (`used_by`), and stores the answer on the run as its start-time set.
+which servers, secrets and connections may S use (`used_by`), and stores the answer on the run as its start-time set.
 
 A shared memory store is granted to an agent for reading, or for reading and writing (`UseGrant.access`). It is not part
 of a run's start-time set: the worker asks `may_use` before every call, so a revoke acts at once."""
@@ -23,8 +23,9 @@ from eap_iam.types import IamConfigError, ResourceRef
 FEATURE_AGENT_GRANTS = "agent_grants"
 USE_SUBJECT_KINDS: tuple[str, ...] = ("agent", "workflow")
 MEMORY_STORE_KIND = "memory_store"
-USE_RESOURCE_KINDS: tuple[str, ...] = ("mcp_server", "secret", MEMORY_STORE_KIND)
-ACCESS_USE = "use"  # an MCP server or a secret has one grant
+CONNECTION_KIND = "connection"  # a connection of Settings -> Connections; its secrets come with the grant
+USE_RESOURCE_KINDS: tuple[str, ...] = ("mcp_server", "secret", MEMORY_STORE_KIND, CONNECTION_KIND)
+ACCESS_USE = "use"  # an MCP server, a secret or a connection has one grant
 ACCESS_READ = "read"  # a memory store: read
 ACCESS_WRITE = "write"  # a memory store: read and write
 MEMORY_ACCESS: tuple[str, ...] = (ACCESS_READ, ACCESS_WRITE)
@@ -36,7 +37,7 @@ OPENACCESS_POLICY = "openaccess"
 
 @dataclass(frozen=True)
 class UseGrant:
-    """`subject` (an agent or a workflow) may use `resource` (an MCP server or a secret), or the agent `subject` may
+    """`subject` (an agent or a workflow) may use `resource` (an MCP server, a secret or a connection), or the agent `subject` may
     `read` or `write` (which includes reading) the memory store `resource`."""
 
     subject: ResourceRef
@@ -62,7 +63,7 @@ class AgentGrantEngine(PolicyEngine, Protocol):
         ...
 
     async def used_by(self, subject: ResourceRef, kind: str, access: str | None = None) -> list[str]:
-        """The ids of `kind` (`mcp_server`, `secret`, `memory_store`) the subject may use. For a memory store, `access`
+        """The ids of `kind` (`mcp_server`, `secret`, `memory_store`, `connection`) the subject may use. For a memory store, `access`
         is `read` (the default) or `write`."""
         ...
 
@@ -73,12 +74,15 @@ class AgentGrantEngine(PolicyEngine, Protocol):
 
 def grant_set_document(
     subject_kind: str, subject_id: str, subject_name: str, mcp_servers: Iterable[str], secrets: Iterable[str],
-    unavailable: bool = False,
+    unavailable: bool = False, connections: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """A run's start-time grant set as stored on the run (`runs.grant_set`): what its gates let it use."""
+    """A run's start-time grant set as stored on the run (`runs.grant_set`): what its gates let it use. `connections`
+    (ids) is a key only when there are some: a stored set without it allows no connection."""
+    ids = sorted(set(connections))
     return {
         "enforced": True, "subject": {"kind": subject_kind, "id": subject_id, "name": subject_name},
         "mcp_servers": sorted(set(mcp_servers)), "secrets": sorted(set(secrets)), "unavailable": unavailable,
+        **({"connections": ids} if ids else {}),
     }
 
 

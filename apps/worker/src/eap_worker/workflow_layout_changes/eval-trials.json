@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "eval_run: with trials = 1 (every run that exists) the step sequence, step names, arguments, child ids and event keys are unchanged; a later trial adds a trial field and an id suffix only when trials > 1. The Architect's start_eval_run tool gains an optional trials argument: a call without it records and answers as before"
+}

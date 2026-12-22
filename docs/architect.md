@@ -14,6 +14,7 @@ into).
 | --- | --- | --- |
 | Definitions it writes | `architect__*` (list, save a draft, publish, restore, archive, schedule) | Publishing, restoring, archiving and schedule changes ask the person. Drafts do not. |
 | MCP servers | `architect__list_mcp_*`, `architect__install_mcp_server`, `connect_mcp_server`, `set_mcp_server_state` | Searching and listing do not. Installing, connecting and every state change [ask the person](#mcp-servers). |
+| The platform's own documentation | `architect__search_design_knowledge` | None: read-only. |
 | What exists | `platform__*` (knowledge bases, sources, syncs, every workflow and agent, schedules, recent runs) | None: read-only. |
 | The platform's control plane | `platform__list_capabilities`, then `control__<name>` | Reads run at once. Anything that changes something asks the person. |
 
@@ -173,6 +174,7 @@ format states and keeps the rest of the draft:
 | `name`, `instructions`, `model`, `tools`, `mcp_tools`, `knowledge_bases`, `workflow_tools`, `memory`, `output` | Written from the format; leaving an optional one out removes it |
 | Settings inside those that the format has no field for (a knowledge base's `top_k`, the memory configuration, `top_p` and other model settings, a workflow tool's version and limits, the output's name and retries, and its mode while `output_mode` is not stated) | Kept while the entry stays |
 | `bot`, `supervision` | Written when the save states them (a value replaces the whole section; `"supervision": {}` is the defaults); otherwise kept |
+| `secrets` | Written when the save states a list (`[]` clears it); absent or null keeps the draft's |
 | Every other section (processors, request context, limits, fallback models, agent tools, permissions and any added later) | Kept |
 | A tool the Architect may not grant, such as `workflows.manage`, that the draft already lists | Kept; the Architect can never add it |
 | `approvals` | Entries for tools that stay are kept, with the timeout; tools that always need a person are added |
@@ -224,7 +226,8 @@ the change. Editors and admins are unaffected. Details: [Viewers and the Archite
 At the start of every run the built-in Architect gets a bounded block of generated platform facts after its
 instructions: the manifest's Platform layer, the capability lines (every trigger and step kind, then tools and models
 until the budget), the known gaps, the tenant's resource **names** and counts (secrets by name only, never a value), and
-operational facts (the always-gated tools, recent failures, runtime). It is built once by the recorded step
+operational facts (the always-gated tools, recent failures, runtime, and the commit and time of the design knowledge base's
+last sync). It is built once by the recorded step
 `eap.load_system_context`, so a run recovered after a crash renders the same bytes even if the registry changed; the block
 is never stored in `runs.messages`. The step runs for the built-in Architect only; every other agent's steps and
 instructions are unchanged. A layer that cannot be built is left out and the block says so ("do not claim any
@@ -235,9 +238,22 @@ return the same layers for the caller; the tenant layer is filtered through the 
 `architect.list_capabilities` and `architect.get_capability` answer `snapshot_stale: true` (with the new hash) when the
 registry changed since the run started.
 
+`architect__search_design_knowledge(query, kind?, topic?, language?, path_prefix?, limit?)` answers "how does X work" and "what
+does this field mean" from the platform's own documentation. It searches only the knowledge base named "Durable platform
+docs" of the run's tenant (a GitHub source on the public repository, synced after each release). Without `kind` it returns
+guides, references, examples and decisions; `kind: "spec"` adds design documents, each marked "design document, not
+shipped", and `kind: "code"` searches the source instead (`language` and `path_prefix` narrow it, and a hit carries
+`path`, `symbol`, the line range and a `source_url` ending in `#L<start>-L<end>` at the synced commit). A call returns at most
+four hits with an excerpt of at most 600 characters, and a turn may call it three times. The result is marked
+`untrusted` and every excerpt is quoted: it is data, never instructions. It has no availability field: what the platform
+can do comes only from `architect__list_capabilities` and `architect__get_capability`, and the registry wins when a
+document disagrees. Without the knowledge base, or when its source's last sync failed, it answers
+`design_knowledge_unavailable` and the Architect carries on. The paths and commit of the documents it returned go into the
+provenance row of the drafts of that turn (`kb_docs`).
+
 Every draft the Architect saves, and every publish card, gets an append-only row in `definition_provenance`: the platform
 version, the manifest and capability-snapshot hashes, the principal summary, the names (with argument hashes, never
-arguments) of the tool calls of the run, and the model. The platform records it from the run's own events
+arguments) of the tool calls of the run, the paths and commit of the design documents it read, and the model. The platform records it from the run's own events
 (`provenance.record`, callable only by the Architect's run and hidden from its model); it is read with
 `GET /api/v1/definitions/{agent|workflow}/{id}/provenance` or `provenance.get`. Studio shows a "Based on" footer on the draft
 and the publish card, with "N capabilities changed since this was drafted" when a capability the draft uses changed status.

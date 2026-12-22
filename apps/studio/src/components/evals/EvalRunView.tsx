@@ -53,6 +53,11 @@ function scoresText(result: EvalCaseResult): string {
   return entries.map(([name, s]) => `${name} ${typeof s.value === "number" ? Math.round(s.value * 100) / 100 : String(s.value)}`).join(", ");
 }
 
+/** A result's id in the table and the URL: its case, and its trial after the first (a one-trial run keeps the case id). */
+function resultKey(r: Pick<EvalCaseResult, "case_id" | "trial">): string {
+  return r.trial ? `${r.case_id}:${r.trial}` : r.case_id;
+}
+
 /** One eval run: progress while it runs, the aggregates, and the per-case results (a row opens its
  * details: every evaluator's outcome and reason, the output, and the case's trace). */
 export function EvalRunView({ agentId, kind = "agent", suiteId, runId, otherRuns, onFinished }: EvalRunViewProps) {
@@ -62,12 +67,16 @@ export function EvalRunView({ agentId, kind = "agent", suiteId, runId, otherRuns
   const sheet = useUrlSheet(RESULT_PARAM, { history: "push" });
   const [compareWith, setCompareWith] = useState("");
   const others = otherRuns.filter((r) => r.run_id !== runId);
-  const selected = useMemo(() => results?.find((r) => r.case_id === sheet.value) ?? null, [results, sheet.value]);
-  const finished = run ? isFinishedStatus(run.status) : false;
   const agg = run?.aggregates;
+  const selected = useMemo(() => results?.find((r) => resultKey(r) === sheet.value) ?? null, [results, sheet.value]);
+  const trials = agg?.trials ?? 1;
+  const finished = run ? isFinishedStatus(run.status) : false;
 
   const columns: DataListColumn<EvalCaseResult>[] = [
     { id: "case", header: "Case", cell: (r) => r.case_name, sortable: true, sortValue: (r) => r.case_name, className: "min-w-0 max-w-[16rem] truncate" },
+    ...(trials > 1
+      ? [{ id: "trial", header: "Run", cell: (r: EvalCaseResult) => `${(r.trial ?? 0) + 1} of ${trials}`, sortable: true, sortValue: (r: EvalCaseResult) => r.trial ?? 0, className: "tabular-nums" }]
+      : []),
     { id: "status", header: "Status", cell: (r) => <CaseStatusBadge status={r.status} />, sortable: true, sortValue: (r) => r.status },
     {
       id: "assertions",
@@ -114,8 +123,15 @@ export function EvalRunView({ agentId, kind = "agent", suiteId, runId, otherRuns
 
       {agg ? (
         <div className={kpiGridClass} data-testid="eval-run-aggregates">
-          <Kpi label="Pass rate" value={formatRate(agg.pass_rate)} testId="eval-kpi-pass-rate" />
-          <Kpi label="Passed" value={`${agg.passed} / ${agg.cases}`} testId="eval-kpi-passed" />
+          <Kpi label="Pass rate" value={formatRate(agg.pass_rate)} testId="eval-kpi-pass-rate">
+            {trials > 1 && agg.pass_rate_interval ? (
+              <span className="text-caption text-muted-foreground" data-testid="eval-kpi-pass-rate-interval">
+                95% interval {formatRate(agg.pass_rate_interval[0])} to {formatRate(agg.pass_rate_interval[1])}
+              </span>
+            ) : null}
+          </Kpi>
+          <Kpi label="Passed" value={`${agg.passed} / ${agg.passed + agg.failed + agg.errors}`} testId="eval-kpi-passed" />
+          {trials > 1 ? <Kpi label="Flaky cases" value={`${agg.flaky_cases ?? 0} of ${agg.cases}`} testId="eval-kpi-flaky" /> : null}
           <Kpi label="Failed · errors" value={`${agg.failed} · ${agg.errors}`} testId="eval-kpi-failed" />
           <Kpi label="Median duration" value={formatDuration(agg.duration_ms_p50)} testId="eval-kpi-p50" />
           <Kpi label="Cost (agent + judge)" value={formatCost(agg.cost_usd) ?? "—"} testId="eval-kpi-cost" />
@@ -153,13 +169,14 @@ export function EvalRunView({ agentId, kind = "agent", suiteId, runId, otherRuns
         label="Case results"
         rows={results ?? []}
         columns={columns}
-        getRowId={(r) => r.case_id}
-        onRowOpen={(r) => sheet.open(r.case_id)}
-        getRowLabel={(r) => `Case ${r.case_name}`}
+        getRowId={resultKey}
+        onRowOpen={(r) => sheet.open(resultKey(r))}
+        getRowLabel={(r) => `Case ${r.case_name}${trials > 1 ? `, run ${(r.trial ?? 0) + 1}` : ""}`}
         getRowTestId={() => "eval-result-row"}
         selectedRowId={sheet.value}
         loading={results === null && !error}
-        searchPlaceholder="Search cases"
+        searchPlaceholder="Search by case name"
+        searchLabel="Search cases"
         filterRow={(r, q) => r.case_name.toLowerCase().includes(q.toLowerCase())}
         empty={{ title: finished ? "No results" : "No case has finished yet", description: finished ? "The run recorded no case results." : "Results appear here as each case finishes." }}
         testId="eval-results"

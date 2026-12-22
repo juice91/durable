@@ -1,6 +1,9 @@
 """Agent-bound grants (docs/iam.md, "Agent and workflow grants"): an admin authorises an agent or a workflow to use an
-MCP server or a named secret, or an agent to read (or read and write) a shared memory store. The grant is a stored tuple
-in the policy engine; every grant and revoke leaves an audit row.
+MCP server, a named secret or a connection (Settings -> Connections), or an agent to read (or read and write) a shared
+memory store. The grant is a stored tuple in the policy engine; every grant and revoke leaves an audit row.
+
+Who may grant: whoever holds `grant_use` on the resource; a connection has no access of its own, so it is the tenant's
+`manage_connections`.
 
 Two entry points use it:
 
@@ -20,8 +23,18 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from eap_iam import ACCESS_READ, ACCESS_USE, ACCESS_WRITE, MEMORY_STORE_KIND, USE_SUBJECT_KINDS, enforcement_requested
+from eap_iam import (
+    ACCESS_READ,
+    ACCESS_USE,
+    ACCESS_WRITE,
+    CONNECTION_KIND,
+    MEMORY_STORE_KIND,
+    USE_SUBJECT_KINDS,
+    enforcement_requested,
+)
 from eap_run_store import AuditEntry, AuditStore, SharedMemoryStore
+from eap_run_store.agent_checks import agent_secret_warnings
+from eap_run_store.kb_sources import ConnectionStore
 from eap_run_store.secrets import SecretStore, TenantSecretModel
 from eap_run_store.sub_workflows import referenced_specs, tool_workflow_specs
 from eap_schemas.permissions import GrantUses, grant_uses
@@ -31,7 +44,7 @@ from sqlalchemy.orm import Session
 
 from eap_api.mcp_servers.models import McpServerModel, McpServerSecretModel
 from eap_api.services.access import Access, AccessBound
-from eap_api.services.errors import Forbidden, InvalidInput, NotFound, Unavailable
+from eap_api.services.errors import Forbidden, InvalidInput, NotFound, ServiceError, Unavailable
 
 log = logging.getLogger("eap_api.agent_grants")
 
@@ -44,8 +57,8 @@ _MODE_WORDS = {"read": "read", "read_write": "read and write"}
 
 @dataclass(frozen=True)
 class PublishGrants:
-    """What a version newly uses and no grant covers yet: the servers (id and name), the secret names and the memory
-    stores (id, name, mode; `previous` is the access the agent already holds, restored if the approval is undone)."""
+    """What a version newly uses and no grant covers yet: the servers and connections (id and name), the secret names and
+    the memory stores (id, name, mode; `previous` is the access the agent already holds, restored if the approval is undone)."""
 
     subject_kind: str
     subject_id: str
@@ -54,12 +67,16 @@ class PublishGrants:
     can_approve: bool = True
     dynamic: bool = False
     memory_stores: tuple[dict[str, str], ...] = ()
+    # `{code, path, message}` about the agent's secrets (names only). Advice: it grants nothing and blocks nothing.
+    warnings: tuple[dict[str, str], ...] = ()
+    connections: tuple[dict[str, str], ...] = ()
 
     def __bool__(self) -> bool:
-        return bool(self.mcp_servers or self.secrets or self.memory_stores)
+        return bool(self.mcp_servers or self.secrets or self.memory_stores or self.connections)
 
     def describe(self) -> str:
         parts = [f"MCP server `{m['name']}`" for m in self.mcp_servers] + [f"secret `{n}`" for n in self.secrets]
+        parts += [f"connection `{c['name']}`" for c in self.connections]
         parts += [f"memory store `{s['name']}` ({_MODE_WORDS[s['mode']]})" for s in self.memory_stores]
         return ", ".join(parts)
 
@@ -78,10 +95,14 @@ class PublishGrants:
             can_approve=all(p.can_approve for p in plans),
             dynamic=any(p.dynamic for p in plans),
             memory_stores=tuple(stores.values()),
+            warnings=tuple({(w["code"], w["path"]): w for p in plans for w in p.warnings}.values()),
+            connections=tuple({c["id"]: c for p in plans for c in p.connections}.values()),
         ).to_json()
 
     def to_json(self) -> dict[str, Any]:
         newly: dict[str, Any] = {"mcp_servers": [m["name"] for m in self.mcp_servers], "secrets": list(self.secrets)}
+        if self.connections:  # only then: a card without connections reads as it always did
+            newly["connections"] = [c["name"] for c in self.connections]
         if self.memory_stores:  # only then: a card without shared memory reads as it always did
             newly["memory_stores"] = [{"name": s["name"], "mode": s["mode"]} for s in self.memory_stores]
         return {
@@ -93,6 +114,7 @@ class PublishGrants:
                 if self
                 else None
             ),
+            **({"warnings": [dict(w) for w in self.warnings]} if self.warnings else {}),
         }
 
 
@@ -142,7 +164,12 @@ class AgentGrantService(AccessBound):
             secrets=tuple(sorted({name for uses in found for name in uses.secrets})),
             dynamic=any(uses.dynamic for uses in found),
             memory_stores=found[0].memory_stores,  # an agent's own: a workflow attaches none
+            connections=tuple(sorted({name for uses in found for name in uses.connections})),
         )
+
+    def _connections(self) -> dict[str, str]:
+        """name -> id of the tenant's connections."""
+        return {c.name: c.id for c in ConnectionStore(self.db.get_bind()).list(self._tenant())}
 
     def _stores(self) -> list[dict[str, Any]]:
         """The tenant's shared memory stores, archived ones included, live ones first (a name is unique among those)."""
@@ -164,8 +191,8 @@ class AgentGrantService(AccessBound):
         return {k: sorted(v) for k, v in out.items()}
 
     def _resolve(self, kind: str, name: str) -> tuple[str, str]:
-        """(object id, display name) of a server or a memory store (by name or id) or a secret (by name); NotFound when
-        there is none."""
+        """(object id, display name) of a server, a connection or a memory store (by name or id) or a secret (by name);
+        NotFound when there is none."""
         if kind == "mcp_server":
             servers = self._servers()
             if name in servers:
@@ -174,6 +201,14 @@ class AgentGrantService(AccessBound):
                 if s["id"] == name:
                     return s["id"], s["name"]
             raise NotFound("MCP server not found")
+        if kind == CONNECTION_KIND:
+            connections = self._connections()
+            if name in connections:
+                return connections[name], name
+            for found, connection_id in connections.items():
+                if connection_id == name:
+                    return connection_id, found
+            raise NotFound("connection not found")
         if kind == "secret":
             if not is_secret_name(name) or name not in self._secret_names():
                 raise NotFound("secret not found")
@@ -183,7 +218,9 @@ class AgentGrantService(AccessBound):
             for s in [*(s for s in stores if s["id"] == name), *(s for s in stores if s["name"] == name)]:
                 return s["id"], s["name"]
             raise NotFound("Memory store not found")
-        raise InvalidInput("a grant names an MCP server, a secret or a memory store", code="invalid_resource_kind")
+        raise InvalidInput(
+            "a grant names an MCP server, a secret, a connection or a memory store", code="invalid_resource_kind"
+        )
 
     # -- audit ----------------------------------------------------------------------------------------------------
 
@@ -252,6 +289,16 @@ class AgentGrantService(AccessBound):
                 "kind": "secret", "id": name, "name": name, "credentials": [],
                 "used_by_latest": None if used is None else name in used.secrets, **when.get(f"secret:{name}", {}),
             })
+        connections = {cid: name for name, cid in self._connections().items()}
+        for cid in self._granted_connections(subject_kind, subject_id) if connections else ():
+            if cid not in connections:
+                continue  # a connection deleted since
+            name = connections[cid]
+            grants.append({
+                "kind": CONNECTION_KIND, "id": cid, "name": name, "credentials": [],
+                "used_by_latest": None if used is None else name in used.connections,
+                **when.get(f"{CONNECTION_KIND}:{name}", {}),
+            })
         stores = {s["id"]: s for s in self._stores()} if subject_kind == "agent" else {}
         if stores:
             writes = set(self._access.used_by(subject_kind, subject_id, MEMORY_STORE_KIND, ACCESS_WRITE))
@@ -271,10 +318,35 @@ class AgentGrantService(AccessBound):
             base["options"] = {
                 "mcp_servers": sorted(servers_by_id.values()), "secrets": sorted(self._secret_names()),
             }
+            if connections and self._access.allowed("manage_connections", "tenant", None):
+                base["options"]["connections"] = sorted(connections.values())
             live = sorted(s["name"] for s in stores.values() if not s["archived"])
             if live:
                 base["options"]["memory_stores"] = live
         return base
+
+    def _granted_connections(self, subject_kind: str, subject_id: str) -> list[str]:
+        """The ids the subject is granted. A policy model that does not know connections yet costs this list only, never
+        the rest of the section."""
+        assert self._access is not None
+        try:
+            return self._access.used_by(subject_kind, subject_id, CONNECTION_KIND)
+        except ServiceError:
+            log.warning("connection grants: the policy engine could not answer for %s %s", subject_kind, subject_id)
+            return []
+
+    def _require_grant(self, access: Access, kind: str, resource_id: str) -> None:
+        """NotFound / Forbidden unless the caller may grant (or revoke) this resource."""
+        if kind == CONNECTION_KIND:
+            access.require("manage_connections", "tenant", None)
+        else:
+            access.require("grant_use", kind, resource_id)
+
+    def _may_grant(self, kind: str, resource_id: str) -> bool:
+        assert self._access is not None
+        if kind == CONNECTION_KIND:
+            return self._access.allowed("manage_connections", "tenant", None)
+        return self._access.allowed("grant_use", kind, resource_id)
 
     def _can_manage(self) -> bool:
         return self._access is None or self._access.allowed("manage_settings", "tenant", None)
@@ -299,7 +371,7 @@ class AgentGrantService(AccessBound):
         if access_mode is not None and not memory:
             raise InvalidInput(f"a {kind} grant has no access mode", code="invalid_access")
         resource_id, display = self._resolve(kind, name)
-        access.require("grant_use", kind, resource_id)  # NotFound / Forbidden: only an admin grants
+        self._require_grant(access, kind, resource_id)  # NotFound / Forbidden: only an admin grants
         if kind == "secret" and SecretStore(self.db.get_bind(), None).reserved(access.tenant_id, [resource_id]):
             raise InvalidInput(
                 "this secret is the client secret of an OAuth client; nothing may be granted it", code="secret_reserved"
@@ -315,7 +387,7 @@ class AgentGrantService(AccessBound):
         access = self._require_supported()
         self._check_subject(subject_kind, subject_id)
         resource_id, display = self._resolve(kind, name)
-        access.require("grant_use", kind, resource_id)
+        self._require_grant(access, kind, resource_id)
         access.revoke_use(subject_kind, subject_id, kind, resource_id)
         self._record(ACTION_REVOKE, subject_kind, subject_id, kind, display, reason)
 
@@ -326,8 +398,11 @@ class AgentGrantService(AccessBound):
         if not self.supported or self._access is None or spec is None:
             return None
         uses = self._uses(subject_kind, spec)
+        warnings = (
+            tuple(self.secret_warnings(self._tenant(), subject_id, spec)) if subject_kind == "agent" else ()
+        )
         if not uses:
-            return PublishGrants(subject_kind, subject_id, dynamic=uses.dynamic)
+            return PublishGrants(subject_kind, subject_id, dynamic=uses.dynamic, warnings=warnings)
         servers = self._servers()
         # A spec names a server by name; an `mcp_tool` step may also name it by id.
         by_id = {s["id"]: s for s in servers.values()}
@@ -336,14 +411,46 @@ class AgentGrantService(AccessBound):
         granted_secrets = set(self._access.used_by(subject_kind, subject_id, "secret")) if uses.secrets else set()
         new_servers = tuple(s for server_id, s in used.items() if server_id not in granted_servers)
         known_secrets = self._secret_names() if uses.secrets else set()
-        new_secrets = tuple(n for n in uses.secrets if n in known_secrets and n not in granted_secrets)
+        # A secret reserved for an OAuth client is granted to nothing, by a publish either (as `grant`).
+        reserved = SecretStore(self.db.get_bind(), None).reserved(self._tenant(), uses.secrets) if uses.secrets else set()
+        new_secrets = tuple(
+            n for n in uses.secrets if n in known_secrets and n not in granted_secrets and n not in reserved)
+        new_connections = self._new_connections(subject_kind, subject_id, uses)
         new_stores = self._new_stores(subject_kind, subject_id, uses)
-        can = all(self._access.allowed("grant_use", "mcp_server", s["id"]) for s in new_servers) and all(
-            self._access.allowed("grant_use", "secret", n) for n in new_secrets
-        ) and all(self._access.allowed("grant_use", MEMORY_STORE_KIND, s["id"]) for s in new_stores)
+        can = (
+            all(self._may_grant("mcp_server", s["id"]) for s in new_servers)
+            and all(self._may_grant("secret", n) for n in new_secrets)
+            and all(self._may_grant(CONNECTION_KIND, c["id"]) for c in new_connections)
+            and all(self._may_grant(MEMORY_STORE_KIND, s["id"]) for s in new_stores)
+        )
         return PublishGrants(
             subject_kind, subject_id, new_servers, new_secrets, can_approve=can, dynamic=uses.dynamic,
-            memory_stores=new_stores,
+            memory_stores=new_stores, warnings=warnings, connections=new_connections,
+        )
+
+    def secret_warnings(
+        self, tenant_id: str, subject_id: str | None, spec: dict[str, Any] | None,
+    ) -> list[dict[str, str]]:
+        """The warnings about the secrets of an agent's spec (`eap_run_store.agent_checks.agent_secret_warnings`);
+        `subject_id` None: an agent that has no grants yet. Prose is warned about only where the grants are kept and
+        enforced, so where a call would be refused."""
+        granted: set[str] | None = None
+        if self.supported and self._access is not None and enforcement_requested():
+            try:
+                granted = set() if subject_id is None else set(self._access.used_by("agent", subject_id, "secret"))
+            except ServiceError:  # advice only: an engine that cannot answer never fails a read of the agent
+                log.warning("secret warnings: the policy engine could not answer for agent %s", subject_id)
+        return agent_secret_warnings(self.db.connection(), tenant_id, spec, granted)
+
+    def _new_connections(self, subject_kind: str, subject_id: str, uses: GrantUses) -> tuple[dict[str, str], ...]:
+        """The connections used that no grant covers. A name the tenant does not have is left out."""
+        if not uses.connections:
+            return ()
+        assert self._access is not None
+        granted = set(self._access.used_by(subject_kind, subject_id, CONNECTION_KIND))
+        known = self._connections()
+        return tuple(
+            {"id": known[n], "name": n} for n in uses.connections if n in known and known[n] not in granted
         )
 
     def _new_stores(self, subject_kind: str, subject_id: str, uses: GrantUses) -> tuple[dict[str, str], ...]:
@@ -366,7 +473,8 @@ class AgentGrantService(AccessBound):
         return tuple(new)
 
     def require_approvable(self, plan: PublishGrants | None) -> None:
-        """A publish that newly uses an ungranted server or secret can be approved by an admin only."""
+        """A publish that newly uses an ungranted server, secret, connection or memory store can be approved by an admin
+        only."""
         if plan and not plan.can_approve:
             raise Forbidden(
                 f"This version newly uses {plan.describe()}. Approving the publish grants them, so an admin must approve it.",
@@ -383,6 +491,9 @@ class AgentGrantService(AccessBound):
         for name in plan.secrets:
             self._access.grant_use(plan.subject_kind, plan.subject_id, "secret", name)
             self._record(ACTION_GRANT, plan.subject_kind, plan.subject_id, "secret", name, reason)
+        for connection in plan.connections:
+            self._access.grant_use(plan.subject_kind, plan.subject_id, CONNECTION_KIND, connection["id"])
+            self._record(ACTION_GRANT, plan.subject_kind, plan.subject_id, CONNECTION_KIND, connection["name"], reason)
         for store in plan.memory_stores:
             mode = ACCESS_WRITE if store["mode"] == "read_write" else ACCESS_READ
             self._access.grant_use(plan.subject_kind, plan.subject_id, MEMORY_STORE_KIND, store["id"], mode)
@@ -399,6 +510,12 @@ class AgentGrantService(AccessBound):
             for name in plan.secrets:
                 self._access.revoke_use(plan.subject_kind, plan.subject_id, "secret", name)
                 self._record(ACTION_REVOKE, plan.subject_kind, plan.subject_id, "secret", name, "approval not recorded")
+            for connection in plan.connections:
+                self._access.revoke_use(plan.subject_kind, plan.subject_id, CONNECTION_KIND, connection["id"])
+                self._record(
+                    ACTION_REVOKE, plan.subject_kind, plan.subject_id, CONNECTION_KIND, connection["name"],
+                    "approval not recorded",
+                )
             for store in plan.memory_stores:
                 if store.get("previous"):  # it could read before: put that grant back
                     self._access.grant_use(

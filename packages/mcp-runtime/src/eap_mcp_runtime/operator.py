@@ -41,6 +41,7 @@ TENANT_READ_ROLE = m.tenant_role_name(m.DEFAULT_PLATFORM_NAMESPACE, read=True)
 DEFAULT_CALLER_LABELS = ({"app.kubernetes.io/name": "worker"}, {"app.kubernetes.io/name": "api"})
 POD_TMP_ENV = "EAP_MCP_POD_TMP_SIZE"
 DEFAULT_POD_TMP = "512Mi"
+DEFAULT_POD_HOME = "/tmp"  # uid 10001 has no home and the root filesystem is read-only, so HOME would be `/`
 POD_CPU_ENV = "EAP_MCP_POD_CPU"
 POD_MEMORY_ENV = "EAP_MCP_POD_MEMORY"
 API_SERVER_CIDRS_ENV = "EAP_MCP_API_SERVER_CIDRS"
@@ -437,8 +438,9 @@ def mcpserver_doc(
         spec["args"] = list(args)
     if transport != "stdio" and port:
         spec["mcpPort"] = port
-    if env:  # non-secret values only
-        spec["env"] = [{"name": k, "value": v} for k, v in env.items()]
+    home = {} if "HOME" in secret_names else {"HOME": DEFAULT_POD_HOME}
+    if plain := {**home, **env}:  # non-secret values only; the server's own HOME wins
+        spec["env"] = [{"name": k, "value": v} for k, v in plain.items()]
     if secret_names:  # references only: Secret `<cr>-env`, key == env var name
         spec[m.SECRETS_FIELD] = [
             {"name": m.secret_name(cr), "key": k, "targetEnvName": k} for k in secret_names
@@ -494,18 +496,21 @@ class LightkubeApi:
         self._call_timeout = call_timeout
 
     def _cls(self, kind: str) -> Any:
-        from lightkube.resources.core_v1 import LimitRange, Namespace, Pod, ResourceQuota, Secret
+        from lightkube.resources.apps_v1 import StatefulSet
+        from lightkube.resources.core_v1 import ConfigMap, LimitRange, Namespace, Pod, ResourceQuota, Secret
         from lightkube.resources.networking_v1 import NetworkPolicy
         from lightkube.resources.rbac_authorization_v1 import RoleBinding
 
         return {
             "Namespace": Namespace,
             "Secret": Secret,
+            "ConfigMap": ConfigMap,
             "ResourceQuota": ResourceQuota,
             "LimitRange": LimitRange,
             "NetworkPolicy": NetworkPolicy,
             "RoleBinding": RoleBinding,
             "Pod": Pod,
+            "StatefulSetScale": StatefulSet.Scale,  # get and merge patch only
             m.KIND: self._mcpserver,
         }[kind]
 
@@ -560,7 +565,7 @@ class LightkubeApi:
                 [
                     line
                     async for line in self._client.log(
-                        pod, namespace=namespace, container=m.MCP_CONTAINER, tail_lines=tail
+                        pod, namespace=namespace, container=m.MCP_CONTAINER, tail_lines=tail, newlines=False
                     )
                 ]
             )
@@ -569,13 +574,44 @@ class LightkubeApi:
 
 
 def _to_dict(obj: Any) -> dict[str, Any]:
-    if isinstance(obj, dict):
-        return obj
-    from lightkube.core.dataclasses_dict import DataclassDictMixIn
+    """A plain dict with the API's field names: lightkube returns a dict for custom resources and a model
+    object (with `to_dict`) for built-in ones."""
+    return obj if isinstance(obj, dict) else obj.to_dict()
 
-    if isinstance(obj, DataclassDictMixIn):
-        return obj.to_dict()
-    return dict(obj)
+
+def _status_code(exc: Exception) -> int | None:
+    """The HTTP status of a Kubernetes API error (lightkube's `ApiError.status.code`)."""
+    return getattr(getattr(exc, "status", None), "code", None)
+
+
+def _serving(pod: dict[str, Any]) -> bool:
+    if (pod.get("metadata") or {}).get("deletionTimestamp"):
+        return False
+    conditions = (pod.get("status") or {}).get("conditions") or []
+    return any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions)
+
+
+def _failure_reason(pods: Sequence[dict[str, Any]], generation: int | None) -> str | None:
+    """Why one of the pods will not become ready by waiting (FAILED_REASONS), or None. Only a failure of this start
+    counts: not a pod on its way out, not one made for an earlier MCPServer generation (both proxy and server pods
+    carry it), and not the last termination of a container that is ready again."""
+    for pod in pods:
+        md = pod.get("metadata") or {}
+        pst = pod.get("status") or {}
+        made_for = (md.get("annotations") or {}).get(m.GENERATION_ANNOTATION)
+        if md.get("deletionTimestamp") or pst.get("phase") in ("Failed", "Succeeded"):
+            continue
+        if made_for is not None and generation is not None and made_for != str(generation):
+            continue
+        for cs in (*(pst.get("initContainerStatuses") or []), *(pst.get("containerStatuses") or [])):
+            waiting = (cs.get("state") or {}).get("waiting") or {}
+            terminated = {} if cs.get("ready") else (cs.get("lastState") or {}).get("terminated") or {}
+            for reason, detail in ((waiting.get("reason"), waiting.get("message")),
+                                   (terminated.get("reason"), terminated.get("message"))):
+                if reason in FAILED_REASONS:
+                    name = (pod.get("metadata") or {}).get("name", "pod")
+                    return f"{reason} ({name}/{cs.get('name', '?')})" + (f": {detail}" if detail else "")
+    return None
 
 
 # --- the adapter -----------------------------------------------------------------------------
@@ -610,6 +646,7 @@ class OperatorRuntime:
         self._secret_values: dict[RuntimeHandle, tuple[str, ...]] = {}  # for redacting logs; never logged
         self._poll_interval = 1.0
         self._delete_timeout = 120.0
+        self._stop_timeout = 45.0  # a proxy pod's termination grace period (30 s) and the operator's two writes
         # The proxy runner reaches the backend through the Kubernetes API server, whose address is
         # cluster specific: `kubectl get endpoints kubernetes -n default` (and the `kubernetes`
         # Service ClusterIP), as comma separated CIDRs, e.g. "10.43.0.1/32,192.168.5.3/32".
@@ -686,11 +723,68 @@ class OperatorRuntime:
         return h
 
     async def stop(self, handle: RuntimeHandle) -> None:
+        """Scale the proxy to zero, then the server's own StatefulSet. A repeated call finishes a stop that raised."""
         if await self._api.get(m.KIND, handle.namespace, handle.cr_name) is None:
             return
         await self._api.merge_patch(
             m.KIND, handle.namespace, handle.cr_name, {"spec": {"replicas": 0, "backendReplicas": 0}}
         )
+        await self._stop_backend(handle)
+
+    async def _stop_backend(self, handle: RuntimeHandle) -> None:
+        """Only the proxy runner applies the StatefulSet (ToolHive 0.65.0), once when it starts, so a runner that
+        read `backendReplicas: 0` never exists and the operator does not scale it either. Scale it here, once no
+        runner that read a 1 is left. A start that arrives meanwhile wins: the MCPServer asks for a replica again,
+        or its runner's apply changes the resourceVersion the scale was read at."""
+        deadline = time.monotonic() + self._stop_timeout
+        while True:
+            try:  # read first: everything checked below must still hold for this version of the StatefulSet
+                scale = await self._api.get("StatefulSetScale", handle.namespace, handle.cr_name)
+            except Exception as exc:  # noqa: BLE001 - only "forbidden" is tolerated
+                if _status_code(exc) != 403:
+                    raise
+                log.warning("may not scale StatefulSets in %s: apply deploy/k8s/rbac-mcp.yaml; a stopped server's "
+                            "own pod keeps running", handle.namespace)
+                return
+            cr = await self._api.get(m.KIND, handle.namespace, handle.cr_name)
+            if cr is None or (cr.get("spec") or {}).get("replicas") != 0:
+                return  # deleted, or started again
+            if await self._proxy_is_down(handle, cr):
+                if not ((scale or {}).get("spec") or {}).get("replicas"):
+                    return  # no StatefulSet, or already at zero
+                version = scale["metadata"]["resourceVersion"]
+                try:
+                    await self._api.merge_patch(
+                        "StatefulSetScale", handle.namespace, handle.cr_name,
+                        {"metadata": {"resourceVersion": version}, "spec": {"replicas": 0}},
+                    )
+                    return
+                except Exception as exc:  # noqa: BLE001 - only "conflict" is read again
+                    if _status_code(exc) != 409:
+                        raise
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{handle.namespace}/{handle.cr_name}: the proxy did not stop in time")
+            await asyncio.sleep(self._poll_interval)
+
+    async def _proxy_is_down(self, handle: RuntimeHandle, cr: dict[str, Any]) -> bool:
+        """The operator has acted on the latest spec (it writes the run-config before it scales the Deployment, and
+        reports Stopped after), and no proxy pod is left, so none holds the previous run-config."""
+        st = cr.get("status") or {}
+        generation = (cr.get("metadata") or {}).get("generation")
+        if generation is not None and st.get("observedGeneration") != generation:
+            return False
+        # Failed: a server whose proxy was never made does not reach Stopped.
+        if st.get("phase") not in ("Stopped", "Failed"):
+            return False
+        return not await self._proxy_pods(handle)
+
+    async def _proxy_pods(self, handle: RuntimeHandle) -> list[dict[str, Any]]:
+        pods = await self._api.pod_list(handle.namespace, f"{m.POD_LABEL}={handle.cr_name}")
+        return [
+            p for p in pods
+            if PROXY_POD_LABELS.items() <= ((p.get("metadata") or {}).get("labels") or {}).items()
+            and (p.get("status") or {}).get("phase") not in ("Failed", "Succeeded")  # evicted pods stay listed
+        ]
 
     async def delete(self, handle: RuntimeHandle) -> None:
         # Idempotent: each step ignores a missing object, so a crash midway is repaired by re-running.
@@ -727,29 +821,60 @@ class OperatorRuntime:
             return RuntimeStatus("starting", endpoint, message or "waiting for the operator")
         phase = st.get("phase", "")
         state = STATE_BY_PHASE.get(phase, "starting")
+        if state == "running":
+            return await self._rollout_status(handle, generation, endpoint, message)
         if state == "starting":
-            reason = await self._pod_failure(handle)
+            reason = await self._pod_failure(handle, generation)
             if reason:
                 return RuntimeStatus("failed", endpoint, reason)
         return RuntimeStatus(state, endpoint, message)  # type: ignore[arg-type]
 
-    async def _pod_failure(self, handle: RuntimeHandle) -> str | None:
+    async def _rollout_status(
+        self, handle: RuntimeHandle, generation: int | None, endpoint: str, message: str
+    ) -> RuntimeStatus:
+        """`Ready` says only that some proxy pod is ready, and MCP sessions live in that pod's memory. `running`
+        means the proxy pod that stays is the only one: it is Ready, and it was made for the current MCPServer
+        generation and run-config. The operator (0.65.0) reads the run-config checksum back through its cache, so
+        its first Deployment write can carry the previous one and a second write replaces that pod."""
+        proxies = await self._proxy_pods(handle)
+        # A terminating pod may still get connections until the Service drops it, so it counts too.
+        if len(proxies) == 1 and _serving(proxies[0]) and await self._is_current(handle, proxies[0], generation):
+            return RuntimeStatus("running", endpoint, message)
+        reason = _failure_reason([p for p in proxies if not _serving(p)], generation)
+        if reason:
+            return RuntimeStatus("failed", endpoint, reason)
+        return RuntimeStatus("starting", endpoint, "waiting for the proxy rollout to finish")
+
+    async def _is_current(self, handle: RuntimeHandle, pod: dict[str, Any], generation: int | None) -> bool:
+        """The pod's template annotations against the MCPServer and its run-config ConfigMap. An annotation (or
+        ConfigMap) an operator version does not write is not held against the pod."""
+        annotations = (pod.get("metadata") or {}).get("annotations") or {}
+        made_for = annotations.get(m.GENERATION_ANNOTATION)
+        if made_for is not None and generation is not None and made_for != str(generation):
+            return False
+        checksum = annotations.get(m.CHECKSUM_ANNOTATION)
+        if checksum is None:
+            return True
+        try:
+            config = await self._api.get("ConfigMap", handle.namespace, m.runconfig_name(handle.cr_name))
+        except Exception as exc:  # noqa: BLE001 - only "forbidden" is tolerated
+            if _status_code(exc) != 403:
+                raise
+            log.warning("may not read ConfigMaps in %s: apply deploy/k8s/rbac-mcp.yaml; a proxy pod about to be "
+                        "replaced can be reported as running", handle.namespace)
+            return True
+        current = (((config or {}).get("metadata") or {}).get("annotations") or {}).get(m.CONTENT_CHECKSUM_ANNOTATION)
+        return current is None or checksum == current
+
+    async def _pod_failure(self, handle: RuntimeHandle, generation: int | None) -> str | None:
         """While the operator still says Pending, a crash-looping or unpullable pod is a failure."""
         try:
             pods = await self._api.pod_list(handle.namespace, f"{m.POD_LABEL}={handle.cr_name}")
-        except Exception:  # noqa: BLE001 - the extra detail is best effort; the phase stays authoritative
+        except Exception as exc:  # noqa: BLE001 - the extra detail is best effort; the phase stays authoritative
+            log.warning("could not read pods in %s (%s): a failing pod is not reported", handle.namespace,
+                        type(exc).__name__)
             return None
-        for pod in pods:
-            pst = pod.get("status") or {}
-            for cs in (*(pst.get("initContainerStatuses") or []), *(pst.get("containerStatuses") or [])):
-                waiting = (cs.get("state") or {}).get("waiting") or {}
-                terminated = (cs.get("lastState") or {}).get("terminated") or {}
-                for reason, detail in ((waiting.get("reason"), waiting.get("message")),
-                                       (terminated.get("reason"), terminated.get("message"))):
-                    if reason in FAILED_REASONS:
-                        name = (pod.get("metadata") or {}).get("name", "pod")
-                        return f"{reason} ({name}/{cs.get('name', '?')})" + (f": {detail}" if detail else "")
-        return None
+        return _failure_reason(pods, generation)
 
     async def logs(self, handle: RuntimeHandle, tail: int = 200, secret_values: Sequence[str] = ()) -> list[str]:
         """Backend pod log lines with secret values, and values beside a credential name or flag, redacted.

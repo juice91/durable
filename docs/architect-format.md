@@ -48,6 +48,8 @@ A definition never holds a database id. It names things by what the **allowlist*
 | `model` | `provider:name`; absent: the best-ranked model, when the tenant has a default | `model` |
 | `tools` | at most 32 tool ids | `tools` |
 | `mcp_tools` | at most 32 of `server` and `tool` | `mcp_tools` |
+| `secrets` | at most 32 stored secret names, without `secret:`; absent or null keeps the draft's, `[]` clears | [`secrets`](secrets.md#declaring-the-secrets-an-agent-uses) |
+| `connections` | at most 32 [connection](connections.md) names; absent or null keeps the draft's, `[]` clears | `connections` ([grants](iam.md#agent-and-workflow-grants)) |
 | `knowledge_bases` | at most 8 ids | `knowledge_bases`, default retrieval settings |
 | `workflow_tools` | at most 8 of `workflow`, `name` (`^[a-z][a-z0-9_]{0,40}$`), `description` (at most 1,000 characters), `mode` (`wait`, the default, or `background`) | `workflow_tools` |
 | `memory` | true or false (default) | the default memory configuration |
