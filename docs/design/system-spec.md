@@ -89,7 +89,7 @@ Each requirement names its API, module or setting. API paths are relative to `/a
 | FR-4.5 | Browse a catalog of MCP servers and add one. A package entry runs as a managed server, which needs Kubernetes; a remote entry is registered by URL | `GET /mcp-catalog`, `POST /mcp-servers/from-catalog` |
 | FR-4.6 | A managed server can be started, stopped and restarted, and shows its state and logs. It stops after 30 idle minutes by default, unless it is set to stay warm | `/mcp-servers/{id}/runtime`, `EAP_MCP_IDLE_MINUTES` |
 | FR-4.7 | Every tool call passes one guarded path: grants are checked, `secret:<name>` references are resolved at the call, a side effect is reserved, and resolved values are redacted from results and errors. A reference chosen by a model resolves only after a person approves the call | `eap_worker.guarded_call` |
-| FR-4.8 | `http.request` calls external HTTPS services. A second tool, `http.request_unsafe`, exists only for hosts the operator lists (none by default) | `eap_worker.http_tool`, `EAP_HTTP_UNSAFE_ALLOW_HOSTS` |
+| FR-4.8 | `http.request` calls external HTTPS services, with a URL or through a connection (FR-14.6). A second tool, `http.request_unsafe`, exists only for hosts the operator lists (none by default) | `eap_worker.http_tool`, `EAP_HTTP_UNSAFE_ALLOW_HOSTS` |
 
 ### FR-5 Workflows and approvals
 
@@ -124,6 +124,7 @@ Each requirement names its API, module or setting. API paths are relative to `/a
 | FR-6.5 | Search by pgvector cosine distance with an HNSW index, with an exact search for small scopes when the index returns too few rows. An agent retrieves through `retrieve`. Results are capped at 24 KiB, and citation numbers are continuous across the run | `POST /knowledge-bases/{id}/search`, `kb_chunks` |
 | FR-6.6 | Keep a knowledge base in step with an outside source through a connection and a source. Source adapters are plug-ins; a GitHub repository adapter is included. A sync is a resumable durable workflow | `/settings/connections`, `/knowledge-bases/{id}/sources`, `eap.kb_source_sync` |
 | FR-6.7 | Index the images of PDF documents and return them in search results. Off by default, per knowledge base, and needs an embedding model that takes images | `chunking.extract.pdf_images`, `EAP_IMAGE_EMBEDDING_MODELS` |
+| FR-6.8 | A document keeps its original in the database. A move command or the workflow step `kb.originals.move` moves originals to the blob store, checks each one by size and SHA-256 before it clears the database copy, and leaves search unchanged. Blobs no document names are deleted after a retention period | [Document originals](../knowledge/originals.md), `kb.originals.move`, `EAP_KB_ORIGINAL_RETENTION_DAYS` |
 
 ### FR-7 Memory
 
@@ -178,7 +179,7 @@ Each requirement names its API, module or setting. API paths are relative to `/a
 | FR-11.8 | With OpenFGA, one agent, workflow, knowledge base, memory store, secret or MCP server can be granted to a member or a role. The resource and its link to the tenant are kept in step through a transactional outbox. A check that cannot be answered denies | `/iam/access/{kind}/{id}`, `authz_link_outbox` |
 | FR-11.9 | Without an identity provider, one built-in admin account signs in with a password. Setup needs a one-time code. The password has at least 12 characters, is stored as an argon2id hash, and repeated failures are throttled | `plugins/iam-localadmin`, `/auth/local` |
 | FR-11.10 | A person can create, list and revoke their own API keys, which expire after 90 days by default and at most 365 | `/iam/me/api-keys` |
-| FR-11.11 | With OpenFGA, an agent or workflow uses a secret or an MCP server only when it was granted it | `EAP_AGENT_GRANTS_ENFORCE`, `/agents/{id}/grants`, `/workflows/{id}/grants` |
+| FR-11.11 | With OpenFGA, an agent or workflow uses a secret, an MCP server or a connection only when it was granted it | `EAP_AGENT_GRANTS_ENFORCE`, `/agents/{id}/grants`, `/workflows/{id}/grants` |
 | FR-11.12 | With ZITADEL, an admin lists, invites, changes and removes members. The last admin cannot be removed or demoted | `/iam/members` |
 
 ### FR-12 Schedules and inbound webhooks
@@ -206,7 +207,10 @@ Each requirement names its API, module or setting. API paths are relative to `/a
 | --- | --- | --- |
 | FR-14.1 | Store, replace, tag, list and delete tenant secrets, and see where one is used. Values are encrypted and never returned. A secret in use by a managed MCP server or a webhook trigger cannot be deleted | `/secrets`, `GET /secrets/{name}/usages` |
 | FR-14.2 | A credential can be entered in a masked input, also on an approval card that an agent requests | `secrets.request` |
-| FR-14.3 | A person connects, checks and disconnects their own account at an app an admin added (Gmail, Google Calendar, Google Drive). The access is stored sealed. It needs the settings for OAuth to be set. Agents cannot use it yet (see "Planned") | `/apps`, `/me/connections`, `/oauth/callback` |
+| FR-14.3 | A person connects, checks and disconnects their own account at an app an admin added (Gmail, Google Calendar, Google Drive). The access is stored sealed. It needs the settings for OAuth to be set. Agents cannot use it yet (see "Planned"), and until they can, Studio does not show these settings; the API stays | `/apps`, `/me/connections`, `/oauth/callback` |
+| FR-14.4 | An agent names the stored secrets it passes to tools. Publishing grants them; naming a secret only in the instructions gives no access. A draft and its publish card warn about a missing or undeclared secret | `AgentSpec.secrets`, [Secrets](../secrets.md) |
+| FR-14.5 | The values of the secrets a run has used are masked in every later tool result and error of that run, of its workflow and of the runs it starts. Images are not masked | [Guarded tool calls](../tools/guarded-tool-calls.md) |
+| FR-14.6 | A connection is a named way to reach an outside service: GitHub, or any HTTP API with a key in a header or a query parameter, a user name and password, or no sign-in. It keeps the name of a stored secret, never its value, and sends the credential only to its allowed hosts. It can be tested before it is saved. A secret a connection uses cannot be deleted. Publishing a workflow or agent that names a connection grants it; managing connections needs an admin | `/settings/connections`, [Connections](../connections.md) |
 
 ### FR-15 The Architect and agents that work with agents
 
@@ -225,7 +229,7 @@ Each requirement names its API, module or setting. API paths are relative to `/a
 | ID | Requirement | Basis |
 | --- | --- | --- |
 | FR-16.1 | Manage test suites and cases for an agent or a workflow, and import and export a suite | `/agents/{id}/eval-suites`, `/workflows/{id}/evals/suites`, `/eval-suites` |
-| FR-16.2 | Start an evaluation run, read per-case results and compare runs. Evaluators: equals, contains, regex, JSON schema, field equals, maximum duration, maximum cost and LLM judge | `/agents/{id}/evals/runs`, `/workflows/{id}/evals/runs`, `GET /agents/{id}/evals/compare` |
+| FR-16.2 | Start an evaluation run, read per-case results and compare runs. A run can repeat each case up to 10 times (trials) and then reports the flaky cases and a 95% range of the pass rate. Evaluators: equals, contains, regex, JSON schema, field equals, maximum duration, maximum cost and LLM judge | `/agents/{id}/evals/runs`, `/workflows/{id}/evals/runs`, `GET /agents/{id}/evals/compare` |
 | FR-16.3 | Attach reusable scorers to an agent to score finished runs at a sampling rate, or score one run on demand. LLM judge calls have a daily budget per tenant | `/scorers`, `POST /runs/{id}/score`, `EAP_SCORING_JUDGE_DAILY_CALLS` |
 | FR-16.4 | Ask a model to suggest scoring rules for an agent or workflow | `/agents/{id}/scorer-suggestions`, `/workflows/{id}/scorer-suggestions` |
 
@@ -273,7 +277,7 @@ Routes are under `/api/v1`, with JSON requests and responses unless stated. `{id
 | Schedule | `POST/GET /workflows/{id}/schedules`, `GET /workflows/schedules`, `GET/PATCH/DELETE /workflows/schedules/{id}` | |
 | Webhook | `POST /hooks/{trigger_id}`, `POST/GET /webhook-triggers`, `GET/PATCH /webhook-triggers/{id}`, `POST /webhook-triggers/{id}/enable`, `POST /webhook-triggers/{id}/enable-request`, `POST /webhook-triggers/{id}/decision`, `POST /webhook-triggers/{id}/disable`, `POST /webhook-triggers/{id}/rotate`, `POST /webhook-triggers/{id}/archive`, `GET /webhook-triggers/{id}/events`, `GET /webhook-deliveries`, `GET /webhook-deliveries/{id}` | The hook route is authenticated by its signature alone |
 | Knowledge base | `GET /embedding-models`, `GET /knowledge-upload-limits`, `GET/POST /knowledge-bases`, `GET/PATCH/DELETE /knowledge-bases/{id}`, `GET /knowledge-bases/{id}/documents`, `GET/PUT/DELETE /knowledge-bases/{id}/documents/{key}`, `POST /knowledge-bases/{id}/documents/{key}/reingest`, `POST /knowledge-bases/{id}/documents/{key}/reextract`, `POST /knowledge-bases/{id}/reextract`, `POST/DELETE /knowledge-bases/{id}/reindex`, `POST /knowledge-bases/{id}/search`, `GET /knowledge-bases/{id}/images/{sha256}` | |
-| Knowledge source | `GET /kb-sources/adapters`, `GET /kb-sources/workflow-template`, `GET/POST /settings/connections`, `GET/PATCH/DELETE /settings/connections/{id}`, `POST /settings/connections/{id}/check`, `GET/POST /knowledge-bases/{id}/sources`, `GET/PATCH /knowledge-bases/{id}/sources/{source_id}`, `POST /knowledge-bases/{id}/sources/{source_id}/sync`, `GET /knowledge-bases/{id}/sources/{source_id}/syncs`, `GET /knowledge-bases/{id}/sources/{source_id}/syncs/{run_id}` | |
+| Knowledge source | `GET /kb-sources/adapters`, `GET /kb-sources/workflow-template`, `GET/POST /settings/connections`, `GET /settings/connections/services`, `POST /settings/connections/test`, `GET/PATCH/DELETE /settings/connections/{id}`, `POST /settings/connections/{id}/check`, `GET/POST /knowledge-bases/{id}/sources`, `GET/PATCH /knowledge-bases/{id}/sources/{source_id}`, `POST /knowledge-bases/{id}/sources/{source_id}/sync`, `GET /knowledge-bases/{id}/sources/{source_id}/syncs`, `GET /knowledge-bases/{id}/sources/{source_id}/syncs/{run_id}` | |
 | Memory | `GET/PUT/DELETE /conversations/{id}/memory/working`, `GET /agents/{id}/memory/working`, `GET/PUT/DELETE /agents/{id}/memory/resources/{rid}/working`, `GET/DELETE /conversations/{id}/memory/observations`, `DELETE /conversations/{id}/memory/observations/{observation_id}`, `DELETE /agents/{id}/memory/resources/{rid}`, `DELETE /memory/resources/{rid}` | The last two are forgetting |
 | Shared memory | `GET/POST /memory-stores`, `GET/PATCH /memory-stores/{id}`, `POST /memory-stores/{id}/archive`, `GET /memory-stores/{id}/records`, `GET/DELETE /memory-stores/{id}/records/{record_id}`, `POST /memory-stores/{id}/recall` | |
 | Processor | `GET /processors`, `POST /processors/test`, `GET /processor-results` | |
@@ -325,7 +329,7 @@ There are two databases in the same Postgres: `eap_app` (product data, managed b
 | Runs | `runs`, `execution_events`, `run_model_requests`, `side_effects`, `pending_approvals`, `operation_proposals`, `ag_ui_runs`, `spans`, `trace_feedback` |
 | Automation | `workflow_schedules`, `run_subscriptions`, `run_subscription_deliveries`, `agent_workflows`, `agent_action_assessments`, `agent_links`, `agent_messages`, `worker_executors`, `worker_state`, `restore_quiesce` |
 | Conversations and memory | `conversations`, `chat_attachments`, `message_feedback`, `working_memories`, `memory_observations`, `message_embeddings`, `memory_forget_watermarks`, `memory_stores`, `memory_records`, `workflow_history_scrubs` |
-| Knowledge | `knowledge_bases`, `kb_documents`, `kb_chunks`, `kb_sources`, `kb_source_syncs`, `kb_source_records`, `kb_entities`, `kb_entity_identifiers`, `kb_entity_parameters`, `kb_entity_documents`, `settings_connections` |
+| Knowledge | `knowledge_bases`, `kb_documents`, `kb_chunks`, `kb_sources`, `kb_source_syncs`, `kb_source_records`, `kb_entities`, `kb_entity_identifiers`, `kb_entity_parameters`, `kb_entity_documents`, `kb_original_blobs`, `settings_connections` |
 | Evaluation | `eval_suites`, `eval_cases`, `eval_case_results`, `scorers`, `agent_scorers` |
 | Tools, secrets, accounts | `mcp_servers`, `mcp_server_secrets`, `mcp_runtimes`, `mcp_catalog_entries`, `tenant_secrets`, `integration_oauth_clients`, `integration_apps`, `connected_accounts`, `app_connections`, `oauth_flows`, `model_capability_probes` |
 | Access | `api_keys`, `audit_log`, `authz_link_outbox`, `member_admin_removals`, `webhook_triggers`, `webhook_trigger_events`, `webhook_deliveries`, `external_clients`, `workflow_exports`, `external_endpoints`, `external_runs`, `mcp_oauth_clients`, `mcp_oauth_requests`, `mcp_oauth_grants`, `mcp_oauth_codes`, `mcp_oauth_tokens`, `rate_limit_buckets`, `concurrency_leases` |
