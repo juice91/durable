@@ -1,0 +1,48 @@
+id: fr-5-workflow-approval-across-restart
+title: A workflow that waits for an approval keeps waiting while the worker restarts, then finishes once approved
+requirements: [FR-5.4]
+asserts:
+  FR-5.4: "Approval step: approve, reject and timeout compete for the same key, and exactly one takes effect."
+setup:
+  - agent:
+      name: echo
+      publish: true
+      spec:
+        name: Echo
+        model: {provider: test, name: echo}
+  - workflow:
+      name: ask
+      publish: true
+      spec:
+        name: Ask then approve
+        input_schema:
+          type: object
+          properties: {q: {type: string}}
+          required: [q]
+        start: ask
+        steps:
+          - {id: ask, type: agent, agent_id: "{echo.id}", input: {prompt: {$ref: input.q}}, next: approve}
+          - {id: approve, type: approval, prompt: "Ship it?", timeout_hours: 1, next: done}
+          - {id: done, type: agent, agent_id: "{echo.id}", input: {prompt: done}}
+steps:
+  - start_run: {workflow: ask, input: {q: printer on fire}, as: run}
+  - wait: {run: run, event: "step_waiting:approve"}
+  - restart_worker: {}
+  - approve: {run: run, step: approve}
+  - wait: {run: run, status: [completed]}
+expect:
+  run: {run: run, status: completed}
+  events:
+    run: run
+    story:
+      - run_started
+      - step_started:ask
+      - step_completed:ask
+      - step_started:approve
+      - step_waiting:approve
+      - step_approved:approve
+      - step_completed:approve
+      - step_started:done
+      - step_completed:done
+      - run_completed
+invariants: [event_integrity, ends_once, sse_replay]

@@ -85,7 +85,7 @@ def test_ingest_failure_codes_cover_every_code_the_worker_emits():
     emitted |= {kb_ingest.INGEST_CANCELLED, kb_ingest.NOT_CONVERGED}
     assert len(emitted) == 9, emitted
     assert emitted <= set(INGEST_FAILURE_CODES)
-    assert len(set(INGEST_FAILURE_CODES)) == len(INGEST_FAILURE_CODES) == 9
+    assert len(set(INGEST_FAILURE_CODES)) == len(INGEST_FAILURE_CODES) == 11
 
 
 def test_quote_section_splits_on_every_line_boundary():

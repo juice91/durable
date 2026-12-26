@@ -25,7 +25,10 @@ from eap_iam import enforcement_requested, grant_set_document
 from eap_observability.context import current_trace_context
 from eap_observability.redaction import log_failure
 from eap_run_store import ENQUEUE_FAILED_ERROR, RunIdConflict, RunStore
+from eap_run_store.kb_sources import ConnectionStore
 from eap_run_store.workflow_checks import allowed_tool_ids as _allowed_tool_ids
+from eap_schemas.http_request import HTTP_REQUEST_TOOL_ID
+from eap_schemas.tools import WORKFLOW_STEP_ONLY_TOOL_IDS, workflow_step_only_message
 from eap_schemas.tools import (
     TOOL_DECLARATIONS,
     ToolDeclaration,
@@ -77,39 +80,55 @@ def tool_response(declaration: ToolDeclaration, allowed_tools: frozenset[str] | 
         "external_idempotent": declaration.external_idempotent,
         "input_schema": declaration.input_json_schema(),
         "allowed": allowed_tools is None or declaration.id in allowed_tools,
+        **({"workflow_step_only": True} if declaration.id in WORKFLOW_STEP_ONLY_TOOL_IDS else {}),
     }
 
 
 @plain_refusals
 class ToolService(AccessBound):
     """The platform tool registry: any member reads it (`read` on the tenant); running one directly is the tenant's
-    `run` (editors). Under grant enforcement a direct run may use only the secrets its starter may grant."""
+    `run` (editors). Under grant enforcement a direct run may use only the secrets its starter may grant, and a
+    connection only when its starter may manage connections."""
 
     def __init__(
-        self, run_store: RunStore | None = None, launcher: RunLauncher | None = None, access: Access | None = None
+        self, run_store: RunStore | None = None, launcher: RunLauncher | None = None, access: Access | None = None,
+        connections: ConnectionStore | None = None,
     ) -> None:
         self._access = access  # None: no caller to check
         self.run_store = run_store
         self.launcher = launcher
+        self.connections = connections
+
+    def _may_manage_connections(self) -> bool:
+        assert self._access is not None
+        return self._access.allowed("manage_connections", "tenant", None)
 
     def _may_grant(self, name: str) -> bool:
         assert self._access is not None
         return self._access.allowed("grant_use", "secret", name)
 
-    def _start_grant_set(self, tool_id: str, tool_input: dict[str, Any], run_id: uuid.UUID) -> dict[str, Any] | None:
+    def _start_grant_set(
+        self, tenant_id: str, tool_id: str, tool_input: dict[str, Any], run_id: uuid.UUID
+    ) -> dict[str, Any] | None:
         """What a direct run of this call may use, to store on the run: of the secrets it names, those the caller
-        holds `grant_use` on. None when it names none or grants are not enforced (a run with no stored set may use
-        nothing gated while the worker enforces them)."""
+        holds `grant_use` on, and the connection it goes through when the caller may manage connections. None when it
+        names neither or grants are not enforced (a run with no stored set may use nothing gated while the worker
+        enforces them)."""
         declaration = TOOL_DECLARATIONS.get(tool_id)  # a hidden platform tool has none here: it takes no reference
         if declaration is None or self._access is None:
             return None
         if not (enforcement_requested() and self._access.supports_grants):
             return None
         names = declaration.secret_args.names(tool_input)
-        if not names:
+        connection = tool_input.get("connection") if tool_id == HTTP_REQUEST_TOOL_ID else None
+        if not names and connection is None:
             return None
         granted = [name for name in names if self._may_grant(name)]
-        return grant_set_document("run", str(run_id), str(run_id), [], granted)
+        connections: list[str] = []
+        if connection is not None and self.connections is not None and self._may_manage_connections():
+            row = self.connections.get_by_name(tenant_id, connection)
+            connections = [] if row is None else [row.id]
+        return grant_set_document("run", str(run_id), str(run_id), [], granted, connections=connections)
 
     def list(self) -> list[dict]:
         """Platform tool declarations and their current allowlist state (tenant-agnostic)."""
@@ -144,6 +163,8 @@ class ToolService(AccessBound):
         declaration = offered_tool_declarations().get(tool_id)
         if declaration is None:
             raise NotFound(TOOL_NOT_FOUND)
+        if tool_id in WORKFLOW_STEP_ONLY_TOOL_IDS:
+            raise InvalidInput(workflow_step_only_message(tool_id), code="tool_not_allowed")
         allowed_tools = _allowed_tool_ids()
         if allowed_tools is not None and tool_id not in allowed_tools:
             raise InvalidInput(
@@ -156,7 +177,7 @@ class ToolService(AccessBound):
 
         new_id = run_id or uuid.uuid4()
         trace_id, traceparent = current_trace_context()
-        grant_set = self._start_grant_set(tool_id, arguments, new_id)
+        grant_set = self._start_grant_set(tenant_id, tool_id, arguments, new_id)
         try:
             _, created = run_store.create_tool_run(
                 tenant_id, tool_id, input_json, new_id, trace_id=trace_id, traceparent=traceparent,
@@ -172,7 +193,9 @@ class ToolService(AccessBound):
         if not created and grant_set is not None:
             # The run keeps the set of whoever created it; only someone who may grant all of it may start it again.
             stored = run_store.get_grant_set(tenant_id, new_id) or {}
-            if not all(self._may_grant(name) for name in stored.get("secrets") or ()):
+            if not all(self._may_grant(name) for name in stored.get("secrets") or ()) or (
+                stored.get("connections") and not self._may_manage_connections()
+            ):
                 raise Conflict(RUN_ID_DIFFERENT)
         # This request owns the hand-off of a row it created, or of one an earlier failed hand-off left
         # failed and it re-queues now; it never touches a run some workflow already drives.

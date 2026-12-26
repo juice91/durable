@@ -35,6 +35,8 @@ class FakeKube:
         obj = self.objects[(kind, namespace, name)]
         for section, values in body.items():
             obj.setdefault(section, {}).update(values)
+        if kind == "MCPServer" and body.get("spec", {}).get("replicas") == 0:  # the operator: scaled to zero
+            obj["status"] = {"phase": "Stopped"}
 
     async def pod_names(self, namespace: str, label_selector: str) -> list[str]:
         return self.pods.get(namespace, [])

@@ -13,7 +13,8 @@ from eap_mcp_runtime import McpRuntime
 from eap_observability import log_failure
 from eap_run_store import AuditStore, EventLog, RunStore
 from eap_run_store.connected_accounts import ConnectedAccountStore
-from eap_run_store.kb_sources import ConnectionStore
+from eap_run_store.external_access import ExternalAccessStore
+from eap_run_store.kb_sources import ConnectionStore, SourceStore
 from eap_run_store.mcp_catalog import CatalogStore
 from eap_run_store.secret_usages import SecretUsageStore
 from eap_run_store.secrets import SecretStore
@@ -37,6 +38,7 @@ from eap_api.mcp_servers.managed import get_mcp_runtime
 from eap_api.service_deps.iam import AccessDep, KeyAccessDep
 from eap_api.services.access import Access
 from eap_api.services.api_keys import ApiKeyService
+from eap_api.services.connection_usages import ConnectionUsages
 from eap_api.services.connections import ConnectionService
 from eap_api.services.mcp_catalog import McpCatalogService
 from eap_api.services.mcp_connection import McpConnectionService
@@ -83,8 +85,17 @@ def build_mcp_connection_service(
     )
 
 
-def build_connection_service(engine: Engine, access: Access | None = None) -> ConnectionService:
-    return ConnectionService(engine, sealed_secret_store, access=access)
+def build_connection_service(
+    engine: Engine, access: Access | None = None, policy: OutboundPolicy | None = None
+) -> ConnectionService:
+    usages = ConnectionUsages(
+        ConnectionStore(engine), SecretUsageStore(engine), SourceStore(engine), WebhookStore(engine),
+        ExternalAccessStore(engine),
+    )
+    return ConnectionService(
+        engine, sealed_secret_store, usages, access=access,
+        policy=OutboundPolicy.from_env if policy is None else (lambda: policy),
+    )
 
 
 def build_secret_usage_service(
@@ -132,8 +143,8 @@ def get_mcp_test_service(
     return build_mcp_connection_service(engine, policy, runtime, access=access)
 
 
-def get_connection_service(engine: EngineDep, access: AccessDep) -> ConnectionService:
-    return build_connection_service(engine, access)
+def get_connection_service(engine: EngineDep, access: AccessDep, policy: PolicyDep) -> ConnectionService:
+    return build_connection_service(engine, access, policy)
 
 
 def get_secret_service(

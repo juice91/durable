@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/Button";
 import { ApiError } from "@/lib/api";
 import { mcpCatalog, networkSummary, type CatalogEntry, type CatalogSource } from "@/lib/mcpCatalog";
 import { Select } from "@/components/ui/Select";
+import { ListSearch } from "@/components/shared/DataList";
 
 const PAGE_SIZE = 30;
 
@@ -45,7 +46,6 @@ export function CatalogList({ onOpen, debounceMs = 300, autoFocusSearch = false 
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const requestId = useRef(0);
-  const first = useRef(true);
 
   useEffect(() => {
     const id = ++requestId.current;
@@ -63,19 +63,11 @@ export function CatalogList({ onOpen, debounceMs = 300, autoFocusSearch = false 
         if (id === requestId.current) setLoading(false);
       }
     };
-    if (first.current) {
-      first.current = false;
-      void run();
-      return () => {
-        requestId.current += 1;
-      };
-    }
-    const timer = setTimeout(() => void run(), debounceMs);
+    void run();
     return () => {
-      clearTimeout(timer);
       requestId.current += 1;
     };
-  }, [query, source, debounceMs, reloadTick]);
+  }, [query, source, reloadTick]);
 
   const loadMore = useCallback(async () => {
     if (!next) return;
@@ -96,26 +88,17 @@ export function CatalogList({ onOpen, debounceMs = 300, autoFocusSearch = false 
 
   return (
     <div className="flex min-w-0 flex-col gap-4" data-testid="mcp-catalog">
-      <div className="flex min-w-0 flex-wrap gap-2">
-      <Select
-        aria-label="Source"
-        value={source}
-        onValueChange={(v) => setSource(v as SourceFilter)}
-        className="rounded-md border border-input bg-background px-3 py-2 text-body text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        <option value="toolhive">ToolHive</option>
-        <option value="official">Official registry</option>
-        <option value="all">All sources</option>
-      </Select>
-      <input
-        type="search"
-        autoFocus={autoFocusSearch}
-        aria-label="Search the catalog"
-        placeholder="Search servers by name or description"
-        value={query}
-        onChange={(event) => setQuery(event.target.value)}
-        className="min-w-0 flex-1 rounded-md border border-input bg-background px-3 py-2 text-body text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      />
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <ListSearch placeholder="Search by name or description" label="Search the catalog" onQueryChange={setQuery} debounceMs={debounceMs} autoFocus={autoFocusSearch} />
+        <Select
+          aria-label="Source"
+          value={source}
+          onValueChange={(v) => setSource(v as SourceFilter)}
+        >
+          <option value="toolhive">ToolHive</option>
+          <option value="official">Official registry</option>
+          <option value="all">All sources</option>
+        </Select>
       </div>
 
       {error ? (

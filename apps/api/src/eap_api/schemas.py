@@ -7,7 +7,7 @@ from uuid import UUID
 from eap_schemas import AgentSpec, ModelRef, ModelSettings
 from eap_schemas.model_settings_support import drop_recorded_decision
 from eap_schemas.run_ids import ClientRunId
-from eap_schemas.evals import DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY, EvaluatorSpec
+from eap_schemas.evals import DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY, MAX_TRIALS, EvaluatorSpec
 from eap_schemas.knowledge import (
     ChunkingConfig,
     ExtractConfig,
@@ -837,7 +837,8 @@ class EvalCaseUpdate(BaseModel):
 class EvalRunCreate(BaseModel):
     """Body of POST /agents/{agent_id}/evals/runs. `run_id` is client-generated: a retry with the
     same body is idempotent. `version`: a published version, "draft", or null for the latest
-    version. `max_concurrency` (1..8, default 4) is frozen into the run's suite snapshot."""
+    version. `max_concurrency` (1..8, default 4) and `trials` (1..10, default 1: how often each case runs;
+    cases x trials is at most 1,000) are frozen into the run's suite snapshot."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -845,6 +846,7 @@ class EvalRunCreate(BaseModel):
     suite_id: UUID
     version: RunVersion = None
     max_concurrency: int = Field(default=DEFAULT_MAX_CONCURRENCY, ge=1, le=MAX_MAX_CONCURRENCY)
+    trials: int = Field(default=1, ge=1, le=MAX_TRIALS)
 
 
 # --------------------------------------------------------------------------- run cancellation (loops D12)

@@ -10,7 +10,7 @@ def test_builtin_tool_declarations_expose_stable_input_schemas() -> None:
     """The catalog describes the built-in tool inputs without runtime dependencies."""
     assert list(TOOL_DECLARATIONS) == [
         "clock.now", "tickets.create", "secrets.request", "kb.source.get", "settings.connection.check",
-        "kb.source.sync", "workflow.run.wait", "workflow.run.result", "http.request", "http.request_unsafe",
+        "kb.source.sync", "kb.originals.move", "workflow.run.wait", "workflow.run.result", "http.request", "http.request_unsafe",
         "workflow.return",
         "feed.parse", "json.query", "workflow.history", "html.extract", "text.check", "atproto.richtext", "clock.sleep", "workflows.manage",
         "ui.suggest_replies", "operations.propose",

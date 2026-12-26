@@ -86,6 +86,9 @@ class ToolDeclaration(BaseModel):
     # Argument values that make a call of a side-effect tool safe to repeat ({argument: values}): such a call
     # is not recorded on the side-effect ledger.
     repeatable_when: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    # A side-effect tool whose every call may be made again after a crash (it finds what is already done): never
+    # recorded on the side-effect ledger, so a step cut off midway runs again instead of failing unknown.
+    safe_to_repeat: bool = False
     # The implementation reserves its own side-effect key for an agent run's call, so the guard adds no second.
     own_ledger: bool = False
     # One short example of the arguments, shown to the Architect next to the input schema.
@@ -270,15 +273,14 @@ with warnings.catch_warnings():
     # nothing here uses.
     warnings.simplefilter("ignore", UserWarning)
 
-    class HttpRequestInput(BaseModel):
-        """Input for ``http.request``: one HTTPS request. `json` xor `body` (`body_conflict` otherwise; the
-        tool checks it). `https` only (`url_not_https`, checked by the tool). Any string equal to
-        ``secret:<name>`` (a header value may contain one) is the tenant's stored secret at send time."""
+    class _HttpRequestBase(BaseModel):
+        """What ``http.request`` and ``http.request_unsafe`` share: one request. `json` xor `body`
+        (`body_conflict` otherwise; the tool checks it). Any string equal to ``secret:<name>`` (a header value may
+        contain one) is the tenant's stored secret at send time."""
 
         model_config = ConfigDict(extra="forbid", frozen=True)
 
         method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
-        url: str
         headers: dict[str, str] | None = None
         query: dict[str, str] | None = None
         json: Any = None
@@ -295,10 +297,25 @@ with warnings.catch_warnings():
             default=None, max_length=20)
 
         @model_validator(mode="after")
-        def _cap_needs_a_reducer(self) -> "HttpRequestInput":
+        def _cap_needs_a_reducer(self) -> "_HttpRequestBase":
             if self.max_response_bytes > HTTP_MAX_RESPONSE_BYTES_CAP and not (self.response_query or self.extract_html or self.parse_feed):
                 raise ValueError("max_response_bytes above 262144 needs a reducer")
             return self
+
+    class HttpRequestInput(_HttpRequestBase):
+        """Input for ``http.request``: one HTTPS request, to `url` or through a `connection` set up under
+        Settings → Connections (`path` below its base URL, or a `url` on one of its hosts). `https` only
+        (`url_not_https`). The tool checks which of the three were given (`connection_target_invalid`)."""
+
+        # Left out of a dump when unset, so a call without a connection is recorded as it was before them.
+        url: str | None = Field(default=None, exclude_if=lambda v: v is None)
+        connection: str | None = Field(default=None, exclude_if=lambda v: v is None)
+        path: str | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    class HttpRequestUnsafeInput(_HttpRequestBase):
+        """Input for ``http.request_unsafe``: `url` is required and there is no connection."""
+
+        url: str
 
 
 class WorkflowReturnInput(BaseModel):
@@ -492,6 +509,33 @@ class KbSourceSyncInput(BaseModel):
     restart: bool = False  # incremental / full: a new walk instead of resuming the stored cursor
 
 
+KB_ORIGINALS_MOVE_TOOL_ID = "kb.originals.move"
+# Tools only a workflow tool step may call: refused in an agent definition, when an agent run is built and as a
+# tool test run. (`usable_in` alone is a label for pickers.)
+WORKFLOW_STEP_ONLY_TOOL_IDS = frozenset({KB_ORIGINALS_MOVE_TOOL_ID})
+
+
+def workflow_step_only_message(tool_id: str) -> str:
+    return f"tool '{tool_id}' can only be called by a workflow tool step"
+
+
+_Id = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")]
+
+
+class KbOriginalsMoveInput(BaseModel):
+    """Input for ``kb.originals.move``: the knowledge base (a literal in a workflow step: publishing checks the
+    publisher's rights on it), optionally narrowed to one source's documents or to named ones, the most documents
+    one call walks, and `after`, the previous call's `next_after`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    knowledge_base_id: _Id
+    source_id: _Id | None = None
+    document_ids: Annotated[list[_Id], Field(min_length=1, max_length=100)] | None = None
+    max_documents: int = Field(default=100, ge=1, le=200)
+    after: _Id | None = None
+
+
 class WorkflowRunWaitInput(BaseModel):
     """Input for ``workflow.run.wait``: wait up to `wait_seconds` (1..300) for a run to end."""
 
@@ -539,6 +583,11 @@ _HTTP_RESULT_TEXT = (
     'result: the run ends needs_attention. '
     'drop_response_paths removes JSON pointers from the answer before it is recorded. query is an object of '
     'strings. '
+)
+_HTTP_CONNECTION_TEXT = (
+    'Give url, or connection (the name of a connection set up under Settings -> Connections, which adds its own '
+    'credential) with path (below its base URL, starting with /) or with a url on one of its hosts. Do not set the '
+    'header or query parameter the connection writes. '
 )
 _HTTP_OPTIONS_TEXT = (
     'REDIRECTS: redirects are not followed unless `max_redirects` is set; when > 0, each hop '
@@ -672,6 +721,40 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         result_example={"run_id": "…", "status": "queued"},
         result_schema={"type": "object", "properties": {"run_id": {"type": "string"}, "status": {"type": "string"}}},
     ),
+    KB_ORIGINALS_MOVE_TOOL_ID: ToolDeclaration(
+        id=KB_ORIGINALS_MOVE_TOOL_ID,
+        title="Move document originals to object storage",
+        summary="Moves a batch of a knowledge base's document originals out of the database.",
+        category="knowledge",
+        usable_in="workflow",
+        description=(
+            "Move the originals of a knowledge base's documents from the database to the blob store, one bounded "
+            "batch per call (usable only as a workflow tool step). knowledge_base_id is required and literal; "
+            "source_id and document_ids narrow the documents; max_documents (1 to 200, default 100) bounds the "
+            "call, which also starts no document after 120 seconds. after is the previous call's next_after: loop "
+            "until next_after is null. Returns counts: moved, already_moved (in the blob store before this call), "
+            "busy (an ingest is working on it: it moves on a later run), changed, failed, remaining (still in the "
+            "database), bytes_freed and bytes_stored. Publishing a workflow with this step needs edit on the "
+            "knowledge base and tenant admin. Errors: knowledge_base_not_found, source_not_found, "
+            "blob_backend_not_set, original_unavailable (the store does not answer)"
+        ),
+        side_effect=True,
+        external_idempotent=True,
+        safe_to_repeat=True,
+        input_model=KbOriginalsMoveInput,
+        example={"knowledge_base_id": "00000000-0000-4000-8000-000000000000", "after": None},
+        result_example={"moved": 100, "already_moved": 0, "busy": 0, "changed": 0, "failed": 0, "remaining": 250,
+                        "bytes_freed": 140000000, "bytes_stored": 105000000,
+                        "next_after": "00000000-0000-4000-8000-000000000001"},
+        result_schema={
+            "type": "object",
+            "properties": {
+                **{name: {"type": "integer"} for name in (
+                    "moved", "already_moved", "busy", "changed", "failed", "remaining", "bytes_freed", "bytes_stored")},
+                "next_after": {"type": ["string", "null"]},
+            },
+        },
+    ),
     "workflow.run.wait": ToolDeclaration(
         id="workflow.run.wait",
         title="Wait for a run",
@@ -713,6 +796,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
             'Send one HTTPS request (GET, POST, PUT, PATCH or DELETE) with optional headers, query and a JSON or text '
             'body, and return {status, ok, headers, json or text, elapsed_ms}. '
             + _HTTP_RESULT_TEXT
+            + _HTTP_CONNECTION_TEXT
             + 'Private and metadata addresses are refused. '
             + _HTTP_OPTIONS_TEXT
         ),
@@ -736,7 +820,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         usable_in="both",
         description=(
             'Send one HTTP or HTTPS request to an internal service the operator listed (for example a test ERP in the '
-            'same cluster), with the arguments and the result of http.request. UNSAFE: it may reach only the hosts '
+            'same cluster), with the arguments (no connection) and the result of http.request. UNSAFE: it may reach only the hosts '
             'listed in EAP_HTTP_UNSAFE_ALLOW_HOSTS, private addresses included, and over http everything sent, a '
             "secret:<name> credential too, travels in plain text. Use http.request for anything public. An agent's call "
             "always waits for a person's approval. Every URL (redirect hops and body_from_url included) may be http or "
@@ -747,7 +831,7 @@ TOOL_DECLARATIONS: dict[str, ToolDeclaration] = {
         ),
         side_effect=True,
         external_idempotent=False,
-        input_model=HttpRequestInput,
+        input_model=HttpRequestUnsafeInput,
         secret_args=HTTP_REQUEST_SECRET_ARGS,
         repeatable_when={"method": ("GET",)},
         result_example={"status": 200, "ok": True, "headers": {"content-type": "application/json"}, "json": {"id": "abc"}, "elapsed_ms": 120},

@@ -76,6 +76,21 @@ describe("CatalogList", () => {
     expect(urls().filter((url) => url.includes("q=")).length).toBe(1);
   });
 
+  it("uses the shared search box: clear button and Escape empty it", async () => {
+    render(<CatalogList onOpen={vi.fn()} debounceMs={20} />);
+    await screen.findByText("Files");
+    const search = screen.getByRole("searchbox", { name: "Search the catalog" });
+    expect(search).toHaveAttribute("placeholder", "Search by name or description");
+    fireEvent.change(search, { target: { value: "files" } });
+    await waitFor(() => expect(urls().at(-1)).toContain("q=files"));
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    await waitFor(() => expect(new URL(urls().at(-1)!).searchParams.get("q") ?? "").toBe(""));
+    expect(search).toHaveValue("");
+    fireEvent.change(search, { target: { value: "x" } });
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(search).toHaveValue("");
+  });
+
   it("loads more with next_after and appends", async () => {
     render(<CatalogList onOpen={vi.fn()} />);
     await screen.findByText("Files");

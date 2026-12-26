@@ -152,3 +152,22 @@ describe("API keys: chat-product connections", () => {
     await expectNoAxeViolations(container);
   }, AXE_TIMEOUT_MS);
 });
+
+describe("Settings → API keys: search", () => {
+  it("matches the name, the prefix, the access badges and a connection's name", async () => {
+    keys = [backingKey(), key(), key({ id: "k_ci", name: "CI", prefix: "pos_zzz_", scopes: ["manage"] })];
+    render(<ApiKeysSection />);
+    await rowOf("k_ci");
+    const ids = () => screen.queryAllByTestId("api-key-row").map((row) => row.getAttribute("data-api-key"));
+    const search = screen.getByRole("searchbox", { name: "Search API keys" });
+    for (const [query, expected] of [["SUPPORT", ["k_plain"]], ["zzz", ["k_ci"]], ["manage", ["k_ci"]], ["alice", ["k_conn"]]] as const) {
+      fireEvent.change(search, { target: { value: query } });
+      await waitFor(() => expect(ids()).toEqual(expected));
+    }
+    // A connection's key shows no prefix, so its prefix finds nothing.
+    fireEvent.change(search, { target: { value: "pos_k_conn_" } });
+    expect(await screen.findByTestId("datalist-no-match")).toHaveTextContent("No API key matches the search.");
+    fireEvent.click(screen.getByRole("button", { name: "Clear search and show all rows" }));
+    await waitFor(() => expect(ids()).toHaveLength(3));
+  });
+});

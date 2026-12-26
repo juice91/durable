@@ -40,7 +40,7 @@ from sqlalchemy import (
     true,
     update,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID as PG_UUID
 from sqlalchemy.exc import IntegrityError
 
 from eap_run_store import appends
@@ -71,6 +71,18 @@ log = logging.getLogger("eap_run_store")
 # SQLAlchemy 2.x style type annotations
 StrAnnotated = str
 UUIDAnnotated = UUID
+
+
+def case_step_id(case_id: UUID | str, trial: int = 0) -> str:
+    """An eval case trial's `parent_step_id` (and its result event's key): `case:{case_id}` for trial 0,
+    `case:{case_id}:{trial}` for a later trial."""
+    return f"case:{case_id}" if trial == 0 else f"case:{case_id}:{trial}"
+
+
+def judge_prefix(case_id: UUID | str, trial: int = 0) -> str:
+    """What the judge usage keys of an eval case trial start with: `judge:{case_id}:` for trial 0,
+    `judge:{case_id}:{trial}:` for a later trial (then `{evaluator_index}`)."""
+    return f"judge:{case_id}:" if trial == 0 else f"judge:{case_id}:{trial}:"
 
 
 def _json_param(value: Any):
@@ -317,6 +329,8 @@ class RunModel(Base):
     # 0040_run_grant_set: what the run may use (MCP servers, secrets), written once at its start. NULL: none was computed
     # (under enforcement such a run may use nothing gated).
     grant_set: Mapped[dict | None] = mapped_column("grant_set", JSONB, nullable=True)
+    # 0072: names (never values) of the secrets used in this run's tree (eap_run_store.run_secrets).
+    secret_names: Mapped[list[str] | None] = mapped_column("secret_names", ARRAY(Text), nullable=True)
     # 0041_run_actor_roles: the starting person's tenant roles (a child copies its parent's). NULL: not a person.
     actor_roles: Mapped[list | None] = mapped_column("actor_roles", JSONB(none_as_null=True), nullable=True)
     # 0050_run_started_by_key: the API key that started the run, directly or through a parent run (a child copies it).
@@ -1783,10 +1797,11 @@ class RunStore:
         *,
         traceparent: str | None = None,
         options: RunOptions | None = None,
+        trial: int = 0,
     ) -> tuple[UUID, bool]:
-        """Create the workflow run that executes case `case_id` of the workflow eval run
+        """Create the workflow run that executes case `case_id` (trial `trial`) of the workflow eval run
         `eval_run_id` (same tenant: fk_runs_tenant_parent_run): kind 'workflow', `parent_step_id =
-        case:{case_id}`. Same idempotency rules as create_run, and the parent rules of
+        case:{case_id}` (`case:{case_id}:{trial}` for a trial after the first). Same idempotency rules as create_run, and the parent rules of
         create_eval_child_run (refused once the eval run ended or its cancel was requested). `options`: None gives the
         child what the eval run's inheritable options say (`RunOptions.for_child`)."""
         return self._insert_derived_run(
@@ -1799,7 +1814,7 @@ class RunStore:
             workflow_version=workflow_version,
             input=input,
             parent_run_id=str(eval_run_id),
-            parent_step_id=f"case:{case_id}",
+            parent_step_id=case_step_id(case_id, trial),
             traceparent=traceparent,
         )
 
@@ -1815,9 +1830,11 @@ class RunStore:
         *,
         options: RunOptions | None = None,
         traceparent: str | None = None,
+        trial: int = 0,
     ) -> tuple[UUID, bool]:
-        """Create the agent run that executes case `case_id` of eval run `eval_run_id` (same tenant:
-        fk_runs_tenant_parent_run): kind 'agent', no conversation, `parent_step_id = case:{case_id}`,
+        """Create the agent run that executes case `case_id` (trial `trial`) of eval run `eval_run_id` (same tenant:
+        fk_runs_tenant_parent_run): kind 'agent', no conversation, `parent_step_id = case:{case_id}`
+        (`case:{case_id}:{trial}` for a trial after the first),
         against published version `agent_version` or, with `agent_version` None, the draft snapshot
         `options.draft_spec` (exactly one, else ValueError). `options`: None gives the child what the eval run's
         inheritable options say (`RunOptions.for_child`); the draft snapshot is the eval step's own argument, so the
@@ -1835,7 +1852,7 @@ class RunStore:
             agent_version=agent_version,
             input=input,
             parent_run_id=str(eval_run_id),
-            parent_step_id=f"case:{case_id}",
+            parent_step_id=case_step_id(case_id, trial),
             traceparent=traceparent,
         )
 

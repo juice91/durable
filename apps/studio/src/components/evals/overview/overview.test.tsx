@@ -178,6 +178,7 @@ describe("Scorers", () => {
   });
 
   it("shows an error with retry", async () => {
+    responses["/scorers"] = () => json({ items: [] });
     responses["/evals/scorers"] = () => json({ detail: "scorers down" }, 500);
     render(<ScorersPage />);
     expect(await screen.findByRole("alert")).toHaveTextContent("scorers down");

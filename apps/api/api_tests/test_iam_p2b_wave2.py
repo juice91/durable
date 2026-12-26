@@ -110,6 +110,7 @@ def test_deny_all_refuses_every_protected_data_plane_call_and_changes_nothing(wo
         ("get", f"{API}/settings/connections", None), ("get", f"{API}/settings/connections/{UNKNOWN}", None),
         ("post", f"{API}/settings/connections", {"name": "c", "kind": "api_token", "credential_refs": {}}),
         ("delete", f"{API}/settings/connections/{UNKNOWN}", None), ("post", f"{API}/settings/connections/{UNKNOWN}/check", None),
+        ("post", f"{API}/settings/connections/test", {"service": "github", "kind": "api_token"}),
         ("get", f"{API}/tools", None), ("get", f"{API}/tools/clock.now", None),
         ("post", f"{API}/tools/clock.now/runs", {"input": {}}),
         ("get", f"{API}/processors", None), ("post", f"{API}/processors/test", {"processors": [{"type": "pii_redact"}], "text": "x"}),

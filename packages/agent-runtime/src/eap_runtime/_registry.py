@@ -82,6 +82,7 @@ class ToolRegistry:
                 "external_idempotent": external_idempotent,
                 "secret_args": secret_args,
                 "repeatable_when": {},
+                "safe_to_repeat": False,
                 "own_ledger": own_ledger,
             }
         else:
@@ -100,6 +101,7 @@ class ToolRegistry:
                 "external_idempotent": declaration.external_idempotent,
                 "secret_args": declaration.secret_args,
                 "repeatable_when": declaration.repeatable_when,
+                "safe_to_repeat": declaration.safe_to_repeat,
                 "own_ledger": declaration.own_ledger,
             }
         if tool_id in self._tools:

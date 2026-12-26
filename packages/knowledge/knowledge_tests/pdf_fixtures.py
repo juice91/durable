@@ -91,7 +91,7 @@ def build_pdf(
         page[NameObject("/Contents")] = writer._add_object(content)
     parents: dict[str, object] = {}
     for entry_title, page_index, parent in outline:
-        parents[entry_title] = writer.add_outline_item(entry_title, page_index, parent=parents.get(parent))
+        parents[entry_title] = writer.add_outline_item(title=entry_title, page_number=page_index, parent=parents.get(parent))
     if title is not None:
         writer.add_metadata({"/Title": title})
     if encrypt is not None:

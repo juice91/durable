@@ -62,6 +62,9 @@ adapter is built in ([GitHub source](../providers/github.md)); other providers a
 A knowledge base can also index the figures of its PDFs (off by default), so a text query finds a diagram or a plot:
 see [Images in knowledge bases](../knowledge/images.md).
 
+The original of every document is kept in the database. You can move originals to the blob store with a command; see
+[Where document originals live](../knowledge/originals.md), including what to back up then.
+
 ## Change the embedding model
 
 **Reindex** re-embeds the whole knowledge base. Run the dry run first: it estimates tokens and cost.

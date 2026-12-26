@@ -18,6 +18,7 @@ import { ThemeProvider } from "@/components/theme/ThemeProvider";
 import { resetCapabilitiesForTests } from "@/lib/iam";
 import { renderAs, settle, type Routes } from "./roleHarness";
 import type { TestRole } from "./iamFixtures";
+import { openRowMenu } from "./rowMenu";
 
 const NOT_ADMIN: TestRole[] = ["viewer", "editor"];
 const T = "2026-11-14T10:00:00Z";
@@ -34,20 +35,22 @@ afterEach(() => {
 
 describe("Settings → Secrets", () => {
   const routes: Routes = [[/GET .*\/secrets/, [{ name: "slack-token", created_at: T, updated_at: T }]]];
-  it.each(NOT_ADMIN)("offers a %s no Delete, no Access and no add form", async (role) => {
+  it.each(NOT_ADMIN)("offers a %s no Delete, no Access, no Replace value and no Add", async (role) => {
     renderAs(role, <SecretsSection />, routes);
     await screen.findByText("slack-token");
     await settle();
-    expect(button("Delete slack-token")).toBeNull();
-    expect(button("Access to slack-token")).toBeNull();
-    expect(screen.queryByTestId("secrets-form")).toBeNull();
+    // No action of the row's menu is allowed, so there is no menu.
+    expect(button("Actions for slack-token")).toBeNull();
+    expect(button("Add secret")).toBeNull();
     expect(screen.getByTestId("why-not").textContent).toContain(`Your role (${role}) can't create a secret`);
   });
   it("offers an admin all of them", async () => {
     renderAs("admin", <SecretsSection />, routes);
-    expect(await screen.findByRole("button", { name: "Delete slack-token" })).toBeTruthy();
-    expect(await screen.findByRole("button", { name: "Access to slack-token" })).toBeTruthy();
-    expect(await screen.findByTestId("secrets-form")).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Add secret" })).toBeTruthy();
+    await openRowMenu("slack-token");
+    expect(await screen.findByRole("menuitem", { name: "Delete slack-token" })).toBeTruthy();
+    expect(await screen.findByRole("menuitem", { name: "Access to slack-token" })).toBeTruthy();
+    expect(await screen.findByRole("menuitem", { name: "Replace value of slack-token" })).toBeTruthy();
   });
 });
 
@@ -69,18 +72,22 @@ describe("Settings → API keys", () => {
 });
 
 describe("Settings → Connections", () => {
-  const connection = { id: "c1", name: "GitHub", kind: "kb_source", config: { provider: "github" }, base_url: "https://api.github.com", enabled: true, credential_refs: {}, last_status: null, last_error_code: null, last_checked_at: null, created_at: T, updated_at: T };
-  const routes: Routes = [[/GET .*\/settings\/connections/, { items: [connection] }], [/GET .*\/kb-sources\/adapters/, { items: [] }]];
+  const connection = { id: "c1", name: "GitHub", kind: "api_token", service: "github", config: { provider: "github" }, base_url: "https://api.github.com", enabled: true, credential_refs: {}, last_status: null, last_error_code: null, last_checked_at: null, created_at: T, updated_at: T };
+  const routes: Routes = [[/GET .*\/settings\/connections\/services/, { items: [] }], [/GET .*\/settings\/connections/, { items: [connection] }], [/GET .*\/kb-sources\/adapters/, { items: [] }]];
   const names = ["Add connection", "Check GitHub", "Edit GitHub", "Disable GitHub", "Delete GitHub"];
   it.each(NOT_ADMIN)("offers a %s no connection controls", async (role) => {
     renderAs(role, <ConnectionsSection />, routes);
     await screen.findByText("GitHub");
     await settle();
-    names.forEach((name) => expect(button(name), name).toBeNull());
+    // Add connection is a button; the rest live in the row's menu, which is not there at all.
+    expect(button("Add connection")).toBeNull();
+    expect(button("Actions for GitHub")).toBeNull();
   });
   it("offers an admin all of them", async () => {
     renderAs("admin", <ConnectionsSection />, routes);
-    for (const name of names) expect(await screen.findByRole("button", { name })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Add connection" })).toBeTruthy();
+    await openRowMenu("GitHub");
+    for (const name of names.slice(1)) expect(screen.getByRole("menuitem", { name })).toBeTruthy();
   });
 });
 

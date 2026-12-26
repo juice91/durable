@@ -79,7 +79,7 @@ def test_the_declaration_is_a_general_tool_with_the_documented_limits():
     schema = declaration.input_json_schema()
     assert declaration.side_effect and not declaration.external_idempotent
     assert schema["properties"]["method"]["enum"] == ["GET", "POST", "PUT", "PATCH", "DELETE"]
-    assert schema["required"] == ["method", "url"]
+    assert schema["required"] == ["method"]
     assert schema["properties"]["timeout_s"]["default"] == 20
     assert schema["properties"]["max_response_bytes"]["default"] == 65536
     for bad in ({"timeout_s": 0}, {"timeout_s": 31}, {"max_response_bytes": 262145}, {"max_response_bytes": 0},

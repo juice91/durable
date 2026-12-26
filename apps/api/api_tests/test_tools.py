@@ -21,7 +21,7 @@ def test_tool_catalog_defaults_to_all_tools_allowed(client, auth_header, monkeyp
     # The kb source sync tools (kb.source.*, settings.connection.check, workflow.run.*) follow the original three.
     # `http.request` and `workflow.return` come last.
     assert [t["id"] for t in body[3:]] == [
-        "kb.source.get", "settings.connection.check", "kb.source.sync", "workflow.run.wait", "workflow.run.result",
+        "kb.source.get", "settings.connection.check", "kb.source.sync", "kb.originals.move", "workflow.run.wait", "workflow.run.result",
         "http.request", "workflow.return", "feed.parse", "json.query", "workflow.history", "html.extract", "text.check", "atproto.richtext", "clock.sleep",
         "workflows.manage", "ui.suggest_replies", "operations.propose",
     ]

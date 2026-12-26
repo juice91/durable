@@ -56,7 +56,8 @@ def get_app_service(
     engine: EngineDep, audit: AuditStoreDep, http: ProviderHttpDep, access: AccessDep, iam: IamDep
 ) -> AppService:
     return AppService(
-        build_accounts(engine, audit, http), _secret_names(engine), access, account_prefixes=iam.account_subject_prefixes
+        build_accounts(engine, audit, http), _secret_names(engine), access, account_prefixes=iam.account_subject_prefixes,
+        connections_naming=SecretStore(engine, None).connections_naming,
     )
 
 

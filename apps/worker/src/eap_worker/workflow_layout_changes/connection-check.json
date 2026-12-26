@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "check_connection probes a connection whose provider has no adapter and also answers the HTTP status; the same single step, and a recorded result without status reads as before"
+}

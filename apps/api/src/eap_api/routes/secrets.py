@@ -10,8 +10,9 @@
 - GET    /secrets/{name}/usages  {name, unused, incomplete, usages}: what refers to it, as the caller may read it
 - GET    /agents/{id}/secrets-used, /workflows/{id}/secrets-used
                                  {secrets}: what the draft and the latest version use
-- DELETE /secrets/{name}         204; 404 `secret_not_found`; 409 `secret_in_use` {servers: [{server_id, name}]}
-                                 while a managed server refers to it
+- DELETE /secrets/{name}         204; 404 `secret_not_found`; 409 `secret_in_use` {servers: [{server_id, name}],
+                                 triggers, connections: [{connection_id, name}]} while a managed server, a webhook
+                                 trigger or a connection refers to it
 
 Dev principals only (`current_principal`; an API key gets 401). The value is encrypted with the
 platform key (EAP_SECRETS_KEY; 503 when unset) and never leaves the API process otherwise: it is not
@@ -97,6 +98,9 @@ async def delete_secret(name: NameParam, principal: PrincipalDep, service: Secre
     except SecretInUse as exc:
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
-            content={"detail": exc.message, "code": exc.code, "servers": exc.servers, "triggers": exc.triggers},
+            content={
+                "detail": exc.message, "code": exc.code, "servers": exc.servers, "triggers": exc.triggers,
+                "connections": exc.connections,
+            },
         )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

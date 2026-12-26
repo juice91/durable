@@ -22,7 +22,8 @@ Every evaluator has an optional `name` (unique within a suite's evaluators plus 
 `EvalSuiteSnapshot` is what an eval run executes (`runs.input`): the suite's cases and evaluators
 frozen at run creation. `canonical_json()` is the stored text; `suite_hash()` is the sha256 of the
 canonical JSON of the cases and evaluators only, so two runs of the same tests compare as
-`same_suite` regardless of the suite's name or the run's concurrency.
+`same_suite` regardless of the suite's name or the run's concurrency or trials (`trials`, 1..10, is how often each
+case runs; it is left out of the canonical JSON when 1).
 
 No I/O.
 """
@@ -59,6 +60,8 @@ MAX_DURATION_SECONDS = 3600.0
 MAX_EVAL_COST_USD = Decimal("1000")
 DEFAULT_MAX_CONCURRENCY = 4
 MAX_MAX_CONCURRENCY = 8
+MAX_TRIALS = 10
+MAX_EVAL_RESULTS = 1000  # cases x trials of one eval run
 MAX_NAME_CHARS = 100
 MAX_JUDGE_REASON_CHARS = 2000
 
@@ -301,9 +304,16 @@ class EvalSuiteSnapshot(BaseModel):
     evaluators: Tuple[EvaluatorSpec, ...] = Field(default=(), max_length=MAX_SUITE_EVALUATORS)
     cases: Tuple[EvalCaseSnapshot, ...] = Field(min_length=1, max_length=MAX_SUITE_CASES)
     max_concurrency: int = Field(default=DEFAULT_MAX_CONCURRENCY, ge=1, le=MAX_MAX_CONCURRENCY)
+    # Runs of each case; not part of suite_hash(). Left out of canonical_json() when 1, so a worker of
+    # the release before trials still parses the snapshot of a one-trial run (extra="forbid").
+    trials: int = Field(default=1, ge=1, le=MAX_TRIALS)
 
     @model_validator(mode="after")
     def _consistent(self) -> "EvalSuiteSnapshot":
+        if len(self.cases) * self.trials > MAX_EVAL_RESULTS:
+            raise ValueError(
+                f"cases x trials is {len(self.cases) * self.trials}, over the limit of {MAX_EVAL_RESULTS}"
+            )
         _unique_names(self.evaluators, "the suite's evaluators")
         ids: set[UUID] = set()
         names: set[str] = set()
@@ -323,7 +333,10 @@ class EvalSuiteSnapshot(BaseModel):
 
     def canonical_json(self) -> str:
         """The stored snapshot text (`runs.input`): sorted keys, compact."""
-        return _canonical(self.model_dump(mode="json"))
+        data = self.model_dump(mode="json")
+        if self.trials == 1:
+            del data["trials"]
+        return _canonical(data)
 
     def suite_hash(self) -> str:
         """sha256 of the canonical JSON of the cases (in `ordered_cases()` order, so listing order
@@ -383,7 +396,9 @@ __all__ = [
     "MAX_CASE_EVALUATORS",
     "MAX_CASE_INPUT_BYTES",
     "MAX_CASE_METADATA_KEYS",
+    "MAX_EVAL_RESULTS",
     "MAX_MAX_CONCURRENCY",
+    "MAX_TRIALS",
     "MAX_REGEX_PATTERN_CHARS",
     "MAX_RUBRIC_BYTES",
     "MAX_SUITE_CASES",

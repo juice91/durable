@@ -194,7 +194,7 @@ describe("results", () => {
   it("searches cases by name", async () => {
     renderRun();
     await screen.findAllByTestId("eval-result-row");
-    fireEvent.change(screen.getByPlaceholderText("Search cases"), { target: { value: "sec" } });
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search cases" }), { target: { value: "sec" } });
     await waitFor(() => expect(screen.getAllByTestId("eval-result-row")).toHaveLength(1));
   });
 

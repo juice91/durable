@@ -323,7 +323,7 @@ def test_a_stranded_ingest_marks_its_document_failed(worker, tenant, age, knowle
 def test_a_stranded_sync_run_closes_its_sync_row(worker, tenant, age, knowledge):
     kb_id = create_kb(knowledge, tenant)
     connection = ConnectionStore(worker.engine).create(
-        tenant, name="c", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs={}
+        tenant, name="c", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs={}, service="custom"
     )
     source = SourceStore(worker.engine).create(
         tenant, knowledge_base_id=kb_id, connection_id=connection.id, name="s", kind="product_catalog",

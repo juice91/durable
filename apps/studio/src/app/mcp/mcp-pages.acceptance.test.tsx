@@ -373,6 +373,25 @@ describe("MCP detail page", () => {
     expect(within(await screen.findByTestId("mcp-tool-sheet")).getByText("No description.")).toBeInTheDocument();
   });
 
+  it("searches the tools by name and description", async () => {
+    vi.mocked(mcpServers.test).mockResolvedValue(TOOLS);
+    render(<McpServerDetailPage />);
+    await screen.findByRole("heading", { level: 1, name: "docs" });
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    fireEvent.click(within(connection()).getByRole("button", { name: "Test connection" }));
+    await screen.findAllByTestId("mcp-tool");
+    const names = () => screen.queryAllByTestId("mcp-tool").map((row) => row.getAttribute("data-row-id"));
+    const search = screen.getByRole("searchbox", { name: "Search tools" });
+    for (const [query, expected] of [["FETCH", ["fetch_page"]], [" the docs ", ["search"]]] as const) {
+      fireEvent.change(search, { target: { value: query } });
+      await waitFor(() => expect(names()).toEqual(expected));
+    }
+    fireEvent.change(search, { target: { value: "nothing" } });
+    expect(await screen.findByTestId("datalist-no-match")).toHaveTextContent("No tool matches the search.");
+    fireEvent.click(screen.getByRole("button", { name: "Clear search and show all rows" }));
+    await waitFor(() => expect(names()).toHaveLength(2));
+  });
+
   it("lists the agents using it with draft / vN labels and editor links; older versions do not count", async () => {
     render(<McpServerDetailPage />);
     const items = await screen.findAllByTestId("mcp-used-by-agent");

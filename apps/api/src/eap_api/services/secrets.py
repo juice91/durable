@@ -21,6 +21,7 @@ from eap_api.services.mcp_runtime import McpRuntimeService
 from eap_api.services.secret_usages import SecretUsageService
 from eap_run_store.audit import AuditEntry, AuditStore
 from eap_run_store.definition_errors import DefinitionInvalid
+from eap_run_store.kb_sources import ConnectionStore
 from eap_run_store.secrets import SecretStore
 from eap_run_store.webhooks import WebhookStore
 from eap_schemas.secrets import SECRET_VALUE_MAX_CHARS, is_secret_name, normalize_secret_tags
@@ -78,17 +79,26 @@ class SecretTagsPut(BaseModel):
 
 
 class SecretInUse(Conflict):
-    """A managed MCP server or a webhook trigger refers to the secret; `servers` is `[{server_id, name}]` and
-    `triggers` is `[{trigger_id, name}]`."""
+    """A managed MCP server, a webhook trigger or a connection refers to the secret; `servers` is
+    `[{server_id, name}]`, `triggers` is `[{trigger_id, name}]` and `connections` is `[{connection_id, name}]`."""
 
     code = SECRET_IN_USE
 
-    def __init__(self, servers: list[dict[str, Any]], triggers: list[dict[str, Any]] | None = None) -> None:
-        super().__init__(
-            "secret is in use by a managed MCP server" if servers else "secret is in use by a webhook trigger", code=SECRET_IN_USE
-        )
+    def __init__(
+        self, servers: list[dict[str, Any]], triggers: list[dict[str, Any]] | None = None,
+        connections: list[dict[str, Any]] | None = None,
+    ) -> None:
+        if servers:
+            message = "secret is in use by a managed MCP server"
+        elif triggers:
+            message = "secret is in use by a webhook trigger"
+        else:
+            listed = ", ".join(f"connection `{c['name']}`" for c in connections or [])
+            message = f"secret is in use by {listed}; take it out of those connections first"
+        super().__init__(message, code=SECRET_IN_USE)
         self.servers = servers
         self.triggers = triggers or []
+        self.connections = connections or []
 
 
 def sealed_secret_store(engine: Engine) -> SecretStore:
@@ -294,8 +304,13 @@ class SecretService(AccessBound):
         acl.require(self._access, "archive", "secret", name)
         users = managed.servers_using(self._db, tenant_id).get(name, [])
         triggers = self._triggers_of(tenant_id, name)
-        if users or triggers:
-            raise SecretInUse(users, triggers)
+        connections = [
+            {"connection_id": c.id, "name": c.name}
+            for c in ConnectionStore(self._engine).list(tenant_id)
+            if f"secret:{name}" in c.credential_refs.values()
+        ]
+        if users or triggers or connections:
+            raise SecretInUse(users, triggers, connections)
         if SecretStore(self._engine, None).reserved(tenant_id, [name]):
             raise Conflict("secret is the client secret of an OAuth client", code=SECRET_IN_USE)
         if not SecretStore(self._engine, None).delete(tenant_id, name):

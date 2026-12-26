@@ -863,7 +863,7 @@ def test_extractor_modules_name_their_extractor_ids() -> None:
 def test_the_installed_docutils_wheel_ships_no_gpl_code() -> None:
     """The licence check recorded in THIRD_PARTY_NOTICES.md, re-run against the installed wheel."""
     dist = metadata.distribution("docutils")
-    assert dist.version == "0.23"
+    assert dist.version == "0.23.1"
     files = [str(f) for f in dist.files or []]
     assert not [f for f in files if f.endswith(".el") or f.startswith("tools/")]
     package = Path(dist.locate_file("docutils"))
@@ -872,9 +872,9 @@ def test_the_installed_docutils_wheel_ships_no_gpl_code() -> None:
     copying = Path(dist.locate_file(next(f for f in files if f.endswith("COPYING.rst")))).read_text()
     assert "tools/editors/emacs/rst.el" in copying  # the one GPL file, which the wheel leaves out
     notices = (Path(__file__).resolve().parents[3] / "THIRD_PARTY_NOTICES.md").read_text()
-    # The docutils row must include version 0.23 (BSD license, no GPL code in wheel)
+    # The docutils row must include version 0.23.1 (BSD license, no GPL code in wheel)
     # PyYAML row must include version 6.0.3 with MIT license
-    assert "| docutils | 0.23 |" in notices
+    assert "| docutils | 0.23.1 |" in notices
     assert "| PyYAML | 6.0.3 |" in notices and "MIT" in notices
     assert metadata.version("PyYAML") == "6.0.3"
 

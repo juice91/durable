@@ -79,3 +79,14 @@ export function durationBetween(startIso: string | null | undefined, endIso: str
   const ms = new Date(endIso).getTime() - new Date(startIso).getTime();
   return Number.isFinite(ms) && ms >= 0 ? ms : null;
 }
+
+/** A date with its time to the minute, in the viewer's locale: what a list cell shows (`DateTime`). */
+export function formatShortDateTime(iso: string): string {
+  return new Date(iso).toLocaleString(undefined, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+/** An API status value as a badge shows it: "needs_attention" reads "Needs attention". */
+export function statusLabel(value: string): string {
+  const words = value.replace(/_/g, " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}

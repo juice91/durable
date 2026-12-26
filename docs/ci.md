@@ -6,6 +6,7 @@ The test workflows live in `.github/workflows/`:
 | --- | --- | --- |
 | `ci.yml` (**CI**) | pull requests, pushes to main, manual | Hosted runners: `python` (import contracts, DB-free unit tests, script tests), `studio` (lint, tsc), `studio-test` (five vitest shards), `studio-guards` (every pull request), `deploy-checks` (manifests, workflow lint, deploy tests), `site` (the website build and link check). A `changes` job decides which of them apply. |
 | `compose.yml` (**Compose quick start**) | pull requests that touch the quick start, pushes to main that touch what its images carry, nightly, manual | Builds the images, runs `docker compose up` from fresh volumes, creates the admin with the setup code, signs in, starts it again and removes it (`scripts/ci/compose_smoke.py`). Afterwards it removes its images and caps the build cache (`scripts/ci/compose_runner.sh`). |
+| `conformance.yml` (**Conformance**) | pull requests and pushes to main (a pull request runs the suite only when it touches `conformance/`, the API, the worker, the packages, the plug-ins, `pyproject.toml`, `uv.lock` or the workflow itself; main always), manual | The black-box conformance suite ([conformance/README.md](../conformance/README.md)): `conformance/run.sh` brings up a throwaway Postgres container, the API and one worker, runs the YAML cases over HTTP, SSE and a fake MCP server (the crash cases alone, in a second pass), and removes everything. It needs Docker and takes about a minute once the dependencies are installed. Not a required check; the deploy gate does not wait for it. The runner's own tests (`conformance/tests`) need no Docker and run in the `python` job. |
 
 This repository has these as well:
 
@@ -18,6 +19,11 @@ This repository has these as well:
 
 `cla.yml`, `labeler.yml` and `release-public.yml` handle the contributor agreement, release-note labels and
 releases; they run no tests.
+
+**Known advisories.** The dependency scan fails on a HIGH or CRITICAL advisory that has a fixed version. An advisory
+that cannot be fixed yet, for example a package that only a test tool pulls in, may be listed in `osv-scanner.toml` at
+the repository root with an `id`, a `reason` and an expiry (`effectiveUntil`). osv-scanner leaves a listed advisory
+out of its report until that date, then reports it again. Remove the entry when the dependency is upgraded.
 
 **Pull requests from a fork run these checks too**, on GitHub-hosted runners, with a read-only token and no secret.
 `labeler.yml` skips them, so a maintainer sets the release-note label. GitHub may hold the runs of a first-time
@@ -60,6 +66,11 @@ their own. See [What this repository's CI does not run](#what-this-repositorys-c
   `lint` and `tsc` run only when a Studio path changed (the `changes` filter), as before.
   On CI each shard runs vitest with `maxWorkers: 3` (override with `VITEST_MAX_WORKERS`).
   Test and hook timeouts are 15 s everywhere; `findBy`/`waitFor` use 8 s.
+- **Python tests that read Studio** (the `python` job): some Python tests read files under `apps/studio/` as
+  text (Studio's route table, its Next config, the public export scans), so a Studio-only change can break them.
+  `STUDIO_GUARD_TESTS` in `affected.py` lists them; any change under `apps/studio/` runs them without a database.
+  A new Python test that reads Studio goes in that list. One that needs Postgres cannot run there: the test that
+  compares `src/test/fixtures/apiErrors.json` with the API's error messages still runs only when the API changes.
 - **Studio guard tests** (`studio-guards`, every pull request, no path filter): the tests that read the source
   tree (hard-coded colours, accessibility timeouts, layout, route literals, the page list and the like) check files
   they do not import, so `--changed` misses them. `scripts/ci/studio-guards.sh` runs them: the quick files whole,
@@ -78,7 +89,7 @@ First match wins, per changed file:
 | --- | --- |
 | `examples/copilotkit-agui/scripts/` (not `*.md`) | The script tests. |
 | `docs/`, `apps/docs/`, `site/`, `examples/`, `spikes/`, `.planning/`, any `*.md` | No tests. The `site` job builds the website for `docs/` and `site/` changes. |
-| `apps/studio/`, `package.json`, `pnpm-*.yaml`, `.npmrc` | Studio tests only, no Python tests. |
+| `apps/studio/`, `package.json`, `pnpm-*.yaml`, `.npmrc` | Studio tests. A file under `apps/studio/` also selects the Python tests that read Studio as text (below); no other Python tests. |
 | `tests/deploy/`, `deploy/`, `compose.yaml`, `.dockerignore`, other `.github/` files | The deploy checks (their own `deploy-checks` job), no member tests. |
 | root `pyproject.toml`, `uv.lock`, `.github/workflows/ci*.yml`, `scripts/ci/`, any `conftest.py`, the rest of `tests/` | **Everything.** |
 | `packages/db` | Everything: its pytest plugin (`eap_db.testing`) loads in every session. |

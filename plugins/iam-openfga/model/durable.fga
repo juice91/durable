@@ -113,6 +113,13 @@ type secret
     define can_grant_use: admin from tenant
     define can_use_as_agent: granted_to
 
+# A connection (Settings -> Connections). No tenant link and no people: who may grant one is the tenant's
+# `can_manage_connections`, and only agents and workflows are granted one.
+type connection
+  relations
+    define granted_to: [agent, workflow]
+    define can_use_as_agent: granted_to
+
 type schedule
   relations
     define tenant: [tenant]

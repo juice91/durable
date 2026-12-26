@@ -213,7 +213,8 @@ describe("the input fields of an operation card", () => {
       fireEvent.change(screen.getByLabelText("Document"), { target: { files: [file] } });
       await screen.findByText(/Ready: notes\.txt/);
       expect(uploadCardFile).toHaveBeenCalledWith(file);
-      expect(approve()).toBeEnabled();
+      // "Ready" is drawn by the field; the card learns of it in an effect and enables Approve one render later.
+      await waitFor(() => expect(approve()).toBeEnabled());
       fireEvent.click(approve());
       await waitFor(() => expect(decideToolApproval).toHaveBeenCalledWith("run-1", "call-1", "approve", "", HASH, { file: "att-1" }));
     });

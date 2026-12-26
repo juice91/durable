@@ -268,6 +268,8 @@ export function EditorTab({ agentId }: { agentId: string }) {
         </p>
       ) : null}
       {compareRestore.notice ? <PublishWarnings warnings={compareRestore.warnings} /> : null}
+      {/* What the API says about the draft as saved; a publish's own warnings already hold it. */}
+      {lastPublishResult?.type !== "success" && !compareRestore.notice ? <PublishWarnings title="Draft warnings" warnings={publishWarningsOf(agent)} /> : null}
     </>
   );
 

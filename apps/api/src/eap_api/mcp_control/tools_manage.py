@@ -37,10 +37,11 @@ def _model(cls: Any, **fields: Any) -> Any:
 
 
 async def _with_publish_refusals(ctx: Any, agent: dict[str, Any]) -> dict[str, Any]:
-    """The saved agent, with `warnings` when publishing its draft would be refused."""
+    """The saved agent, with `warnings` when publishing its draft would be refused or it names a secret badly."""
     from eap_api.services.agents import AgentService
 
     warnings = await call_service(ctx, AgentService, lambda s: s.draft_refusals(ctx.tenant_id, agent["id"]))
+    warnings += [w["message"] for w in agent.get("warnings", ())]
     return {**agent, "warnings": warnings} if warnings else agent
 
 
@@ -490,8 +491,10 @@ def register_tools(tool: Any) -> None:
 
     @tool("settings.connection.create", manage=True)
     async def connection_create(name: str, config: dict[str, Any], credential_refs: dict[str, str] | None = None,
-                                base_url: str | None = None, kind: str | None = None, enabled: bool = True) -> dict[str, Any]:
-        """Register a connection to an external provider (`config.provider` names the adapter). Credentials are
+                                base_url: str | None = None, kind: str | None = None, enabled: bool = True,
+                                service: str | None = None) -> dict[str, Any]:
+        """Register a connection to an outside service. `service` names it (a shipped service, a source provider or
+        `custom`); without it `config.provider` does. Credentials are
         `secret:<name>` references to secrets stored through Studio; a value is refused, and no tool stores
         or reads a secret."""
         from eap_api.service_deps.connections import build_connection_service
@@ -500,7 +503,7 @@ def register_tools(tool: Any) -> None:
         guard_json(config, "config", max_bytes=64 * 1024, max_depth=6)
         payload: dict[str, Any] = {"name": name, "config": config, "credential_refs": credential_refs or {},
                                    "enabled": enabled}
-        for key, value in (("kind", kind), ("base_url", base_url)):
+        for key, value in (("kind", kind), ("base_url", base_url), ("service", service)):
             if value is not None:
                 payload[key] = value
         return await call_service(

@@ -72,7 +72,7 @@ from eap_run_store.evals import (  # noqa: F401 - the limits and the dumper are 
     dump_evaluators,
 )
 from eap_schemas import AgentSpec
-from eap_schemas.evals import EvalSuiteInvalid, EvalSuiteSnapshot
+from eap_schemas.evals import MAX_TRIALS, EvalSuiteInvalid, EvalSuiteSnapshot
 from eap_schemas.models_policy import ModelNotAllowed, ModelPolicy
 from eap_schemas.run_options import RunOptions
 from eap_schemas.tools import TOOL_DECLARATIONS
@@ -233,7 +233,7 @@ def _check_case_payloads(target: RunTarget, snapshot: EvalSuiteSnapshot) -> None
 
 
 def _same_agent_request(run: dict[str, Any], agent_id: uuid.UUID, suite_id: uuid.UUID, version: Any,
-                        max_concurrency: int) -> bool:
+                        max_concurrency: int, trials: int) -> bool:
     """Whether a retry (same run_id) asks for the eval run as recorded."""
     if run.get("kind") != "eval" or run.get("agent_id") != str(agent_id):
         return False
@@ -244,11 +244,11 @@ def _same_agent_request(run: dict[str, Any], agent_id: uuid.UUID, suite_id: uuid
             return False
     elif run.get("draft_spec") is not None or (version is not None and run.get("agent_version") != version):
         return False
-    return _recorded_concurrency(run) == max_concurrency
+    return _recorded_concurrency(run) == max_concurrency and _recorded_trials(run) == trials
 
 
 def _same_workflow_request(run: dict[str, Any], workflow_id: uuid.UUID, suite_id: uuid.UUID, version: Any,
-                           max_concurrency: int) -> bool:
+                           max_concurrency: int, trials: int) -> bool:
     """Whether a retry (same run_id) asks for the workflow eval run as recorded."""
     if run.get("kind") != "eval" or run.get("workflow_id") != str(workflow_id):
         return False
@@ -256,7 +256,7 @@ def _same_workflow_request(run: dict[str, Any], workflow_id: uuid.UUID, suite_id
         return False
     if version is not None and run.get("workflow_version") != version:
         return False
-    return _recorded_concurrency(run) == max_concurrency
+    return _recorded_concurrency(run) == max_concurrency and _recorded_trials(run) == trials
 
 
 def _recorded_concurrency(run: dict[str, Any]) -> Any:
@@ -266,18 +266,32 @@ def _recorded_concurrency(run: dict[str, Any]) -> Any:
         return object()  # never equal to a requested value
 
 
+def _recorded_trials(run: dict[str, Any]) -> Any:
+    """The trials the run was started with: a snapshot without the field is one trial."""
+    try:
+        return json.loads(run["input"]).get("trials", 1)
+    except (TypeError, ValueError, AttributeError):
+        return object()
+
+
 def _result_cursor(result: Any) -> str:
-    raw = json.dumps({"p": result.position, "c": result.case_id}, separators=(",", ":"))
+    # `t` only after a later trial: the cursor of a one-trial run is what it was before trials.
+    key = {"p": result.position, "c": result.case_id, **({"t": result.trial} if result.trial else {})}
+    raw = json.dumps(key, separators=(",", ":"))
     return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
 
 
-def _decode_result_cursor(token: str) -> tuple[int, str]:
+def _decode_result_cursor(token: str) -> tuple[int, str, int]:
     try:
         data = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
-        position, case_id = data["p"], data["c"]
-        if set(data) != {"p", "c"} or not isinstance(position, int) or isinstance(position, bool) or position < 0:
+        position, case_id, trial = data["p"], data["c"], data.get("t", 0)
+        if (
+            set(data) not in ({"p", "c"}, {"p", "c", "t"})
+            or not isinstance(position, int) or isinstance(position, bool) or position < 0
+            or not isinstance(trial, int) or isinstance(trial, bool) or not 0 <= trial < MAX_TRIALS
+        ):
             raise ValueError
-        return position, str(uuid.UUID(case_id))
+        return position, str(uuid.UUID(case_id)), trial
     except (ValueError, TypeError, KeyError, AttributeError, binascii.Error):
         raise InvalidInput(INVALID_CURSOR) from None
 
@@ -627,7 +641,7 @@ class EvalService(AccessBound):
 
     def start_agent_eval_run(
         self, tenant_id: str, agent_id: uuid.UUID, *, run_id: uuid.UUID, suite_id: uuid.UUID, version: Any,
-        max_concurrency: int, trace_id: str | None, traceparent: str | None,
+        max_concurrency: int, trials: int = 1, trace_id: str | None, traceparent: str | None,
     ) -> StartedEvalRun:
         """Record an eval run of the suite against the agent's target (a published version, null: the
         latest, or the draft) and hand it to the worker. Idempotent by `run_id`: a retry of the same
@@ -644,7 +658,9 @@ class EvalService(AccessBound):
             if target.is_draft:
                 require_workflow_tool_run(self._access, target.spec_dict)
             with _store_refusals():
-                snapshot = self.store.snapshot(tenant_id, suite_id, agent_id=agent_id, max_concurrency=max_concurrency)
+                snapshot = self.store.snapshot(
+                    tenant_id, suite_id, agent_id=agent_id, max_concurrency=max_concurrency, trials=trials
+                )
             _check_judge_models(snapshot)
             _check_case_payloads(target, snapshot)
             try:
@@ -658,7 +674,7 @@ class EvalService(AccessBound):
             run = self.run_store.get_run(tenant_id, new_id)
             if run is None:  # pragma: no cover - the row was just written
                 raise NotFound("Run not found")
-        if not created and not _same_agent_request(run, agent_id, suite_id, version, max_concurrency):
+        if not created and not _same_agent_request(run, agent_id, suite_id, version, max_concurrency, trials):
             raise Conflict(RUN_ID_OTHER_REQUEST)
         spec = stored_target(self.db, run).spec  # the recorded target: its draft snapshot or its version
         run = self._launch(tenant_id, run, created)
@@ -666,7 +682,7 @@ class EvalService(AccessBound):
 
     def start_workflow_eval_run(
         self, tenant_id: str, workflow_id: uuid.UUID, *, run_id: uuid.UUID, suite_id: uuid.UUID, version: Any,
-        max_concurrency: int, trace_id: str | None, traceparent: str | None,
+        max_concurrency: int, trials: int = 1, trace_id: str | None, traceparent: str | None,
     ) -> StartedEvalRun:
         """As the agent's, against a published workflow version; `version: "draft"` is InvalidInput."""
         if version == DRAFT:
@@ -678,7 +694,7 @@ class EvalService(AccessBound):
             target = resolve_workflow_target(self.db, tenant_id, workflow.id, version)
             with _store_refusals():
                 snapshot = self.store.snapshot(
-                    tenant_id, suite_id, workflow_id=workflow_id, max_concurrency=max_concurrency
+                    tenant_id, suite_id, workflow_id=workflow_id, max_concurrency=max_concurrency, trials=trials
                 )
             _check_judge_models(snapshot)
             _check_case_payloads(target, snapshot)
@@ -692,7 +708,7 @@ class EvalService(AccessBound):
             run = self.run_store.get_run(tenant_id, new_id)
             if run is None:  # pragma: no cover - the row was just written
                 raise NotFound("Run not found")
-        if not created and not _same_workflow_request(run, workflow_id, suite_id, version, max_concurrency):
+        if not created and not _same_workflow_request(run, workflow_id, suite_id, version, max_concurrency, trials):
             raise Conflict(RUN_ID_OTHER_REQUEST)
         run = self._launch(tenant_id, run, created)
         return StartedEvalRun(run, created, [])

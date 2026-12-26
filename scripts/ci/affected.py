@@ -15,12 +15,14 @@ with the reason for each.
 Rules, first match wins:
   * docs/, apps/docs/, site/, examples/, spikes/, .planning/, any *.md -> nothing to test
     (the website in site/ and docs/ has its own CI job, `site`)
-  * apps/studio/ and the pnpm files                                    -> Studio only, no Python tests
+  * apps/studio/ and the pnpm files                                    -> Studio; no member's tests
   * tests/deploy/, deploy/, compose.yaml, .dockerignore, other .github/ files        -> the deploy checks only
   * root pyproject.toml, uv.lock, .github/workflows/ci*.yml, scripts/ci/, any conftest.py,
     the rest of tests/ (tests/deploy is deploy-only), packages/db (its pytest plugin runs in every session), and any path no
     rule knows (config/, infrastructure/, scripts/, ...)                -> everything
   * a path inside a workspace member                                   -> that member and its dependents
+
+Any file under apps/studio/ also selects STUDIO_GUARD_TESTS, the Python tests that read Studio as text.
 
 tests/scripts (the tests of the developer and import scripts) belongs to no member. It is selected by
 a full run, by a change to a member its tests import and by a change to the example script it runs.
@@ -49,6 +51,23 @@ NOTHING_PREFIXES = ("docs/", "apps/docs/", "site/", "examples/", "spikes/", ".pl
 STUDIO_FILES = {"package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc"}
 STUDIO_PREFIXES = ("apps/studio/",)
 DEPLOY_PREFIXES = ("tests/deploy/", "deploy/")
+# Python tests that read files under apps/studio/ as text, so a Studio-only change can break them. They need no
+# database and run in CI's python job (its `studio_guards` suite). A new Python test that reads Studio goes here.
+# `file::test` picks single tests out of a file that otherwise needs Postgres. Not here, because it needs Postgres:
+# test_followups_acceptance.py::test_studio_fixture_holds_the_apis_current_error_messages.
+_LP16 = "apps/api/api_tests/test_workflow_loops_lp16_acceptance.py"
+STUDIO_GUARD_TESTS = (
+    "apps/api/api_tests/test_studio_links.py",
+    f"{_LP16}::test_the_removed_gate_names_are_gone_from_the_code",
+    f"{_LP16}::test_every_field_name_the_guide_mentions_exists_in_the_schema",
+    f"{_LP16}::test_guide_env_variables_exist_in_the_code",
+    "packages/shared-schemas/tests/test_kb_source_tools_schema.py",
+    "tests/deploy/test_cors.py",
+    "tests/deploy/test_export_snapshot.py",
+    "tests/deploy/test_manifests.py",
+    "tests/deploy/test_namespace.py",
+    "tests/deploy/test_signing_key_never_in_repo.py",
+)
 DEPLOY_FILES = {".dockerignore", "compose.yaml"}
 EVERYTHING_FILES = {"pyproject.toml", "uv.lock"}
 EVERYTHING_PREFIXES = ("scripts/ci/", "tests/")
@@ -197,7 +216,7 @@ def classify(path: str, members: dict[str, Member]) -> tuple[str, str | None, st
     if path.startswith(NOTHING_PREFIXES) or path.endswith(".md"):
         return "nothing", None, "docs, examples or notes: no tests"
     if path.startswith(STUDIO_PREFIXES) or path in STUDIO_FILES:
-        return "studio", None, "Studio: no Python tests"
+        return "studio", None, "Studio: only the Python tests that read it (STUDIO_GUARD_TESTS)"
     if path.startswith(DEPLOY_PREFIXES) or path in DEPLOY_FILES:
         return "deploy", None, "deployment files: the deploy checks"
     if path.startswith(".github/") and not re.fullmatch(r"\.github/workflows/ci[^/]*\.yml", path):
@@ -220,6 +239,11 @@ def classify(path: str, members: dict[str, Member]) -> tuple[str, str | None, st
                 return "everything", None, f"{member.name} (its pytest plugin loads in every session)"
             return "member", member.name, f"in {member.path}"
     return "everything", None, "path no rule knows: running everything to be safe"
+
+
+def studio_guard_tests(root: Path) -> list[str]:
+    """STUDIO_GUARD_TESTS whose file is in this tree (the public export leaves some out)."""
+    return [t for t in STUDIO_GUARD_TESTS if (root / t.partition("::")[0]).is_file()]
 
 
 def select(
@@ -266,13 +290,16 @@ def select(
     script_tests = script_tests or result.full or any(m in result.members for m in SCRIPT_TEST_MEMBERS)
     if script_tests and (root / SCRIPT_TESTS).is_dir():
         candidates.append(SCRIPT_TESTS)
+    # Guard files stay out of `candidates`: a single file there would select a whole suite directory that holds it.
+    guards = studio_guard_tests(root) if any(p.startswith(STUDIO_PREFIXES) for p in result.changed_files) else []
     if restrict_to is None:
-        result.test_paths = candidates
+        covered = tuple(c + "/" for c in candidates)
+        result.test_paths = candidates + [g for g in guards if not g.startswith(covered)]
     else:
         owned = [
             p
             for p in restrict_to
-            if any(p == c or p.startswith(c + "/") or c.startswith(p + "/") for c in candidates)
+            if p in guards or any(p == c or p.startswith(c + "/") or c.startswith(p + "/") for c in candidates)
         ]
         result.test_paths = owned
     return result
@@ -333,8 +360,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--full", action="store_true", help="force a full run")
     parser.add_argument("--format", choices=("json", "table", "github"), default="json")
     parser.add_argument("--summary", help="append the human table to this file (for $GITHUB_STEP_SUMMARY)")
+    parser.add_argument("--studio-guards", action="store_true", help="print the Studio guard tests in this tree and exit")
     args = parser.parse_args(argv)
     root = Path(args.root)
+    if args.studio_guards:
+        print(" ".join(studio_guard_tests(root)))
+        return 0
     try:
         if args.files_from:
             text = sys.stdin.read() if args.files_from == "-" else Path(args.files_from).read_text()

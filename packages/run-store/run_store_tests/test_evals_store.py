@@ -363,11 +363,13 @@ def test_aggregates_arithmetic(engine, store, tenant):
     _record(store, tenant, run_id, c[3], "error", duration=401)
     agg = store.aggregates(tenant, run_id)
     assert agg == {
-        "cases": 4, "passed": 2, "failed": 1, "errors": 1, "pass_rate": 0.5,
+        "cases": 4, "trials": 1, "passed": 2, "failed": 1, "errors": 1, "pass_rate": 0.5,
+        "pass_rate_interval": [0.150036, 0.849964], "flaky_cases": 0,
         "scores_avg": {"judge": 0.75}, "duration_ms_p50": 251, "cost_usd": "0.8750000000",
     }
     assert aggregate_results([]) == {
-        "cases": 0, "passed": 0, "failed": 0, "errors": 0, "pass_rate": None, "scores_avg": {},
+        "cases": 0, "trials": 1, "passed": 0, "failed": 0, "errors": 0, "pass_rate": None,
+        "pass_rate_interval": None, "flaky_cases": 0, "scores_avg": {},
         "duration_ms_p50": None, "cost_usd": "0.0000000000",
     }
 
