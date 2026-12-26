@@ -123,6 +123,9 @@ for the second key.
 | `g` then `l` | Go to Logs |
 | `g` then `,` | Go to Settings |
 | `]` | Agent page: show or hide the Config panel |
+
+Lists share one search box ("Search by …" names the fields it matches). Where a page shows more than one list, `/` focuses
+one of them: the workflow exports on External access, the score list on Scorers, your API keys under Settings, Profile.
 | `{` | Agent page, Chat tab: show or hide the conversations pane |
 
 On macOS only `⌘K` opens the palette (`Ctrl+K` keeps its text-field meaning). The g-keys come from

@@ -1,0 +1,39 @@
+# Today's Python build on a throwaway stack that conformance/run.sh brings up.
+# Dollar-brace names are replaced from the environment when the file is read (run.sh exports them).
+name: python-dev
+base_url: "http://127.0.0.1:${CONF_API_PORT}/api/v1"
+auth:
+  header: Authorization
+  value: "Bearer dev:{tenant}:alice"   # {tenant} is the case's fresh tenant; the API runs with EAP_AUTH_MODE=dev
+# How the build is told to allow the fake MCP server's host (the runner sets it to 127.0.0.1).
+fake_server_allow_env: EAP_MCP_DEV_ALLOW_HOSTS
+# worker: the API stays up and only the worker is restarted. all: both are restarted. none: crash cases are skipped.
+restartable: worker
+env:
+  EAP_AUTH_MODE: dev
+  EAP_ALLOWED_MODELS: "test:*"
+  EAP_EXECUTOR_ID: conformance-1
+  EAP_MCP_DEV_ALLOW_HOSTS: 127.0.0.1
+  EAP_MCP_TIMEOUT_SECONDS: "20"
+  NO_PROXY: "127.0.0.1,localhost"
+  no_proxy: "127.0.0.1,localhost"
+  # The key that seals MCP header values (the fake server's case header); run.sh generates a fresh one per run.
+  EAP_SECRETS_KEY: "${CONF_SECRETS_KEY}"
+  EAP_DATABASE_URL: "${CONF_DATABASE_URL}"
+  EAP_DBOS_URL: "${CONF_DBOS_URL}"
+  DBOS_SYSTEM_DATABASE_URL: "${CONF_DBOS_URL}"
+  EAP_DBOS_SYSTEM_SCHEMA: dbos
+  EAP_APP_VERSION: conformance
+  EAP_MODEL_PRICES_FILE: "${CONF_REPO}/config/model-prices.test.json"
+  EAP_QUEUE_POLL_SECONDS: "0.2"
+  EAP_APPROVAL_POLL_SECONDS: "1"
+api:
+  command: [uv, run, --no-sync, uvicorn, "eap_api.app:create_app", --factory, --host, 127.0.0.1, --port, "${CONF_API_PORT}"]
+  ready_http: "http://127.0.0.1:${CONF_API_PORT}/healthz"
+  cwd: "${CONF_REPO}"
+  env_unset: [OTEL_EXPORTER_OTLP_ENDPOINT, LITELLM_API_KEY, EAP_LITELLM_API_KEY, EAP_LITELLM_BASE_URL, OPENAI_BASE_URL, ANTHROPIC_API_KEY, EAP_LOKI_URL]
+worker:
+  command: [uv, run, --no-sync, python, -m, eap_worker]
+  ready_line: EAP_WORKER_READY
+  cwd: "${CONF_REPO}"
+  env_unset: [OTEL_EXPORTER_OTLP_ENDPOINT, LITELLM_API_KEY, EAP_LITELLM_API_KEY, EAP_LITELLM_BASE_URL, OPENAI_BASE_URL, ANTHROPIC_API_KEY, EAP_LOKI_URL]

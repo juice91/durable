@@ -35,6 +35,7 @@ from eap_schemas.system_context import (
     SECRETS_CAP,
     CapabilityLine,
     ContextLayers,
+    DesignKb,
     FailureLine,
     Policies,
     PrincipalSummary,
@@ -69,6 +70,7 @@ class TenantReads:
     connections: Callable[[str], dict[str, Any]]  # {items: [{id, name, ...}]}
     secret_names: Callable[[str], list[str]]
     failures: Callable[[str], dict[str, Any]]  # {items: [{name, error, finished_at, ...}]}, newest first
+    design_kb: Callable[[str], dict[str, Any] | None] | None = None  # the design knowledge base and its source's last sync
 
 
 def snapshot_body(entries: Sequence[CapabilityEntry]) -> dict[str, Any]:
@@ -175,8 +177,18 @@ class SystemContextService:
             if degraded:
                 parts.append("probes degraded: " + ", ".join(sorted(degraded)))
             runtime = "; ".join(parts)
+        design_kb = None
+        if self._reads.design_kb is not None:
+            try:  # a failed read says "none": the Architect's search tool reports its own state
+                found = await asyncio.to_thread(self._reads.design_kb, viewer.tenant_id)
+            except Exception as exc:  # noqa: BLE001
+                log_failure(log, "design knowledge base not read", exc, code="design_kb_not_read", tenant_id=viewer.tenant_id)
+                found = None
+            if found is not None:
+                design_kb = DesignKb(commit=found.get("commit"), synced_at=found.get("synced_at"))
         return Policies(
             approvals=tuple(sorted(ALWAYS_GATED_TOOL_IDS)), permissions="all", recent_failures=failures, runtime=runtime,
+            design_kb=design_kb,
         )
 
     # --------------------------------------------------------------------------------------------- compose

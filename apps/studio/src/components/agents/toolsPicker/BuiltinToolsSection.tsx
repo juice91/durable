@@ -23,8 +23,10 @@ export interface BuiltinItem extends PickerItem {
 export function builtinItems(tools: readonly ToolDefinition[] | null, selected: readonly string[]): BuiltinItem[] {
   if (tools === null) return [];
   const known = new Set(tools.map((tool) => tool.id));
+  // A tool only a workflow step can call is not offered to an agent; one the spec already lists stays, to be removed.
+  const offered = tools.filter((tool) => !tool.workflow_step_only || selected.includes(tool.id));
   return [
-    ...tools.map((tool) => ({
+    ...offered.map((tool) => ({
       key: tool.id,
       name: `${tool.title} (${tool.id})`,
       summary: tool.summary || firstSentence(tool.description),

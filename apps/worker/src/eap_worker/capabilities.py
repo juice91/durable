@@ -835,6 +835,13 @@ class SpecCapability(AbstractCapability[Any]):
 
     async def prepare_tools(self, ctx: RunContext[Any], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         spec = getattr(ctx.deps, "spec", None)
+        if connections := getattr(spec, "connections", None):  # their names are in the spec: nothing is read
+            note = f"Connections you may use: {', '.join(connections)}."
+            tool_defs = [
+                replace(td, description=f"{td.description or ''} {note}".strip())
+                if td.name == HTTP_REQUEST_TOOL_NAME else td
+                for td in tool_defs
+            ]
         if getattr(spec, "approvals", None) is None:
             return tool_defs
         gated = approval_required_tool_names(spec)

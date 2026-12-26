@@ -1,0 +1,35 @@
+id: nfr-2-mcp-step-crash-after-call
+title: A workflow MCP call that changes something is not sent again after a crash between the call and its record
+requirements: [NFR-2]
+asserts:
+  NFR-2: "When a call that changes something may have been sent and its answer is lost (an MCP tool that changes something), the run ends in `needs_attention` too and the call is not sent again."
+setup:
+  - mcp_server: {name: orders}
+  - agent:
+      name: echo
+      publish: true
+      spec:
+        name: Echo
+        model: {provider: test, name: echo}
+  - workflow:
+      name: ticket
+      publish: true
+      spec:
+        name: Ticket
+        input_schema: {type: object}
+        start: act
+        steps:
+          - {id: act, type: mcp_tool, server: orders, tool: create_ticket, input: {title: printer on fire}, next: done}
+          - {id: done, type: agent, agent_id: "{echo.id}", input: {prompt: done}}
+steps:
+  - arm_crash: {point: after_mcp_tool_call, event_key: "step:act:call"}
+  - start_run: {workflow: ticket, input: {}, as: run}
+  - await_crash: {within: 120}
+  - wait: {run: run, status: [needs_attention]}
+expect:
+  run: {run: run, status: needs_attention}
+  events:
+    run: run
+    story: [run_started, step_started:act, step_failed:act, run_failed]
+  fake_calls: {create_ticket: 1}
+invariants: [event_integrity, ends_once, sse_replay]

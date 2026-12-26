@@ -61,6 +61,7 @@ def case_json(case: Any) -> dict[str, Any]:
 def result_json(result: Any) -> dict[str, Any]:
     return {
         "case_id": result.case_id,
+        "trial": result.trial,
         "case_name": result.case_name,
         "position": result.position,
         "child_run_id": result.child_run_id,
@@ -104,6 +105,7 @@ def agent_run_started_json(started: StartedEvalRun) -> dict[str, Any]:
         "suite_hash": run["eval_suite_hash"],
         "cases": len(snapshot_meta.get("cases") or ()),
         "max_concurrency": snapshot_meta.get("max_concurrency"),
+        "trials": snapshot_meta.get("trials", 1),
         "trace_id": run["trace_id"],
         "warnings": started.warnings,
     }
@@ -126,6 +128,7 @@ def workflow_run_started_json(started: StartedEvalRun) -> dict[str, Any]:
         "suite_hash": run["eval_suite_hash"],
         "cases": len(snapshot_meta.get("cases") or ()),
         "max_concurrency": snapshot_meta.get("max_concurrency"),
+        "trials": snapshot_meta.get("trials", 1),
         "trace_id": run["trace_id"],
         "warnings": [],
     }

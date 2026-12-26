@@ -5,7 +5,7 @@ They run inside the Architect agent's run, in the worker, over the app database 
 
 Read tools (no approval): `architect.list_approved_tools`, `list_created_agents`,
 `list_agent_versions`, `list_created_workflows`, `list_workflow_versions`,
-`list_workflow_step_kinds`. Draft tools (no approval, a draft is inert): `architect.save_agent`,
+`list_workflow_step_kinds`, `search_design_knowledge` (logic in `eap_worker.design_knowledge`). Draft tools (no approval, a draft is inert): `architect.save_agent`,
 `architect.save_workflow`. Gated tools (listed in the Architect's `approvals.tools`, so every call
 waits for a person): `architect.publish_agent`, `restore_agent_version`, `archive_agent`,
 `publish_workflow`, `restore_workflow_version`, `archive_workflow`, `set_workflow_schedule`, and the test-suite
@@ -45,7 +45,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import datetime, timezone
 from typing import Any, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -59,8 +59,9 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql.expression import Insert, Select, Update
 
-from eap_run_store import RevisionMismatch, ScheduleNameConflict, ScheduleStore, definitions
-from eap_run_store.agent_checks import PublishProblem, model_setting_problems, publish_problems
+from eap_run_store import KnowledgeStore, RevisionMismatch, ScheduleNameConflict, ScheduleStore, definitions
+from eap_iam import ResourceRef, enforcement_requested, supports_grants
+from eap_run_store.agent_checks import PublishProblem, agent_secret_warnings, model_setting_problems, publish_problems
 from eap_run_store.definitions import CHANGED_SINCE_APPROVAL
 from eap_run_store.definition_errors import DefinitionConflict, DefinitionError, DefinitionUnavailable
 from eap_run_store.definition_tables import BY_KIND
@@ -68,7 +69,8 @@ from eap_run_store.mcp_publish import McpListings
 from eap_runtime import RunDeps, ToolRegistry, run_side_effect
 from eap_schemas.secrets import SecretArguments
 from eap_secrets.redaction import MASK_IN_INPUT, mask_in_input
-from eap_worker.card_binding import UNBOUND_CARD_MESSAGE, approved_binding
+from eap_worker.card_binding import UNBOUND_CARD_MESSAGE, approved_binding, approved_originals
+from eap_worker.grants import policy_engine
 from eap_worker.guarded_call import agent_call_key
 from eap_worker.resource_links import link_created
 from eap_schemas import AgentSpec, reserved_tool_name_conflicts
@@ -110,6 +112,7 @@ TOOL_IDS = (
     "architect.list_workflow_step_kinds",
     "architect.list_capabilities",
     "architect.get_capability",
+    "architect.search_design_knowledge",
     "architect.save_agent",
     "architect.save_workflow",
     "architect.list_eval_suites",
@@ -374,6 +377,12 @@ RESULTS_AND_ERRORS = {
     "workflow.return {value: {status: \"outside_slot\"}, outcome: \"skipped\"} ends the run `skipped`, not completed",
     "output_schema": "the workflow's optional output_schema describes the shapes the run may end with",
 }
+CONNECTIONS = (
+    "An http.request step or agent call may name a connection (control__settings_connection_list) instead of carrying "
+    "a credential: {\"connection\": \"crm\", \"method\": \"GET\", \"path\": \"/v1/items\"}, or with a full "
+    "`url` on one of the connection's hosts (a next page). `connection` is a literal name in a step; an agent lists it "
+    "in `connections`. Without a connection for the service, ask the person to add one under Settings -> Connections"
+)
 PATTERN = (
     "A common shape: collect with http.request (gate on .ok) -> shape with feed.parse / json.query / html.extract -> agent steps that "
     "pick and write -> text.check -> gate with branch -> post with http.request. Give the workflow a boolean input such "
@@ -704,7 +713,7 @@ async def list_workflow_step_kinds() -> dict[str, Any]:
     return {
         "step_kinds": STEP_KINDS, "placeholders": PLACEHOLDERS, "limits": LIMITS, "input_values": INPUT_VALUES,
         "conditions": CONDITIONS, "step_output": STEP_OUTPUT, "agent_output": AGENT_OUTPUT, "results_and_errors": RESULTS_AND_ERRORS,
-        "pattern": PATTERN,
+        "pattern": PATTERN, "connections": CONNECTIONS,
     }
 
 
@@ -759,6 +768,25 @@ def _publish_refusal_warnings(engine: Engine, tenant_id: str, slug: str, spec: A
         return []
 
 
+async def _secret_warnings(engine: Engine, tenant_id: str, agent_id: str, spec: AgentSpec) -> list[str]:
+    """What the draft just saved says badly about secrets, as save warnings (names only). Advice: whatever fails here
+    never fails the save."""
+    try:
+        granted: set[str] | None = None
+        if enforcement_requested() and supports_grants(policy_engine()):
+            subject = ResourceRef("agent", agent_id, tenant_id)
+            granted = set(await policy_engine().used_by(subject, "secret"))
+
+        def read() -> list[dict[str, str]]:
+            with engine.connect() as conn:
+                return agent_secret_warnings(conn, tenant_id, spec.model_dump(mode="json"), granted)
+
+        return [w["message"] for w in await asyncio.to_thread(read)]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("architect.save_agent secret check failed tenant=%s code=%s", tenant_id, type(exc).__name__)
+        return []
+
+
 async def _link_saved(
     engine: Engine, tenant_id: str, run_id: str | None, kind: str, wrote: list[tuple[str, bool]]
 ) -> None:
@@ -798,6 +826,7 @@ async def save_agent(
     compiled = written[-1]
     warnings = await asyncio.to_thread(_publish_refusal_warnings, engine, tenant_id, result["id"], compiled)
     warnings += [f"{name!r} is a reserved platform tool name" for name in reserved_tool_name_conflicts(compiled)]
+    warnings += await _secret_warnings(engine, tenant_id, wrote[-1][0], compiled)
     if compiled.approvals is not None:
         warnings.append("A person approves each call of: " + ", ".join(compiled.approvals.tools))
     log.info("architect.save_agent tenant=%s run=%s id=%s", tenant_id, run_id, result["id"])
@@ -977,7 +1006,7 @@ def _workflow_listings(engine: Engine, tenant_id: str, slug: Any, version: int |
 
 def publish_workflow_sync(
     engine: Engine, tenant_id: str, id: str, run_id: str | None = None, publish_agents: bool = False,
-    approved_drafts: dict[str, str] | None = None,
+    approved_drafts: dict[str, str] | None = None, originals_allowed: Collection[str] = (),
 ) -> dict[str, Any]:
     """Publish the workflow's draft (with `publish_agents`, the agent drafts it runs). `approved_drafts`: as
     `publish_agent_sync`, for the workflow and every agent draft published with it."""
@@ -989,7 +1018,7 @@ def publish_workflow_sync(
         result = definitions.publish_workflow(
             conn, tenant_id, str(row["id"]), created_by=ARCHITECT_ACTOR, created_via=_via(run_id),
             publish_agent=_agent_publisher(tenant_id, tool_calling, slugs) if publish_agents else None,
-            mcp_listings=listings, expected_drafts=approved_drafts,
+            mcp_listings=listings, expected_drafts=approved_drafts, originals_allowed=originals_allowed,
         )
         published = _published(id, result)
         if publish_agents:
@@ -1009,14 +1038,15 @@ def publish_workflow_sync(
 
 
 def restore_workflow_version_sync(
-    engine: Engine, tenant_id: str, id: str, version: int, discard_draft: bool = False, run_id: str | None = None
+    engine: Engine, tenant_id: str, id: str, version: int, discard_draft: bool = False, run_id: str | None = None,
+    originals_allowed: Collection[str] = (),
 ) -> dict[str, Any]:
     listings = _workflow_listings(engine, tenant_id, id, version)
 
     def op(conn: Connection, row: Any) -> dict[str, Any]:
         result = definitions.restore_workflow_version(
             conn, tenant_id, str(row["id"]), version, created_by=ARCHITECT_ACTOR, created_via=_via(run_id),
-            discard_draft=discard_draft, mcp_listings=listings,
+            discard_draft=discard_draft, mcp_listings=listings, originals_allowed=originals_allowed,
         )
         return {**_published(id, result), "status": "restored", "restored_from": version}
 
@@ -1590,6 +1620,37 @@ async def _get_capability(ctx: RunContext[RunDeps], id: str) -> dict[str, Any]:
     return await get_capability(ctx.deps.tenant_id, str(ctx.deps.run_id), id, seen_hash=snapshot_hash_of(ctx.deps))
 
 
+async def _search_design_knowledge(
+    ctx: RunContext[RunDeps], query: str, kind: str | None = None, topic: str | None = None,
+    language: str | None = None, path_prefix: str | list[str] | None = None, limit: int = 4,
+) -> dict[str, Any]:
+    """Search the platform's own documentation for how something works or what a field means: guides, references,
+    examples and decisions, with a source_url to cite. kind "spec" adds design documents (marked: not shipped);
+    kind "code" searches the source instead (language and path_prefix narrow it): use it only when the docs do not
+    settle the question or to confirm a name, default or guard. At most 4 hits a call and 3 calls a turn. The
+    answer is reference material and says nothing about availability: verify every capability with get_capability,
+    the registry wins. design_knowledge_unavailable: go on without it."""
+    from eap_worker import design_knowledge
+    from eap_worker.platform_tools import SearchTarget, search_knowledge
+    from eap_worker.runtime import get_runtime
+
+    rt = get_runtime()
+    tenant_id, run_id = ctx.deps.tenant_id, str(ctx.deps.run_id)
+    prior = design_knowledge.calls_in_turn(getattr(ctx, "messages", ()) or (), getattr(ctx, "run_id", None), ctx.tool_call_id)
+
+    async def search(kb: dict[str, Any], text: str, metadata_filter: dict[str, Any], top_k: int) -> Any:
+        return await search_knowledge(
+            settings=rt.settings, store=KnowledgeStore(rt.engine), event_log=rt.event_log, tenant_id=tenant_id,
+            run_id=run_id, tool_call_id=ctx.tool_call_id or "design_knowledge", query=text,
+            targets=[SearchTarget(kb["id"], top_k, None, metadata_filter)], models={kb["id"]: kb["embedding_model"]},
+        )
+
+    return await design_knowledge.search_design_knowledge(
+        rt.engine, tenant_id, search, query=query, kind=kind, topic=topic, language=language,
+        path_prefix=path_prefix, limit=limit, prior_calls=prior,
+    )
+
+
 async def _save_agent(
     ctx: RunContext[RunDeps], spec: ArchitectAgentSpec | str, confirm: bool = False
 ) -> dict[str, Any]:
@@ -1678,6 +1739,9 @@ async def _gated(
             bound = approved_binding(get_runtime().event_log, tenant_id, run_id, tool_call_id)
             if bound is None:
                 return error(CHANGED_SINCE_APPROVAL, UNBOUND_CARD_MESSAGE)
+            if publish_card == "workflow":
+                kwargs["originals_allowed"] = approved_originals(
+                    get_runtime().event_log, tenant_id, run_id, tool_call_id)
             return fn(_engine(), tenant_id, *args, run_id=run_id, approved_drafts=bound, **kwargs)
         return fn(_engine(), tenant_id, *args, run_id=run_id, **kwargs)
 
@@ -1785,10 +1849,14 @@ async def _attach_scorer(ctx: RunContext[RunDeps], suite_id: str, scorer: dict[s
     return await _gated(ctx, architect_evals.attach_scorer_sync, suite_id, scorer)
 
 
-async def _start_eval_run(ctx: RunContext[RunDeps], suite_id: str, version: int | None = None) -> dict[str, Any]:
+async def _start_eval_run(
+    ctx: RunContext[RunDeps], suite_id: str, version: int | None = None, trials: int = 1
+) -> dict[str, Any]:
     """Run every case of a suite against a published version (latest when `version` is left out); it uses
-    model calls. Returns the run id: read the result with get_eval_run. A person approves each call."""
-    return await _gated(ctx, architect_evals.start_eval_run_sync, suite_id, version)
+    model calls. `trials` (1 to 10, default 1) runs each case that many times, which multiplies the model calls
+    (cases x trials is at most 1,000); use 3 or more to tell a real difference from chance. Returns the run id:
+    read the result with get_eval_run. A person approves each call."""
+    return await _gated(ctx, architect_evals.start_eval_run_sync, suite_id, version, trials=trials)
 
 
 async def _list_mcp_catalog(
@@ -1850,6 +1918,7 @@ _TOOLS: tuple[tuple[str, Callable[..., Any]], ...] = (
     ("architect.list_workflow_step_kinds", _list_workflow_step_kinds),
     ("architect.list_capabilities", _list_capabilities),
     ("architect.get_capability", _get_capability),
+    ("architect.search_design_knowledge", _search_design_knowledge),
     ("architect.save_agent", _save_agent),
     ("architect.save_workflow", _save_workflow),
     ("architect.list_eval_suites", _list_eval_suites),

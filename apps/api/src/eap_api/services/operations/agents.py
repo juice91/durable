@@ -29,7 +29,7 @@ MISSING_BINDING = "missing_binding"
 
 # Tools that give a Bot more reach over the platform: a card cannot hand them out (decision P2: tier 3 comes later).
 REACH_TOOLS = frozenset({"operations.propose", "workflows.manage"})
-VIEWER_GRANT_KEYS = ("can_approve", "message")
+VIEWER_GRANT_KEYS = ("can_approve", "message", "warnings")  # warnings: the card has them in `warnings`
 
 
 def _capped(names: list[str]) -> tuple[str, ...]:

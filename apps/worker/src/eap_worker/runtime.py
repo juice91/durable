@@ -229,6 +229,11 @@ def configure_runtime(settings: WorkerSettings) -> WorkerRuntime:
         return _runtime
 
 
+def configured_runtime() -> WorkerRuntime | None:
+    """The runtime when one is configured, without building one."""
+    return _runtime
+
+
 def get_runtime() -> WorkerRuntime:
     if _runtime is None:
         return configure_runtime(WorkerSettings.from_env())

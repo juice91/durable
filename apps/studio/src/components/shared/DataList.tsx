@@ -35,6 +35,7 @@ export interface DataListColumn<Row> {
 }
 
 export interface DataListEmpty {
+  testId?: string;
   title: string;
   description?: React.ReactNode;
   action?: React.ReactNode;
@@ -58,6 +59,10 @@ export interface DataListProps<Row> {
    * headings, in heading order, keeping the sort within it.
    */
   getRowGroup?: (row: Row) => readonly string[];
+  /** `data-*` attributes of a row. */
+  getRowProps?: (row: Row) => Record<`data-${string}`, string>;
+  /** A full-width line under a row (an inline editor, an opened history); null draws none. */
+  renderRowDetail?: (row: Row) => React.ReactNode;
   /** Extra classes for a row (a highlight, say). */
   getRowClassName?: (row: Row) => string | undefined;
   /** The row whose Sheet is open, highlighted. */
@@ -97,10 +102,13 @@ export interface DataListProps<Row> {
   /** The state ladder: loading → error → empty → no match → rows. */
   loading?: boolean;
   error?: string | null;
+  errorTestId?: string;
   onRetry?: () => void;
   empty?: DataListEmpty;
   /** Text when a search matches nothing. */
   noMatchText?: string;
+  /** `rows` were already narrowed by the toolbar's filters: none left is a no-match, not an empty list. */
+  filtered?: boolean;
 
   density?: "default" | "compact";
   className?: string;
@@ -166,28 +174,32 @@ export interface DataListSearchHandle {
   clear: () => void;
 }
 
-interface DataListSearchProps {
+export interface ListSearchProps {
   placeholder: string;
   label: string;
-  initialQuery: string;
-  shortcut: boolean;
+  initialQuery?: string;
+  /** Pressing `/` outside a field focuses the box. Default true; one box per page. */
+  shortcut?: boolean;
   /** The debounced query; called only when it changes. */
   onQueryChange: (query: string) => void;
   /** ArrowDown in the box: move to the first row. */
-  onArrowDown: () => void;
+  onArrowDown?: () => void;
+  /** Default `DATALIST_SEARCH_DEBOUNCE_MS`. */
+  debounceMs?: number;
+  autoFocus?: boolean;
 }
 
 /**
- * The search box. It owns the raw text, so typing re-renders only this component; the list hears
+ * The one list search box. It owns the raw text, so typing re-renders only this component; the list hears
  * about the query once it has been stable for 300 ms. `/` focuses it, unless typing in a field, a
  * modifier is held or an overlay is open.
  */
-const DataListSearch = React.memo(
-  React.forwardRef<DataListSearchHandle, DataListSearchProps>(function DataListSearch({ placeholder, label, initialQuery, shortcut, onQueryChange, onArrowDown }, ref) {
+export const ListSearch = React.memo(
+  React.forwardRef<DataListSearchHandle, ListSearchProps>(function ListSearch({ placeholder, label, initialQuery = "", shortcut = true, onQueryChange, onArrowDown, debounceMs = DATALIST_SEARCH_DEBOUNCE_MS, autoFocus = false }, ref) {
     const id = useId();
     const inputRef = useRef<HTMLInputElement>(null);
     const [query, setQuery] = useState(initialQuery);
-    const debounced = useDebouncedValue(query, DATALIST_SEARCH_DEBOUNCE_MS);
+    const debounced = useDebouncedValue(query, debounceMs);
     const reported = useRef(initialQuery);
     const onQueryChangeRef = useRef(onQueryChange);
     onQueryChangeRef.current = onQueryChange;
@@ -229,11 +241,12 @@ const DataListSearch = React.memo(
           id={id}
           type="search"
           data-list-search=""
+          autoFocus={autoFocus}
           value={query}
           placeholder={placeholder}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "ArrowDown") {
+            if (event.key === "ArrowDown" && onArrowDown) {
               event.preventDefault();
               onArrowDown();
             } else if (event.key === "Escape" && query) {
@@ -279,6 +292,8 @@ export function DataList<Row>({
   getRowLabel,
   getRowTestId,
   getRowGroup,
+  getRowProps,
+  renderRowDetail,
   getRowClassName,
   selectedRowId = null,
   onVisibleRowIdsChange,
@@ -296,9 +311,11 @@ export function DataList<Row>({
   manualSort = false,
   loading = false,
   error = null,
+  errorTestId = "datalist-error",
   onRetry,
   empty,
   noMatchText = "No matching results.",
+  filtered = false,
   density = "default",
   className,
   testId,
@@ -423,7 +440,8 @@ export function DataList<Row>({
   let state: "loading" | "error" | "empty" | "no-match" | "rows";
   if (loading && rows.length === 0) state = "loading";
   else if (error) state = "error";
-  else if (rows.length === 0 && !trimmedQuery) state = "empty";
+  // With no box to clear (a list that hides it at zero rows) a query still typed cannot make it a no-match.
+  else if (rows.length === 0 && !filtered && (!trimmedQuery || (filterRow && !hasSearch))) state = "empty";
   else if (visibleRows.length === 0) state = "no-match";
   else state = "rows";
 
@@ -456,27 +474,28 @@ export function DataList<Row>({
       {showSearch || toolbar ? (
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {showSearch && searchPlaceholder !== undefined ? (
-            <DataListSearch
+            <ListSearch
               ref={searchRef}
               placeholder={searchPlaceholder}
               label={searchLabel ?? searchPlaceholder}
-              initialQuery={initialQuery}
+              // The box can be unmounted while the list is empty: it comes back with the query still applied.
+              initialQuery={debouncedQuery}
               shortcut={searchShortcut}
               onQueryChange={handleQueryChange}
               onArrowDown={focusFirstRow}
             />
           ) : null}
-          {toolbar ? <div className="flex shrink-0 flex-wrap items-center gap-2">{toolbar}</div> : null}
+          {toolbar ? <div className="flex max-w-full shrink-0 flex-wrap items-center gap-2">{toolbar}</div> : null}
         </div>
       ) : null}
 
       {state === "error" ? (
-        <div role="alert" data-testid="datalist-error" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-body text-destructive-text">
+        <div role="alert" data-testid={errorTestId} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-body text-destructive-text">
           <span className="min-w-0">{error}</span>
           {onRetry ? <Button size="sm" onClick={onRetry}>Retry</Button> : null}
         </div>
       ) : state === "empty" ? (
-        <div data-testid="datalist-empty" className="rounded-lg border border-border bg-surface">
+        <div data-testid={empty?.testId ?? "datalist-empty"} className="rounded-lg border border-border bg-surface">
           <EmptyState compact title={empty?.title ?? "Nothing here yet"} description={empty?.description} action={empty?.action} />
         </div>
       ) : (
@@ -555,6 +574,7 @@ export function DataList<Row>({
                   const headings = getRowGroup ? newHeadings(getRowGroup(row), at > 0 ? getRowGroup(visibleRows[at - 1]) : []) : [];
                   const id = getRowId(row);
                   const selected = selectedRowId !== null && selectedRowId === id;
+                  const detail = renderRowDetail?.(row);
                   return (
                     <React.Fragment key={id}>
                       {headings.map((heading) => (
@@ -571,6 +591,7 @@ export function DataList<Row>({
                       <tr
                         data-row-id={id}
                         data-testid={getRowTestId?.(row)}
+                        {...getRowProps?.(row)}
                         data-selected={selected || undefined}
                         aria-current={selected ? "true" : undefined}
                         onClick={rowClickable ? onRowClick : undefined}
@@ -591,6 +612,11 @@ export function DataList<Row>({
                           );
                         })}
                       </tr>
+                      {detail ? (
+                        <tr className="border-b border-border last:border-b-0">
+                          <td colSpan={columns.length} className="min-w-0 px-3 py-2 text-foreground">{detail}</td>
+                        </tr>
+                      ) : null}
                     </React.Fragment>
                   );
                 })

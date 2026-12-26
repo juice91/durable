@@ -59,11 +59,13 @@ export interface SecretInfo {
 
 const NAME_INVALID = "Secret names use lowercase letters, digits and dashes, starting with a letter.";
 const NOT_FOUND = "That secret no longer exists.";
+const NAME_TAKEN = "secret_name_taken";
 const TAG_INVALID = "Tags are a word or key:value in lowercase letters, digits, '_', '.' or '-': at most 64 characters each, 16 per secret.";
 
 async function errorFor(response: Response): Promise<ApiError> {
   let code = "";
   let servers: SecretUser[] = [];
+  let connections: string[] = [];
   try {
     const data = await response.json();
     const refused = await refusedMessage(response.status, data);
@@ -72,8 +74,14 @@ async function errorFor(response: Response): Promise<ApiError> {
     code = typeof data?.code === "string" ? data.code : typeof detail === "string" ? detail : String(detail?.code ?? "");
     const listed = detail?.servers ?? data?.servers;
     if (Array.isArray(listed)) servers = listed.filter((item: unknown): item is SecretUser => typeof (item as SecretUser)?.name === "string");
+    const held: unknown = detail?.connections ?? data?.connections;
+    if (Array.isArray(held)) connections = held.map((item) => (item as { name?: unknown })?.name).filter((name): name is string => typeof name === "string");
   } catch {
     // Not JSON: fall through to the status.
+  }
+  if (code === NAME_TAKEN) return Object.assign(new ApiError(response.status, "A secret with that name already exists."), { apiCode: code });
+  if (connections.length) {
+    return new ApiError(response.status, `Still used by connection ${connections.join(", ")}. Take it out of those connections first.`);
   }
   if (code === "secret_in_use" || response.status === 409) {
     const names = servers.map((server) => server.name).join(", ");
@@ -99,10 +107,18 @@ export async function listSecrets({ usages = false }: { usages?: boolean } = {})
   return (await call(usages ? "?usages=true" : "")).json();
 }
 
-/** Create or replace a secret's value. Returns the ids of managed servers restarted to pick it up. */
-export async function putSecret(name: string, value: string, tags?: string[]): Promise<{ restarted: string[] }> {
+/** `putSecret` with `createOnly` found the name in use: nothing was written. */
+export function isNameTaken(reason: unknown): boolean {
+  return reason instanceof ApiError && reason.apiCode === NAME_TAKEN;
+}
+
+/**
+ * Create or replace a secret's value, or with `createOnly` only create it. Returns the ids of managed
+ * servers restarted to pick it up.
+ */
+export async function putSecret(name: string, value: string, tags?: string[], { createOnly = false }: { createOnly?: boolean } = {}): Promise<{ restarted: string[] }> {
   // Tags left out are kept by the server.
-  const body = JSON.stringify(tags?.length ? { value, tags } : { value });
+  const body = JSON.stringify({ value, ...(tags?.length ? { tags } : {}), ...(createOnly ? { create_only: true } : {}) });
   const response = await call(`/${encodeURIComponent(name)}`, { method: "PUT", body });
   if (response.status === 204) return { restarted: [] };
   try {

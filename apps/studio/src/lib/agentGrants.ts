@@ -4,7 +4,7 @@
 import { apiErrorFromResponse, apiHeaders, BASE_URL } from "./api";
 
 export type GrantSubjectKind = "agent" | "workflow";
-export type GrantResourceKind = "mcp_server" | "secret" | "memory_store";
+export type GrantResourceKind = "mcp_server" | "secret" | "connection" | "memory_store";
 /** A memory store grant's mode; `write` includes reading. */
 export type GrantAccess = "read" | "write";
 
@@ -14,7 +14,7 @@ export interface UseGrant {
   kind: GrantResourceKind;
   id: string;
   name: string;
-  /** The names of the credentials an MCP server carries (headers, env); never a value. Empty for a secret. */
+  /** The names of the credentials an MCP server carries (headers, env); never a value. Empty for a secret or a connection. */
   credentials: string[];
   /** A memory store only. */
   access?: GrantAccess;
@@ -27,6 +27,8 @@ export interface UseGrant {
 export interface AccessOptions {
   mcp_servers: { id: string; name: string }[];
   secrets: string[];
+  /** The connections' names; left out while there is none. */
+  connections?: string[];
   /** The live memory stores' names (agents only; left out while there is none). */
   memory_stores?: string[];
 }
@@ -46,11 +48,13 @@ export interface AccessStatus {
 
 /** What publishing would newly grant (the publish card's line). */
 export interface PublishGrants {
-  newly_uses: { mcp_servers: string[]; secrets: string[]; memory_stores?: { name: string; mode: "read" | "read_write" }[] };
+  newly_uses: { mcp_servers: string[]; secrets: string[]; connections?: string[]; memory_stores?: { name: string; mode: "read" | "read_write" }[] };
   can_approve: boolean;
   dynamic?: boolean;
   /** "This version newly uses MCP server `x`, secret `y`. Approving grants them."; null when nothing is new. */
   message: string | null;
+  /** Advice about the agent's secrets (names only); left out when there is none. */
+  warnings?: { code: string; path: string; message: string }[];
 }
 
 const base = (kind: GrantSubjectKind, id: string) => `${BASE_URL}/api/v1/${kind === "agent" ? "agents" : "workflows"}/${encodeURIComponent(id)}`;
@@ -89,6 +93,7 @@ export function addable(status: AccessStatus): { kind: GrantResourceKind; name: 
   return [
     ...status.options.mcp_servers.filter((s) => !has("mcp_server", s.name)).map((s) => ({ kind: "mcp_server" as const, name: s.name, label: `MCP server · ${s.name}` })),
     ...status.options.secrets.filter((n) => !has("secret", n)).map((n) => ({ kind: "secret" as const, name: n, label: `Secret · ${n}` })),
+    ...(status.options.connections ?? []).filter((n) => !has("connection", n)).map((n) => ({ kind: "connection" as const, name: n, label: `Connection · ${n}` })),
     ...(status.options.memory_stores ?? [])
       .filter((n) => !has("memory_store", n))
       .flatMap((n) => (["read", "write"] as const).map((access) => ({ kind: "memory_store" as const, name: n, access, label: `Memory store · ${n} (${GRANT_ACCESS_LABEL[access].toLowerCase()})` }))),

@@ -18,6 +18,7 @@ from eap_api.services.processors import ProcessorService
 from eap_api.services.request_context import RequestContextService
 from eap_api.services.tools import ToolService
 from eap_run_store import MemoryStore, ModelProbeStore, RunStore
+from eap_run_store.kb_sources import ConnectionStore
 
 
 def build_conversation_service(
@@ -59,8 +60,10 @@ def get_tool_catalog(access: AccessDep) -> ToolService:
 ToolCatalogDep = Annotated[ToolService, Depends(get_tool_catalog)]
 
 
-def get_tool_run_service(stores: StoresDep, launcher: RunLauncherDep, access: AccessDep) -> ToolService:
-    return ToolService(stores[0], launcher, access)
+def get_tool_run_service(
+    stores: StoresDep, launcher: RunLauncherDep, access: AccessDep, engine: EngineDep
+) -> ToolService:
+    return ToolService(stores[0], launcher, access, ConnectionStore(engine))
 
 
 ToolRunServiceDep = Annotated[ToolService, Depends(get_tool_run_service)]

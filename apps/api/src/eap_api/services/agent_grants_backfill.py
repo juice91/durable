@@ -16,6 +16,7 @@ from typing import Any
 
 from eap_iam import ResourceRef, UseGrant
 from eap_run_store import AuditEntry, AuditStore
+from eap_run_store.secrets import SecretStore
 from eap_schemas.permissions import ImpliedReport, implied_permissions
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
@@ -77,6 +78,8 @@ async def build_report(db: Engine, authz: AuthzService, tenant_id: str) -> dict[
                 versions.setdefault((kind, str(row.owner)), []).append(row)
         servers = {r.name: str(r.id) for r in conn.execute(_SERVERS, params)}
         secrets = {r.name for r in conn.execute(_SECRETS, params)}
+    reserved = SecretStore(db, None).reserved(tenant_id, secrets)  # an OAuth client's: granted to nothing
+    secrets -= reserved
     agent_names = {str(a.id): a.name for a in agents}
 
     items: list[dict[str, Any]] = []
@@ -96,7 +99,8 @@ async def build_report(db: Engine, authz: AuthzService, tenant_id: str) -> dict[
                 exists = name in servers if resource_kind == "mcp_server" else name in secrets
                 (used_servers if resource_kind == "mcp_server" else used_secrets).add(name)
                 if not exists:
-                    dangling.append({"kind": resource_kind, "name": name, "versions": vs})
+                    dangling.append({"kind": resource_kind, "name": name, "versions": vs,
+                                     **({"reserved": True} if resource_kind == "secret" and name in reserved else {})})
                     continue
                 resource_id = servers[name] if resource_kind == "mcp_server" else name
                 grants.append({
@@ -188,7 +192,7 @@ def render_table(report: dict[str, Any], *, applied: dict[str, Any] | None = Non
                 what = "MCP server" if d["kind"] == "mcp_server" else "secret"
                 out.append(f"      draft     {what:<10} {d['name']}  (only in the latest draft: granted when an admin publishes it)")
             for d in i["dangling"]:
-                out.append(f"      DANGLING  {d['kind']:<10} {d['name']}  (not registered: reported, not granted)")
+                out.append(f"      DANGLING  {d['kind']:<10} {d['name']}  ({'reserved for an OAuth client' if d.get('reserved') else 'not registered'}: reported, not granted)")
             for a in i["agents"]:
                 out.append(f"      agent step -> {a['name'] or a['id']} (the agent's own grants apply)")
             if not i["grants"] and not i["draft_only"] and not i["dangling"]:

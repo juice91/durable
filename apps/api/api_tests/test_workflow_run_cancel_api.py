@@ -191,7 +191,7 @@ def test_kb_source_sync_run_can_be_cancelled_like_a_workflow_run(api, fake):  # 
     engine = app.state.database_engine
     kb = KnowledgeStore(engine).create_knowledge_base(tenant, name="kbs", embedding_model="openai:m", dimensions=768)
     conn = ConnectionStore(engine).create(
-        tenant, name="c", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs={}
+        tenant, name="c", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs={}, service="custom"
     )
     source = SourceStore(engine).create(
         tenant, knowledge_base_id=kb["id"], connection_id=conn.id, kind="product_catalog", provider="fake", name="s"

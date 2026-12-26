@@ -77,6 +77,7 @@ def resolve_pointer(doc: Any, pointer: str) -> Any:
 
 # Examples that are not loop examples and have their own acceptance tests.
 OTHER_EXAMPLES = {
+    "kb-originals-move.json",  # kb.originals.move (worker_tests/test_kb_originals_example.py)
     "kb-source-sync.json",  # KB Source Synchronization (test_kb_source_workflow_acceptance.py)
     "bluesky-post.json",  # Bluesky post (test_bluesky_post_workflow_acceptance.py)
     "best-effort-fetch.json",  # on_error: continue (test_best_effort_fetch_example_loads)

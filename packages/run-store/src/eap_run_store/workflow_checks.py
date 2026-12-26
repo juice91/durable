@@ -20,13 +20,20 @@ from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
-from eap_run_store.agent_checks import WARNING_COST_CAP_UNPRICED, cost_cap_zero_reason, draft_hash
+from eap_run_store.agent_checks import (
+    WARNING_COST_CAP_UNPRICED,
+    connection_warning,
+    cost_cap_zero_reason,
+    draft_hash,
+)
 from eap_run_store.mcp_publish import server_problems
 from eap_run_store.sub_workflows import max_depth, sub_workflow_problems
 from eap_schemas import AgentSpec
 from eap_schemas import settings as platform_settings
+from eap_schemas.http_request import HTTP_REQUEST_TOOL_ID
 from eap_schemas.models_policy import ModelPolicy
-from eap_schemas.tools import TOOL_DECLARATIONS, UNSAFE_TOOL_IDS, unavailable_tool_ids, unavailable_tool_message
+from eap_run_store.knowledge import KnowledgeStore
+from eap_schemas.tools import KB_ORIGINALS_MOVE_TOOL_ID, TOOL_DECLARATIONS, UNSAFE_TOOL_IDS, unavailable_tool_ids, unavailable_tool_message
 from eap_schemas.workflow_scope import LOOP_ERROR_MESSAGES
 from eap_schemas.workflows import (
     LOOP_STEP_TYPES,
@@ -274,6 +281,61 @@ def _open_item(step: ToolStep) -> str:
     return f"step '{step.id}': open item (todo):{about}; replace the step before publishing"
 
 
+def _target_problem(step: ToolStep) -> str | None:
+    """What is wrong with what an `http.request` step says to call. Checked here: a model validator is skipped for
+    an input that holds a `$ref`. The tool answers `connection_target_invalid` for the same at run time."""
+    connection, url, path = (step.input.get(key) for key in ("connection", "url", "path"))
+    if connection is None:
+        if path is not None:
+            return "`path` needs a connection; give a `url`"
+        return None if url is not None else "give a `url` or a `connection`"
+    if not isinstance(connection, str):
+        return "`connection` must be a literal name, not a `$ref` or a `$template`"
+    if (url is None) == (path is None):
+        return "with a connection give exactly one of path and url"
+    return None
+
+
+def connection_warnings(conn: Connection, spec: WorkflowSpec, tenant_id: str) -> list[dict[str, str]]:
+    """One warning per `http.request` step (at every depth) whose connection is missing or cannot be used."""
+    warnings: list[dict[str, str]] = []
+    for where, _, step in _walk_with_paths(spec.steps):
+        if not isinstance(step, ToolStep) or step.tool_id != HTTP_REQUEST_TOOL_ID:
+            continue
+        name = step.input.get("connection")
+        if isinstance(name, str) and (found := connection_warning(conn, tenant_id, name)):
+            code, message = found
+            warnings.append({"code": code, "path": where, "message": f"step '{step.id}': {message}"})
+    return warnings
+
+
+def originals_targets(spec: WorkflowSpec | dict[str, Any] | None) -> list[str]:
+    """The knowledge bases whose originals the spec's `kb.originals.move` steps name (at every depth): what a
+    publisher needs rights on. A spec that is not a valid workflow names none (it cannot be published)."""
+    if isinstance(spec, dict):
+        try:
+            spec = WorkflowSpec.model_validate(spec)
+        except ValidationError:
+            return []
+    if spec is None:
+        return []
+    named = (step.input.get("knowledge_base_id") for _, step in walk_steps(spec.steps)
+             if isinstance(step, ToolStep) and step.tool_id == KB_ORIGINALS_MOVE_TOOL_ID)
+    return sorted({kb for kb in named if isinstance(kb, str)})
+
+
+def _originals_problem(conn: Connection, tenant_id: str, step: ToolStep) -> str | None:
+    """A `kb.originals.move` step names its knowledge base literally, so publishing can check rights on it."""
+    named = step.input.get("knowledge_base_id")
+    if named is None:
+        return None  # tool_input_problems says it is required
+    if not isinstance(named, str):
+        return "`knowledge_base_id` must be a literal id, not a `$ref` or a `$template`"
+    if not KnowledgeStore(conn.engine).get_knowledge_bases(tenant_id, [named]):
+        return f"knowledge base '{named}' does not exist"
+    return None
+
+
 def reference_problems(
     conn: Connection, spec: WorkflowSpec, tenant_id: str, *, lock: bool = False, workflow_id: str | None = None
 ) -> list[str]:
@@ -319,6 +381,10 @@ def reference_problems(
             ).first() is None:
                 problems.append(f"step '{step.id}': agent '{agent_id}' has no published version {step.version}")
         elif isinstance(step, ToolStep):
+            if step.tool_id == HTTP_REQUEST_TOOL_ID and (wrong := _target_problem(step)):
+                problems.append(f"step '{step.id}': {wrong}")
+            if step.tool_id == KB_ORIGINALS_MOVE_TOOL_ID and (wrong := _originals_problem(conn, tenant_id, step)):
+                problems.append(f"step '{step.id}': {wrong}")
             if step.tool_id == TODO_TOOL_ID:
                 problems.append(_open_item(step))
             elif step.tool_id not in TOOL_DECLARATIONS:
@@ -789,11 +855,11 @@ _ATPROTO_PUT_RECORD = "/xrpc/com.atproto.repo.putRecord"
 
 
 def _calls_xrpc(step: Step, method_path: str) -> bool:
-    """Whether `step` is an HTTP tool step whose `url` (a literal or a `$template`) ends in `method_path`. A URL that
-    is a `$ref` is only known at run time and matches nothing."""
+    """Whether `step` is an HTTP tool step whose `url` or `path` (a literal or a `$template`) ends in `method_path`.
+    One that is a `$ref` is only known at run time and matches nothing."""
     if not isinstance(step, ToolStep) or step.tool_id not in _HTTP_TOOL_IDS:
         return False
-    url = step.input.get("url")
+    url = step.input.get("url", step.input.get("path"))
     if is_template(url):
         url = url[TEMPLATE_KEY]
     if not isinstance(url, str):

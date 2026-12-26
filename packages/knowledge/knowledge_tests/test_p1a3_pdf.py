@@ -304,14 +304,14 @@ def test_sandbox_test_hook_env():
 
 def test_pypdf_is_the_pinned_bsd_licensed_wheel():
     dist = metadata.distribution("pypdf")
-    assert dist.version == "6.21.4"
+    assert dist.version == "7.2.0"
     assert dist.metadata["License-Expression"] == "BSD-3-Clause"
     licence = [f for f in dist.files or () if "licenses/" in str(f)]
     assert [Path(str(f)).name for f in licence] == ["LICENSE"]
     assert "Redistribution and use in source and binary forms" in licence[0].read_text()
     for f in dist.files or ():
         name = str(f)
-        assert name.startswith(("pypdf/", "pypdf-6.21.4.dist-info/")), name
+        assert name.startswith(("pypdf/", "pypdf-7.2.0.dist-info/")), name
         if name.endswith(".py"):
             text = Path(f.locate()).read_text(errors="replace")
             assert "GNU General Public" not in text and "GNU Affero" not in text, name

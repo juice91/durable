@@ -66,6 +66,7 @@ NOT_OPTIONS: dict[str, str] = {
     "actor_roles": "starting person's roles: RunActor, a child copies its parent's",
     "started_by_key": "starting API key: RunActor, a child copies its parent's",
     "grant_set": "what the run may use: computed once at its start (ensure_grant_set), never copied from a parent",
+    "secret_names": "secrets the run tree has used: written by the guarded tool call, kept on the root run",
 }
 
 

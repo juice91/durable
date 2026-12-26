@@ -29,6 +29,19 @@ class FakeSecretStore:
         return set(names) & {"kept"}
 
 
+class FakeConnections:
+    def __init__(self, rows=()) -> None:
+        self.rows = list(rows)
+
+    def list(self, tenant_id):
+        return self.rows
+
+
+@pytest.fixture(autouse=True)
+def no_connections(monkeypatch):
+    monkeypatch.setattr(secrets_module, "ConnectionStore", lambda engine: FakeConnections())
+
+
 class FakeRuntime:
     def __init__(self) -> None:
         self.restarted: list[str] = []
@@ -130,3 +143,14 @@ def test_delete_refuses_a_secret_the_platform_reserves(monkeypatch):
         svc.delete("t", "kept")
     assert raised.value.code == "secret_in_use"
 
+
+
+def test_delete_refuses_a_secret_a_connection_names(monkeypatch):
+    monkeypatch.setattr(managed, "servers_using", lambda db, tenant: {})
+    rows = [SimpleNamespace(id="c1", name="crm", credential_refs={"token": "secret:token"})]
+    monkeypatch.setattr(secrets_module, "ConnectionStore", lambda engine: FakeConnections(rows))
+    svc, _ = service()
+    with pytest.raises(SecretInUse) as raised:
+        svc.delete("t", "token")
+    assert raised.value.connections == [{"connection_id": "c1", "name": "crm"}]
+    assert str(raised.value) == "secret is in use by connection `crm`; take it out of those connections first"

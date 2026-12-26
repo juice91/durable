@@ -69,6 +69,8 @@ These workflows run on a pull request:
 - `crash-tests.yml`: the crash tests in `tests/recovery`, when the change touches the Python code, the migrations or
   those tests. The two upgrade tests are skipped here.
 - `compose.yml`: the Compose quick start, when the change touches it.
+- `conformance.yml`: the black-box conformance cases in `conformance/` against a throwaway stack, when the change
+  touches the API, the Worker, the packages, the plug-ins or the suite.
 - `security.yml` and `codeql.yml`: secret, dependency, code and container scans.
 
 No workflow here runs the other suites that need Postgres (API, run store, Worker, and some package and plug-in

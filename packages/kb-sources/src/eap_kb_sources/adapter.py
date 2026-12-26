@@ -33,6 +33,7 @@ MAX_CURSOR_BYTES = 8 * 1024
 MAX_TARGETED_PARTS = 100
 MAX_SEGMENT_ERRORS = 50
 MAX_DOCUMENT_KEY_CHARS = 256
+MAX_SOURCE_URL_CHARS = 2000  # what a knowledge-base document keeps of its URL
 DEFAULT_DOCUMENT_TYPES = ("datasheet",)
 # Relationships with one document per product (the key has no url hash); the others can have several.
 SINGLE_DOCUMENT_TYPES = frozenset({"datasheet"})
@@ -160,6 +161,7 @@ class DocumentState:
     last_modified: str | None = None
     status: str | None = None
     source_revision: str | None = None  # what the adapter recorded as the provider's version (a git blob sha)
+    checked: bool = False  # a shared document only: already confirmed with the provider during this walk
 
 
 @dataclass(frozen=True)
@@ -217,6 +219,19 @@ class SourceStoreFacade(Protocol):
         provider whose documents are named by a stable path while their URL changes with every revision."""
         ...
 
+    def shared_document_state(self, entity: EntityRef, relationship: str, url: str) -> DocumentState | None:
+        """The state of the ONE document the source keeps for `url` (`shared_document_key`), whichever
+        entity handed it in; None when there is none. `checked`: it was confirmed during this walk, so
+        link it without asking the provider. Copies an earlier sync stored per entity under this URL
+        are merged into it here, without extracting or embedding again."""
+        ...
+
+    def link_document(self, entity: EntityRef, relationship: str, url: str, *, confirmed: bool = False) -> None:
+        """Point the entity at the shared document of `url`, and let go of the document it had for this
+        relationship before (deleted when no other entity uses it). `confirmed`: the provider just said
+        the stored bytes are current."""
+        ...
+
     def submit_document(
         self,
         entity: EntityRef,
@@ -233,7 +248,8 @@ class SourceStoreFacade(Protocol):
         key: str | None = None,
     ) -> Literal["queued", "unchanged"]:
         """Store the document in the knowledge base and enqueue its ingest through the shared
-        hand-off. `metadata`: flat scalar keys merged under the platform's own stamps (which win); with
+        hand-off. With `key=shared_document_key(...)` the document belongs to every entity that names
+        `url`: it keeps the title it has, carries no `external_id`, and `link_document`'s rules apply. `metadata`: flat scalar keys merged under the platform's own stamps (which win); with
         the stamps at most 16 keys. `key`: see `document_state`. `unchanged`: the same bytes and metadata
         are already there (no new version, no run).
         Raises SourceError (`response_too_large`, `invalid_document`, `kb_capacity`, `enqueue_failed`)."""
@@ -266,6 +282,14 @@ def secret_name(ref: str) -> str:
 
 
 _SAFE = re.compile(r"[^A-Za-z0-9._~-]")
+
+
+def shared_document_key(source_id: str, relationship: str, url: str) -> str:
+    """`source:<source_id>:url:<relationship>:<sha256(url)[:32]>`: one document per source, relationship
+    and canonical URL, for a provider whose entities share files. A relationship an entity has at most
+    one of."""
+    digest = hashlib.sha256(url[:MAX_SOURCE_URL_CHARS].encode("utf-8")).hexdigest()[:32]
+    return f"source:{source_id}:url:{relationship}:{digest}"
 
 
 def document_key(source_id: str, entity_type: str, external_id: str, relationship: str, url: str | None = None) -> str:

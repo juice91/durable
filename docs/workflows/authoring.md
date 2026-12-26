@@ -84,6 +84,21 @@ Write a secret reference (`secret:<name>`) in the step's `input` itself. A refer
 `$template` placeholder (run input, a step's output, a loop item) is passed on as text and never replaced by the
 secret. See [How a tool call is guarded](../tools/guarded-tool-calls.md#where-a-reference-resolves).
 
+## Calling a service
+
+For an HTTP API that needs a key, give `http.request` a [connection](../connections.md) and a `path` instead of a URL
+and a secret:
+
+```json
+{"id": "contacts", "type": "tool", "tool_id": "http.request",
+ "input": {"method": "GET", "connection": "crm", "path": "/v1/contacts"}}
+```
+
+`connection` is a literal name; `path` may be a `$template`. Publishing refuses a step that gives neither `url` nor
+`connection`, or `path` without a connection, and warns about a connection that does not exist
+(`connection_not_found`) or cannot be used in a step (`connection_mode_unsupported`). No approval card appears for the
+call: when a person must agree first, add an `approval` step before it.
+
 ## Changing an AT Protocol record
 
 `com.atproto.repo.putRecord` replaces the whole record. To change one that exists (a profile, for example), read it

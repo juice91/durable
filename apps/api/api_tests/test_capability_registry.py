@@ -316,7 +316,9 @@ def test_the_policy_is_pluggable_and_the_default_hides_human_only_control_tools_
 def test_approved_tool_ids_are_the_available_grantable_tools():
     granted = approved_tool_ids()
     assert {"http.request", "text.check", "workflow.history", "workflow.return", "clock.now"} <= granted
-    assert not any(t.startswith(("architect.", "platform.", "kb.", "settings.")) for t in granted)
+    # the one `kb.` tool a created workflow may use (never an agent), published only by a tenant admin
+    assert "kb.originals.move" in granted
+    assert not any(t.startswith(("architect.", "platform.", "kb.", "settings.")) for t in granted - {"kb.originals.move"})
     disabled = [e.model_copy(update={"status": "disabled"}) if e.id == "tool.http.request" else e for e in collect_declared()]
     assert "http.request" not in approved_tool_ids(disabled)
 

@@ -89,7 +89,7 @@ SAME_REPO_ONLY = (
 
 CI_RUNNER_EXPRESSION = "${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}"
 # These workflows also run a fork's pull request, always on a hosted runner: see test_a_forks_pull_request_runs_on_hosted_runners_only.
-FORK_PR_WORKFLOWS = ("ci.yml", "compose.yml")
+FORK_PR_WORKFLOWS = ("ci.yml", "compose.yml", "conformance.yml")
 FORK_SAFE_RUNNER_EXPRESSION = (
     "${{ (" + SAME_REPO_ONLY + ") && vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}"
 )
@@ -130,6 +130,7 @@ def _evaluate(expression: str, *, event: str, fork: bool, ci_runner: str) -> Any
         ("needs.changes.outputs.studio == 'true'", "True"),
         ("needs.changes.outputs.deploy == 'true'", "True"),
         ("needs.changes.outputs.site == 'true'", "True"),
+        ("needs.changes.outputs.run == 'true'", "True"),
         ("!vars.CI_RUNNER", "(not CI_RUNNER)"),
         ("vars.CI_RUNNER", "CI_RUNNER"),
         ("&&", "and"),
@@ -171,9 +172,9 @@ def test_self_hosted_workflows_never_run_fork_code():
         for forbidden in ("pull_request_target", "issue_comment"):
             assert forbidden not in events, name
         if "pull_request" in events:
-            # Only CI Heavy, CI and the labeler (when CI_RUNNER is set) run for pull requests, and only for
+            # Only CI Heavy, CI, Compose, Conformance and the labeler (when CI_RUNNER is set) run for pull requests, and only for
             # branches of this repository. The labeler runs the base commit's script, not the pull request's.
-            assert name in ("ci-heavy.yml", "ci.yml", "compose.yml", "labeler.yml", *OPERATOR_SECRETS), name
+            assert name in ("ci-heavy.yml", "ci.yml", "compose.yml", "conformance.yml", "labeler.yml", *OPERATOR_SECRETS), name
             for job in self_hosted:
                 # FORK_PR_WORKFLOWS keep forks off self-hosted runners through runs-on, evaluated by the test below.
                 assert _guarded(job) or (name in FORK_PR_WORKFLOWS and job["runs-on"] == FORK_SAFE_RUNNER_EXPRESSION), name
@@ -392,6 +393,8 @@ def test_hosted_path_filters_skip_unaffected_jobs():
     filters = ci["jobs"]["changes"]["steps"][1]["with"]["filters"]
     assert "packages/**" in filters
     assert "apps/studio/**" in filters
+    # Python tests read Studio as text, so a Studio change has to start the python job too.
+    assert "apps/studio/**" in filters.split("studio:")[0]
     assert ".github/workflows/ci.yml" in filters  # a change to the studio gate runs the studio gate
     assert "deploy/**" in filters
     assert "tests/deploy/**" in filters
@@ -503,6 +506,11 @@ def test_ci_python_job_runs_the_selected_unit_paths():
     assert unit["env"]["TEST_PATHS"] == "${{ steps.select.outputs.unit_paths }}"
     assert "-p no:eap_db" in unit["run"]
     assert "No affected Python tests" in steps["No affected Python tests"]["run"]
+    assert 'studio_guards="$(python3 scripts/ci/affected.py --studio-guards)"' in select["run"]
+    guards = steps["Python tests that read Studio's sources"]
+    assert guards["if"] == "steps.select.outputs.studio_guards_run == 'true'"
+    assert guards["env"]["TEST_PATHS"] == "${{ steps.select.outputs.studio_guards_paths }}"
+    assert "-p no:eap_db" in guards["run"]
     # lint-imports always runs: an import-contract break does not depend on the selected tests.
     assert steps["uv run lint-imports"]["run"] == "uv run lint-imports"
 

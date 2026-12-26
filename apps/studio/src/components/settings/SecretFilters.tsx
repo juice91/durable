@@ -19,7 +19,6 @@ export function SecretFilters({ tags, selected, onSelected, unusedOnly, onUnused
         <input type="checkbox" checked={unusedOnly} onChange={(event) => onUnusedOnly(event.target.checked)} />
         Unused only
       </label>
-      <p className="w-full text-caption text-muted-foreground">Unused: nothing stored refers to it. A name computed while a run executes cannot be seen.</p>
     </div>
   );
 }

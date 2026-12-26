@@ -1,0 +1,32 @@
+id: fr-2-agent-mcp-tool-sse-replay
+title: An agent run that calls an MCP tool leaves a gap-free event log that the SSE stream replays from any point
+requirements: [FR-2.3, FR-2.4, FR-4.4]
+asserts:
+  FR-2.3: "Replay the durable event log. Event `seq` is continuous with no gaps, and `event_key` is unique."
+  FR-2.4: "Live SSE streaming: replay the events after `Last-Event-ID` or `after_seq`, then send live events and token deltas."
+  FR-4.4: "An agent run can call the tools of registered servers."
+setup:
+  - mcp_server: {name: orders}
+  - agent:
+      name: mcp
+      publish: true
+      spec:
+        name: MCP
+        instructions: Use the tool.
+        model: {provider: test, name: mcp}
+        tools: []
+        mcp_tools:
+          - {server: orders, tool: lookup}
+steps:
+  - start_run:
+      agent: mcp
+      input: '{"tool": "lookup", "args": {"order_id": "A1"}}'
+      as: run
+  - wait: {run: run, event: run_completed}
+expect:
+  run: {run: run, status: completed}
+  events:
+    run: run
+    story: [run_started, "...", tool_call, tool_result, "...", run_completed]
+  fake_calls: {lookup: 1}
+invariants: [event_integrity, ends_once, sse_replay, tenant_isolation]

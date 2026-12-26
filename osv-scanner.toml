@@ -1,0 +1,7 @@
+# osv-scanner configuration, read by the dependency scan in the public repository's Security workflow.
+# An entry marks a known advisory: give a reason and an expiry (effectiveUntil), so it comes back for review.
+
+[[IgnoredVulns]]
+id = "GHSA-wp8c-jm64-5g84" # parse5 7.3.0, denial of service, CVE-2026-133245, fixed in 8.1.1; the CVE id is an alias
+effectiveUntil = 2027-01-22
+reason = "Test-only: parse5 comes from jsdom 25, a Studio devDependency used by the vitest tests; it does not ship in Studio. Removed when jsdom is upgraded."

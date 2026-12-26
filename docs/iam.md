@@ -383,7 +383,7 @@ log through the run it belongs to, so no tuple is written for them.
 | Shared memory stores | create; list; get, records (list / get); patch, forget a record; archive | `create` (tenant, registered); `read` list filter; `read`; `edit`; `archive` (the tuples stay: the records stay readable) |
 | Secrets (named, not numbered) | list, put a new one; put an existing one; delete | `read` filter; `create` (admin, registered); `edit`; `archive` (unregistered) |
 | MCP servers | create, install from the catalog; list, get, runtime state; patch, runtime start / stop / restart / logs, test; delete; call a tool | `create` (admin, registered); `read`; `edit`; `archive`; `run` (new in the model) |
-| Source connections | list, get; create, patch, delete, check | tenant `read`; tenant `manage_connections` (admin, new) |
+| [Connections](connections.md) | list, get, services; create, patch, delete, test, check | tenant `read`; tenant `manage_connections` (admin) |
 | MCP catalog, tool registry, processor catalog and tester, embedding models, source adapters | read | tenant `read`; a direct tool run is tenant `run` (editors) |
 | Attachments | upload, discard; download | tenant `write` (editors, new); tenant `read` |
 | Memory, feedback on a message | read; change notes and observations; resource notes, forget a resource of one agent | `read`, `run`, `edit` on the conversation's agent; forgetting across every agent is tenant `manage_settings` |
@@ -778,7 +778,8 @@ created again under the same name while rolled back: it would still carry the ol
 
 ## Agent and workflow grants
 
-An admin authorises an **agent or a workflow** to use an **MCP server** or a **named secret**, and an **agent** to read, or
+An admin authorises an **agent or a workflow** to use an **MCP server**, a **named secret** or a **connection**
+([Connections](connections.md)), and an **agent** to read, or
 read and write, a **shared memory store** ([Shared memory stores](memory/shared-memory.md)). Those are the only grants: runs of
 that agent may use what it was granted, whoever started the run, and nobody's personal credential is used implicitly. The
 tenant-wide rule "every member may name any `secret:<name>`, every agent may call any registered server" goes away once the
@@ -788,6 +789,7 @@ grants are on. The design is an internal design note.
 |---|---|---|
 | use an MCP server | `mcp_server:<t>/<server id>` | runs may call the server's tools (an agent's calls and a workflow's `mcp_tool` steps), and the server's own bound credentials (sealed headers and env values, `secret:<name>` in a managed server's env) come with it |
 | use a secret | `secret:<t>/<name>` | runs may resolve `secret:<name>` in `http.request`, a built-in tool argument or an MCP tool argument |
+| use a connection | `connection:<t>/<connection id>` | runs may call through the connection; the secrets it names come with the grant, as a server's credentials do |
 | read a memory store | `memory_store:<t>/<id>` (`reader_agent`) | the agent's runs may recall from the store (`can_read_as_agent`) |
 | read and write a memory store | `memory_store:<t>/<id>` (`writer_agent`) | also save and forget records (`can_write_as_agent`) |
 
@@ -795,31 +797,41 @@ Memory store grants are for agents only. Unlike the other two, they are not part
 the engine before every call, so a revoke reaches a run in flight, and a child agent run needs the grant of every parent
 agent too.
 
+A connection has no owner, no per-person access and no registration in the policy engine: who may grant or revoke one is the
+tenant's `manage_connections` (admin), checked by the platform, not `can_grant_use` on the object. An agent lists the
+connections it may use in its spec (`connections`, at most 32 names); a workflow names one literally in the `connection`
+input of an `http.request` step, so publishing knows every connection a version uses. A name computed at run time grants
+nothing.
+
 The grant is an OpenFGA tuple `agent:<t>/<id>` (or `workflow:<t>/<id>`) `granted_to` the resource; the model answers
 `can_use_as_agent`. `can_grant_use` on a server or secret is **admin only** (editors and owners lose it; the old `usable_by`
 relation is now `legacy_usable_by`, read by nothing). A server grant does not grant secrets a person names in arguments: a
-`secret:<name>` reference needs its own grant. Grants follow the agent or workflow, all versions. Deleting a server, a secret, an
+`secret:<name>` reference needs its own grant. Grants follow the agent or workflow, all versions (a connection's by id,
+so renaming it keeps them). Deleting a server, a secret, an
 agent or a workflow removes its tuples. Needs a policy engine that keeps grants (`openfga`; the transitional `openaccess` has no
 grants, so nothing below is written or enforced with it).
 
 ### Granting
 
-- **Studio** shows an "Access" section on the agent page and on the workflow page: the granted servers and secrets, who granted
+- **Studio** shows an "Access" section on the agent page and on the workflow page: the granted servers, secrets and connections, who granted
   each and when, the credentials a server carries, and "granted, unused by the latest version" for a grant the newest version no
-  longer needs. Admins can add and remove; everyone who may read the agent or workflow sees the list.
-- **API**: `GET /api/v1/agents/{id}/access`, `POST /api/v1/agents/{id}/grants` (body `{kind: mcp_server | secret | memory_store, name, access?}`; `access`, `read` or
+  longer needs. Admins can add and remove (for a connection: whoever has `manage_connections`); everyone who may read the
+  agent or workflow sees the list.
+- **API**: `GET /api/v1/agents/{id}/access`, `POST /api/v1/agents/{id}/grants` (body `{kind: mcp_server | secret | connection | memory_store, name, access?}`; `access`, `read` or
   `write`, is for a memory store),
   `DELETE /api/v1/agents/{id}/grants?kind=&name=`, and the same under `/workflows/{id}`. Writes are admin only (403 for an editor,
   404 for a non-member, 503 `grants_unavailable` when the engine keeps no grants). Every grant and revoke writes an audit row
   (`grant_agent_use`, `revoke_agent_use`; resource the agent or workflow, `detail.name` = `<kind>:<name>`, `detail.reason`).
 - **Publish is the grant.** When a new version of an agent or workflow (a publish, a restore, the Architect's publish card, the
-  control tool `agent.publish`) newly uses an MCP server, a literal `secret:` reference or (an agent) a memory store in a mode
-  that is not granted yet, the publish
+  control tool `agent.publish`) newly uses an MCP server, a literal `secret:` reference, (an agent) a name in its `secrets`
+  list, a connection or a memory store in a mode that is not granted yet, the publish
   card says "This version newly uses MCP server `x`, secret `y`. Approving grants them." (`GET .../publish-grants` returns the line
   and whether the caller may approve). **An admin's approval writes the grants** (audit reason `published version N`, or `approved
   publish` for a card); a person who is not an admin cannot approve such a publish (403 `grant_approval_required`). A version that
   uses nothing new publishes as before. A version that drops a server leaves the grant in place; revoking is never automatic.
-  Unregistered names (no such server or secret) and references computed at run time are not granted.
+  Unregistered names (no such server, secret or connection), secrets reserved for an OAuth client and references computed at run time
+  are not granted. An agent's instructions never grant: an agent that is told to pass a stored secret to a tool declares the
+  name in [`secrets`](secrets.md#declaring-the-secrets-an-agent-uses).
 
 ### At run time
 
@@ -830,6 +842,13 @@ stores the answer on the run (`runs.grant_set`, migration 0040) and every gate r
 |---|---|
 | an MCP tool call, and listing a server's tools (no connection is made, no credential is sent) | the server is not in the set |
 | a `secret:<name>` a tool call would resolve (built-in or MCP tool, agent run, workflow step or tool run) | any such name is not in the set, checked before any value is read |
+
+The set also holds the ids of the granted connections (`connections`, left out when there are none), for the calls made
+through a connection. A set without the key, such as that of a run started before connections could be granted, allows no
+connection. The worker asks the engine for connections in a call of its own: when only that call fails (an OpenFGA model
+without the `connection` type), the run keeps its servers and secrets and is not marked `unavailable`. So add the new model
+(`python -m eap_iam_openfga.bootstrap --model-file ...`, then set `EAP_OPENFGA_MODEL_ID` to the printed id) before
+granting connections.
 
 The refusal is the tool's result, with the code `permission_denied` and the message
 `agent X is not authorized to use MCP server Y` (or `secret Y`, `workflow X ...`), as for every other caller
@@ -847,8 +866,8 @@ the run.
 ### Runs without a grant set
 
 While grants are enforced, only a stored set allows anything gated. A run that has none (a direct tool run, any other run
-kind, an agent or workflow run that started before enforcement was switched on) is refused every `secret:` reference and
-every MCP server with `permission_denied` (`run <id> is not authorized to use secret Y`).
+kind, an agent or workflow run that started before enforcement was switched on) is refused every `secret:` reference, every
+connection and every MCP server with `permission_denied` (`run <id> is not authorized to use secret Y`).
 
 - **Direct tool runs** (`POST /api/v1/tools/{tool_id}/runs`): when the input of `http.request` names secrets, the API asks
   at start which of them the caller holds `grant_use` on (admins) and stores exactly those on the run. The others are
@@ -871,7 +890,7 @@ A [`workflow` step](workflows/sub-workflows.md) runs another workflow of the sam
   is what the **child workflow** is granted **intersected with the parent run's set**, at every level, so calling a
   workflow never gives the parent's runs more than the parent has, nor the child more than it has on its own. An
   `unavailable` parent set stays unavailable below. A child's agent steps are agent runs and use their agents' grants.
-- **Publish is the grant** for the children too: the parent's publish card lists the MCP servers and secrets the
+- **Publish is the grant** for the children too: the parent's publish card lists the MCP servers, secrets and connections the
   called workflows (and theirs) use that the parent is not yet granted. A child that starts using something new in a
   later version is refused in the parent's runs (`permission_denied`) until the parent is granted it.
 - Run access (reading, approving, cancelling a child run) is that of the child workflow.

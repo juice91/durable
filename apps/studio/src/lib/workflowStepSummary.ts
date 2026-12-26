@@ -55,10 +55,19 @@ function hostPath(value: unknown): string {
   }
 }
 
+/** A connection step's `path` without its query; a `$ref` or template as its token text. */
+function pathText(value: unknown): string {
+  const text = inputValueText(value);
+  return text.startsWith("/") ? text.split("?")[0] : text;
+}
+
 function httpDetail(input: Record<string, unknown>): string {
   const method = typeof input.method === "string" ? input.method.toUpperCase() : null;
-  const target = input.url !== undefined ? hostPath(input.url) : "";
-  const parts = [[method, target].filter(Boolean).join(" ")];
+  const connection = typeof input.connection === "string" ? input.connection : null;
+  let target = input.url !== undefined ? hostPath(input.url) : "";
+  // Through a connection, the step may name a path below its base URL instead of a url.
+  if (!target && connection && input.path !== undefined) target = pathText(input.path);
+  const parts = [[method, connection, target].filter(Boolean).join(" ")];
   for (const reducer of ["extract_html", "response_query", "parse_feed"] as const) {
     const config = input[reducer];
     if (config === undefined) continue;

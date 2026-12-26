@@ -344,7 +344,8 @@ export function SuiteView({ target: givenTarget, agent = null, versions, suiteId
           getRowTestId={() => "eval-case-row"}
           selectedRowId={editedCase?.id ?? null}
           loading={suite === null}
-          searchPlaceholder="Search cases"
+          searchPlaceholder="Search by name or input"
+          searchLabel="Search cases"
           searchShortcut={false}
           filterRow={(c, q) => `${c.name}\n${c.input}`.toLowerCase().includes(q.toLowerCase())}
           empty={{
@@ -414,7 +415,7 @@ export function SuiteView({ target: givenTarget, agent = null, versions, suiteId
           onClose={() => setRunning(false)}
           onStarted={(started) => {
             setRunning(false);
-            rememberCaseCount(started.run_id, started.cases);
+            rememberCaseCount(started.run_id, started.cases * (started.trials ?? 1));
             reloadRuns();
             if (started.warnings.length > 0) toast.warning(`${started.warnings.length} tool(s) with side effects run for real`);
             router.push(testsHref({ suite: suiteId, run: started.run_id }));

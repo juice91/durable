@@ -72,7 +72,7 @@ def _tree(root: Path, version: str = "0.1.0") -> Path:
             f'description = "x"\n{extra}\n[tool.other]\nversion = "9.9.9"\n'
         )
 
-    py("pyproject.toml", "demo")
+    py("pyproject.toml", "demo", '[tool.uv.workspace]\nmembers = ["packages/*", "plugins/*", "apps/api", "conformance"]\n')
     py("packages/alpha/pyproject.toml", "alpha")
     py("apps/api/pyproject.toml", "api")
     py("plugins/beta/pyproject.toml", "beta")
@@ -132,6 +132,44 @@ def test_check_detects_a_workspace_member_missing_from_the_lock(tmp_path):
     root = _tree(tmp_path)
     (root / "uv.lock").write_text((root / "uv.lock").read_text().replace('name = "alpha"', 'name = "gone"'))
     assert any("no entry for alpha" in p for p in bump.check(root))
+
+
+def _add_outside_member(root: Path, *, locked: bool) -> None:
+    """A workspace member outside apps/packages/plugins (like `conformance`), as the root members list names it."""
+    (root / "conformance").mkdir()
+    (root / "conformance/pyproject.toml").write_text('[project]\nname = "outside"\nversion = "0.1.0"\n')
+    if locked:
+        with (root / "uv.lock").open("a") as lock:
+            lock.write('\n[[package]]\nname = "outside"\nversion = "0.1.0"\nsource = { editable = "conformance" }\n')
+
+
+def test_bump_covers_a_member_outside_apps_packages_plugins(tmp_path):
+    root = _tree(tmp_path)
+    _add_outside_member(root, locked=True)
+    assert bump.check(root) == []
+    changed = bump.write(root, "0.2.0")
+    assert "conformance/pyproject.toml" in changed
+    assert 'version = "0.2.0"' in (root / "conformance/pyproject.toml").read_text()
+    assert 'name = "outside"\nversion = "0.2.0"' in (root / "uv.lock").read_text()
+    assert bump.check(root) == []
+
+
+def test_check_reports_drift_in_a_member_outside_apps_packages_plugins(tmp_path):
+    root = _tree(tmp_path)
+    _add_outside_member(root, locked=True)
+    (root / "conformance/pyproject.toml").write_text('[project]\nname = "outside"\nversion = "0.0.9"\n')
+    assert any(p.startswith("conformance/pyproject.toml") for p in bump.check(root))
+
+
+def test_check_reports_a_listed_member_missing_from_the_lock(tmp_path):
+    root = _tree(tmp_path)
+    _add_outside_member(root, locked=False)
+    assert any("no entry for outside" in p for p in bump.check(root))
+
+
+def test_a_directory_outside_the_workspace_list_is_not_a_member(tmp_path):
+    root = _tree(tmp_path)
+    assert "spikes/one/pyproject.toml" not in bump.read_versions(root)
 
 
 def test_next_version_levels_and_pre_one_policy():
@@ -492,6 +530,9 @@ def test_public_workflow_and_export_wiring():
     script = (export / "run-export.sh").read_text()
     assert "public_notes.py" in script and "residual-patterns.txt" in script and "BLOCKED" in script
     assert script.index("public_notes.py") < script.index("git push")
+    # A detached HEAD (EXPORT_BRANCH=<tag>) needs a full ref name, and a failed push must not end in DONE.
+    assert "HEAD:refs/heads/main" in script and "HEAD:main" not in script
+    assert "HEAD:refs/heads/main ||" in script
 
 
 def test_every_cli_prints_help():

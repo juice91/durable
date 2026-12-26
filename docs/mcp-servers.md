@@ -2,8 +2,18 @@
 
 A managed MCP server (one the platform runs for you, installed from the catalog) is a pod in the cluster. To save
 resources the worker's runtime sweep (every minute) stops a managed server that nobody has used for
-`EAP_MCP_IDLE_MINUTES` minutes (default 30, 1 to 10080). Its objects stay; only the pod is scaled down. The server
+`EAP_MCP_IDLE_MINUTES` minutes (default 30, 1 to 10080). Its objects stay; only its pods are scaled down. The server
 list shows the state as a pill: **Running**, **Stopped (idle)**, **Starting** or **Failed**.
+
+A managed server is two pods: ToolHive's proxy and the server itself, a StatefulSet that ToolHive's proxy applies when
+it starts and that ToolHive does not scale down. A stop (idle or by hand) scales the proxy to zero, waits for its pod to
+be gone (at most 45 seconds), then scales the StatefulSet to zero. The next start sets it back to one. This needs
+`get` and `patch` on `statefulsets/scale` (`deploy/k8s/rbac-mcp.yaml`); without it a stop still stops the proxy, logs a
+warning and leaves the server's pod running.
+
+- A stop that cannot finish fails (`stop_failed: <error>`); stop the server again to finish it.
+- **Stopped** means the server cannot be called. Its pod may take a few more seconds to disappear.
+- A server that was stopped before this access rule existed keeps its pod until it is next started and stopped.
 
 `EAP_MCP_RUNTIME_SWEEP_SCHEDULE=off` turns idle stop off. Set both variables for the API as well as the worker: a
 managed server's `idle_stop_minutes` in the API (`null` with idle stop off) is what Studio's server form states.
@@ -45,11 +55,28 @@ The **Test connection** button (`POST /mcp-servers/{id}/test`) starts a stopped 
 A `runtime_starting` answer is not stored as the server's last test result. An agent run also starts a stopped server
 on demand; the first call after an idle stop is slower by the pod's start time.
 
+A started server counts as running once its proxy rollout has finished: one proxy pod, Ready, made for the current
+spec and run-config. The operator can replace the first proxy pod right after a start, and an MCP session opened on it
+would be lost with it. The platform reads the operator's run-config ConfigMap for this (`get configmaps` in
+`deploy/k8s/rbac-mcp.yaml`, which a deploy applies).
+
 ## Keep running
 
 Edit a managed server and tick **Keep running (never stop when idle)** (`PATCH /mcp-servers/{id}` with
 `{"keep_warm": true}`, managed servers only; stored as `mcp_servers.keep_warm`). The sweep skips its runtime however
 long it has been idle. The cost is a pod that runs all the time.
+
+## Where a managed server can write
+
+A managed server's container runs as a user without a home directory, on a read-only root filesystem. Only `/tmp` is
+writable: an in-memory volume of `EAP_MCP_POD_TMP_SIZE` (default 512Mi) that counts toward the pod's memory limit and
+is emptied when the pod stops. The platform sets `HOME=/tmp`, so a server that keeps a cache or settings under its home
+directory (a browser server such as Playwright, for one) can write there.
+
+A `HOME` among the server's own variables wins over `/tmp`. The platform's `HOME` also replaces one that the server's
+image sets itself, so an image that needs files baked in under another home needs `HOME` set as a variable of the
+server. The platform writes these settings each time the server starts, so a server that is running picks up a change
+at its next start: restart it, or let idle stop stop it.
 
 ## Tool hints and badges
 

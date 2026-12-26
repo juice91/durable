@@ -130,7 +130,7 @@ function literalsIn(expr: string): { exact: string[]; heads: string[] } {
   return { exact, heads };
 }
 
-const RENDER_SITES = /(?:\bdata-testid|\b(?:testId|idPrefix|getRowTestId))\s*(?:=|:)\s*/g;
+const RENDER_SITES = /(?:\bdata-testid|\b(?:testId|errorTestId|idPrefix|getRowTestId))\s*(?:=|:)\s*/g;
 
 /** Ids rendered by these source files (see module comment). */
 export function collectRenderedIds(sources: SourceFile[]): RenderedIds {

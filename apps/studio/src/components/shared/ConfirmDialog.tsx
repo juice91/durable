@@ -14,7 +14,7 @@ interface ConfirmDialogProps {
   /** The action is running: confirm and Cancel are disabled and Escape is ignored. */
   busy?: boolean;
   /** Why the last attempt failed; shown inside the dialog and announced. */
-  error?: string | null;
+  error?: React.ReactNode;
   destructive?: boolean;
   /** Only the confirm button is disabled (say, while what it acts on is still being checked); Cancel and Escape still work. */
   confirmDisabled?: boolean;
@@ -172,7 +172,7 @@ export function ConfirmDialog({ title, description, confirmLabel, cancelLabel = 
               <div className="text-body text-muted-foreground">{description}</div>
             </DialogPrimitive.Description>
           ) : null}
-          {error ? <p role="alert" data-testid="confirm-dialog-error" className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-body text-destructive-text">{error}</p> : null}
+          {error ? <div role="alert" data-testid="confirm-dialog-error" className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-body text-destructive-text">{error}</div> : null}
           <div className="flex flex-wrap justify-end gap-2">
             <Button ref={cancelRef} variant="secondary" disabled={busy} onClick={onCancel}>{cancelLabel}</Button>
             <Button variant={destructive ? "destructive" : "primary"} disabled={busy || confirmDisabled} onClick={onConfirm} className={cn(busy && "cursor-not-allowed")}>
