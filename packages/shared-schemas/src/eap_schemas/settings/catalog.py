@@ -266,15 +266,21 @@ def _models() -> list[Setting]:
 
 
 def _blobs() -> list[Setting]:
-    s = "Attachment storage"
+    s = "Blob storage"
     return [
-        _deploy(s, "EAP_BLOB_BACKEND", "choice", "fs", BOTH, "Where attachment bytes live.", choices=("fs", "s3")),
+        _deploy(s, "EAP_BLOB_BACKEND", "choice", "fs", BOTH, "Where the bytes live: chat attachments, knowledge base images and moved document originals. `fs` needs one directory that the API and the workers all see.", choices=("fs", "s3")),
         _deploy(s, "EAP_BLOB_DIR", "str", "./.blobs", BOTH, "`fs`: the directory."),
         _deploy(s, "EAP_BLOB_S3_ENDPOINT", "str", None, BOTH, "`s3`: the endpoint."),
         _deploy(s, "EAP_BLOB_S3_BUCKET", "str", None, BOTH, "`s3`: the bucket, which you create."),
         _deploy(s, "EAP_BLOB_S3_REGION", "str", "us-east-1", BOTH, "`s3`: the region."),
         _deploy(s, "EAP_BLOB_S3_ACCESS_KEY", "str", None, BOTH, "`s3`: access key.", secret=True),
         _deploy(s, "EAP_BLOB_S3_SECRET_KEY", "str", None, BOTH, "`s3`: secret key.", secret=True),
+        _deploy(s, "EAP_KB_ORIGINAL_RETENTION_DAYS", "int", 30, WORKER,
+                "Days a moved document original stays in the blob store after no document names it. It is not in "
+                "database backups: keep it longer than the oldest backup you may restore.", minimum=1,
+                maximum=MAX_RETENTION_DAYS),
+        _deploy(s, "EAP_KB_ORIGINAL_SWEEP_SCHEDULE", "str", "0 45 3 * * *", WORKER,
+                "When those originals are deleted (seconds-first cron, UTC); `off` deletes none."),
     ]
 
 

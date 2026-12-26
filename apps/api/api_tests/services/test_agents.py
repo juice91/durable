@@ -276,3 +276,36 @@ def test_results_cursor_round_trips_and_refuses_a_foreign_token():
 def test_unknown_provider_is_not_found():
     with pytest.raises(NotFound, match="unknown provider"):
         ModelService().test_provider("nope")
+
+
+def _connection_run_service(*, may_manage, rows=("crm",), created=True, stored=None):
+    access = MagicMock(supports_grants=True)
+    access.allowed.side_effect = lambda action, kind, rid: may_manage and (action, kind) == ("manage_connections", "tenant")
+    store, launcher, connections = MagicMock(), MagicMock(), MagicMock()
+    connections.get_by_name.side_effect = lambda tenant, name: SimpleNamespace(id=f"id-{name}") if name in rows else None
+    store.create_tool_run.return_value = (uuid.uuid4(), created)
+    args = {"method": "GET", "connection": "crm", "path": "/x"}
+    input_json = canonical_json(TOOL_DECLARATIONS["http.request"].input_model.model_validate(args).model_dump(mode="json"))
+    store.get_run.return_value = _run("http.request", input=input_json)
+    store.get_grant_set.return_value = stored
+    return ToolService(store, launcher, access, connections), store, args
+
+
+@pytest.mark.parametrize(("may_manage", "rows", "granted"), [
+    (True, ("crm",), ["id-crm"]), (False, ("crm",), None), (True, (), None),
+])
+def test_a_tool_run_through_a_connection_stores_its_id_for_who_may_manage_connections(
+    monkeypatch, may_manage, rows, granted,
+):
+    monkeypatch.setenv("EAP_AGENT_GRANTS_ENFORCE", "1")
+    svc, store, args = _connection_run_service(may_manage=may_manage, rows=rows)
+    svc.start_run(TENANT, "http.request", args, uuid.uuid4())
+    grant_set = store.create_tool_run.call_args.kwargs["grant_set"]
+    assert grant_set.get("connections") == granted and grant_set["secrets"] == []
+
+
+def test_a_tool_run_with_a_stored_connection_grant_is_not_restarted_by_someone_without_the_right(monkeypatch):
+    monkeypatch.setenv("EAP_AGENT_GRANTS_ENFORCE", "1")
+    svc, _store, args = _connection_run_service(may_manage=False, created=False, stored={"connections": ["id-crm"]})
+    with pytest.raises(Conflict):
+        svc.start_run(TENANT, "http.request", args, uuid.uuid4())

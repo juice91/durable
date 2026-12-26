@@ -323,3 +323,21 @@ def test_a_hidden_secret_is_not_found_for_the_proposer(bot, monkeypatch):
     allow(bot, "secret.delete")
     answer = ok(bot, "assess", {"operation": "secret.delete", "args": {"name": "crm"}, "why": "x"}, call=uuid.uuid4().hex)
     assert answer["status"] == "refused" and "crm" not in json.dumps(answer.get("summary", "")), answer
+
+
+def test_a_secret_a_connection_names_is_said_on_the_card_and_is_not_deleted(bot):
+    put(bot, "crm")
+    with bot.world.rest() as c:
+        r = c.post("/settings/connections", headers=bot.headers, json={
+            "name": "Repo", "kind": "api_token", "config": {"provider": "github"}, "credential_refs": {"token": "secret:crm"}})
+    assert r.status_code == 201, r.text
+    try:
+        call, card_hash = propose_delete(bot, "crm")
+        assert "the platform refuses to delete it" in proposal(bot, call).summary
+        r = approve_with_name(bot, call, card_hash, "crm")
+        assert r.status_code == 200 and r.json()["operation"]["status"] == "failed", r.text
+        assert r.json()["operation"]["code"] == "secret_in_use"
+        assert "crm" in secrets_of(bot)
+    finally:
+        with bot.world.app.state.database_engine.begin() as conn:
+            delete_tenant_rows(conn, bot.tenant, "settings_connections")

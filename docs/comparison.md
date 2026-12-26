@@ -97,11 +97,26 @@ The statements about Dify and n8n were checked on 2026-12-13.
 
 ## Durable's limits
 
+Durable makes a few trade-offs on purpose. Each item says what you give up and what you get for it. Check them
+against your case before you build on it.
+
 - **One Postgres server.** In the default install it holds the queue, the events, the workflow state and the vectors.
-  Size it, back it up and watch it as the one thing everything depends on.
-- **A lower throughput ceiling.** A queue in Postgres tops out earlier than a dedicated broker or log.
-- **No arbitrary code in workflows.** A workflow is [data](concepts/architecture.md#definitions-are-versioned). Your own
-  code has to be a service behind [`http.request`](tools/http-request.md) or an [MCP server](mcp-servers.md).
-- **Workflow runs have a deadline.** The default is two weeks plus the longest wait of the workflow. The workflow or a
-  setting [changes it](workflows/deadlines.md#the-runs-deadline).
-- **A young project with one maintainer.** Weigh that before you build on it.
+  You run, back up and restore one database, with no broker or second store to keep in step. It is also the one thing
+  everything depends on: size it, back it up and watch it as such.
+- **A lower throughput ceiling.** A queue in Postgres tops out earlier than a dedicated broker or log. Durable is built
+  for runs that wait on models, tools and people, where a step takes seconds, not microseconds. For a high-volume
+  event stream, keep the stream in your broker and start a run only for the events that need one.
+- **Workflows are data, not code.** A workflow is a [versioned JSON definition](concepts/architecture.md#definitions-are-versioned),
+  checked before it can be published. That is why the Architect can draft one, Studio can show every step, a run
+  always knows which version it runs, and an earlier version can be restored. Your own code runs as a service behind
+  [`http.request`](tools/http-request.md) or an [MCP server](mcp-servers.md), where you deploy, test and scale it on
+  its own.
+- **Every run has a deadline.** By default it is 14 days plus the longest single wait the workflow can make, so a
+  forgotten run does not live forever. A workflow sets its own with `limits.max_run_duration` (up to 365 days), and
+  `EAP_WORKFLOW_MAX_RUN_SECONDS` changes the default. See [the run's deadline](workflows/deadlines.md#the-runs-deadline).
+- **The core will not change rapidly.** Durable's users run very different use cases, so the core takes in only what many of
+  them need. It stays small on purpose: it builds no engine of its own, but runs on DBOS, Postgres with pgvector,
+  Pydantic AI, ZITADEL and OpenFGA, all open source, with Durable's own code (Apache 2.0) as the glue. A need of one
+  use case, such as a connector to one in-house system, rarely lands in the core soon. Build it at the edge instead,
+  as an [MCP server](mcp-servers.md), a service behind [`http.request`](tools/http-request.md) or a
+  [connection](connections.md), and use it without waiting for a release.

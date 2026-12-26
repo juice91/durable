@@ -35,6 +35,8 @@ from pydantic import (
 from eap_schemas import AgentSpec, ApprovalPolicy, KnowledgeBaseRef, McpToolRef, MemoryConfig, ModelRef, ModelSettings
 from eap_schemas.bot import BotSpec
 from eap_schemas.output import OutputMode, OutputSpec
+from eap_schemas.permissions import MAX_AGENT_CONNECTIONS, ConnectionName
+from eap_schemas.secrets import MAX_AGENT_SECRETS, SecretName
 from eap_schemas.supervision import SupervisionSpec
 from eap_schemas.tools import (
     ARCHITECT_GATED_TOOL_IDS,
@@ -115,6 +117,10 @@ GATED_TOOL_IDS: frozenset[str] = frozenset({"tickets.create"})
 # lists one must list it in `approvals.tools` too: the API refuses the spec (422 approval_required) and
 # the worker refuses the run, so no path reaches them without a person's recorded approval.
 
+# The knowledge base the Architect's design-knowledge search reads: one per tenant, found by this name.
+DESIGN_KB_NAME = "Durable platform docs"
+SEARCH_DESIGN_KNOWLEDGE_TOOL_ID = "architect.search_design_knowledge"
+
 # Every tool of the Architect agent (Tasks 3 and 4): the read tools, the two draft tools, then the gated
 # ones. The seed lists all of them in the Architect's `tools`; the worker registers exactly these ids.
 ARCHITECT_TOOL_IDS: tuple[str, ...] = (
@@ -126,6 +132,7 @@ ARCHITECT_TOOL_IDS: tuple[str, ...] = (
     "architect.list_workflow_step_kinds",
     "architect.list_capabilities",
     "architect.get_capability",
+    SEARCH_DESIGN_KNOWLEDGE_TOOL_ID,
     "architect.save_agent",
     "architect.save_workflow",
     "architect.list_eval_suites",
@@ -156,6 +163,7 @@ ARCHITECT_PLATFORM_TOOL_IDS: tuple[str, ...] = (
 # which then offers `read` control tools only.)
 ARCHITECT_READ_TOOL_IDS: tuple[str, ...] = (
     *(t for t in ARCHITECT_TOOL_IDS if t.startswith(("architect.list_", "architect.get_"))),
+    SEARCH_DESIGN_KNOWLEDGE_TOOL_ID,  # reads the tenant's documentation knowledge base
     *ARCHITECT_PLATFORM_TOOL_IDS,
     SUGGEST_REPLIES_TOOL_ID,  # buttons under an answer: changes nothing
 )
@@ -166,10 +174,12 @@ CONTROL_TOOL_PREFIX = "control__"
 CONTROL_LIST_TOOL_ID = "platform.list_capabilities"
 # What a run that another part of the platform starts to finish one workflow is offered: the read tools without the
 # control bridge (such a run has no chat, so no suggested replies either), and draft saves only. Nothing publishes.
+# They are not offered the design knowledge search: they finish one given workflow and carry no system context.
 # An import's open items (eap_schemas.import_resolution): the one workflow draft. Third-party text travels in that run, so
 # it writes no agent.
 ARCHITECT_IMPORT_TOOL_IDS: frozenset[str] = frozenset(
-    (set(ARCHITECT_READ_TOOL_IDS) - {CONTROL_LIST_TOOL_ID, SUGGEST_REPLIES_TOOL_ID}) | {"architect.save_workflow"})
+    (set(ARCHITECT_READ_TOOL_IDS) - {CONTROL_LIST_TOOL_ID, SUGGEST_REPLIES_TOOL_ID, SEARCH_DESIGN_KNOWLEDGE_TOOL_ID})
+    | {"architect.save_workflow"})
 # A Bot's hand-off (eap_worker.workflow_management): also agent drafts, since a fix may need a new agent. Which agents it
 # may write is decided per hand-off (the worker's `handoff_scope`).
 ARCHITECT_HANDOFF_TOOL_IDS: frozenset[str] = ARCHITECT_IMPORT_TOOL_IDS | {"architect.save_agent"}
@@ -217,9 +227,10 @@ def is_generic_id(value: str | None) -> bool:
     return value is None or value.strip().lower() in GENERIC_IDS
 
 
-# `workflow.` tools a created workflow's tool step may use. `workflow.return` only shapes a result;
-# `workflow.history` reads the calling workflow's own runs.
-WORKFLOW_STEP_TOOL_IDS: tuple[str, ...] = ("workflow.return", "workflow.history")
+# Tools under a denied prefix that a created workflow's tool step may still use. `workflow.return` only shapes a
+# result; `workflow.history` reads the calling workflow's own runs; `kb.originals.move` is published only by a
+# tenant admin with `edit` on the knowledge base it names (eap_run_store.definitions).
+WORKFLOW_STEP_TOOL_IDS: tuple[str, ...] = ("workflow.return", "workflow.history", "kb.originals.move")
 # What only a workflow tool step can use, as the declarations say: a created agent is never granted one.
 WORKFLOW_ONLY_TOOL_IDS: tuple[str, ...] = tuple(i for i, d in TOOL_DECLARATIONS.items() if d.usable_in == "workflow")
 
@@ -441,6 +452,25 @@ class ArchitectAgentSpec(BaseModel):
     # draft has. A value replaces the whole section, so state every setting it should keep.
     bot: BotSpec | None = None
     supervision: SupervisionSpec | None = None
+    # The names (no `secret:` prefix) of the stored secrets the agent passes to its tools; publishing grants them
+    # (`AgentSpec.secrets`). null: a save keeps the draft's. A list replaces it, and [] clears it.
+    secrets: tuple[SecretName, ...] | None = Field(default=None, max_length=MAX_AGENT_SECRETS)
+    # The connections (by name) the agent may call through (`AgentSpec.connections`). Kept and replaced like `secrets`.
+    connections: tuple[ConnectionName, ...] | None = Field(default=None, max_length=MAX_AGENT_CONNECTIONS)
+
+    @field_validator("connections")
+    @classmethod
+    def _connections(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError("connections must be unique")
+        return value
+
+    @field_validator("secrets")
+    @classmethod
+    def _secrets(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError("secrets must be unique")
+        return value
 
     @field_validator("name")
     @classmethod
@@ -482,7 +512,7 @@ ARCHITECT_WRITTEN_SECTIONS: tuple[str, ...] = (
     "memory", "model_settings", "output", "approvals",
 )
 # Written only when the save states them. Every section in neither list is the draft's, a future one included.
-ARCHITECT_STATED_SECTIONS: tuple[str, ...] = ("bot", "supervision")
+ARCHITECT_STATED_SECTIONS: tuple[str, ...] = ("bot", "supervision", "secrets", "connections")
 
 
 def compile_agent(spec: ArchitectAgentSpec, allowlist: Allowlist, draft: Mapping[str, Any] | None = None) -> AgentSpec:
@@ -492,7 +522,7 @@ def compile_agent(spec: ArchitectAgentSpec, allowlist: Allowlist, draft: Mapping
     - a section in `ARCHITECT_WRITTEN_SECTIONS` is written from `spec`; the settings inside it that the format has no
       field for stay (a knowledge base's `top_k`, the memory configuration, `top_p`, a workflow tool's limits, the
       output's name, and its mode while `output_mode` is null);
-    - `bot` and `supervision` are written when `spec` states them, else kept;
+    - `bot`, `supervision`, `secrets` and `connections` are written when `spec` states them, else kept;
     - every other section is kept;
     - a tool the Architect may not grant (`is_denied_tool`) that the draft already lists stays, and an approval a
       person set stays while its tool does.
@@ -620,6 +650,8 @@ def _compile_stated(spec: ArchitectAgentSpec, allowlist: Allowlist) -> AgentSpec
             else OutputSpec(json_schema=spec.output_schema, mode=spec.output_mode),
             bot=spec.bot,
             supervision=spec.supervision,
+            secrets=spec.secrets or (),
+            connections=spec.connections or (),
         )
     except ValidationError as exc:
         raise _agent_invalid(exc) from None
@@ -1337,6 +1369,8 @@ __all__ = [
     "ARCHITECT_HANDOFF_TOOL_IDS",
     "ARCHITECT_IMPORT_TOOL_IDS",
     "ARCHITECT_READ_TOOL_IDS",
+    "DESIGN_KB_NAME",
+    "SEARCH_DESIGN_KNOWLEDGE_TOOL_ID",
     "ARCHITECT_TOOL_IDS",
     "GATED_TOOL_IDS",
     "RESERVED_AGENT_IDS",

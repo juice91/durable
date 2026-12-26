@@ -548,7 +548,22 @@ def extract_pdf(
     except MemoryError:
         raise ExtractionFailed("extract_memory") from None
     except Exception as exc:  # noqa: BLE001 - a pypdf failure is this document's failure (type only)
+        if _caused_by_recursion(exc):
+            raise ExtractionFailed("extract_limit", "nesting too deep") from None
         raise ExtractionFailed("extract_failed", f"pypdf: {type(exc).__name__}") from None
+
+
+def _caused_by_recursion(exc: BaseException) -> bool:
+    """pypdf 7 wraps the RecursionError of a deeply nested object in a PdfReadError (``raise ... from``);
+    follow the chain so that file is still an ``extract_limit``, as with pypdf 6."""
+    seen: set[int] = set()
+    cursor: BaseException | None = exc
+    while cursor is not None and id(cursor) not in seen:
+        if isinstance(cursor, RecursionError):
+            return True
+        seen.add(id(cursor))
+        cursor = cursor.__cause__ or cursor.__context__
+    return False
 
 
 def _extract(

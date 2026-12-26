@@ -212,7 +212,8 @@ export function SuiteList({ target, runs }: { target: EvalTargetRef; runs: EvalR
         loading={suites === null && !error}
         error={error}
         onRetry={() => setKey((k) => k + 1)}
-        searchPlaceholder="Search suites"
+        searchPlaceholder="Search by name or description"
+        searchLabel="Search suites"
         filterRow={(s, q) => `${s.name}\n${s.description ?? ""}`.toLowerCase().includes(q.toLowerCase())}
         toolbar={newSuiteButton}
         empty={{

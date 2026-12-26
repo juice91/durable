@@ -96,6 +96,7 @@ def decide(
     audit: AuditEntry | None = None,
     notify: bool = True,
     in_transaction: Callable[[Any], None] | None = None,
+    checked_facts: dict[str, Any] | None = None,
 ) -> DecisionResult:
     """Record `decision` on the approval (`kind`, `key`) of the tenant's run (with the `audit` row, in the
     same transaction), then wake the waiting workflow. Never raises for an ordinary outcome; see DecisionResult. A failed wake-up is logged
@@ -103,6 +104,8 @@ def decide(
 
     `notify=False` records the decision and sends no wake-up: the caller sends it with `wake` once it has done what the
     decision means (an operation card is carried out in the approver's request first, so the run wakes to the result).
+    `checked_facts`: what the decider was checked for, kept in the decision event for the approved call to read.
+
     `in_transaction(session)` (a tool call's decision only) runs in the decision's own transaction when this call
     records it; if it raises, nothing is recorded and the error propagates."""
     try:
@@ -122,6 +125,7 @@ def decide(
             return DecisionResult("no_data_expected", waiting=True)
     if resume_data is not None:
         data["resume_data"] = resume_data
+    data.update(checked_facts or {})
     if in_transaction is not None and kind != "tool":
         raise ValueError("only a tool call's decision takes an in_transaction hook")
     try:

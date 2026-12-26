@@ -237,7 +237,7 @@ Names are the platform's functional namespace (`agent.*`, `workflow.*`, `kb.*`, 
 | `memory.record.get` | `store_id`, `record_id` | `{record, notice}`. Read-only |
 | `memory.recall` | `store_id`, `query`, `k?` (≤ 20), `subject?`, `run_id?`, `wait_seconds?` (≤ 60) | `{done, run_id, status, hits, notice}`: [recall](memory/shared-memory.md#recall) over one store; when `done` is false call again with `run_id`. Read-only |
 | `settings.connection.list` | – | connections; `credential_refs` are `secret:<name>` references only |
-| `settings.connection.check` | `connection_id` | `{ok, checked_at, error_code}` |
+| `settings.connection.check` | `connection_id` | `{ok, checked_at, error_code, status}`; see [Connections](connections.md#error-codes) |
 | `mcp.server.list` | `limit?`, `offset?` | registered MCP servers (header and variable names only) |
 | `capability.list` | `kind?`, `status?`, `query?`, `include_schemas?` | what the platform can do now (the capability registry): entries with status `available`, `designed_not_built` or `disabled`, approval and limits, the known gaps and a snapshot hash |
 | `capability.get` | `capability_id` | one capability with its schemas, limits and the gaps that concern it; an unknown id answers the nearest ids |
@@ -358,7 +358,7 @@ offered to the built-in Architect.
 | `kb.reextract` | `kb_id`, `only_outdated?` (default true) | re-extract documents, each in its own ingest run: `{selected, started, failed, documents, documents_truncated}` (at most 100 documents named, failed first); `only_outdated: false` re-extracts every one |
 | `kb.source.create` | `kb_id`, `connection_id`, `name`, `provider`, `config?`, `kind?`, `enabled?` | add a data source |
 | `kb.source.sync` | `kb_id`, `source_id`, `mode`, `part_numbers?`, `restart?`, `run_id?` | start a sync |
-| `settings.connection.create` | `name`, `config`, `credential_refs?`, `base_url?`, `kind?`, `enabled?` | register a connection (references only) |
+| `settings.connection.create` | `name`, `config`, `credential_refs?`, `base_url?`, `kind?`, `enabled?`, `service?` | register a [connection](connections.md) (references only); `service` names a shipped service, a source provider or `custom`, else `config.provider` does |
 | `mcp.server.install` | `catalog_name`, `package_index?`, `remote_index?`, `name?`, `env?` | install a catalog entry |
 | `mcp.server.runtime` | `server_id`, `action` (`start` / `stop` / `restart`) | control a managed server's pod |
 | `mcp.server.connect`, `mcp.server.set_enabled` | `name`, `url`, `headers?` / `server_id`, `enabled` | the [built-in Architect's](architect.md#mcp-servers) own (a key gets `architect_only`) |
@@ -373,7 +373,7 @@ offered to the built-in Architect.
 | `scorer.suggest` | `agent_id` or `workflow_id`, `max?` (1..12, default 8), `include_runs?` | AI-suggested rules `{suggestions: [{title, rationale, scope, spec, evidence}], model, dropped}`; runs the built-in suggester (a model run), cached 10 minutes, adds nothing |
 | `eval.suite.create` | `name`, `agent_id` or `workflow_id`, `evaluators?`, `description?`, `suite_id?` | create a test suite |
 | `eval.case.add` | `suite_id`, `name`, `input`, `expected_output?`, `metadata?`, `evaluators?` | add a case to a suite |
-| `eval.run.start` | `suite_id`, `version?`, `max_concurrency?`, `run_id?` | run a suite against a published version (agents: also `"draft"`); read it with `eval.run.get` |
+| `eval.run.start` | `suite_id`, `version?`, `max_concurrency?`, `trials?` (1 to 10, default 1), `run_id?` | run a suite against a published version (agents: also `"draft"`); `trials` runs each case that many times (cases × trials at most 1,000); read it with `eval.run.get` |
 
 Every mutation calls the code the HTTP route runs (the route function itself, or the shared
 service under it: publish, restore and archive in `eap_run_store.definitions`, syncs in

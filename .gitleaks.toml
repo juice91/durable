@@ -38,11 +38,12 @@ paths = [
 ]
 
 [[allowlists]]
-description = "Not credentials: document-key strings and an idempotency key in tests (test_kb_sources_store.py, test_side_effects.py)."
+description = "Not credentials: document-key strings and an idempotency key in tests (test_kb_sources_store.py, test_side_effects.py, and test_kb_originals_tool.py: 'doc1.md' keys passed as document_key)."
 targetRules = ["generic-api-key"]
 paths = [
   '''packages/run-store/run_store_tests/test_kb_sources_store\.py''',
   '''packages/agent-runtime/tests/test_side_effects\.py''',
+  '''apps/worker/worker_tests/test_kb_originals_tool\.py''',
 ]
 
 [[allowlists]]

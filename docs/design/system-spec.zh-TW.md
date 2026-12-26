@@ -89,7 +89,7 @@
 | FR-4.5 | 瀏覽 MCP 伺服器目錄並新增。套件型項目以受管理伺服器執行，需要 Kubernetes；遠端型項目以 URL 註冊 | `GET /mcp-catalog`、`POST /mcp-servers/from-catalog` |
 | FR-4.6 | 受管理伺服器可啟動、停止、重啟，並顯示狀態與日誌。閒置 30 分鐘後停止（預設），除非設定為保持常駐 | `/mcp-servers/{id}/runtime`、`EAP_MCP_IDLE_MINUTES` |
 | FR-4.7 | 每次工具呼叫都經過同一條受防護的路徑：檢查授權、在呼叫當下解析 `secret:<name>` 參照、預留副作用，並從結果與錯誤中遮罩已解析的值。由模型選定的參照只在人員同意該呼叫後解析 | `eap_worker.guarded_call` |
-| FR-4.8 | `http.request` 呼叫外部 HTTPS 服務。另一個工具 `http.request_unsafe` 只對營運者列出的主機存在（預設沒有） | `eap_worker.http_tool`、`EAP_HTTP_UNSAFE_ALLOW_HOSTS` |
+| FR-4.8 | `http.request` 以網址或透過連線（FR-14.6）呼叫外部 HTTPS 服務。另一個工具 `http.request_unsafe` 只對營運者列出的主機存在（預設沒有） | `eap_worker.http_tool`、`EAP_HTTP_UNSAFE_ALLOW_HOSTS` |
 
 ### FR-5 工作流與審批
 
@@ -123,6 +123,7 @@
 | FR-6.4 | 以新世代重建索引、放棄待定世代、重新抽取文件 | `POST/DELETE /knowledge-bases/{id}/reindex`、`POST /knowledge-bases/{id}/reextract` |
 | FR-6.5 | 以 pgvector 餘弦距離與 HNSW 索引搜尋；索引回傳列數不足時，對小範圍改用精確搜尋。Agent 透過 `retrieve` 檢索。結果上限 24 KiB，引用編號在整次執行內連續 | `POST /knowledge-bases/{id}/search`、`kb_chunks` |
 | FR-6.6 | 透過連線與來源讓知識庫與外部來源保持一致。來源轉接器是插件；內含 GitHub 儲存庫轉接器。同步是可恢復的持久工作流 | `/settings/connections`、`/knowledge-bases/{id}/sources`、`eap.kb_source_sync` |
+| FR-6.8 | 文件的原始檔保存在資料庫。搬移指令或工作流程步驟 `kb.originals.move` 會把原始檔搬到 blob 儲存，每份先以大小與 SHA-256 核對後才清除資料庫中的副本，搜尋不受影響。沒有任何文件指向的 blob 在保留期限後刪除 | [文件原始檔](../knowledge/originals.md)、`kb.originals.move`、`EAP_KB_ORIGINAL_RETENTION_DAYS` |
 | FR-6.7 | 索引 PDF 文件中的圖片並在搜尋結果中回傳。預設關閉，依知識庫設定，需要可接受圖片的嵌入模型 | `chunking.extract.pdf_images`、`EAP_IMAGE_EMBEDDING_MODELS` |
 
 ### FR-7 記憶
@@ -178,7 +179,7 @@
 | FR-11.8 | 使用 OpenFGA 時，單一 Agent、工作流、知識庫、記憶庫、秘密或 MCP 伺服器可授予成員或角色。資源與其租戶連結透過 transactional outbox 保持一致。無法回答的檢查一律拒絕 | `/iam/access/{kind}/{id}`、`authz_link_outbox` |
 | FR-11.9 | 沒有身分供應者時，由唯一的內建 admin 帳號以密碼登入。初次設定需要一次性代碼。密碼至少 12 個字元，以 argon2id 雜湊保存，重複失敗會被限制 | `plugins/iam-localadmin`、`/auth/local` |
 | FR-11.10 | 人員可建立、列出、撤銷自己的 API 金鑰；金鑰預設 90 天到期，最長 365 天 | `/iam/me/api-keys` |
-| FR-11.11 | 使用 OpenFGA 時，Agent 或工作流只有在被授予時才能使用某個秘密或 MCP 伺服器 | `EAP_AGENT_GRANTS_ENFORCE`、`/agents/{id}/grants`、`/workflows/{id}/grants` |
+| FR-11.11 | 使用 OpenFGA 時，Agent 或工作流只有在被授予時才能使用某個秘密、MCP 伺服器或連線 | `EAP_AGENT_GRANTS_ENFORCE`、`/agents/{id}/grants`、`/workflows/{id}/grants` |
 | FR-11.12 | 使用 ZITADEL 時，admin 可列出、邀請、變更、移除成員。最後一位 admin 不能被移除或降級 | `/iam/members` |
 
 ### FR-12 排程與入站 webhook
@@ -206,7 +207,10 @@
 | --- | --- | --- |
 | FR-14.1 | 儲存、替換、標記、列出、刪除租戶秘密，並查看使用處。值加密保存且永不回傳。受管理 MCP 伺服器或 webhook 觸發器使用中的秘密不能刪除 | `/secrets`、`GET /secrets/{name}/usages` |
 | FR-14.2 | 憑證可在遮蔽輸入欄輸入，也可在 Agent 請求的審批卡片上輸入 | `secrets.request` |
-| FR-14.3 | 人員可連接、檢查、中斷自己在 admin 所加應用程式（Gmail、Google Calendar、Google Drive）的帳號。存取憑證加密封存。需要先完成 OAuth 相關設定。Agent 尚不能使用（見「規劃中」） | `/apps`、`/me/connections`、`/oauth/callback` |
+| FR-14.3 | 人員可連接、檢查、中斷自己在 admin 所加應用程式（Gmail、Google Calendar、Google Drive）的帳號。存取憑證加密封存。需要先完成 OAuth 相關設定。Agent 尚不能使用（見「規劃中」），在此之前 Studio 不顯示這些設定，API 仍保留 | `/apps`、`/me/connections`、`/oauth/callback` |
+| FR-14.4 | Agent 列出它會傳給工具的已儲存秘密。發佈時授權這些秘密；只寫在指示文字裡的秘密沒有存取權。草稿與發佈卡片會對不存在或未宣告的秘密提出警告 | `AgentSpec.secrets`、[秘密](../secrets.md) |
+| FR-14.6 | 連線是連到外部服務的具名方式：GitHub，或任何 HTTP API，以標頭或查詢參數帶金鑰、以使用者名稱與密碼，或不登入。連線只記已儲存秘密的名稱，從不記其值，且只把憑證送到允許的主機。儲存前可以先測試。連線使用中的秘密不能刪除。發佈指名某連線的工作流程或 Agent 即授權該連線；管理連線需要管理員 | `/settings/connections`、[連線](../connections.md) |
+| FR-14.5 | 執行用過的秘密，其值會在該次執行、所屬工作流程及其啟動的執行中，於之後每個工具結果與錯誤裡遮蔽。圖片不會遮蔽 | [受保護的工具呼叫](../tools/guarded-tool-calls.md) |
 
 ### FR-15 Architect 與協作 Agent 的 Agent
 
@@ -225,7 +229,7 @@
 | 編號 | 需求 | 依據 |
 | --- | --- | --- |
 | FR-16.1 | 管理 Agent 或工作流的測試集與案例，並匯入、匯出測試集 | `/agents/{id}/eval-suites`、`/workflows/{id}/evals/suites`、`/eval-suites` |
-| FR-16.2 | 啟動評測執行、讀取逐案結果、比較執行。評估器：相等、包含、正規表達式、JSON schema、欄位相等、最長時間、最高成本與 LLM 評審 | `/agents/{id}/evals/runs`、`/workflows/{id}/evals/runs`、`GET /agents/{id}/evals/compare` |
+| FR-16.2 | 啟動評測執行、讀取逐案結果、比較執行。一次評測可將每個案例重複最多 10 次（trials），並回報結果不穩定的案例與通過率的 95% 範圍。評估器：相等、包含、正規表達式、JSON schema、欄位相等、最長時間、最高成本與 LLM 評審 | `/agents/{id}/evals/runs`、`/workflows/{id}/evals/runs`、`GET /agents/{id}/evals/compare` |
 | FR-16.3 | 把可重用的評分器掛到 Agent，依取樣率為已結束的執行評分，或對單一執行隨需評分。LLM 評審呼叫有每租戶每日預算 | `/scorers`、`POST /runs/{id}/score`、`EAP_SCORING_JUDGE_DAILY_CALLS` |
 | FR-16.4 | 請模型為 Agent 或工作流建議評分規則 | `/agents/{id}/scorer-suggestions`、`/workflows/{id}/scorer-suggestions` |
 
@@ -273,7 +277,7 @@
 | 排程 | `POST/GET /workflows/{id}/schedules`、`GET /workflows/schedules`、`GET/PATCH/DELETE /workflows/schedules/{id}` | |
 | Webhook | `POST /hooks/{trigger_id}`、`POST/GET /webhook-triggers`、`GET/PATCH /webhook-triggers/{id}`、`POST /webhook-triggers/{id}/enable`、`POST /webhook-triggers/{id}/enable-request`、`POST /webhook-triggers/{id}/decision`、`POST /webhook-triggers/{id}/disable`、`POST /webhook-triggers/{id}/rotate`、`POST /webhook-triggers/{id}/archive`、`GET /webhook-triggers/{id}/events`、`GET /webhook-deliveries`、`GET /webhook-deliveries/{id}` | hook 路由只以簽章驗證 |
 | 知識庫 | `GET /embedding-models`、`GET /knowledge-upload-limits`、`GET/POST /knowledge-bases`、`GET/PATCH/DELETE /knowledge-bases/{id}`、`GET /knowledge-bases/{id}/documents`、`GET/PUT/DELETE /knowledge-bases/{id}/documents/{key}`、`POST /knowledge-bases/{id}/documents/{key}/reingest`、`POST /knowledge-bases/{id}/documents/{key}/reextract`、`POST /knowledge-bases/{id}/reextract`、`POST/DELETE /knowledge-bases/{id}/reindex`、`POST /knowledge-bases/{id}/search`、`GET /knowledge-bases/{id}/images/{sha256}` | |
-| 知識來源 | `GET /kb-sources/adapters`、`GET /kb-sources/workflow-template`、`GET/POST /settings/connections`、`GET/PATCH/DELETE /settings/connections/{id}`、`POST /settings/connections/{id}/check`、`GET/POST /knowledge-bases/{id}/sources`、`GET/PATCH /knowledge-bases/{id}/sources/{source_id}`、`POST /knowledge-bases/{id}/sources/{source_id}/sync`、`GET /knowledge-bases/{id}/sources/{source_id}/syncs`、`GET /knowledge-bases/{id}/sources/{source_id}/syncs/{run_id}` | |
+| 知識來源 | `GET /kb-sources/adapters`、`GET /kb-sources/workflow-template`、`GET/POST /settings/connections`、`GET /settings/connections/services`、`POST /settings/connections/test`、`GET/PATCH/DELETE /settings/connections/{id}`、`POST /settings/connections/{id}/check`、`GET/POST /knowledge-bases/{id}/sources`、`GET/PATCH /knowledge-bases/{id}/sources/{source_id}`、`POST /knowledge-bases/{id}/sources/{source_id}/sync`、`GET /knowledge-bases/{id}/sources/{source_id}/syncs`、`GET /knowledge-bases/{id}/sources/{source_id}/syncs/{run_id}` | |
 | 記憶 | `GET/PUT/DELETE /conversations/{id}/memory/working`、`GET /agents/{id}/memory/working`、`GET/PUT/DELETE /agents/{id}/memory/resources/{rid}/working`、`GET/DELETE /conversations/{id}/memory/observations`、`DELETE /conversations/{id}/memory/observations/{observation_id}`、`DELETE /agents/{id}/memory/resources/{rid}`、`DELETE /memory/resources/{rid}` | 最後兩條為遺忘 |
 | 共享記憶 | `GET/POST /memory-stores`、`GET/PATCH /memory-stores/{id}`、`POST /memory-stores/{id}/archive`、`GET /memory-stores/{id}/records`、`GET/DELETE /memory-stores/{id}/records/{record_id}`、`POST /memory-stores/{id}/recall` | |
 | 處理器 | `GET /processors`、`POST /processors/test`、`GET /processor-results` | |
@@ -325,7 +329,7 @@
 | 執行 | `runs`、`execution_events`、`run_model_requests`、`side_effects`、`pending_approvals`、`operation_proposals`、`ag_ui_runs`、`spans`、`trace_feedback` |
 | 自動化 | `workflow_schedules`、`run_subscriptions`、`run_subscription_deliveries`、`agent_workflows`、`agent_action_assessments`、`agent_links`、`agent_messages`、`worker_executors`、`worker_state`、`restore_quiesce` |
 | 對話與記憶 | `conversations`、`chat_attachments`、`message_feedback`、`working_memories`、`memory_observations`、`message_embeddings`、`memory_forget_watermarks`、`memory_stores`、`memory_records`、`workflow_history_scrubs` |
-| 知識 | `knowledge_bases`、`kb_documents`、`kb_chunks`、`kb_sources`、`kb_source_syncs`、`kb_source_records`、`kb_entities`、`kb_entity_identifiers`、`kb_entity_parameters`、`kb_entity_documents`、`settings_connections` |
+| 知識 | `knowledge_bases`、`kb_documents`、`kb_chunks`、`kb_sources`、`kb_source_syncs`、`kb_source_records`、`kb_entities`、`kb_entity_identifiers`、`kb_entity_parameters`、`kb_entity_documents`、`kb_original_blobs`、`settings_connections` |
 | 評測 | `eval_suites`、`eval_cases`、`eval_case_results`、`scorers`、`agent_scorers` |
 | 工具、秘密、帳號 | `mcp_servers`、`mcp_server_secrets`、`mcp_runtimes`、`mcp_catalog_entries`、`tenant_secrets`、`integration_oauth_clients`、`integration_apps`、`connected_accounts`、`app_connections`、`oauth_flows`、`model_capability_probes` |
 | 存取 | `api_keys`、`audit_log`、`authz_link_outbox`、`member_admin_removals`、`webhook_triggers`、`webhook_trigger_events`、`webhook_deliveries`、`external_clients`、`workflow_exports`、`external_endpoints`、`external_runs`、`mcp_oauth_clients`、`mcp_oauth_requests`、`mcp_oauth_grants`、`mcp_oauth_codes`、`mcp_oauth_tokens`、`rate_limit_buckets`、`concurrency_leases` |

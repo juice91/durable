@@ -45,6 +45,7 @@ from eap_api.models import AgentModel, AgentVersionModel
 from eap_api.ports import RunStarter, RunWaitTimeout
 from eap_api.schemas import RunCreate
 from eap_api.services import access as acl
+from eap_api.services.kb_originals_guard import require_originals
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.agent_grants import PublishGrants
 from eap_api.services.agents import AgentService
@@ -54,7 +55,7 @@ from eap_api.services.errors import Conflict, InvalidInput, NotFound
 from eap_api.services.mcp_connection import McpConnectionService
 from eap_api.services.mcp_publish import McpPublishListing
 from eap_api.services.model_catalog import model_items
-from eap_api.services.workflow_tool_access import require_workflow_tool_run
+from eap_api.services.workflows import WorkflowService
 from eap_run_store import definitions
 from eap_run_store.agent_checks import draft_hash
 from eap_run_store.definition_tables import BY_KIND
@@ -63,7 +64,7 @@ from eap_run_store.knowledge import KnowledgeStore
 from eap_run_store.mcp_publish import McpListings
 from eap_run_store import architect_reads
 from eap_run_store.seed_lock import seed_reconcile_lock
-from eap_run_store.sub_workflows import callable_workflows, referenced_workflow_ids
+from eap_run_store.sub_workflows import callable_workflows
 from eap_run_store.workflow_checks import allowed_tool_ids
 from eap_schemas import AgentSpec
 from eap_schemas.architect import (
@@ -1026,15 +1027,8 @@ class ArchitectService(AccessBound):
         draft (None: a new row), which stays locked until it is written."""
         # Before the transaction: no provider is asked while a row is locked.
         tool_calling = model_discovery.tool_calling_reports() if publish and (kind is AGENTS or publish_agents) else None
-        agent_grants: list[tuple[PublishGrants | None, int]] = []
+        applied: list[tuple[PublishGrants | None, str]] = []  # grants to write once the transaction has committed
         result = None
-
-        def with_agent(conn: Connection, agent_id: str, marker: str) -> definitions.Published:
-            with Session(bind=conn) as session:  # the agent's own publish, inside this transaction
-                published, plan = AgentService(session, self._access).publish_in(
-                    conn, tenant_id, user_id, agent_id, created_via=marker, tool_calling=tool_calling)
-            agent_grants.append((plan, published.version["version"]))
-            return published
 
         with self.engine.begin() as conn:
             if slug is None:
@@ -1058,9 +1052,6 @@ class ArchitectService(AccessBound):
                 if publish:
                     acl.require(self._access, "publish", kind.label, str(row["id"]))
             spec_json = build(None if row is None else row["draft_spec"])
-            if publish and kind is WORKFLOWS:
-                for child_id in referenced_workflow_ids(spec_json):  # a sub-workflow step needs `run` on its child
-                    acl.require(self._access, "run", "workflow", child_id)
             if row is not None:
                 if row["builtin"]:
                     raise InvalidInput(f"{slug!r} is a built-in agent; it is not edited here.", code="reserved_id")
@@ -1086,27 +1077,39 @@ class ArchitectService(AccessBound):
                 row_id = _insert_draft(conn, kind, tenant_id, slug, name, spec_json)
             warnings: list[dict[str, str]] = []
             if publish:
-                if kind is AGENTS:
-                    require_workflow_tool_run(self._access, spec_json)
-                op = (functools.partial(definitions.publish_agent, tool_calling=tool_calling) if kind is AGENTS
-                      else functools.partial(definitions.publish_workflow, mcp_listings=mcp_listings,
-                                             publish_agent=with_agent if publish_agents else None))
-                result = op(conn, tenant_id, row_id, created_by=user_id, created_via=PAGE_MARKER)
+                # The same publish as the agent's and the workflow's own routes, in this transaction (it reads the draft
+                # just written through `conn`; the right to publish was checked above for an existing row, and a new one is its
+                # creator's): grants planned, an admin's approval where the plan needs one, the
+                # sub-workflow `run` checks. A refusal rolls the draft write back too.
+                with Session(bind=conn) as session:
+                    if kind is AGENTS:
+                        result, plan = AgentService(session, self._access).publish_in(
+                            conn, tenant_id, user_id, row_id, created_via=PAGE_MARKER, tool_calling=tool_calling,
+                            right_checked=True)
+                        applied.append((plan, f"published version {result.version['version']}"))
+                    else:
+                        result, applied = WorkflowService(session, self._access).publish_in(
+                            conn, tenant_id, user_id, row_id, created_via=PAGE_MARKER,
+                            publish_agents=publish_agents, tool_calling=tool_calling, mcp_listings=mcp_listings, right_checked=True,
+                            originals_allowed=require_originals(self._access, self.engine, tenant_id, spec_json))
                 warnings = result.warnings
             version = conn.execute(kind.latest(tenant_id, row_id)).scalar()
             revision = conn.execute(kind.revision(tenant_id, row_id)).scalar()
         if created:
             acl.register(self._access, kind.label, row_id)  # before the response: the creator owns what it made
+        if applied or (kind is AGENTS and not publish):
+            with Session(self.engine) as session:
+                grants = AgentService(session, self._access).access_grants(tenant_id)
+                for plan, reason in applied:
+                    grants.apply(plan, reason)
+                if kind is AGENTS and not publish:  # a publish already carries its secret warnings
+                    warnings = warnings + grants.secret_warnings(tenant_id, row_id, spec_json)
         body = {
             "id": slug, f"{kind.label}_id": row_id, "version": version, "published": bool(publish),
             "warnings": warnings, "revision": revision,
         }
         if publish_agents:
             assert result is not None
-            with Session(self.engine) as session:
-                grants = AgentService(session, self._access).access_grants(tenant_id)
-                for plan, published_version in agent_grants:
-                    grants.apply(plan, f"published version {published_version}")
             body["published_agents"] = list(result.published_agents)
             body["unpublished_agent_drafts"] = list(result.agent_drafts)
         return body

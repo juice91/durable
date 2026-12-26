@@ -11,6 +11,7 @@ calls the agent in one of them.
 | Name and model | `name`, `model`, `model_settings` | Which model answers, as `provider` and `name` |
 | Instructions | `instructions` | The system prompt |
 | Tools | `tools`, `mcp_tools` | [Platform tools](../tools/index.md) and tools of registered [MCP servers](../mcp-servers.md) |
+| Secrets | `secrets` | Names of stored secrets the agent passes to tools; publishing grants them ([declaring secrets](../secrets.md#declaring-the-secrets-an-agent-uses)) |
 | Other agents | `agent_tools` | Published agents the model may call ([agents as tools](../agents/agent-tools.md)) |
 | Workflows | `workflow_tools` | Published workflows the model may call ([workflows as tools](../agents/workflow-tools.md)) |
 | Approvals | `approvals` | Tools that need a person's decision before each call ([Approvals](approvals.md)) |

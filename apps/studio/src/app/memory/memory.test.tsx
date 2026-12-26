@@ -119,6 +119,20 @@ describe("/memory", () => {
     expect(screen.getByText("Archived")).toBeInTheDocument();
   });
 
+  it("does not call the list empty when Show archived takes away the rows a search was on", async () => {
+    on("GET", /^\/memory-stores$/, (url) => ({ body: { items: url.searchParams.get("include_archived") === "true" ? [store({ id: "s2", name: "Old store", archived: true })] : [] } }));
+    list();
+    await screen.findByText("No memory stores yet");
+    const archived = screen.getByRole("switch", { name: "Show archived" });
+    fireEvent.click(archived);
+    await screen.findByText("Old store");
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "old" } });
+    fireEvent.click(archived);
+    await waitFor(() => expect(screen.queryByText("Old store")).toBeNull());
+    expect(await screen.findByTestId("datalist-no-match")).toHaveTextContent("No matching results.");
+    expect(screen.queryByText("No memory stores yet")).toBeNull();
+  });
+
   it("explains what a store is while there is none", async () => {
     on("GET", /^\/memory-stores$/, () => ({ body: { items: [] } }));
     list();

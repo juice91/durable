@@ -26,6 +26,8 @@ export interface ToolDefinition {
   external_idempotent: boolean;
   input_schema: JsonSchema;
   allowed: boolean;
+  /** True: only a workflow tool step can call it (no agent, no test run); absent otherwise. */
+  workflow_step_only?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

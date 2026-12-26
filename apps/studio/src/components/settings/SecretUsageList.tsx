@@ -24,7 +24,7 @@ function hrefOf(use: SecretUsage): string {
     case "mcp_server":
       return routes.mcpServer(use.id);
     case "connection":
-      return routes.settingsTab("connections");
+      return routes.settingsConnection(use.name);
     case "webhook_trigger":
       return routes.webhooks();
     case "oauth_client":

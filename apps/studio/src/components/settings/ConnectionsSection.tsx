@@ -1,189 +1,70 @@
 "use client";
 
-import { useCan } from "@/lib/permissions";
-import { PermissionNotice } from "@/components/access/PermissionNotice";
+import { useSearchParams } from "next/navigation";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Plus } from "lucide-react";
+import { PermissionNotice } from "@/components/access/PermissionNotice";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
+import { ConflictNotice } from "@/components/shared/ConflictNotice";
+import { DataList, type DataListColumn } from "@/components/shared/DataList";
+import { DateTime } from "@/components/shared/DateTime";
+import { RowMenu } from "@/components/shared/RowMenu";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
-import { Sheet, SheetBody, SheetContent, SheetFooter, SheetHeader } from "@/components/ui/Sheet";
+import { DropdownMenuItem } from "@/components/ui/DropdownMenu";
 import { toast } from "@/components/ui/Toaster";
-import { formatWhen } from "@/components/knowledge/knowledgeUi";
+import { hostOf } from "@/lib/connectionForm";
 import {
-  CHECK_CODE_TEXT,
-  KbSourceError,
-  API_TOKEN_KIND,
-  listAdapters,
+  ConnectionError,
   checkConnection,
   checkText,
-  connectionPayload,
-  createConnection,
   deleteConnection,
   listConnections,
-  providerInfo,
-  providerLabel as adapterLabel,
-  sourcesUsingConnection,
+  listServices,
+  resultText,
   updateConnection,
-  type AdapterInfo,
   type CheckResult,
   type Connection,
-  type ConnectionForm,
-} from "@/lib/kbSources";
-import { listSecrets } from "@/lib/secrets";
-import { ConflictNotice } from "@/components/shared/ConflictNotice";
+  type ConnectionUser,
+  type ServiceInfo,
+} from "@/lib/connections";
+import { ICON_STROKE_WIDTH } from "@/lib/icons";
+import { useCan } from "@/lib/permissions";
 import { useConflict } from "@/lib/useConflict";
-import { SecretPicker } from "./SecretPicker";
-import { Select } from "@/components/ui/Select";
-
-const inputClass = "w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+import { ConnectionForm } from "./ConnectionForm";
+import { ConnectionUsers, useSourceBases } from "./ConnectionUsers";
 
 function errorText(reason: unknown, fallback: string): string {
   return reason instanceof Error && reason.message ? reason.message : fallback;
 }
 
-function providerLabel(adapters: AdapterInfo[], connection: Connection): string {
-  const provider = String(connection.config.provider ?? "");
-  return provider ? adapterLabel(adapters, provider) : "Unknown provider";
-}
-
-function emptyForm(adapters: AdapterInfo[]): ConnectionForm {
-  const provider = adapters[0];
-  return { name: "", provider: provider?.provider ?? "", baseUrl: provider?.base_url ?? "", tokenUrl: provider?.token_url ?? "", clientIdSecret: "", clientSecretSecret: "", tokenSecret: "" };
-}
-
-function refName(ref: string | undefined): string {
-  return ref?.startsWith("secret:") ? ref.slice("secret:".length) : "";
-}
-
-function formFor(connection: Connection): ConnectionForm {
-  return {
-    name: connection.name,
-    provider: String(connection.config.provider ?? ""),
-    baseUrl: connection.base_url ?? "",
-    tokenUrl: typeof connection.config.token_url === "string" ? connection.config.token_url : "",
-    clientIdSecret: refName(connection.credential_refs.client_id),
-    clientSecretSecret: refName(connection.credential_refs.client_secret),
-    tokenSecret: refName(connection.credential_refs.token),
-  };
-}
-
-/** One option per provider (a provider with several source kinds lists once); the edited connection's own provider stays selectable. */
-function providerOptions(adapters: AdapterInfo[], current: string): AdapterInfo[] {
-  const seen = new Set<string>();
-  const list = adapters.filter((item) => (seen.has(item.provider) ? false : (seen.add(item.provider), true)));
-  if (current && !seen.has(current)) list.push({ kind: "", provider: current, distribution: "", display_name: current, connection_kind: "", base_url: null, token_url: null, config_schema: null });
-  return list;
-}
+const serviceTitle = (services: readonly ServiceInfo[], id: string): string => services.find((item) => item.id === id)?.title ?? id;
 
 function StatusChip({ connection }: { connection: Connection }) {
   if (!connection.enabled) return <Badge variant="neutral">Disabled</Badge>;
-  if (connection.last_status === "ok") return <Badge variant="success">Ok</Badge>;
+  if (connection.last_status === "ok") return <Badge variant="success">OK</Badge>;
   if (connection.last_status === "error") return <Badge variant="destructive">Error</Badge>;
   return <Badge variant="outline">Not checked</Badge>;
 }
 
-function ConnectionSheet({ editing, adapters, onClose, onSaved }: { editing: Connection | null; adapters: AdapterInfo[]; onClose: () => void; onSaved: () => void }) {
-  const [form, setForm] = useState<ConnectionForm>(() => (editing ? formFor(editing) : emptyForm(adapters)));
-  const [names, setNames] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // 412: the connection changed elsewhere; Reload refills the form from their version, Overwrite saves on top of it.
-  const conflict = useConflict<Connection>({ onSaved: () => finishSave() });
-  const finishSave = () => {
-    toast.success(editing ? "Connection saved" : "Connection added");
-    onSaved();
-    onClose();
-  };
-
-  const refreshNames = useCallback(() => {
-    listSecrets().then(
-      (items) => setNames(items.map((item) => item.name)),
-      () => undefined,
-    );
-  }, []);
-  useEffect(refreshNames, [refreshNames]);
-
-  const set = (patch: Partial<ConnectionForm>) => setForm((current) => ({ ...current, ...patch }));
-  const apiToken = providerInfo(adapters, form.provider)?.connection_kind === API_TOKEN_KIND;
-  // An API-token connection's token is optional (a public repository needs none); OAuth needs both secrets.
-  const valid = form.name.trim() !== "" && form.baseUrl.trim() !== "" && (apiToken || (form.clientIdSecret !== "" && form.clientSecretSecret !== ""));
-  const chooseProvider = (value: string) => {
-    const info = providerInfo(adapters, value);
-    set({ provider: value, baseUrl: info?.base_url ?? "", tokenUrl: info?.token_url ?? "", clientIdSecret: "", clientSecretSecret: "", tokenSecret: "" });
-  };
-
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (busy || !valid) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const body = connectionPayload(form, editing?.enabled ?? true, adapters);
-      if (editing) {
-        const saved = await conflict.guard(() =>
-          updateConnection(editing.id, { name: body.name, base_url: body.base_url, config: body.config, credential_refs: body.credential_refs }));
-        if (saved === undefined) return; // held as a conflict notice
-      } else {
-        await createConnection(body);
-      }
-      finishSave();
-    } catch (reason: unknown) {
-      setError(errorText(reason, "The connection could not be saved"));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const verb = editing ? "Save changes" : "Add connection";
+function UsedBy({ connection, sourceBases }: { connection: Connection; sourceBases: Record<string, string> }) {
+  const users = connection.used_by ?? [];
+  if (connection.unused) return <Badge variant="warning">Unused</Badge>;
+  if (users.length === 0) return <span className="text-caption text-muted-foreground">Used by resources you cannot see</span>;
   return (
-    <Sheet open onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
-      <SheetContent size="md" data-testid="connection-sheet">
-        <SheetHeader title={editing ? `Edit ${editing.name}` : "Add connection"} description="Credentials are chosen from stored secrets; only their names are saved with the connection." />
-        <form onSubmit={submit} className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <SheetBody className="flex flex-col gap-4">
-            <div className="space-y-1">
-              <label htmlFor="connection-name" className="block text-sm font-medium text-foreground">Name</label>
-              <input id="connection-name" value={form.name} onChange={(e) => set({ name: e.target.value })} maxLength={100} autoComplete="off" className={inputClass} />
-            </div>
-            <div className="space-y-1">
-              <label htmlFor="connection-provider" className="block text-sm font-medium text-foreground">Provider</label>
-              <Select id="connection-provider" value={form.provider} onValueChange={(v) => chooseProvider(v)} disabled={!!editing} className={inputClass}>
-                {providerOptions(adapters, form.provider).map((provider) => (
-                  <option key={provider.provider} value={provider.provider}>{provider.display_name}</option>
-                ))}
-              </Select>
-            </div>
-            <div className="space-y-1">
-              <label htmlFor="connection-base-url" className="block text-sm font-medium text-foreground">Base URL</label>
-              <input id="connection-base-url" value={form.baseUrl} onChange={(e) => set({ baseUrl: e.target.value })} inputMode="url" autoComplete="off" spellCheck={false} className={`${inputClass} font-mono`} />
-            </div>
-            {apiToken ? (
-              <>
-                <SecretPicker label="Token" names={names} value={form.tokenSecret} onChange={(name) => set({ tokenSecret: name })} onCreated={refreshNames} />
-                <p className="-mt-2 text-caption text-muted-foreground">Optional. Without a token only public repositories can be read, under the provider&apos;s lower unauthenticated rate limit.</p>
-              </>
-            ) : (
-              <>
-                <div className="space-y-1">
-                  <label htmlFor="connection-token-url" className="block text-sm font-medium text-foreground">Token URL</label>
-                  <input id="connection-token-url" value={form.tokenUrl} onChange={(e) => set({ tokenUrl: e.target.value })} inputMode="url" autoComplete="off" spellCheck={false} className={`${inputClass} font-mono`} />
-                </div>
-                <SecretPicker label="Client ID" names={names} value={form.clientIdSecret} onChange={(name) => set({ clientIdSecret: name })} onCreated={refreshNames} />
-                <SecretPicker label="Client secret" names={names} value={form.clientSecretSecret} onChange={(name) => set({ clientSecretSecret: name })} onCreated={refreshNames} />
-              </>
-            )}
-            <ConflictNotice state={conflict} onReload={(current) => current && setForm(formFor(current))} />
-            {error ? (
-              <p role="alert" data-testid="connection-form-error" className="text-label text-destructive-text">{error}</p>
-            ) : null}
-          </SheetBody>
-          <SheetFooter>
-            <Button type="button" variant="ghost" onClick={onClose} disabled={busy}>Cancel</Button>
-            <Button type="submit" variant="primary" disabled={busy || !valid}>{verb}</Button>
-          </SheetFooter>
-        </form>
-      </SheetContent>
-    </Sheet>
+    <span className="block min-w-28 text-caption text-muted-foreground">
+      <ConnectionUsers users={users} sourceBases={sourceBases} label={`Used by, ${connection.name}`} />
+    </span>
+  );
+}
+
+/** The "Used by" column in short, under the name, where a narrow screen hides the column. */
+function NarrowUse({ connection }: { connection: Connection }) {
+  const count = connection.used_by?.length ?? 0;
+  return (
+    <span data-testid="connection-use-narrow" className="mt-0.5 block text-caption text-muted-foreground sm:hidden">
+      {connection.unused ? <Badge variant="warning">Unused</Badge> : count === 0 ? "In use" : count === 1 ? "1 user" : `${count} users`}
+    </span>
   );
 }
 
@@ -191,32 +72,35 @@ function ConnectionSheet({ editing, adapters, onClose, onSaved }: { editing: Con
 const CONNECTION_ACTIONS = ["manage_connections"] as const;
 
 /**
- * Settings → Connections: tenant connections to knowledge-base source providers. A connection holds
- * `secret:<name>` references to stored secrets, never a value; Check calls the provider and shows a
- * stable result code.
+ * Settings → Connections: the outside services workflow steps, agents and knowledge-base sources call. A connection
+ * holds `secret:<name>` references to stored secrets, never a value; it is set up in one form, new secrets included.
  */
 export function ConnectionsSection() {
   const manages = useCan("tenant", null, "manage_connections");
+  const linked = useSearchParams()?.get("connection") ?? "";
   const [connections, setConnections] = useState<Connection[] | null>(null);
+  const [services, setServices] = useState<ServiceInfo[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [adapters, setAdapters] = useState<AdapterInfo[] | null>(null);
-  useEffect(() => {
-    listAdapters().then(setAdapters, () => setAdapters([]));
-  }, []);
   const [sheet, setSheet] = useState<{ editing: Connection | null } | null>(null);
   const [checks, setChecks] = useState<Record<string, { busy: boolean; result?: CheckResult; error?: string }>>({});
   const [status, setStatus] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<Connection | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<{ text: string; users: ConnectionUser[] } | null>(null);
   const loadSeq = useRef(0);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+
+  const sourceBases = useSourceBases(
+    [...(connections ?? []).flatMap((item) => item.used_by ?? []), ...(deleteError?.users ?? [])].some((user) => user.kind === "knowledge_source"),
+  );
 
   const load = useCallback(async () => {
     const seq = ++loadSeq.current;
     try {
-      const listed = await listConnections();
+      const [listed, offered] = await Promise.all([listConnections({ usages: true }), listServices()]);
       if (seq !== loadSeq.current) return;
       setConnections(listed);
+      setServices(offered);
       setLoadError(null);
     } catch (reason: unknown) {
       if (seq === loadSeq.current) setLoadError(errorText(reason, "Could not load connections"));
@@ -260,96 +144,157 @@ export function ConnectionsSection() {
       toast.success("Connection deleted");
       void load();
     } catch (reason: unknown) {
-      if (reason instanceof KbSourceError && reason.code === "connection_in_use") {
-        const users = await sourcesUsingConnection(connection.id).catch(() => []);
-        const names = users.map((source) => `${source.name} (${source.knowledgeBaseName})`).join(", ");
-        setDeleteError(names ? `Still used by ${names}. Change or remove those sources first.` : "A source still uses this connection. Change or remove it first.");
-      } else if (reason instanceof KbSourceError && reason.code === "connection_not_found") {
+      if (reason instanceof ConnectionError && reason.code === "connection_not_found") {
         setDeleting(null);
         setStatus(`Connection ${connection.name} no longer exists.`);
         void load();
+      } else if (reason instanceof ConnectionError && reason.code === "connection_in_use") {
+        setDeleteError({ text: reason.users.length > 0 ? "Still in use. Change or remove these first." : "Still in use. Change or remove what uses it first.", users: reason.users });
       } else {
-        setDeleteError(errorText(reason, "The connection could not be deleted"));
+        setDeleteError({ text: errorText(reason, "The connection could not be deleted"), users: [] });
       }
     } finally {
       setDeleteBusy(false);
     }
   };
 
+  const columns: DataListColumn<Connection>[] = [
+    {
+      id: "name",
+      header: "Name",
+      sortable: true,
+      sortValue: (c) => c.name,
+      cell: (c) => (
+        <>
+          <span data-connection-name className="block min-w-24 break-words text-label font-medium text-foreground max-sm:[overflow-wrap:anywhere]">
+            {c.name}
+          </span>
+          <NarrowUse connection={c} />
+        </>
+      ),
+    },
+    {
+      id: "service",
+      header: "Service",
+      className: "hidden sm:table-cell",
+      sortable: true,
+      sortValue: (c) => serviceTitle(services ?? [], c.service),
+      cell: (c) => (
+        <span className="flex min-w-36 flex-col text-muted-foreground">
+          <span>{serviceTitle(services ?? [], c.service)}</span>
+          {hostOf(c.base_url) ? <span className="break-all text-caption">{hostOf(c.base_url)}</span> : null}
+        </span>
+      ),
+    },
+    {
+      id: "status",
+      header: "Status",
+      cell: (connection) => {
+        const state = checks[connection.id];
+        const stored = connection.last_status === "error" ? checkText(connection.last_error_code) : null;
+        return (
+          <span className="flex min-w-24 max-w-40 flex-col items-start gap-0.5 [&_time]:whitespace-normal">
+            <StatusChip connection={connection} />
+            <span className="text-caption text-muted-foreground">
+              {connection.last_checked_at ? <>Checked <DateTime iso={connection.last_checked_at} /></> : "Never checked"}
+              {stored ? ` · ${stored}` : ""}
+            </span>
+            {state?.busy ? <span className="text-caption text-muted-foreground" role="status">Checking…</span> : null}
+            {state?.result || state?.error ? (
+              <span role="status" data-testid="connection-check" className={`text-label ${state.result?.ok ? "text-success-text" : "text-destructive-text"}`}>
+                {state.error ?? (state.result ? resultText(state.result) : "")}
+              </span>
+            ) : null}
+          </span>
+        );
+      },
+    },
+    { id: "used", header: "Used by", className: "hidden sm:table-cell", sortable: true, sortValue: (c) => c.used_by?.length ?? 0, cell: (c) => <UsedBy connection={c} sourceBases={sourceBases} /> },
+    {
+      id: "last-used",
+      header: "Last used",
+      headerClassName: "whitespace-nowrap",
+      className: "hidden sm:table-cell",
+      sortable: true,
+      sortValue: (c) => c.last_used_at,
+      cell: (c) => <span className="text-caption text-muted-foreground [&_time]:whitespace-normal">{c.last_used_at ? <DateTime iso={c.last_used_at} /> : "Never"}</span>,
+    },
+    ...(manages
+      ? [{
+          id: "actions",
+          header: <span className="sr-only">Actions</span>,
+          align: "end",
+          // The row's menu stays in reach while a narrow screen scrolls the table.
+          className: "sticky right-0 bg-surface",
+          cell: (connection) => (
+            <RowMenu name={connection.name}>
+              <DropdownMenuItem aria-label={`Check ${connection.name}`} disabled={checks[connection.id]?.busy} onSelect={() => void check(connection)}>Check</DropdownMenuItem>
+              <DropdownMenuItem aria-label={`Edit ${connection.name}`} onSelect={() => setSheet({ editing: connection })}>Edit</DropdownMenuItem>
+              <DropdownMenuItem aria-label={`${connection.enabled ? "Disable" : "Enable"} ${connection.name}`} onSelect={() => void toggle(connection)}>
+                {connection.enabled ? "Disable" : "Enable"}
+              </DropdownMenuItem>
+              <DropdownMenuItem destructive aria-label={`Delete ${connection.name}`} onSelect={() => { setDeleteError(null); setDeleting(connection); }}>Delete</DropdownMenuItem>
+            </RowMenu>
+          ),
+        } satisfies DataListColumn<Connection>]
+      : []),
+  ];
+
+  const loaded = connections !== null && services !== null;
   return (
     <section id="connections" aria-labelledby="settings-connections" data-testid="settings-connections" className="flex min-w-0 scroll-mt-4 flex-col gap-3 rounded-lg border border-border p-4">
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-col gap-1">
-          <h2 id="settings-connections" className="text-title font-semibold text-foreground">Connections</h2>
+        <div className="flex min-w-0 flex-1 basis-48 flex-col gap-1">
+          <h2 id="settings-connections" ref={headingRef} tabIndex={-1} className="text-title font-semibold text-foreground outline-none">Connections</h2>
           <p className="text-label text-muted-foreground">
-            Provider accounts that knowledge-base sources sync from. A connection stores the names of secrets, never their values.
+            Outside services that workflows, agents and knowledge sources call by name. A connection stores the names of secrets, never their values.
           </p>
         </div>
-        {manages ? <Button variant="primary" size="sm" onClick={() => setSheet({ editing: null })}>Add connection</Button> : null}
+        {manages ? <Button variant="primary" size="sm" disabled={!loaded} onClick={() => setSheet({ editing: null })}><Plus strokeWidth={ICON_STROKE_WIDTH} aria-hidden="true" />Add connection</Button> : null}
       </div>
-      {loadError ? (
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <p role="alert" data-testid="connections-error" className="text-label text-destructive-text">{loadError}</p>
-          <Button variant="secondary" size="sm" onClick={() => void load()}>Retry</Button>
-        </div>
-      ) : connections === null ? (
-        <p className="text-label text-muted-foreground">Loading connections…</p>
-      ) : connections.length === 0 ? (
-        <p data-testid="connections-empty" className="text-label text-muted-foreground">No connections yet.</p>
-      ) : (
-        <ul aria-label="Connections" data-testid="connections-list" className="min-w-0">
-          {connections.map((connection) => {
-            const state = checks[connection.id];
-            const stored = connection.last_status === "error" ? CHECK_CODE_TEXT[connection.last_error_code ?? ""] ?? `The check failed (${connection.last_error_code ?? "unknown"}).` : null;
-            return (
-              <li key={connection.id} data-connection={connection.id} className="flex min-w-0 flex-col gap-1.5 border-b border-border py-2 last:border-b-0">
-                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                  <span className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                    <span className="break-all text-label font-medium text-foreground">{connection.name}</span>
-                    <span className="text-caption text-muted-foreground">{providerLabel(adapters ?? [], connection)}</span>
-                    <StatusChip connection={connection} />
-                  </span>
-                  {manages ? (
-                  <span className="flex flex-wrap gap-1.5">
-                    <Button variant="secondary" size="sm" aria-label={`Check ${connection.name}`} disabled={state?.busy} onClick={() => void check(connection)}>
-                      {state?.busy ? "Checking…" : "Check"}
-                    </Button>
-                    <Button variant="secondary" size="sm" aria-label={`Edit ${connection.name}`} onClick={() => setSheet({ editing: connection })}>Edit</Button>
-                    <Button variant="secondary" size="sm" aria-label={`${connection.enabled ? "Disable" : "Enable"} ${connection.name}`} onClick={() => void toggle(connection)}>
-                      {connection.enabled ? "Disable" : "Enable"}
-                    </Button>
-                    <Button variant="secondary" size="sm" aria-label={`Delete ${connection.name}`} onClick={() => { setDeleteError(null); setDeleting(connection); }}>Delete</Button>
-                  </span>
-                  ) : null}
-                </div>
-                <p className="text-caption text-muted-foreground">
-                  {connection.last_checked_at ? `Checked ${formatWhen(connection.last_checked_at)}` : "Never checked"}
-                  {stored ? ` · ${stored}` : ""}
-                </p>
-                {state?.result || state?.error ? (
-                  <p role="status" data-testid="connection-check" className={`text-label ${state.result?.ok ? "text-success-text" : "text-destructive-text"}`}>
-                    {state.error ?? (state.result ? checkText(state.result) : "")}
-                  </p>
-                ) : null}
-              </li>
-            );
-          })}
-        </ul>
-      )}
+      <DataList<Connection>
+        label="Connections"
+        testId="connections-list"
+        rows={connections ?? []}
+        columns={columns}
+        getRowId={(connection) => connection.id}
+        getRowProps={(connection) => ({ "data-connection": connection.id })}
+        initialQuery={linked}
+        searchPlaceholder={(connections ?? []).length > 0 && !loadError ? "Search by name or service" : undefined}
+        searchLabel="Search connections"
+        filterRow={(connection, query) => {
+          const q = query.toLowerCase();
+          return [connection.name, connection.service, serviceTitle(services ?? [], connection.service)].some((text) => text.toLowerCase().includes(q));
+        }}
+        noMatchText="No connection matches the search."
+        loading={!loaded && !loadError}
+        error={loadError}
+        errorTestId="connections-error"
+        onRetry={() => void load()}
+        empty={{ title: "No connections yet.", testId: "connections-empty" }}
+      />
       {manages ? null : <PermissionNotice kind="tenant" id={null} actions={CONNECTION_ACTIONS} />}
       <ConflictNotice state={toggleConflict} onReload={() => void load()} />
-      <p role="status" data-testid="connections-status" className="min-h-5 text-label text-muted-foreground">{status}</p>
-      {sheet && adapters ? <ConnectionSheet editing={sheet.editing} adapters={adapters} onClose={() => setSheet(null)} onSaved={() => void load()} /> : null}
+      <p role="status" data-testid="connections-status" className="text-label text-muted-foreground empty:-mt-3">{status}</p>
+      {sheet && loaded ? <ConnectionForm editing={sheet.editing} services={services} connections={connections} onClose={() => setSheet(null)} onSaved={() => void load()} /> : null}
       {deleting ? (
         <ConfirmDialog
           title={`Delete ${deleting.name}?`}
-          description="Sources can no longer sync through this connection. This cannot be undone."
+          description="Workflow steps, agents and knowledge sources can no longer use this connection, and access given to it is removed. Its secrets stay. This cannot be undone."
           confirmLabel="Delete"
           destructive
           busy={deleteBusy}
-          error={deleteError}
+          error={
+            deleteError ? (
+              <span className="block space-y-1">
+                <span className="block">{deleteError.text}</span>
+                {deleteError.users.length > 0 ? <ConnectionUsers users={deleteError.users} sourceBases={sourceBases} label="In use by" /> : null}
+              </span>
+            ) : null
+          }
           onConfirm={() => void remove(deleting)}
           onCancel={() => setDeleting(null)}
+          fallbackFocus={() => headingRef.current}
         />
       ) : null}
     </section>

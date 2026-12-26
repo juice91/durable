@@ -1,6 +1,7 @@
 import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { chooseRowAction } from "@/test/rowMenu";
 import { AXE_TIMEOUT_MS, expectNoAxeViolations } from "@/test/a11y";
 import type { OAuthClient } from "@/lib/oauthClients";
 import { OAuthClientsSection } from "./OAuthClientsSection";
@@ -125,14 +126,14 @@ describe("OAuth clients (platform admin)", () => {
 
   it("disabling confirms that every connection of the client stops; Cancel changes nothing; enabling needs no confirm", async () => {
     render(<OAuthClientsSection />);
-    fireEvent.click(await screen.findByTestId("oauth-client-disable"));
+    await chooseRowAction("ChatGPT", "Disable ChatGPT");
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveTextContent(/Every connection this client holds/);
     expect(dialog).toHaveTextContent(/at its next request/);
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(false);
 
-    fireEvent.click(screen.getByTestId("oauth-client-disable"));
+    await chooseRowAction("ChatGPT", "Disable ChatGPT");
     fireEvent.click(await screen.findByRole("button", { name: "Disable" }));
     await waitFor(() => expect(screen.getByTestId("oauth-client-status")).toHaveTextContent("Disabled"));
     const patch = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")!;
@@ -140,14 +141,14 @@ describe("OAuth clients (platform admin)", () => {
     expect(JSON.parse(String(patch[1].body))).toEqual({ enabled: false });
     expect(screen.getByTestId("oauth-clients-status")).toHaveTextContent("Every connection of it stops at the next request");
 
-    fireEvent.click(screen.getByTestId("oauth-client-enable"));
+    await chooseRowAction("ChatGPT", "Enable ChatGPT");
     await waitFor(() => expect(screen.getByTestId("oauth-client-status")).toHaveTextContent("Enabled"));
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   const sent = (method: string) => fetchMock.mock.calls.filter(([, init]) => init?.method === method);
   const openEdit = async () => {
-    fireEvent.click(await screen.findByRole("button", { name: "Edit ChatGPT" }));
+    await chooseRowAction("ChatGPT", "Edit ChatGPT");
     return screen.findByTestId("oauth-client-edit-dialog");
   };
   const uriFields = (dialog: HTMLElement) => within(dialog).getAllByRole("textbox", { name: /^Redirect URI \d+$/ }) as HTMLInputElement[];
@@ -251,7 +252,7 @@ describe("OAuth clients (platform admin)", () => {
     render(<OAuthClientsSection />);
     await screen.findByTestId("oauth-client-row");
     stored = [client({ active_connections: 3 })]; // the count is read again when the dialog opens
-    fireEvent.click(screen.getByRole("button", { name: "Delete ChatGPT" }));
+    await chooseRowAction("ChatGPT", "Delete ChatGPT");
     const dialog = await screen.findByRole("dialog");
     await waitFor(() => expect(dialog).toHaveTextContent("ends 3 active connections"));
     expect(dialog).toHaveTextContent(/cannot be undone/);
@@ -259,12 +260,28 @@ describe("OAuth clients (platform admin)", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(sent("DELETE")).toHaveLength(0);
 
-    fireEvent.click(screen.getByRole("button", { name: "Delete ChatGPT" }));
+    await chooseRowAction("ChatGPT", "Delete ChatGPT");
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
     expect(await screen.findByTestId("oauth-clients-empty")).toBeInTheDocument();
     expect(String(sent("DELETE")[0][0])).toContain("/oc_1");
     expect(screen.getByTestId("oauth-clients-status")).toHaveTextContent("ChatGPT is deleted.");
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("searches name, client id, redirect URI and scope, and says when nothing matches", async () => {
+    stored = [client(), client({ id: "oc_2", name: "Desk app", redirect_uris: ["https://desk.example.test/cb"], allowed_scopes: ["mcp"] })];
+    render(<OAuthClientsSection />);
+    await screen.findByText("Desk app");
+    const search = screen.getByRole("searchbox", { name: "Search OAuth clients" });
+    const ids = () => screen.queryAllByTestId("oauth-client-row").map((row) => row.getAttribute("data-client"));
+    for (const [query, expected] of [["CHATGPT", ["oc_1"]], ["oc_2", ["oc_2"]], ["desk.example", ["oc_2"]], [" mcp ", ["oc_2"]]] as const) {
+      fireEvent.change(search, { target: { value: query } });
+      await waitFor(() => expect(ids()).toEqual(expected));
+    }
+    fireEvent.change(search, { target: { value: "nothing" } });
+    expect(await screen.findByTestId("datalist-no-match")).toHaveTextContent("No client matches the search.");
+    fireEvent.click(screen.getByRole("button", { name: "Clear search and show all rows" }));
+    await waitFor(() => expect(ids()).toEqual(["oc_1", "oc_2"]));
   });
 
   it("when the API does not let the person in (403) the section says so instead of a list", async () => {
@@ -278,7 +295,7 @@ describe("OAuth clients (platform admin)", () => {
     await expectNoAxeViolations(await openEdit());
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByTestId("oauth-client-edit-dialog")).toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: "Delete ChatGPT" }));
+    await chooseRowAction("ChatGPT", "Delete ChatGPT");
     await expectNoAxeViolations(await screen.findByRole("dialog"));
   }, AXE_TIMEOUT_MS);
 

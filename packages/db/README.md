@@ -99,6 +99,11 @@ DBOS's own system database (`eap_dbos`) is managed by DBOS and is not covered he
   the agent). Downgrade drops it: those turns then count as completed runs without usage.
   `0070_operation_proposals.py` adds `operation_proposals` (the proposals of operation cards: the card, its hash and
   the claim and result of the change; no foreign key). Downgrade drops the table: open proposals are lost.
+  `0071_eval_trials.py` adds `eval_case_results.trial` (smallint, default 0) and puts it in the primary key, which
+  keeps the name `eval_case_results_pkey` so the previous release's insert still works. Downgrade drops `trial` and
+  fails when a run holds more than one trial of a case.
+  `0072_run_secret_names.py` adds the nullable `runs.secret_names` (names of the secrets a run tree has used, never
+  values). Downgrade drops it: later tool results of runs in flight are no longer masked for earlier secrets.
 - `src/eap_db/metadata.py` — the target metadata: the union of `eap_api.models.Base.metadata` (which
   also holds `eap_api.mcp_servers.models` and `eap_api.workflows.models`),
   `eap_run_store.Base.metadata` and `eap_worker.tickets.metadata`. Tables are defined only in those

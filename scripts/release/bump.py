@@ -5,7 +5,7 @@
     scripts/release/bump.py --check                    exit 1 when any file disagrees with the root version
     scripts/release/bump.py --current [--stdin]        print the root version (or the one in a pyproject on stdin)
 
-Every workspace pyproject (apps, packages, plugins; never spikes), apps/studio/package.json and the editable and
+Every uv workspace member's pyproject (the root `[tool.uv.workspace] members`; never spikes), apps/studio/package.json and the editable and
 virtual package entries of uv.lock carry the same version, so `uv sync --frozen` keeps working after a bump.
 `platform_version()` (eap_schemas.system_manifest) appends `+<build sha>` at image build time; that suffix is not
 part of this file's version. Standard library only.
@@ -17,12 +17,12 @@ import argparse
 import json
 import re
 import sys
+import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
-PYPROJECT_GLOBS = ("apps/*/pyproject.toml", "packages/*/pyproject.toml", "plugins/*/pyproject.toml")
 PACKAGE_JSON = "apps/studio/package.json"
 LOCK = "uv.lock"
 # `version = "x"` is the first such line after the `[project]` header and before the next table header.
@@ -68,11 +68,22 @@ def _project_version(text: str) -> str | None:
     return match[2] if match else None
 
 
+def member_pyprojects(root: Path) -> list[Path]:
+    """The pyproject.toml of every uv workspace member, from the root `[tool.uv.workspace] members` globs."""
+    config = tomllib.loads((root / "pyproject.toml").read_text())
+    patterns = config.get("tool", {}).get("uv", {}).get("workspace", {}).get("members", [])
+    found: set[Path] = set()
+    for pattern in patterns:
+        for directory in root.glob(pattern):
+            if (directory / "pyproject.toml").is_file():
+                found.add(directory / "pyproject.toml")
+    return sorted(found)
+
+
 def targets(root: Path) -> list[Path]:
     """Every file that carries the platform version, relative paths sorted, root pyproject first."""
     found = [root / "pyproject.toml"]
-    for pattern in PYPROJECT_GLOBS:
-        found += sorted(root.glob(pattern))
+    found += member_pyprojects(root)
     for extra in (PACKAGE_JSON, LOCK):
         if (root / extra).exists():
             found.append(root / extra)

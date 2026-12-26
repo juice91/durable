@@ -20,7 +20,11 @@ import {
   type OAuthClientCreated,
 } from "@/lib/oauthClients";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
+import { DataList, type DataListColumn } from "@/components/shared/DataList";
+import { RowMenu } from "@/components/shared/RowMenu";
+import { DropdownMenuItem } from "@/components/ui/DropdownMenu";
 import { Badge } from "@/components/ui/Badge";
+import { DateTime } from "@/components/shared/DateTime";
 import { Button } from "@/components/ui/Button";
 import { CopyButton } from "@/components/ui/CopyButton";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/Dialog";
@@ -203,50 +207,11 @@ function CreateClientDialog({ onCreated, onClose }: CreateProps) {
   );
 }
 
-interface RowProps {
-  client: OAuthClient;
-  busy: boolean;
-  onEdit: (c: OAuthClient) => void;
-  onEnable: (c: OAuthClient) => void;
-  onDisable: (c: OAuthClient) => void;
-  onDelete: (c: OAuthClient) => void;
-}
-
-function ClientRow({ client, busy, onEdit, onEnable, onDisable, onDelete }: RowProps) {
-  return (
-    <li data-testid="oauth-client-row" data-client={client.id} className="flex min-w-0 flex-wrap items-start justify-between gap-x-4 gap-y-2 border-b border-border py-2.5 last:border-b-0">
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="min-w-0 break-words text-label font-medium text-foreground">{client.name}</span>
-          <Badge variant={client.enabled ? "success" : "neutral"} data-testid="oauth-client-status">{client.enabled ? "Enabled" : "Disabled"}</Badge>
-        </div>
-        <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-caption">
-          <dt className="text-muted-foreground">Client id</dt>
-          <dd className="flex min-w-0 items-center gap-1 text-foreground">
-            <span className="min-w-0 break-all font-mono" data-testid="oauth-client-id">{client.id}</span>
-            <CopyButton text={client.id} label="client id" />
-          </dd>
-          <dt className="text-muted-foreground">Redirect URIs</dt>
-          <dd className="min-w-0 break-all font-mono text-foreground">{client.redirect_uris.join(", ")}</dd>
-          <dt className="text-muted-foreground">Scopes</dt>
-          <dd className="min-w-0 text-foreground">{client.allowed_scopes.join(", ")}</dd>
-          <dt className="text-muted-foreground">Authentication</dt>
-          <dd className="min-w-0 text-foreground">{AUTH_METHOD_LABELS[client.token_endpoint_auth_method] ?? client.token_endpoint_auth_method}</dd>
-          <dt className="text-muted-foreground">Registered</dt>
-          <dd className="min-w-0 text-foreground">{new Date(client.created_at).toLocaleString()}</dd>
-        </dl>
-      </div>
-      <div className="flex flex-wrap gap-2">
-        <Button variant="secondary" size="sm" disabled={busy} onClick={() => onEdit(client)} aria-label={`Edit ${client.name}`} data-testid="oauth-client-edit">Edit</Button>
-        {client.enabled ? (
-          <Button variant="secondary" size="sm" disabled={busy} onClick={() => onDisable(client)} aria-label={`Disable ${client.name}`} data-testid="oauth-client-disable">Disable</Button>
-        ) : (
-          <Button variant="secondary" size="sm" disabled={busy} onClick={() => onEnable(client)} aria-label={`Enable ${client.name}`} data-testid="oauth-client-enable">Enable</Button>
-        )}
-        <Button variant="secondary" size="sm" disabled={busy} onClick={() => onDelete(client)} aria-label={`Delete ${client.name}`} data-testid="oauth-client-delete">Delete</Button>
-      </div>
-    </li>
-  );
+/** The search matches what the row shows: name, client id, redirect URIs, scopes and authentication. */
+function matchesClient(client: OAuthClient, query: string): boolean {
+  const q = query.toLowerCase();
+  const shown = [client.name, client.id, client.redirect_uris.join(", "), client.allowed_scopes.join(", "), AUTH_METHOD_LABELS[client.token_endpoint_auth_method] ?? client.token_endpoint_auth_method];
+  return shown.some((text) => text.toLowerCase().includes(q));
 }
 
 /**
@@ -349,6 +314,69 @@ export function OAuthClientsSection() {
     }
   };
 
+  const columns: DataListColumn<OAuthClient>[] = [
+    {
+      id: "name",
+      header: "Name",
+      sortable: true,
+      sortValue: (client) => client.name,
+      cell: (client) => (
+        <span className="flex min-w-36 flex-col gap-0.5">
+          <span className="break-words text-label font-medium text-foreground">{client.name}</span>
+          <span className="flex min-w-0 items-center gap-1 text-caption text-muted-foreground">
+            <span className="min-w-0 break-all font-mono" data-testid="oauth-client-id">{client.id}</span>
+            <CopyButton text={client.id} label="client id" />
+          </span>
+          <span className="text-caption text-muted-foreground">{AUTH_METHOD_LABELS[client.token_endpoint_auth_method] ?? client.token_endpoint_auth_method}</span>
+        </span>
+      ),
+    },
+    { id: "status", header: "Status", sortable: true, sortValue: (client) => (client.enabled ? "Enabled" : "Disabled"), cell: (client) => <Badge variant={client.enabled ? "success" : "neutral"} data-testid="oauth-client-status">{client.enabled ? "Enabled" : "Disabled"}</Badge> },
+    { id: "uris", header: "Redirect URIs", cell: (client) => <span className="block min-w-32 break-all font-mono text-caption">{client.redirect_uris.join(", ")}</span> },
+    { id: "scopes", header: "Scopes", cell: (client) => client.allowed_scopes.join(", ") },
+    { id: "registered", header: "Registered", sortable: true, sortValue: (client) => client.created_at, cell: (client) => <DateTime iso={client.created_at} /> },
+    {
+      id: "actions",
+      header: <span className="sr-only">Actions</span>,
+      align: "end",
+      cell: (client) => (
+        <RowMenu name={client.name}>
+          <DropdownMenuItem disabled={busy} onSelect={() => setEditing(client)} aria-label={`Edit ${client.name}`} data-testid="oauth-client-edit">Edit</DropdownMenuItem>
+          {client.enabled ? (
+            <DropdownMenuItem
+              disabled={busy}
+              onSelect={() => {
+                setError(null);
+                doneRef.current = false;
+                setDisabling(client);
+              }}
+              aria-label={`Disable ${client.name}`}
+              data-testid="oauth-client-disable"
+            >
+              Disable
+            </DropdownMenuItem>
+          ) : (
+            <DropdownMenuItem disabled={busy} onSelect={() => void setEnabled(client, true)} aria-label={`Enable ${client.name}`} data-testid="oauth-client-enable">Enable</DropdownMenuItem>
+          )}
+          <DropdownMenuItem
+            destructive
+            disabled={busy}
+            onSelect={() => {
+              setError(null);
+              doneRef.current = false;
+              setDeleting(client);
+              void load();
+            }}
+            aria-label={`Delete ${client.name}`}
+            data-testid="oauth-client-delete"
+          >
+            Delete
+          </DropdownMenuItem>
+        </RowMenu>
+      ),
+    },
+  ];
+
   // The count the delete dialog states is the one read when it opened.
   const toEnd = deleting ? (clients?.find((c) => c.id === deleting.id)?.active_connections ?? deleting.active_connections) : 0;
 
@@ -366,40 +394,25 @@ export function OAuthClientsSection() {
           Register client
         </Button>
       </div>
-      {loadError ? (
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <p role="alert" className="text-label text-destructive-text" data-testid="oauth-clients-error">{loadError}</p>
-          <Button variant="secondary" size="sm" onClick={() => void load()}>Retry</Button>
-        </div>
-      ) : clients === null ? (
-        <p className="text-label text-muted-foreground">Loading clients…</p>
-      ) : clients.length === 0 ? (
-        <p className="text-label text-muted-foreground" data-testid="oauth-clients-empty">No client is registered yet.</p>
-      ) : (
-        <ul aria-label="OAuth clients" className="min-w-0" data-testid="oauth-clients-list">
-          {clients.map((client) => (
-            <ClientRow
-              key={client.id}
-              client={client}
-              busy={busy}
-              onEdit={setEditing}
-              onDelete={(c) => {
-                setError(null);
-                doneRef.current = false;
-                setDeleting(c);
-                void load();
-              }}
-              onEnable={(c) => void setEnabled(c, true)}
-              onDisable={(c) => {
-                setError(null);
-                doneRef.current = false;
-                setDisabling(c);
-              }}
-            />
-          ))}
-        </ul>
-      )}
-      <p role="status" className="min-h-5 text-label text-muted-foreground" data-testid="oauth-clients-status">{status}</p>
+      <DataList<OAuthClient>
+        label="OAuth clients"
+        testId="oauth-clients-list"
+        rows={clients ?? []}
+        columns={columns}
+        getRowId={(client) => client.id}
+        getRowTestId={() => "oauth-client-row"}
+        getRowProps={(client) => ({ "data-client": client.id })}
+        searchPlaceholder={(clients ?? []).length > 0 && !loadError ? "Search by name, client id, URI or scope" : undefined}
+        searchLabel="Search OAuth clients"
+        filterRow={matchesClient}
+        noMatchText="No client matches the search."
+        loading={clients === null && !loadError}
+        error={loadError}
+        errorTestId="oauth-clients-error"
+        onRetry={() => void load()}
+        empty={{ title: "No client is registered yet.", testId: "oauth-clients-empty" }}
+      />
+      <p role="status" className="text-label text-muted-foreground empty:-mt-3" data-testid="oauth-clients-status">{status}</p>
       {creating ? (
         <CreateClientDialog
           onCreated={(client) => {

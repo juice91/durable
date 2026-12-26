@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "durable-conformance"
+version = "0.10.3"
+description = "Black-box conformance suite for Durable: YAML cases run over HTTP, SSE and a fake MCP server."
+readme = "README.md"
+requires-python = ">=3.13"
+license = "Apache-2.0"
+dependencies = [
+    "pytest>=7",
+    "pytest-xdist>=3.8.0",
+    "httpx>=0.27",
+    "pyyaml>=6",
+    "fastmcp-slim[client]>=3.3.0,<5",
+    "fastmcp-slim[server]>=3.3.0,<5",
+    "uvicorn>=0.34.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/conformance_runner"]

@@ -57,9 +57,15 @@ class FakeStore:
         return self.row is not None
 
 
+class NoUsages:
+    def users(self, tenant_id):
+        return {}
+
+
 @pytest.fixture
 def svc():
-    service = ConnectionService(None, lambda engine: None, reserved_secrets=lambda tenant, names: set(names) & {"kept"})
+    service = ConnectionService(
+        None, lambda engine: None, NoUsages(), reserved_secrets=lambda tenant, names: set(names) & {"kept"})
     service._store = FakeStore()
     return service
 

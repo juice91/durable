@@ -21,6 +21,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from functools import partial
 from typing import Any, TypeVar
 
 from pydantic import ValidationError
@@ -29,6 +30,7 @@ from sqlalchemy.exc import DBAPIError
 
 from eap_api.ports import RunLauncher
 from eap_blob_store import BlobNotFound, BlobStore
+from eap_blob_store.originals import OriginalError, content_text, read_original
 from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.schemas import DocumentPut, document_key_problem
@@ -61,6 +63,7 @@ from eap_pricing import (
 )
 from eap_run_store import ENQUEUE_FAILED_ERROR, TERMINAL_RUN_STATUSES, RunIdConflict, RunStore
 from eap_run_store import kb_ingest_handoff as handoff
+from eap_run_store import kb_originals
 from eap_run_store.cursor import MAX_CURSOR_LENGTH  # noqa: F401  (re-exported for the route)
 from eap_run_store.definition_errors import DefinitionError
 from eap_run_store.kb_ingest_handoff import (  # noqa: F401  (re-exported: tests and routes use these names)
@@ -503,11 +506,18 @@ def document_error_codes(error: str | None) -> tuple[str | None, str | None]:
     return code, _EXTRACTION_CODE_BY_MESSAGE.get(rest.strip())
 
 
+def _original_refusal(exc: OriginalError | kb_originals.ForeignOriginalKey) -> DefinitionError:
+    """503 with the stable code; the message names no key, bucket or endpoint."""
+    log_failure(log, "knowledge base original unavailable", exc, code=exc.code, level=logging.ERROR)
+    message = exc.message if isinstance(exc, OriginalError) else str(exc)
+    return refusal(503, message, code=exc.code)
+
+
 def document_view(document: dict[str, Any], extraction: dict[str, Any] | None = None) -> dict[str, Any]:
     """A document as the API returns it (RAG P1): `content_encoding` "base64" and `content` null
     for a binary document (the stored bytes never leave), `error_code` and `error_reason` from the
     error, and `extraction` when given."""
-    out = dict(document)
+    out = {k: v for k, v in document.items() if k not in ("original_key", "original_size", "original_sha256")}
     spec = _spec_or_none(out.get("mime_type"))
     binary = spec is not None and spec.binary
     out["content_encoding"] = "base64" if binary else None
@@ -818,7 +828,8 @@ class KnowledgeService(AccessBound):
         self.run_store = run_store
         self.launcher = launcher
         self._access = access  # None: no caller to check (see eap_api.services.access)
-        self.blobs = blobs  # knowledge base images (None: this caller neither serves nor removes them)
+        # Moved document originals and knowledge base images (None: this caller has neither).
+        self.blobs = blobs
 
     def _require(self, action: str, kb_id: str) -> None:
         acl.require(self._access, action, "knowledge_base", str(kb_id))
@@ -990,10 +1001,23 @@ class KnowledgeService(AccessBound):
                 document["content"] = None
             else:
                 document = store.get_document(tenant_id, kb["id"], document_key, include_content=True) or document
+                self._load_content(document)
         extraction = None
         if spec is not None and extractor_for(spec.mime_type, kb_extract_config(kb)) is not None:
             extraction = store.latest_extraction(tenant_id, kb["id"], document["id"])
         return document_view(document, extraction)
+
+    # ------------------------------------------------------------------ originals
+
+    def _load_content(self, document: dict[str, Any]) -> None:
+        """Fill `content` of a text document whose original is in the blob store. 503 when it cannot be had."""
+        try:
+            read = None if self.blobs is None else partial(read_original, self.blobs)
+            data = kb_originals.original_data(document, read)
+        except (OriginalError, kb_originals.ForeignOriginalKey) as exc:
+            raise _original_refusal(exc) from None
+        if data is not None:
+            document["content"] = content_text(data, binary=False)
 
     def upload_preview(self, tenant_id: str, kb_id: str, document_key: str, mime_type: str) -> dict[str, Any]:
         """What `put_document` would do with a document of this key and type, without a body and without the right to

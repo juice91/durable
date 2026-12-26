@@ -41,7 +41,7 @@ from eap_run_store.evals import (
     dump_evaluators,
 )
 from eap_schemas.architect import as_uuid
-from eap_schemas.evals import DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY, EvaluatorSpec
+from eap_schemas.evals import DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY, MAX_TRIALS, EvaluatorSpec
 from eap_schemas.models_policy import ModelPolicy
 from eap_schemas.run_queue import run_queue_target
 from eap_secrets.redaction import MASK_IN_INPUT, mask_in_input
@@ -226,6 +226,7 @@ def get_eval_run_sync(engine: Engine, tenant_id: str, run_id: Any, results_limit
         out["results"] = [
             {
                 "case": r.case_name,
+                "trial": r.trial,
                 "status": r.status,
                 "output": (r.output[:600] if isinstance(r.output, str) else r.output),
                 "assertions": r.assertions,
@@ -374,11 +375,13 @@ def _enqueue(run_id: uuid.UUID, tenant_id: str, input_json: str, traceparent: st
 
 
 def start_eval_run_sync(
-    engine: Engine, tenant_id: str, suite_id: Any, version: Any = None, run_id: str | None = None
+    engine: Engine, tenant_id: str, suite_id: Any, version: Any = None, run_id: str | None = None, trials: Any = 1
 ) -> dict[str, Any]:
     suite, err = _suite(engine, tenant_id, suite_id)
     if err is not None:
         return err
+    if isinstance(trials, bool) or not isinstance(trials, int) or not 1 <= trials <= MAX_TRIALS:
+        return _error("invalid_trials", f"trials must be a whole number from 1 to {MAX_TRIALS}.")
     if version is not None and (isinstance(version, bool) or not isinstance(version, int) or version < 1):
         return _error("invalid_version", "version must be a published version number (1 or more), or left out for the latest.")
     store, runs = EvalStore(engine), RunStore(engine)
@@ -390,7 +393,7 @@ def start_eval_run_sync(
     try:
         snapshot = store.snapshot(
             tenant_id, suite.id, **({"workflow_id": suite.target_id} if is_workflow else {"agent_id": suite.target_id}),
-            max_concurrency=min(DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY),
+            max_concurrency=min(DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY), trials=trials,
         )
     except EvalSuiteArchived:
         return _error("archived", "The test suite is archived.")
@@ -426,6 +429,7 @@ def start_eval_run_sync(
         "suite_id": suite.id,
         "version": published.version,
         "cases": len(snapshot.cases),
+        "trials": snapshot.trials,
         "note": "It runs in the background; read it with get_eval_run in a minute.",
     }
 
@@ -447,9 +451,11 @@ def pure_summary(tool_id: str, args: dict[str, Any]) -> str:
         return f"Add a {scorer.get('kind', 'scorer')} check{_scorer_detail(scorer)} to suite {args.get('suite_id')!r}: it scores every case's output."
     if tool_id == "architect.start_eval_run":
         version = args.get("version")
+        trials = args.get("trials")
+        each = f"{trials} times per case" if isinstance(trials, int) and trials > 1 else "once per case"
         return (
             f"Run test suite {args.get('suite_id')!r} against "
-            f"{'version ' + str(version) if version else 'the latest published version'}: it runs the workflow or agent once per case, which uses model calls."
+            f"{'version ' + str(version) if version else 'the latest published version'}: it runs the workflow or agent {each}, which uses model calls."
         )
     return tool_id
 

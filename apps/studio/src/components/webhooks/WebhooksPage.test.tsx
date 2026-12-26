@@ -141,4 +141,21 @@ describe("WebhooksPage", () => {
     expect(enable?.body).toEqual({ config_hash: HASH, confirm: true });
     expect(screen.getByTestId("webhook-refusals").textContent).toContain("signature_mismatch 2");
   });
+
+  it("searches triggers by name and target, and a row still opens", async () => {
+    stored = [trigger(), trigger({ id: "11111111-1111-4222-8333-444455556666", name: "payments", preset: "custom", workflow_id: "wf-2" })];
+    render(<WebhooksPage />);
+    await screen.findByRole("button", { name: "payments" });
+    const names = () => screen.queryAllByTestId("webhook-row").map((row) => row.getAttribute("data-trigger"));
+    const search = screen.getByRole("searchbox", { name: "Search webhook triggers" });
+    for (const [query, expected] of [["PUSH", [stored[0].id]], ["payments", [stored[1].id]], ["wf-2", [stored[1].id]], ["github", [stored[0].id]]] as const) {
+      fireEvent.change(search, { target: { value: query } });
+      await waitFor(() => expect(names()).toEqual(expected));
+    }
+    fireEvent.change(search, { target: { value: "nothing" } });
+    expect(await screen.findByTestId("datalist-no-match")).toHaveTextContent("No webhook trigger matches the search.");
+    fireEvent.click(screen.getByRole("button", { name: "Clear search and show all rows" }));
+    fireEvent.click(await screen.findByRole("button", { name: "payments" }));
+    await waitFor(() => expect(screen.getByRole("dialog")).toHaveTextContent("payments"));
+  });
 });

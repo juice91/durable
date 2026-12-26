@@ -30,7 +30,11 @@ from eap_pricing import (
 from eap_processors import processor_errors
 from eap_run_store.definition_errors import DefinitionError, DefinitionUnavailable, refuse
 from eap_run_store.knowledge import KnowledgeStore
+from eap_run_store.kb_sources import ConnectionStore
+from eap_run_store.secrets import SecretStore
 from eap_run_store.shared_memory import SharedMemoryStore
+from eap_run_store.sub_workflows import tool_workflow_specs
+from eap_connections import STEP_MODES
 from eap_schemas import AgentSpec, canonical_spec_hash, reserved_tool_name_conflicts
 from eap_schemas.agent_messages import ASK_PARENT_TOOL_NAME, MESSAGING_TOOL_NAMES
 from eap_schemas.agent_tools import (
@@ -47,9 +51,12 @@ from eap_schemas.mcp import mcp_tool_name
 from eap_schemas.embedding_policy import EmbeddingModelNotAllowed, EmbeddingModelPolicy
 from eap_schemas.model_settings_support import unsupported_settings
 from eap_schemas.models_policy import ModelPolicy
+from eap_schemas.permissions import grant_uses, secret_warnings
 from eap_schemas.processors import processor_models
 from eap_schemas.request_context import placeholder_errors
+from eap_schemas.secrets import secret_names
 from eap_schemas.tool_calling import TOOL_CALLING_MODELS_ENV, spec_tool_uses, tool_calling_support
+from eap_schemas.tools import WORKFLOW_STEP_ONLY_TOOL_IDS, workflow_step_only_message
 from eap_schemas.tools import (
     HIDDEN_TOOL_DECLARATIONS,
     RESERVED_TOOL_NAMES,
@@ -599,10 +606,56 @@ def tool_calling_warnings(spec: AgentSpec, reported: ToolCallingReport | None = 
     return warnings
 
 
+WARNING_CONNECTION_NOT_FOUND = "connection_not_found"
+WARNING_CONNECTION_MODE_UNSUPPORTED = "connection_mode_unsupported"
+
+
+def connection_warning(conn: Connection, tenant_id: str, name: str) -> tuple[str, str] | None:
+    """(code, what to say) for a connection a definition names that is missing, or whose auth mode a step cannot
+    use. A warning, not a refusal: the connection can be set up after the publish, and the call answers its code."""
+    row = ConnectionStore(conn.engine).get_by_name(tenant_id, name)
+    if row is None:
+        return WARNING_CONNECTION_NOT_FOUND, f"there is no connection '{name}'"
+    if row.kind not in STEP_MODES:
+        return WARNING_CONNECTION_MODE_UNSUPPORTED, (
+            f"connection '{name}' signs in with {row.kind}, which a call cannot use yet")
+    return None
+
+
+def agent_connection_warnings(conn: Connection, tenant_id: str, spec: AgentSpec) -> list[dict[str, str]]:
+    """`connection_warning` for each of the agent's connections."""
+    warnings = []
+    for i, name in enumerate(spec.connections):
+        if found := connection_warning(conn, tenant_id, name):
+            code, message = found
+            warnings.append({"code": code, "path": f"connections[{i}]", "message": f"connections[{i}]: {message}"})
+    return warnings
+
+
 def publish_warnings(spec: AgentSpec, reported: ToolCallingReport | None = None) -> list[dict[str, str]]:
     """Publish-time advice for a spec that passed _check_publishable (publish and restore)."""
     return cost_cap_warnings(spec) + _redaction_warnings(spec) + tool_calling_warnings(spec, reported)
 
+
+
+def agent_secret_warnings(
+    conn: Connection, tenant_id: str, spec: dict[str, Any] | None, granted: set[str] | None,
+) -> list[dict[str, str]]:
+    """`eap_schemas.permissions.secret_warnings` with the tenant's facts read: which names exist, which are reserved for
+    an OAuth client, and what a publish grants because the agent's workflow tools use it. `granted`: see there."""
+    if not isinstance(spec, dict):
+        return []
+    named = set(grant_uses(spec, "agent").secrets)
+    if isinstance(spec.get("instructions"), str):
+        named |= {n for raw in secret_names(spec["instructions"], embedded=True) for n in (raw, raw.rstrip(".-"))}
+    if not named:
+        return []
+    covered: tuple[str, ...] = tuple(
+        n for child in tool_workflow_specs(conn, tenant_id, spec) for n in grant_uses(child, "workflow").secrets)
+    store = SecretStore(conn.engine, None)
+    existing = {row["name"] for row in store.names(tenant_id)}
+    return secret_warnings(
+        spec, existing=existing, reserved=store.reserved(tenant_id, named & existing), granted=granted, covered=covered)
 
 
 def _check_memory_features(spec: AgentSpec) -> None:
@@ -671,6 +724,8 @@ def _check_platform_tools(spec: AgentSpec) -> None:
             raise refuse(
                 status_code=422, detail=f"tool '{tool_id}' is a platform tool and cannot be added to an agent"
             )
+        if tool_id in WORKFLOW_STEP_ONLY_TOOL_IDS:
+            raise refuse(status_code=422, detail=workflow_step_only_message(tool_id), code="tool_not_allowed")
         if tool_id in unavailable_tool_ids():
             raise refuse(status_code=422, detail=unavailable_tool_message(tool_id), code="tool_not_allowed")
 

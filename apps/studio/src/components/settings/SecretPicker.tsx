@@ -13,7 +13,7 @@ export const NEW_SECRET = "__new__";
  * masked inline form that stores the value, then selects the new name. The value is never kept past
  * the request and never shown.
  */
-export function SecretPicker({ label, names, value, onChange, onCreated }: { label: string; names: string[]; value: string; onChange: (name: string) => void; onCreated: (name: string) => void }) {
+export function SecretPicker({ label, names, value, onChange, onCreated, canCreate = true }: { label: string; names: string[]; value: string; onChange: (name: string) => void; onCreated: (name: string) => void; canCreate?: boolean }) {
   const id = useId();
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
@@ -27,7 +27,8 @@ export function SecretPicker({ label, names, value, onChange, onCreated }: { lab
     setBusy(true);
     setError(null);
     try {
-      await putSecret(trimmed, secret);
+      // Only creates: a name that is in use is refused, never overwritten.
+      await putSecret(trimmed, secret, undefined, { createOnly: true });
       setSecret("");
       setName("");
       setCreating(false);
@@ -67,11 +68,19 @@ export function SecretPicker({ label, names, value, onChange, onCreated }: { lab
               {option}
             </option>
           ))}
-          <option value={NEW_SECRET}>Create new secret…</option>
+          {canCreate ? <option value={NEW_SECRET}>Create new secret…</option> : null}
         </Select>
       </div>
       {creating ? (
-        <div className="flex min-w-0 flex-col gap-2 rounded-md border border-border p-3">
+        <div
+          className="flex min-w-0 flex-col gap-2 rounded-md border border-border p-3"
+          // Enter saves the secret; it must not submit a form the picker sits in.
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" || !(event.target instanceof HTMLInputElement)) return;
+            event.preventDefault();
+            void save();
+          }}
+        >
           <div className="space-y-1">
             <label htmlFor={`${id}-name`} className="block text-sm font-medium text-foreground">
               New secret name

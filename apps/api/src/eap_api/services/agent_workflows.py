@@ -70,6 +70,7 @@ from eap_schemas.supervision import (
 from eap_schemas.workflows import WorkflowSpec
 
 from eap_api.ports import RunLauncher
+from eap_api.services.kb_originals_guard import allowed_originals
 from eap_api.services.agent_run_access import RunCall, acting_user_id, managing_run, resolve_run_call
 from eap_api.services.architect import require_architect
 from eap_api.services.operations.service import offers
@@ -366,6 +367,8 @@ class AgentWorkflowService:
         parts += [f"MCP {m.server} ({', '.join(m.tools)})" for m in uses.mcp]
         if uses.secrets:
             parts.append(f"secrets {', '.join(uses.secrets)}")
+        if uses.connections:
+            parts.append(f"connections {', '.join(uses.connections)}")
         if uses.agents:
             parts.append(f"calls {len(uses.agents)} agent(s)")
         if uses.workflows:
@@ -731,7 +734,8 @@ class AgentWorkflowService:
         try:
             result = publish_workflow(
                 self._db.connection(), call.tenant, wid, created_by=acting_user_id(call.principal),
-                mcp_listings=listings)
+                mcp_listings=listings,
+                originals_allowed=allowed_originals(call.access, workflow["draft_spec"]))
             warnings = [w["message"] for w in result.warnings]
         except DefinitionError as exc:
             errors = [_detail(_with_agents_hint(exc))]

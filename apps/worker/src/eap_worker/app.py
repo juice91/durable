@@ -43,6 +43,7 @@ from eap_worker import kb_ingest as _kb_ingest  # noqa: F401  (eap.kb_ingest and
 from eap_worker import observational as _observational  # noqa: F401  (eap-observer, eap.memory_observe*, RM.13)
 from eap_worker import retention as _retention  # noqa: F401  (eap.memory_retention and its steps, RM.15)
 from eap_worker import attachment_retention as _attachment_retention  # noqa: F401  (eap.attachment_retention)
+from eap_worker import kb_original_sweep as _kb_original_sweep  # noqa: F401  (eap.kb_original_sweep)
 from eap_worker import audit_retention as _audit_retention  # noqa: F401  (eap.audit_retention, IAM P0b)
 from eap_worker import history_retention as _history_retention  # noqa: F401  (eap.history_retention)
 from eap_worker import history_scrub as _history_scrub  # noqa: F401  (eap.history_scrub)
@@ -169,6 +170,8 @@ def _apply_schedules() -> None:
     _retention.apply_retention_schedule()
     # eap.attachment_retention: unsent uploads expire (EAP_ATTACHMENT_ORPHAN_HOURS, default 24 h); on by default.
     _attachment_retention.apply_attachment_retention_schedule()
+    # eap.kb_original_sweep: knowledge base originals no document names are deleted after EAP_KB_ORIGINAL_RETENTION_DAYS.
+    _kb_original_sweep.apply_kb_original_sweep_schedule()
     # eap.audit_retention: audit_log rows older than EAP_AUDIT_RETENTION_DAYS (default 400) are pruned daily.
     _audit_retention.apply_audit_retention_schedule()
     # eap.history_retention: old finished workflows are deleted when EAP_DBOS_HISTORY_RETENTION_DAYS is set.

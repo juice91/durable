@@ -50,7 +50,7 @@ Generated on 2026-11-20 19:43:24 UTC.
 | defusedxml | 0.7.1 | Python Software Foundation License | https://github.com/tiran/defusedxml |
 | dnspython | 2.9.2 | ISC | https://www.dnspython.org |
 | docstring_parser | 0.18.0 | MIT License | https://github.com/rr-/docstring_parser |
-| docutils | 0.23 | BSD License; GNU General Public License (GPL); Public Domain | https://docutils.sourceforge.io |
+| docutils | 0.23.1 | BSD License; GNU General Public License (GPL); Public Domain | https://docutils.sourceforge.io |
 | email-validator | 2.3.0 | The Unlicense (Unlicense) | https://github.com/JoshData/python-email-validator |
 | exceptiongroup | 1.3.1 | MIT License | https://github.com/agronholm/exceptiongroup/blob/main/CHANGES.rst |
 | execnet | 2.1.2 | MIT | https://execnet.readthedocs.io/en/latest/ |
@@ -124,7 +124,7 @@ Generated on 2026-11-20 19:43:24 UTC.
 | pydantic_core | 2.50.4 | MIT | https://github.com/pydantic |
 | Pygments | 2.21.0 | BSD-2-Clause | https://pygments.org |
 | PyJWT | 2.15.1 | MIT | https://github.com/jpadilla/pyjwt |
-| pypdf | 6.21.4 | BSD-3-Clause | https://github.com/py-pdf/pypdf |
+| pypdf | 7.2.0 | BSD-3-Clause | https://github.com/py-pdf/pypdf |
 | pyperclip | 1.11.0 | BSD License | https://github.com/asweigart/pyperclip |
 | pytest | 9.2.0 | MIT | https://docs.pytest.org/en/latest/ |
 | pytest-asyncio | 1.4.1.post1 | Apache-2.0 | https://github.com/pytest-dev/pytest-asyncio |

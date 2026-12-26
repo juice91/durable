@@ -123,7 +123,7 @@ function WorkflowsPageBody() {
           getRowId={(row) => row.id}
           getRowHref={(row) => routes.workflow(row.id)}
           getRowTestId={(row) => workflowRowTestId(row.id)}
-          searchPlaceholder="Filter by name or description"
+          searchPlaceholder="Search by name or description"
           toolbar={
             <>
               <SegmentedControl<"active" | "archived">

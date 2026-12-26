@@ -15,7 +15,10 @@ ID = "http.request_unsafe"
 def test_the_declaration_shares_http_requests_contract():
     safe, unsafe = TOOL_DECLARATIONS["http.request"], TOOL_DECLARATIONS[ID]
     assert unsafe.title == "HTTP request (unsafe, internal hosts)"
-    assert unsafe.input_model is safe.input_model and unsafe.secret_args is safe.secret_args
+    # The same arguments without a connection, so `url` is required (both share one base model).
+    safe_args, unsafe_args = safe.input_json_schema()["properties"], unsafe.input_json_schema()["properties"]
+    assert set(safe_args) - set(unsafe_args) == {"connection", "path"} and set(unsafe_args) < set(safe_args)
+    assert unsafe.secret_args is safe.secret_args
     assert unsafe.repeatable_when == safe.repeatable_when and unsafe.result_example == safe.result_example
     assert unsafe.side_effect and not unsafe.external_idempotent
     assert (unsafe.category, unsafe.usable_in) == ("unsafe", "both") and unsafe.summary

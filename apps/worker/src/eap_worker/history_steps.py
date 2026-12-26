@@ -52,6 +52,7 @@ CLEAN = frozenset({
     "eap.cancel_reconcile.find", "eap.cancel_reconcile.finish", "eap.cancel_reconcile.spans",
     "eap.external_run_sweep.find", "eap.external_run_sweep.request", "eap.external_run_sweep.tidy",
     "eap.history_retention.batch", "eap.history_scrub.pass", "eap.iam_link_outbox.deliver",
+    "eap.kb_original_sweep.batch", "eap.kb_original_sweep.mark",
     "eap.iam_link_reconcile.run", "eap.mcp_catalog_mirror.count_active",
     "eap.mcp_catalog_mirror.count_active_toolhive", "eap.mcp_catalog_mirror.fetch_page",
     "eap.mcp_catalog_mirror.fetch_toolhive", "eap.mcp_catalog_mirror.mark_removed",

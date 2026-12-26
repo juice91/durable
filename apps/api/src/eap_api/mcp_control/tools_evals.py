@@ -299,19 +299,21 @@ def register_tools(tool: Any) -> None:
 
     @tool("eval.run.start", manage=True)
     async def eval_run_start(suite_id: str, version: int | str | None = None, max_concurrency: int = 4,
-                             run_id: str | None = None) -> dict[str, Any]:
+                             trials: int = 1, run_id: str | None = None) -> dict[str, Any]:
         """Run a suite's cases against the target: a published `version` (null: the latest; for an agent also
-        "draft"). `run_id` makes a retry idempotent. Returns {run_id, status, cases, warnings, ...}; read it with
-        eval.run.get. Runs the agent or workflow once per case (a model call each)."""
+        "draft"). `trials` (1..10, default 1) runs each case that many times (cases x trials is at most 1,000);
+        use 3 or more to tell a real difference from chance. `run_id` makes a retry idempotent. Returns
+        {run_id, status, cases, trials, warnings, ...}; read it with eval.run.get. Runs the agent or workflow
+        once per case and trial (a model call each)."""
         from eap_api.schemas import EvalRunCreate
 
         ctx = current_ctx()
         agent_id, workflow_id = await _suite_target(ctx, suite_id)
         body = _model(EvalRunCreate, run_id=uid(run_id, "run_id") if run_id else uuid.uuid4(), suite_id=uid(suite_id, "suite_id"),
-                      version=version, max_concurrency=max_concurrency)
+                      version=version, max_concurrency=max_concurrency, trials=trials)
         trace_id, traceparent = current_trace_context()
         common = {"run_id": body.run_id, "suite_id": body.suite_id, "version": body.version,
-                  "max_concurrency": body.max_concurrency, "trace_id": trace_id, "traceparent": traceparent}
+                  "max_concurrency": body.max_concurrency, "trials": body.trials, "trace_id": trace_id, "traceparent": traceparent}
         if agent_id is not None:
             aid = uid(agent_id, "agent_id")
             started = await call_service(

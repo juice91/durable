@@ -448,7 +448,7 @@ def start_eval_run(
     trace_id, traceparent = current_trace_context()
     started = service.start_agent_eval_run(
         principal.tenant_id, agent_id, run_id=body.run_id, suite_id=body.suite_id, version=body.version,
-        max_concurrency=body.max_concurrency, trace_id=trace_id, traceparent=traceparent,
+        max_concurrency=body.max_concurrency, trials=body.trials, trace_id=trace_id, traceparent=traceparent,
     )
     return _run_started_response(started, agent_run_started_json(started))
 
@@ -466,7 +466,7 @@ def start_workflow_eval_run(
     trace_id, traceparent = current_trace_context()
     started = service.start_workflow_eval_run(
         principal.tenant_id, workflow_id, run_id=body.run_id, suite_id=body.suite_id, version=body.version,
-        max_concurrency=body.max_concurrency, trace_id=trace_id, traceparent=traceparent,
+        max_concurrency=body.max_concurrency, trials=body.trials, trace_id=trace_id, traceparent=traceparent,
     )
     return _run_started_response(started, workflow_run_started_json(started))
 

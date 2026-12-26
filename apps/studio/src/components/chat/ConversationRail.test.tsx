@@ -364,3 +364,97 @@ describe("ConversationRail: a finished turn's status settles", () => {
     });
   });
 });
+
+describe("ConversationRail search", () => {
+  const search = () => screen.getByRole("searchbox", { name: "Search conversations" });
+  const type = (value: string) => fireEvent.change(search(), { target: { value } });
+  const titles = () => screen.queryAllByRole("button").filter((b) => b.hasAttribute("data-conversation")).map((b) => b.getAttribute("data-conversation"));
+  const byQuery = (answers: Record<string, ConversationPage>) =>
+    vi.mocked(listConversations).mockImplementation(async (options = {}) => answers[`${options.q ?? ""}${options.before ? `@${options.before}` : ""}`] ?? page([]));
+
+  it("sends the query, keeps the open conversation open, and clearing restores the list", async () => {
+    byQuery({ "": page([conv("c1", "Printer"), conv("c2", "Billing")]), bill: page([conv("c2", "Billing")]) });
+    const { onSelect } = renderRail({ selectedId: "c1" });
+    await screen.findByRole("button", { name: /^Printer/ });
+    type("  bill ");
+    await waitFor(() => expect(titles()).toEqual(["c2"]));
+    expect(listConversations).toHaveBeenLastCalledWith({ agentId: "agent-1", limit: 30, q: "bill" });
+    expect(onSelect).not.toHaveBeenCalled();
+    type("zzz");
+    expect(await screen.findByText("No conversation matches the search.")).toBeInTheDocument();
+    expect(screen.queryByText(/No conversations yet/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    await waitFor(() => expect(titles()).toEqual(["c1", "c2"]));
+    expect(search()).toHaveFocus();
+  });
+
+  it("ignores the slow answer of an earlier query", async () => {
+    let resolveSlow: (value: ConversationPage) => void = () => {};
+    vi.mocked(listConversations).mockImplementation((options = {}) => {
+      if (options.q === "pr") return new Promise((resolve) => (resolveSlow = resolve));
+      return Promise.resolve(options.q ? page([conv("c2", "Billing")]) : page([conv("c1", "Printer")]));
+    });
+    renderRail();
+    await screen.findByRole("button", { name: /^Printer/ });
+    type("pr");
+    await waitFor(() => expect(listConversations).toHaveBeenCalledWith({ agentId: "agent-1", limit: 30, q: "pr" }));
+    type("bill");
+    await waitFor(() => expect(titles()).toEqual(["c2"]));
+    await act(async () => resolveSlow(page([conv("c9", "Printer stale")])));
+    expect(titles()).toEqual(["c2"]);
+  });
+
+  it("Load more and the refresh keep the query", async () => {
+    byQuery({
+      "": page([conv("c1", "Printer")]),
+      one: page([conv("c2", "One")], "cursor-1"),
+      "one@cursor-1": page([conv("c3", "One more")]),
+    });
+    const view = renderRail();
+    await screen.findByRole("button", { name: /^Printer/ });
+    type("one");
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(titles()).toEqual(["c2", "c3"]));
+    expect(listConversations).toHaveBeenLastCalledWith({ agentId: "agent-1", limit: 30, q: "one", before: "cursor-1" });
+    view.rerender(<ConversationRail agentId="agent-1" selectedId={null} refreshKey={1} onSelect={view.onSelect} onNew={view.onNew} />);
+    await waitFor(() => expect(listConversations).toHaveBeenLastCalledWith({ agentId: "agent-1", limit: 30, q: "one" }));
+    expect(search()).toHaveValue("one");
+  });
+
+  it("a space that leaves the trimmed query as it was does not start a load that never ends", async () => {
+    byQuery({ "": page([conv("c1", "Printer")]) });
+    renderRail();
+    await screen.findByRole("button", { name: /^Printer/ });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const debounce = () => act(async () => { await vi.advanceTimersByTimeAsync(400); });
+      type(" ");
+      await debounce();
+      expect(screen.queryByText("Loading conversations…")).toBeNull();
+      type("zzz");
+      await debounce();
+      await screen.findByText("No conversation matches the search.", { selector: "p[role=status]" });
+      type("zzz ");
+      await debounce();
+      expect(screen.queryByText("Loading conversations…")).toBeNull();
+      expect(screen.getByText("No conversation matches the search.", { selector: "p[role=status]" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows no search box before a conversation exists, and / focuses it", async () => {
+    byQuery({});
+    const view = renderRail();
+    await screen.findByText(/No conversations yet/);
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    byQuery({ "": page([conv("c1", "Printer")]) });
+    view.rerender(<ConversationRail agentId="agent-1" selectedId={null} refreshKey={1} onSelect={view.onSelect} onNew={view.onNew} />);
+    await screen.findByRole("button", { name: /^Printer/ });
+    await act(async () => {}); // the shortcut listener attaches in an effect
+    fireEvent.keyDown(document.body, { key: "/" });
+    expect(search()).toHaveFocus();
+    fireEvent.keyDown(search(), { key: "ArrowDown" });
+    expect(screen.getByRole("button", { name: /^Printer/ })).toHaveFocus();
+  });
+});

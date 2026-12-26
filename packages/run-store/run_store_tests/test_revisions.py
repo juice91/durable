@@ -101,7 +101,7 @@ def test_eval_suite_and_case_revisions(engine, tenant):
 def test_connection_and_source_revisions(engine, tenant):
     conns = ConnectionStore(engine)
     made = conns.create(tenant, name="c", kind="api_token", base_url=None, config={"provider": "github"},
-                        credential_refs={}, enabled=True)
+                        credential_refs={}, enabled=True, service="custom")
     assert made.revision == 1
     assert conns.update(tenant, made.id, enabled=False, expected_revision=1).revision == 2
     with pytest.raises(RevisionMismatch) as info:

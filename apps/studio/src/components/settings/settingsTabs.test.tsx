@@ -84,8 +84,8 @@ describe("Settings sections", () => {
     await findEntry("Members");
     await findEntry("Audit");
     expect(grouped()).toEqual([
-      ["Personal", ["Profile", "Appearance", "Chat", "Shortcuts", "Connected accounts"]],
-      ["Workspace", ["Providers", "Secrets", "Connections", "Apps", "API keys", "Members", "Audit"]],
+      ["Personal", ["Profile", "Appearance", "Chat", "Shortcuts"]],
+      ["Workspace", ["Providers", "Secrets", "Connections", "API keys", "Members", "Audit"]],
       ["Platform", ["OAuth clients"]],
       ["This browser", ["Browser data", "About"]],
     ]);
@@ -144,6 +144,18 @@ describe("Settings sections", () => {
     expect(current()).toEqual([entry("Appearance")]);
   });
 
+  it("hides Apps and Connected accounts, and ?tab=apps opens Appearance like any unknown tab", async () => {
+    everything();
+    nav.search = "tab=apps";
+    page();
+    await findEntry("Audit");
+    expect(within(sectionNav()).queryByText("Apps")).toBeNull();
+    expect(within(sectionNav()).queryByText("Connected accounts")).toBeNull();
+    expect(screen.queryByTestId("settings-apps")).toBeNull();
+    expect(screen.queryByTestId("settings-connected-accounts")).toBeNull();
+    expect(current()).toEqual([entry("Appearance")]);
+  });
+
   it("choosing a section pushes its URL without scrolling, so back returns to the previous one", () => {
     page();
     fireEvent.click(entry("Secrets"));
@@ -151,8 +163,7 @@ describe("Settings sections", () => {
   });
 
   it("the route helpers name the tabs", () => {
-    expect(SETTINGS_TABS).toHaveLength(15);
-    expect(routes.settingsConnectedAccounts()).toBe("/settings?tab=connected-accounts");
+    expect(SETTINGS_TABS).toHaveLength(13);
     expect(routes.settingsApps()).toBe("/settings?tab=apps");
     expect(routes.settingsTab("connections")).toBe("/settings?tab=connections");
     expect(routes.settingsProviders()).toBe("/settings?tab=providers");

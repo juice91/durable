@@ -455,3 +455,10 @@ def test_the_architects_instructions_stay_a_reasonable_size():
     # No length budget is enforced elsewhere (the text is ~20 500 characters with the link rules); this ceiling
     # keeps a runaway addition visible, so raise it on purpose when instructions must grow.
     assert len(ARCHITECT_INSTRUCTIONS) < 23_000
+
+
+def test_the_architect_is_told_to_use_connections():
+    from eap_schemas.architect_seed import ARCHITECT_INSTRUCTIONS
+
+    for words in ("control__settings_connection_list", "`connections`", "Settings → Connections", "`path`"):
+        assert words in ARCHITECT_INSTRUCTIONS

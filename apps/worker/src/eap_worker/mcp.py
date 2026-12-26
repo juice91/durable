@@ -794,10 +794,10 @@ class McpToolset(AbstractToolset[Any]):
             return refusal(PERMISSION_DENIED, denial.message)
 
         def invoke(args: dict[str, Any]) -> dict[str, Any]:
-            # In a thread (the store is synchronous), driving the MCP call on the loop. The values resolved into
-            # the arguments join the redaction variants of the answer.
+            # In a thread (the store is synchronous), driving the MCP call on the loop, which sees the guard's
+            # context (`secret_values`).
             return asyncio.run_coroutine_threadsafe(
-                self._invoke(conns[ref.server], ref, args, key, ctx, secret_values()), loop
+                self._invoke(conns[ref.server], ref, args, key, ctx), loop
             ).result()
 
         def call() -> Any:
@@ -830,7 +830,6 @@ class McpToolset(AbstractToolset[Any]):
         args: dict[str, Any],
         key: str,
         ctx: RunContext[Any],
-        secret_values: Sequence[str] = (),
     ) -> dict[str, Any]:
         """One tools/call. Before the request can have been sent, a failure is McpToolUnavailable
         (nothing happened, the run fails); after, it is SideEffectOutcomeUnknown (needs_attention)."""
@@ -840,12 +839,14 @@ class McpToolset(AbstractToolset[Any]):
         statuses: list[int] = []
         if self._ensure is not None:  # nothing is sent yet: a failure here is McpToolUnavailable
             await self._ensure(ctx.deps.tenant_id, conn, ref.tool)
-        variants = secret_variants([*conn.headers.values(), *conn.secret_values, *secret_values])
         try:
             with anyio.fail_after(self._timeout):
                 async with _session(conn, OutboundPolicy.from_env(), self._timeout, statuses) as client:
                     sent = True
                     result = await client.call_tool_mcp(ref.tool, args)
+                    # The server's own values, this call's and those the run used earlier.
+                    values = await asyncio.to_thread(secret_values)
+                    variants = secret_variants([*conn.headers.values(), *conn.secret_values, *values])
                     stored = _result_json(result, variants)  # bounded: capped body, cut before redaction
         except Exception as exc:  # noqa: BLE001 - reduced to a stable code
             if stored is None and result is not None:

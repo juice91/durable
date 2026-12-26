@@ -9,7 +9,7 @@ API has always answered.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 from pydantic import ValidationError
@@ -23,6 +23,7 @@ from eap_api.services import access as acl
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.agent_grants import AgentGrantService, PublishGrants
 from eap_api.services.agents import AgentService
+from eap_api.services.kb_originals_guard import originals_card, require_originals
 from eap_api.services.errors import Conflict, NotFound
 from eap_api.services.publish_agents import content_hash
 from eap_api.workflows.models import WorkflowModel, WorkflowVersionModel
@@ -259,7 +260,9 @@ class WorkflowService(AccessBound):
         """What publishing the draft would newly grant (the publish card's line), and whether the caller may approve it."""
         self._require("publish", workflow_id)
         plan = self._grants().plan("workflow", str(workflow_id), self._get(tenant_id, workflow_id).draft_spec)
-        return (plan or PublishGrants("workflow", str(workflow_id))).to_json()
+        card = (plan or PublishGrants("workflow", str(workflow_id))).to_json()
+        draft = self._get(tenant_id, workflow_id).draft_spec
+        return originals_card(self._access, self._db.get_bind(), tenant_id, [draft], card)
 
     def access_grants(self) -> AgentGrantService:
         return self._grants()
@@ -305,6 +308,40 @@ class WorkflowService(AccessBound):
         approval card showed; another is refused, 409 `changed_since_approval`."""
         self._require("publish", workflow_id)
         draft = self._get(tenant_id, workflow_id).draft_spec
+        originals = require_originals(self._access, self._db.get_bind(), tenant_id, draft)
+        tool_calling = model_discovery.tool_calling_reports() if publish_agents else None  # before any row is locked
+        listings = self.mcp_listings(tenant_id, draft)
+        result, applied = self._run_op(lambda conn: self.publish_in(
+            conn, tenant_id, user_id, workflow_id, created_via=created_via, publish_agents=publish_agents,
+            tool_calling=tool_calling, mcp_listings=listings, originals_allowed=originals,
+            expected_revision=expected_revision, expected_agents=expected_agents, run_id=run_id, reason=reason,
+            expected_draft_hash=expected_draft_hash))
+        grants = self._grants()
+        for plan, reason_text in applied:
+            grants.apply(plan, reason_text)
+        body = {**_version_json(result.version), "warnings": result.warnings}
+        if publish_agents:
+            body["published_agents"] = list(result.published_agents)
+            body["unpublished_agent_drafts"] = list(result.agent_drafts)
+        return body, result.revision
+
+    def publish_in(
+        self, conn: Any, tenant_id: str, user_id: str, workflow_id: str, *, created_via: str | None = None,
+        publish_agents: bool = False, tool_calling: Any = None, mcp_listings: McpListings | None = None,
+        originals_allowed: Collection[str] = (), expected_revision: int | None = None,
+        expected_agents: Mapping[str, str] | None = None, run_id: str | None = None, reason: str | None = None,
+        expected_draft_hash: str | None = None, right_checked: bool = False,
+    ) -> tuple[Published, list[tuple[PublishGrants | None, str]]]:
+        """The workflow publish in the caller's transaction `conn`, which this service's session must be in (the
+        draft is read through it, so a draft written there is the one published): the same checks as `publish`
+        (sub-workflows `run`, newly used servers, secrets and connections an admin approves), the version and, with
+        `publish_agents`, the agents' versions. `mcp_listings`, `tool_calling` and `originals_allowed` are what
+        `publish` asks before locking a row. `right_checked`: the caller has checked the right to publish (a row it is
+        creating has no ownership tuples yet). Returns the result and the grants to write once the caller has
+        committed: `[(plan, reason)]`, the agents' first. A refusal leaves the caller to roll back."""
+        if not right_checked:
+            self._require("publish", workflow_id)
+        draft = self._get(tenant_id, workflow_id).draft_spec
         self._require_children(draft)
         grants = self._grants()
         plan = grants.plan("workflow", str(workflow_id), draft)
@@ -312,7 +349,7 @@ class WorkflowService(AccessBound):
 
         changed = Conflict("an agent draft changed while it was being published", code="changed_since_approval")
 
-        def unchanged(conn: Any) -> None:
+        def unchanged() -> None:
             if expected_revision is None:
                 return
             current = conn.execute(
@@ -324,8 +361,6 @@ class WorkflowService(AccessBound):
 
         agents = AgentService(self._db, self._access)
         agent_grants: list[tuple[PublishGrants | None, int]] = []
-        tool_calling = model_discovery.tool_calling_reports() if publish_agents else None  # before any row is locked
-        listings = self.mcp_listings(tenant_id, draft)
 
         def with_agent(conn: Any, agent_id: str, marker: str) -> Published:
             if expected_agents is not None:  # the row is locked: this is the draft that would be published
@@ -339,26 +374,17 @@ class WorkflowService(AccessBound):
             agent_grants.append((agent_plan, published.version["version"]))
             return published
 
-        def op(conn: Any) -> Published:
-            done = publish_workflow(
-                conn, tenant_id, str(workflow_id), created_by=user_id, created_via=created_via,
-                after_lock=lambda: unchanged(conn), publish_agent=with_agent if publish_agents else None,
-                mcp_listings=listings,
-                expected_drafts=None if expected_draft_hash is None else {str(workflow_id): expected_draft_hash})
-            # an expected agent that someone else published meanwhile was not published as approved either
-            if expected_agents is not None and {a["agent_id"] for a in done.published_agents} != set(expected_agents):
-                raise changed
-            return done
-
-        result = self._run_op(op)
-        for agent_plan, version in agent_grants:
-            grants.apply(agent_plan, f"published version {version}")
-        grants.apply(plan, f"published version {result.version['version']}")
-        body = {**_version_json(result.version), "warnings": result.warnings}
-        if publish_agents:
-            body["published_agents"] = list(result.published_agents)
-            body["unpublished_agent_drafts"] = list(result.agent_drafts)
-        return body, result.revision
+        done = publish_workflow(
+            conn, tenant_id, str(workflow_id), created_by=user_id, created_via=created_via,
+            after_lock=unchanged, publish_agent=with_agent if publish_agents else None,
+            mcp_listings=mcp_listings, originals_allowed=originals_allowed,
+            expected_drafts=None if expected_draft_hash is None else {str(workflow_id): expected_draft_hash})
+        # an expected agent that someone else published meanwhile was not published as approved either
+        if expected_agents is not None and {a["agent_id"] for a in done.published_agents} != set(expected_agents):
+            raise changed
+        applied = [(agent_plan, f"published version {version}") for agent_plan, version in agent_grants]
+        applied.append((plan, f"published version {done.version['version']}"))
+        return done, applied
 
     def restore(
         self, tenant_id: str, user_id: str, workflow_id: str, version_num: int, *, discard_draft: bool = False
@@ -371,13 +397,15 @@ class WorkflowService(AccessBound):
                     WorkflowVersionModel.version == version_num).first()
         )
         self._require_children(None if old is None else old.spec)
+        originals = require_originals(
+            self._access, self._db.get_bind(), tenant_id, None if old is None else old.spec)
         plan = grants.plan("workflow", str(workflow_id), None if old is None else old.spec)
         grants.require_approvable(plan)
         listings = self.mcp_listings(tenant_id, None if old is None else old.spec)
         result = self._run_op(
             lambda conn: restore_workflow_version(
                 conn, tenant_id, str(workflow_id), version_num, created_by=user_id, discard_draft=discard_draft,
-                mcp_listings=listings,
+                mcp_listings=listings, originals_allowed=originals,
             )
         )
         grants.apply(plan, f"restored version {version_num} as version {result.version['version']}")

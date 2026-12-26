@@ -48,7 +48,7 @@ def kb(engine, tenants):
 def _conn(engine, tenant, name="vendor"):
     return ConnectionStore(engine).create(
         tenant, name=name, kind="oauth2_client_credentials", base_url="https://api.vendor.example",
-        config={"quota": 1}, credential_refs=REFS,
+        config={"quota": 1}, credential_refs=REFS, service="vendor",
     )
 
 
@@ -75,9 +75,9 @@ def test_connection_crud_isolation_and_check(engine, tenants, kb):
     _conn(engine, b)
     for bad in ({"k": "plain-value"}, {"k": "secret:Bad Name"}, {"": "secret:ok"}):
         with pytest.raises(ValueError):
-            store.create(a, name="bad", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs=bad)
+            store.create(a, name="bad", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs=bad, service="custom")
     with pytest.raises(ValueError):
-        store.create(a, name="k", kind="basic", base_url=None, config={}, credential_refs={})
+        store.create(a, name="k", kind="magic", base_url=None, config={}, credential_refs={}, service="custom")
 
     assert store.record_check(b, c.id, "ok", None) is False
     assert store.get(a, c.id).last_status is None
@@ -93,6 +93,47 @@ def test_connection_crud_isolation_and_check(engine, tenants, kb):
     assert u.enabled is False
     assert store.update(b, c.id, name="x") is None and store.delete(b, c.id) is False
     assert store.delete(a, c.id) is True and store.get(a, c.id) is None
+
+
+def test_a_connection_knows_its_service_and_is_found_by_name(engine, tenants, kb):
+    a, b = tenants
+    made = _conn(engine, a)
+    store = ConnectionStore(engine)
+    assert (made.service, made.last_used_at) == ("vendor", None)
+    assert store.get_by_name(a, "vendor") == made
+    assert store.get_by_name(a, "nothing") is None
+    assert store.get_by_name(b, "vendor") is None
+    assert _conn(engine, a, "plain").kind == "oauth2_client_credentials"
+    for kind in ("none", "basic"):
+        assert store.create(
+            a, name=kind, kind=kind, base_url=None, config={}, credential_refs={}, service="custom"
+        ).kind == kind
+
+
+def test_the_last_use_is_written_at_most_once_an_hour(engine, tenants, kb):
+    a, b = tenants
+    store = ConnectionStore(engine)
+    made = _conn(engine, a)
+
+    def stored():
+        return store.get(a, made.id)
+
+    store.touch_used(b, made.id)  # another tenant's: nothing
+    assert stored().last_used_at is None
+    store.touch_used(a, made.id)
+    first = stored()
+    assert first.last_used_at is not None
+    assert (first.revision, first.updated_at) == (made.revision, made.updated_at)
+    store.touch_used(a, made.id)
+    assert stored().last_used_at == first.last_used_at
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE settings_connections SET last_used_at = now() - interval '61 minutes' WHERE id = :id"),
+            {"id": made.id},
+        )
+    store.touch_used(a, made.id)
+    assert stored().last_used_at >= first.last_used_at
+    assert (stored().revision, stored().updated_at) == (made.revision, made.updated_at)
 
 
 def test_connection_delete_is_refused_while_a_source_uses_it(engine, tenants, kb):
@@ -386,13 +427,13 @@ def test_sync_run_kind_is_created_for_the_sources_knowledge_base(engine, tenants
 def test_api_token_connection_takes_an_optional_token_ref_and_repository_docs_sources(engine, tenants, kb):
     a, _ = tenants
     store = ConnectionStore(engine)
-    anonymous = store.create(a, name="tok0", kind="api_token", base_url="https://api.example.test", config={}, credential_refs={})
+    anonymous = store.create(a, name="tok0", kind="api_token", base_url="https://api.example.test", config={}, credential_refs={}, service="custom")
     with_token = store.create(
-        a, name="tok1", kind="api_token", base_url=None, config={}, credential_refs={"token": "secret:example-token"}
+        a, name="tok1", kind="api_token", base_url=None, config={}, credential_refs={"token": "secret:example-token"}, service="custom"
     )
     assert anonymous.credential_refs == {} and with_token.credential_refs == {"token": "secret:example-token"}
     with pytest.raises(ValueError):
-        store.create(a, name="tok2", kind="api_token", base_url=None, config={}, credential_refs={"client_id": "secret:x"})
+        store.create(a, name="tok2", kind="api_token", base_url=None, config={}, credential_refs={"client_id": "secret:x"}, service="custom")
     s = SourceStore(engine).create(
         a, knowledge_base_id=kb[a], connection_id=anonymous.id, name="docs", kind="repository_docs", provider="github",
         config={"repository": "o/r"},

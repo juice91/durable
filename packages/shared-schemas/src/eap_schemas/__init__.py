@@ -51,7 +51,8 @@ from eap_schemas.memory import (
 )
 from eap_schemas.model_ref import ModelRef
 from eap_schemas.operations import FIND_TOOL, OPERATIONS_TOOL_ID, PROPOSE_TOOL, OperationsSpec
-from eap_schemas.permissions import Permissions
+from eap_schemas.permissions import MAX_AGENT_CONNECTIONS, ConnectionName, Permissions
+from eap_schemas.secrets import MAX_AGENT_SECRETS, SecretName
 from eap_schemas.supervision import (
     WORKFLOW_MANAGEMENT_TOOL_ID,
     WORKFLOW_MANAGEMENT_TOOL_NAMES,
@@ -286,6 +287,13 @@ class AgentSpec(BaseModel):
     # What the spec may use (eap_schemas.permissions, IAM P0b): schema only, nothing enforces it yet. Left out of the
     # dump while absent (an empty-but-present block is kept), so every stored spec keeps its JSON and hash.
     permissions: Permissions | None = None
+    # The names (no `secret:` prefix) of the stored secrets the agent passes to its tools at run time: publishing grants
+    # them like the literal references the spec holds (eap_schemas.permissions). Intent only: neither a grant nor a
+    # run-time limit. Left out of the dump while empty.
+    secrets: Tuple[SecretName, ...] = Field(default=(), max_length=MAX_AGENT_SECRETS)
+    # The connections (Settings -> Connections) the agent may call through, by name. Publishing grants them; a call to one
+    # that is not listed here is refused. Left out of the dump while empty.
+    connections: Tuple[ConnectionName, ...] = Field(default=(), max_length=MAX_AGENT_CONNECTIONS)
     # Supervision of a Bot (eap_schemas.supervision): when a person is asked before the agent changes workflows and
     # schedules, and what is notified. A section of defaults is the same as none, and none is left out of the dump.
     supervision: SupervisionSpec | None = None
@@ -347,6 +355,20 @@ class AgentSpec(BaseModel):
         if conflicts:
             raise ValueError(f"tool name {conflicts[0]!r} is reserved for a platform tool")
         return self
+
+    @field_validator("secrets")
+    @classmethod
+    def check_secrets(cls, v):
+        if len(set(v)) != len(v):
+            raise ValueError("secrets must be unique")
+        return v
+
+    @field_validator("connections")
+    @classmethod
+    def check_connections(cls, v):
+        if len(set(v)) != len(v):
+            raise ValueError("connections must be unique")
+        return v
 
     @field_validator("supervision")
     @classmethod
@@ -534,6 +556,8 @@ class AgentSpec(BaseModel):
 # while empty.
 _OMIT_WHEN_EMPTY = (
     "permissions",
+    "secrets",
+    "connections",
     "supervision",
     "operations",
     "bot",

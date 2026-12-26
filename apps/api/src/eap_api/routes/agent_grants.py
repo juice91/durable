@@ -1,7 +1,7 @@
 """Agent-bound grants: the Access section of an agent and of a workflow (docs/iam.md, "Agent and workflow grants").
 
-- GET    /agents/{id}/access                    the MCP servers, secrets and memory stores the agent may use
-- POST   /agents/{id}/grants                    body {kind: mcp_server|secret|memory_store, name, access?}: grant
+- GET    /agents/{id}/access                    the MCP servers, secrets, connections and memory stores the agent may use
+- POST   /agents/{id}/grants                    body {kind: mcp_server|secret|connection|memory_store, name, access?}: grant
                                                 (admin only); 200 the grant. A memory store: access read|write
 - DELETE /agents/{id}/grants?kind=&name=        revoke (admin only); 204
 - GET    /agents/{id}/publish-grants            what publishing the draft would newly grant, and whether the caller may approve
@@ -28,7 +28,7 @@ router = APIRouter(
     responses={401: {"model": ErrorDetail}, 403: {"model": ErrorDetail}, 404: {"model": ErrorDetail}, 409: {"model": ErrorDetail}, 503: {"model": ErrorDetail}},
 )
 PrincipalDep = Annotated[Principal, Depends(current_principal)]
-Kind = Literal["mcp_server", "secret", "memory_store"]
+Kind = Literal["mcp_server", "secret", "memory_store", "connection"]
 
 
 class GrantBody(BaseModel):

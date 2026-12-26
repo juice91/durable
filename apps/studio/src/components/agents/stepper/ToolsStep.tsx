@@ -15,6 +15,8 @@ import { agentItems, AgentToolsSection, agentToolFieldId } from "./AgentToolsSte
 import { workflowItems, WorkflowToolsSection, workflowToolFieldId } from "./WorkflowToolsStep";
 import { stepForErrorMessage, stepStatus } from "../specSections";
 import { APPROVAL_TIMEOUT_ID, ApprovalSettings, staleApprovalId, toggledApprovals } from "./ApprovalToggles";
+import { ConnectionsField } from "./ConnectionsField";
+import { SecretsField } from "./SecretsField";
 import { SupervisionSection, supervisionFieldId } from "./SupervisionSection";
 import { supervisionProblems } from "../supervision";
 import { useShownOnce } from "./knowledgeMemoryFields";
@@ -29,7 +31,7 @@ import type { EditorStepDefinition, MissingField, StepProps } from "./types";
 /**
  * Step 3: what the agent can call, in collapsible sections: built-in tools and, when there are any, integration tools
  * (both `spec.tools`), MCP tools
- * (`spec.mcp_tools`), knowledge bases, agents as tools (`spec.agent_tools`) and workflows as tools
+ * (`spec.mcp_tools`), the secrets it passes to them (`spec.secrets`), knowledge bases, agents as tools (`spec.agent_tools`) and workflows as tools
  * (`spec.workflow_tools`), under a search box and a summary of the selection. A selected tool's row carries its
  * "Require approval" toggle (AC.13: `spec.approvals`, edited through `onSpecChange`); the approval timeout follows
  * the lists. Unselecting a tool also drops its approval entry, so a save never names a tool the agent no longer has.
@@ -187,6 +189,10 @@ export function ToolsStep({ draft, spec, onChange, onSpecChange }: StepProps) {
         gated={gated}
         onApproval={setApproval}
       />
+
+      <SecretsField value={spec.secrets ?? []} onChange={(secrets) => onSpecChange({ secrets: secrets.length > 0 ? secrets : undefined })} />
+
+      <ConnectionsField value={spec.connections ?? []} onChange={(connections) => onSpecChange({ connections: connections.length > 0 ? connections : undefined })} />
 
       <div hidden={searching && shownKnowledge.length === 0}>
         <KnowledgeBasesSection

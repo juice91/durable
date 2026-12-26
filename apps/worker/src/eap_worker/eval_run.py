@@ -21,19 +21,22 @@ Step layout (DBOS steps and child workflows):
                                         snapshot), the traceparent and the row's suite hash
     eap.append_event   start            run_started {kind: eval, agent_id, agent_version | draft,
                                         suite_id, suite_hash, cases, max_concurrency}
-    per batch of `max_concurrency` cases (snapshot order: position, then id):
+    per batch of `max_concurrency` (case, trial) pairs (snapshot order: position, then id, then trial; a
+    case's trials may span batches; `trials` is 1 unless the snapshot says more):
       eap.eval_agent_archived           whether the agent is archived now (recorded, so a replay
                                         takes the same branch); when it is, see "Archived" below
       eap.eval_create_children          the batch's child agent run rows (idempotent)
       child workflows eap.agent_run     started in case order, workflow id = child run id
-                                        = uuid5(EVAL_NS, f"{run_id}:{case_id}"); no conversation (so no
+                                        = uuid5(EVAL_NS, f"{run_id}:{case_id}") (trial 0; a later trial t
+                                        adds `:{t}`); no conversation (so no
                                         memory steps), approval_mode deny (eap.start_run: parent is eval)
-      per case, in case order (awaiting its child first):
+      per (case, trial), in order (awaiting its child first):
         eap.eval_score                  deterministic evaluators (pydantic_evals, evaluate_async) on
                                         the child's recorded output, duration and cost
         eap-judge__model.request        per llm_judge evaluator (the judge's model step)
         eap.eval_record_case            eval_case_results row + judge usage rows + the
-                                        `eval_case_result` event (key case:{case_id}), ONE transaction
+                                        `eval_case_result` event (key case:{case_id}, case:{case_id}:{t}
+                                        for a later trial), ONE transaction
     eap.eval_aggregates                 {cases, passed, failed, errors, pass_rate, scores_avg,
                                         duration_ms_p50, cost_usd} from the recorded results
     eap.append_event   end              run_completed {output: aggregates as canonical JSON, aggregates}
@@ -41,7 +44,7 @@ Step layout (DBOS steps and child workflows):
 
 Determinism: children start in order and are awaited in order (the parallel-branch argument), every
 decision is a pure function of the snapshot and recorded step outputs, and each case's result row
-is keyed `(run_id, case_id)`, written once (a replayed record step returns the first result).
+is keyed `(run_id, case_id, trial)`, written once (a replayed record step returns the first result).
 
 A case whose agent fails (an agent error, a limit, output_invalid, ...) is `status: error` with the
 child's error code; its evaluators do not run. It never fails the eval run. The eval run itself
@@ -63,14 +66,19 @@ DBOS.launch()) with ResolveModelId (allowlist re-checked at call time, no fallba
 DBOSDurability, `output_type=ToolOutput(JudgeVerdict)`, `retries=0` (one request per evaluator call,
 so one usage row). Fixed instructions (`evaluators.JUDGE_INSTRUCTIONS`, version 1); the rubric,
 input, output and expected output go in HTML-escaped blocks of the user prompt. Its usage is
-recorded on the eval run with `request_key = judge:{case_id}:{evaluator_index}`, even when its
+recorded on the eval run with `request_key = judge:{case_id}:{evaluator_index}` (`judge:{case_id}:{trial}:{evaluator_index}` for a later
+trial), even when its
 answer did not validate (the request was billed). A failed judge call is an `evaluator_failures`
 entry with the classified error code. The judge is never counted against the case's agent limits.
 
 Crash points (eap_worker.crash): `eval_child_done` right after a case's child result is awaited
 (other children of the batch may still run) and `eval_case_scored` after its scoring and judge
 steps, before `eap.eval_record_case`; both filtered by `EAP_CRASH_EVENT_KEY` against
-`position:{case position}`.
+`position:{case position}` (`position:{case position}:{trial}` for a later trial).
+
+Trials: `EvalSuiteSnapshot.trials` (1..10, default 1; cases x trials is at most 1,000, else the snapshot does
+not parse and the run fails `eval_suite_invalid`). Trial 0 keeps every key, id and step argument a run
+had before trials existed, so a run in flight during the upgrade replays unchanged; a later trial adds `{t}`.
 """
 
 from __future__ import annotations
@@ -147,9 +155,18 @@ _WORKFLOW_ARCHIVED = text("SELECT archived FROM workflows WHERE id = :w AND tena
 CASE_WORKFLOW_ARCHIVED = "workflow_archived"
 
 
-def eval_child_run_id(run_id: str, case_id: str) -> str:
-    """The run id (and DBOS workflow id) of the agent run executing case `case_id`."""
-    return str(uuid.uuid5(EVAL_NS, f"{run_id}:{case_id}"))
+def eval_child_run_id(run_id: str, case_id: str, trial: int = 0) -> str:
+    """The run id (and DBOS workflow id) of the agent run executing trial `trial` of case `case_id`."""
+    return str(uuid.uuid5(EVAL_NS, f"{run_id}:{case_id}" if trial == 0 else f"{run_id}:{case_id}:{trial}"))
+
+
+def _trial_field(trial: int) -> dict[str, int]:
+    """`{"trial": t}` for a later trial, nothing for trial 0 (a step argument as it was before trials)."""
+    return {"trial": trial} if trial else {}
+
+
+def _crash_key(position: int, trial: int) -> str:
+    return f"position:{position}" if trial == 0 else f"position:{position}:{trial}"
 
 
 def _eval_store() -> EvalStore:
@@ -266,18 +283,19 @@ async def create_children_step(
     cases: list[dict[str, str]],
     traceparent: str | None,
 ) -> list[str]:
-    """The child agent run rows of one batch (`cases`: [{id, input}]), idempotent per child id.
+    """The child agent run rows of one batch (`cases`: [{id, input, trial?}]), idempotent per child id.
     Returns the child run ids in case order."""
     rt = get_runtime()
 
     def work() -> list[str]:
         ids: list[str] = []
         for case in cases:
-            child = eval_child_run_id(run_id, case["id"])
+            trial = case.get("trial", 0)
+            child = eval_child_run_id(run_id, case["id"], trial)
             try:
                 rt.run_store.create_eval_child_run(
                     tenant_id, run_id, case["id"], agent_id, agent_version, case["input"], uuid.UUID(child),
-                    options=RunOptions(draft_spec=draft_spec), traceparent=traceparent,
+                    options=RunOptions(draft_spec=draft_spec), traceparent=traceparent, trial=trial,
                 )
             except DerivedRunMismatch:
                 raise EvalRunError(DERIVED_RUN_MISMATCH) from None
@@ -296,20 +314,21 @@ async def create_workflow_children_step(
     cases: list[dict[str, str]],
     traceparent: str | None,
 ) -> list[str]:
-    """The child workflow run rows of one batch (`cases`: [{id, input}], the input JSON text of an
+    """The child workflow run rows of one batch (`cases`: [{id, input, trial?}], the input JSON text of an
     object), idempotent per child id. Returns the child run ids in case order. Each child
     is linked to the eval run as an agent case run is (`parent_run_id`, `parent_step_id` =
-    `case:{id}`), so cancel, cost and tree queries follow it."""
+    `case:{id}`, `case:{id}:{trial}` for a later trial), so cancel, cost and tree queries follow it."""
     rt = get_runtime()
 
     def work() -> list[str]:
         ids: list[str] = []
         for case in cases:
-            child = eval_child_run_id(run_id, case["id"])
+            trial = case.get("trial", 0)
+            child = eval_child_run_id(run_id, case["id"], trial)
             try:
                 rt.run_store.create_eval_workflow_child_run(
                     tenant_id, run_id, case["id"], workflow_id, workflow_version,
-                    canonical_json(json.loads(case["input"])), uuid.UUID(child), traceparent=traceparent,
+                    canonical_json(json.loads(case["input"])), uuid.UUID(child), traceparent=traceparent, trial=trial,
                 )
             except DerivedRunMismatch:
                 raise EvalRunError(DERIVED_RUN_MISMATCH) from None
@@ -358,8 +377,8 @@ async def eval_workflow_archived_step(tenant_id: str, workflow_id: str) -> bool:
 async def eval_stop_cases_step(
     run_id: str, tenant_id: str, cases: list[dict[str, Any]], error_code: str = CASE_AGENT_ARCHIVED
 ) -> int:
-    """Record each case not started (`cases`: [{case_id, case_name, position}]) as status `error`,
-    error_code `agent_archived`, without a child run. Idempotent per case (a replay records
+    """Record each case trial not started (`cases`: [{case_id, case_name, position, trial?}]) as status
+    `error`, error_code `agent_archived`, without a child run. Idempotent per case and trial (a replay records
     nothing twice). Returns how many were recorded."""
 
     def work() -> int:
@@ -410,13 +429,15 @@ async def eval_score_step(
 async def eval_record_case_step(
     run_id: str, tenant_id: str, result: dict[str, Any], judge_usage: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    """Record the case (EvalStore.record_case_result; exactly once per case). `judge_usage`:
+    """Record the case trial (EvalStore.record_case_result; exactly once per case and trial). `judge_usage`:
     [{"index", "usage": request_usage_input}], priced here. Returns {"status", "created"}."""
 
     def work() -> dict[str, Any]:
         rows = []
         for item in judge_usage:
-            row, _fields = usage_record(judge_request_key(result["case_id"], item["index"]), item["usage"])
+            row, _fields = usage_record(
+                judge_request_key(result["case_id"], item["index"], result.get("trial", 0)), item["usage"]
+            )
             rows.append(row)
         recorded, created = _eval_store().record_case_result(
             tenant_id, run_id, CaseResultWrite(**result), judge_usage=rows
@@ -438,6 +459,15 @@ def _batches(items: tuple[Any, ...], size: int) -> list[tuple[Any, ...]]:
     return [items[i:i + size] for i in range(0, len(items), size)]
 
 
+def _units(snapshot: EvalSuiteSnapshot) -> tuple[tuple[Any, int], ...]:
+    """The (case, trial) pairs in execution order: case position, then id, then trial."""
+    return tuple((case, trial) for case in snapshot.ordered_cases() for trial in range(snapshot.trials))
+
+
+def _unit_input(case: Any, trial: int) -> dict[str, Any]:
+    return {"id": str(case.id), "input": case.input, **_trial_field(trial)}
+
+
 def _output_schema(spec: dict[str, Any], workflow: bool = False) -> dict[str, Any] | None:
     if workflow:
         schema = spec.get("output_schema")
@@ -451,12 +481,13 @@ async def _case_result(
     tenant_id: str,
     snapshot: EvalSuiteSnapshot,
     case: Any,
+    trial: int,
     child: str,
     handle: Any,
     output_schema: dict[str, Any] | None,
     workflow: bool = False,
 ) -> None:
-    """Await one case's child, score it, run its judges and record it. A workflow child's output is
+    """Await one case trial's child, score it, run its judges and record it. A workflow child's output is
     its canonical JSON text: scored as the parsed value (`equals_expected`, `field_equals`), with
     `contains` and `regex` on the text."""
     case_json = case.model_dump(mode="json")
@@ -466,7 +497,7 @@ async def _case_result(
     except Exception as exc:  # noqa: BLE001 - e.g. a cancelled child: the case is an error
         failure = classify(exc)
         result = {"status": "failed", "error_code": failure.code}
-    crash_point("eval_child_done", event_key=f"position:{case.position}")
+    crash_point("eval_child_done", event_key=_crash_key(case.position, trial))
     completed = result.get("status") in ("completed", "skipped")  # a skipped workflow run has its output too
     output = None
     if completed:
@@ -497,7 +528,7 @@ async def _case_result(
             else:
                 code = classify(failure).code if failure is not None else "internal_error"
                 outcome.add_failure(evaluator, failure, JUDGE_FAILED, error_code=code)
-    crash_point("eval_case_scored", event_key=f"position:{case.position}")
+    crash_point("eval_case_scored", event_key=_crash_key(case.position, trial))
     if completed:
         status = "passed" if outcome.passed() else "failed"
         error_code = None
@@ -509,6 +540,7 @@ async def _case_result(
         tenant_id,
         {
             "case_id": str(case.id),
+            **_trial_field(trial),
             "case_name": case.name,
             "position": case.position,
             "status": status,
@@ -525,28 +557,31 @@ async def _case_result(
 async def _run_workflow_cases(
     run_id: str, tenant_id: str, link: dict[str, Any], snapshot: EvalSuiteSnapshot
 ) -> None:
-    """The cases of a workflow suite: batches of `max_concurrency` child workflow runs, started in
-    case order and awaited in case order, each scored on its final output."""
+    """The cases of a workflow suite: batches of `max_concurrency` child workflow runs (one per case
+    trial), started in order and awaited in order, each scored on its final output."""
     from eap_worker.workflow_run import workflow_run  # workflow_run imports run_judge from here
 
     spec: dict[str, Any] = link["spec"]
     output_schema = _output_schema(spec, workflow=True)
-    batches = _batches(snapshot.ordered_cases(), snapshot.max_concurrency)
+    batches = _batches(_units(snapshot), snapshot.max_concurrency)
     for index, batch in enumerate(batches):
         if await eval_workflow_archived_step(tenant_id, link["workflow_id"]):
-            remaining = [case for later in batches[index:] for case in later]
+            remaining = [unit for later in batches[index:] for unit in later]
             await eval_stop_cases_step(
                 run_id, tenant_id,
-                [{"case_id": str(c.id), "case_name": c.name, "position": c.position} for c in remaining],
+                [
+                    {"case_id": str(c.id), "case_name": c.name, "position": c.position, **_trial_field(t)}
+                    for c, t in remaining
+                ],
                 CASE_WORKFLOW_ARCHIVED,
             )
             raise EvalRunError("eval_workflow_archived")
         children = await create_workflow_children_step(
             run_id, tenant_id, link["workflow_id"], int(link["workflow_version"]),
-            [{"id": str(c.id), "input": c.input} for c in batch], link.get("traceparent"),
+            [_unit_input(c, t) for c, t in batch], link.get("traceparent"),
         )
         handles = []
-        for case, child in zip(batch, children):
+        for (case, _trial), child in zip(batch, children):
             run_queue.link_child(child, run_id)
             with SetWorkflowID(child):
                 handles.append(
@@ -554,8 +589,8 @@ async def _run_workflow_cases(
                         workflow_run, child, tenant_id, link["workflow_version_id"], canonical_json(json.loads(case.input))
                     )
                 )
-        for case, child, handle in zip(batch, children, handles):
-            await _case_result(run_id, tenant_id, snapshot, case, child, handle, output_schema, workflow=True)
+        for (case, trial), child, handle in zip(batch, children, handles):
+            await _case_result(run_id, tenant_id, snapshot, case, trial, child, handle, output_schema, workflow=True)
 
 
 async def _run_cases(
@@ -569,21 +604,24 @@ async def _run_cases(
     draft = bool(link.get("is_draft"))
     version = DRAFT_VERSION if draft else int(link["agent_version"])
     output_schema = _output_schema(spec)
-    batches = _batches(snapshot.ordered_cases(), snapshot.max_concurrency)
+    batches = _batches(_units(snapshot), snapshot.max_concurrency)
     for index, batch in enumerate(batches):
         if await eval_agent_archived_step(tenant_id, link["agent_id"]):
-            remaining = [case for later in batches[index:] for case in later]
+            remaining = [unit for later in batches[index:] for unit in later]
             await eval_stop_cases_step(
                 run_id, tenant_id,
-                [{"case_id": str(c.id), "case_name": c.name, "position": c.position} for c in remaining],
+                [
+                    {"case_id": str(c.id), "case_name": c.name, "position": c.position, **_trial_field(t)}
+                    for c, t in remaining
+                ],
             )
             raise EvalRunError("eval_agent_archived")
         children = await create_children_step(
             run_id, tenant_id, link["agent_id"], None if draft else version, spec if draft else None,
-            [{"id": str(c.id), "input": c.input} for c in batch], link.get("traceparent"),
+            [_unit_input(c, t) for c, t in batch], link.get("traceparent"),
         )
         handles = []
-        for case, child in zip(batch, children):
+        for (case, _trial), child in zip(batch, children):
             run_queue.link_child(child, run_id)
             with SetWorkflowID(child):
                 handles.append(
@@ -595,8 +633,8 @@ async def _run_cases(
                         ).positional(),
                     )
                 )
-        for case, child, handle in zip(batch, children, handles):
-            await _case_result(run_id, tenant_id, snapshot, case, child, handle, output_schema)
+        for (case, trial), child, handle in zip(batch, children, handles):
+            await _case_result(run_id, tenant_id, snapshot, case, trial, child, handle, output_schema)
 
 
 @DBOS.workflow(name=EVAL_WORKFLOW_NAME)
@@ -644,6 +682,8 @@ async def _eval_body(run_id: str, tenant_id: str, input_json: str, link: dict[st
             suite_id=str(snapshot.suite_id), suite_hash=snapshot.suite_hash(), cases=len(snapshot.cases),
             max_concurrency=snapshot.max_concurrency,
         )
+        if snapshot.trials > 1:  # an event of a one-trial run is as it was before trials
+            started["trials"] = snapshot.trials
     await append_event_step(run_id, tenant_id, "start", "run_started", started)
     heartbeat = asyncio.create_task(_heartbeat(run_id, tenant_id))
     try:

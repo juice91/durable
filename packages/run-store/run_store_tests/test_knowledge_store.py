@@ -110,11 +110,11 @@ def make_kb(store, tenant, name="Docs", model=MODEL, dims=1536):
     return store.create_knowledge_base(tenant, name=name, embedding_model=model, dimensions=dims, description="d")
 
 
-def ingest(store, tenant, kb, key, bodies, *, hot, dims=1536, metadata=None, finalize=True):
+def ingest(store, tenant, kb, key, bodies, *, hot, dims=1536, metadata=None, finalize=True, url="https://example.test/doc"):
     """Upload, chunk, embed (chunk i -> vec(hot[i])) and finalise one document version."""
     put = store.put_document(
         tenant, kb["id"], document_key=key, title=key.title(), content="\n\n".join(bodies),
-        mime_type="text/markdown", source_url="https://example.test/doc", metadata=metadata,
+        mime_type="text/markdown", source_url=url, metadata=metadata,
     )
     doc, version = put.document, put.document["latest_version"]
     gen = store.get_knowledge_base(tenant, kb["id"])["active_generation"]

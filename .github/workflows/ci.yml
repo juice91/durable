@@ -69,6 +69,8 @@ jobs:
               - 'plugins/**'
               - 'apps/api/**'
               - 'apps/worker/**'
+              # Python tests read Studio as text (affected.py, STUDIO_GUARD_TESTS).
+              - 'apps/studio/**'
               - 'config/**'
               - 'docs/platform/**'
               # Generated from the settings registry (scripts/ci/settings_registry.py).
@@ -163,6 +165,7 @@ jobs:
           packages/inbound-auth/inbound_tests
           packages/oauth-server/oauth_server_tests
           packages/connected-accounts/connected_accounts_tests
+          packages/connections/connections_tests
           packages/knowledge/knowledge_tests
           packages/observability/tests
           packages/pricing/pricing_tests
@@ -173,6 +176,7 @@ jobs:
           plugins/iam-webhook/iam_webhook_tests
           plugins/iam-openfga/iam_openfga_tests
           tests/scripts"
+          studio_guards="$(python3 scripts/ci/affected.py --studio-guards)"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         # Hosted runners only: on the self-hosted macOS runners the toolcache build wants /Users/runner, and
         # uv provisions the interpreter from pyproject's requires-python, as ci-heavy.yml does.
@@ -225,6 +229,14 @@ jobs:
         run: |
           read -ra paths <<<"$TEST_PATHS"
           uv run pytest -p no:eap_db -q "${paths[@]}"
+      - name: Python tests that read Studio's sources
+        # A Studio change selects these and nothing else (scripts/ci/affected.py, STUDIO_GUARD_TESTS).
+        if: steps.select.outputs.studio_guards_run == 'true'
+        env:
+          TEST_PATHS: ${{ steps.select.outputs.studio_guards_paths }}
+        run: |
+          read -ra paths <<<"$TEST_PATHS"
+          uv run pytest -p no:eap_db -q -rs "${paths[@]}"
       - name: No affected Python tests
         if: steps.select.outputs.unit_run != 'true'
         run: echo 'No affected Python tests (lint-imports ran, the unit suites were skipped).' | tee -a "$GITHUB_STEP_SUMMARY"

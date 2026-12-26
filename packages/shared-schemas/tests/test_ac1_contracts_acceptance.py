@@ -255,8 +255,9 @@ SUITES = ("packages/shared-schemas/tests", "packages/agent-runtime/runtime_tests
 # test_agent_tools.py specs with `agent_tools`, test_workflow_tools.py with `workflow_tools`, the
 # client context suites (shared-schemas, API, worker) with `accept_client_context`, test_supervision_contracts.py
 # with `supervision`, the Bot suites (shared-schemas, run store, API) with `bot`, test_tool_calling.py specs
-# with every kind of tool, among them ones main rejects, the shared memory suites specs with `memory.shared`, and
-# test_operations_tool.py specs with `operations`.
+# with every kind of tool, among them ones main rejects, the shared memory suites specs with `memory.shared`,
+# test_operations_tool.py specs with `operations`, the agent secrets suites specs with `secrets`, and the agent
+# connections suites specs with `connections`.
 OWN = (
     "test_ac1_contracts.py", "test_ac1_contracts_acceptance.py", "test_model_settings.py", "test_processors.py",
     "test_agent_tools.py", "test_workflow_tools.py", "test_client_context.py", "test_agui_client_context.py",
@@ -264,7 +265,9 @@ OWN = (
     "test_agent_bots_store.py", "test_architect_keeps_draft.py",
     "test_architect_keeps_sections.py", "test_tool_calling.py", "test_import_resolution.py",
     "test_shared_memory.py", "test_shared_memory_store.py", "test_shared_memory_api.py", "test_shared_memory_run.py",
-    "test_shared_memory_openfga_real.py", "test_operations_tool.py",
+    "test_shared_memory_openfga_real.py", "test_operations_tool.py", "test_agent_secrets.py",
+    "test_agent_secrets_api.py", "test_agent_secrets_run.py", "test_agent_connections.py", "test_agent_grants_api.py",
+    "test_agent_grants.py",
 )
 
 

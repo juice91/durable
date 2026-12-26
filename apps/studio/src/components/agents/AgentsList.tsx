@@ -1,7 +1,7 @@
 "use client";
 
 import { Can } from "@/lib/permissions";
-import React, { useEffect, useId, useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { LayoutGrid, List } from "lucide-react";
 import type { AgentSpec, AgentSpecSummary, BotSection } from "@/lib/api";
@@ -9,7 +9,7 @@ import { DraftDirtyBadge } from "@/components/agents/DraftDirtyBadge";
 import { cn } from "@/lib/cn";
 import { ICON_STROKE_WIDTH } from "@/lib/icons";
 import { routes } from "@/lib/routes";
-import { DataList, type DataListColumn } from "@/components/shared/DataList";
+import { DataList, ListSearch, type DataListColumn } from "@/components/shared/DataList";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { Button, focusRing } from "@/components/ui/Button";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
@@ -263,7 +263,6 @@ export function AgentsListUI({
   // Read after mount: the server render cannot know the stored choice.
   const [view, setView] = useState<AgentsView>("list");
   const [query, setQuery] = useState("");
-  const searchId = useId();
   useEffect(() => setView(readAgentsView()), []);
   const changeView = (next: AgentsView) => {
     setView(next);
@@ -336,17 +335,7 @@ export function AgentsListUI({
   return (
     <div className="flex min-w-0 flex-col gap-3" data-testid="agents-grid">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <label htmlFor={searchId} className="sr-only">
-          Search agents
-        </label>
-        <input
-          id={searchId}
-          type="search"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder={AGENTS_SEARCH_PLACEHOLDER}
-          className={cn("h-8 min-w-0 flex-1 basis-56 rounded-md border border-input bg-background px-3 text-label text-foreground placeholder:text-muted-foreground", focusRing)}
-        />
+        <ListSearch placeholder={AGENTS_SEARCH_PLACEHOLDER} label="Search agents" initialQuery={query} onQueryChange={setQuery} />
         {count}
         {scopeSwitch}
         {botToggle}

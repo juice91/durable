@@ -27,26 +27,33 @@ def http_request_secret_names(args: Any) -> list[str]:
 
 
 def http_request_summary(args: dict[str, Any]) -> str:
-    """The approval card's wording: method, host and path (no query, no credentials) and the secret names."""
+    """The approval card's wording: method, host and path (no query, no credentials), the connection the call goes
+    through and the secret names. A call with a connection and a `path` shows the path alone."""
     method = str(args.get("method") or "GET").upper()
+    connection = args.get("connection")
     try:
-        parts = urlsplit(str(args.get("url") or ""))
-        host = parts.hostname or "?"
-        if parts.port:
-            host = f"{host}:{parts.port}"
-        path = parts.path or "/"
+        if connection and args.get("path") is not None:
+            target = urlsplit(str(args["path"])).path or "/"
+        else:
+            parts = urlsplit(str(args.get("url") or ""))
+            host = parts.hostname or "?"
+            if parts.port:
+                host = f"{host}:{parts.port}"
+            target = f"{host}{parts.path or '/'}"
     except ValueError:
-        host, path = "?", ""
+        target = "?"
     source = args.get("body_from_url")
     if isinstance(source, dict):
         try:
             source_host = urlsplit(str(source.get("url") or "")).hostname or "?"
         except ValueError:
             source_host = "?"
-        path += f" with a body from {source_host}"
+        target += f" with a body from {source_host}"
+    if connection:
+        target += f" through connection {connection}"
     names = http_request_secret_names(args)
     used = f" using secret {', '.join(names)}" if len(names) == 1 else f" using secrets {', '.join(names)}"
-    return f"{method} {host}{path}{used if names else ''}"
+    return f"{method} {target}{used if names else ''}"
 
 
 __all__ = [

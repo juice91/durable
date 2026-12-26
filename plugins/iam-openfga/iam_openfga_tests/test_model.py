@@ -29,7 +29,7 @@ def test_the_directly_related_types_match_the_grants_and_registrations_the_engin
     direct = lambda t, r: {(d["type"], d.get("relation")) for d in meta[t][r].get("directly_related_user_types", [])}  # noqa: E731
     assert ("tenant", None) in direct("agent", "tenant") and ("user", None) in direct("agent", "owner")
     assert ("tenant", "editor") in direct("secret", "legacy_usable_by")
-    assert {("agent", None), ("workflow", None)} == direct("secret", "granted_to") == direct("mcp_server", "granted_to")
+    assert {("agent", None), ("workflow", None)} == direct("secret", "granted_to") == direct("mcp_server", "granted_to") == direct("connection", "granted_to")
     assert {("agent", None), ("workflow", None)} == direct("run", "parent")
     # Role grants (the Access tab): editor, runner, approver and viewer take a tenant role; an owner is a person.
     assert {("tenant", r) for r in ("admin", "editor", "viewer")} <= direct("workflow", "runner")

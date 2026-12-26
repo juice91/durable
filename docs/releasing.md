@@ -8,8 +8,8 @@ does not wait for a release.
 ## Version policy
 
 One platform version, [SemVer](https://semver.org/) `MAJOR.MINOR.PATCH`. The root `pyproject.toml` `version` is the
-source of truth. `scripts/release/bump.py` writes the same version into every workspace `pyproject.toml` (apps,
-packages, plugins; spikes keep their own), `apps/studio/package.json` and the package entries of `uv.lock`, and CI
+source of truth. `scripts/release/bump.py` writes the same version into the `pyproject.toml` of every uv workspace
+member (the root `[tool.uv.workspace] members` list, so a new member is covered without a script change; spikes keep their own), `apps/studio/package.json` and the package entries of `uv.lock`, and CI
 runs `bump.py --check`, which fails when any of them disagrees. Images report `platform_version` as
 `<version>+<commit>`; the `+<commit>` part is added at build time and is never part of the file version. New workspace members start at the current platform version, not `0.1.0`.
 

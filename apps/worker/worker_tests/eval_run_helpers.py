@@ -26,8 +26,10 @@ def create_suite(engine, tenant_id: str, agent_id: str, cases: list[dict[str, An
 
 def start_eval(engine, run_store, client, *, tenant_id: str, agent_id: str, suite_id: str, app_version: str,
                version: int | None = 1, draft_spec: dict[str, Any] | None = None, max_concurrency: int = 4,
-               input_json: str | None = None) -> uuid.UUID:
-    snapshot = EvalStore(engine).snapshot(tenant_id, suite_id, agent_id=agent_id, max_concurrency=max_concurrency)
+               trials: int = 1, input_json: str | None = None) -> uuid.UUID:
+    snapshot = EvalStore(engine).snapshot(
+        tenant_id, suite_id, agent_id=agent_id, max_concurrency=max_concurrency, trials=trials
+    )
     run_id = uuid.uuid4()
     stored = snapshot.canonical_json()
     run_store.create_eval_run(tenant_id, agent_id, version, suite_id, stored, run_id, options=RunOptions(draft_spec=draft_spec))

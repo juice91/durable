@@ -129,6 +129,35 @@ describe("ExternalAccessPage", () => {
     expect(status.textContent).not.toContain("no public endpoint");
   });
 
+  it("searches exports by name, workflow or protocol, and clients by name; only the exports box answers /", async () => {
+    exports_ = [exported(), exported({ id: "x2", name: "send_digest", workflow_name: "Digest", protocols: ["a2a"] })];
+    clients = [client(), client({ id: "c2", name: "codex" })];
+    render(<ExternalAccessPage />);
+    const exportsBox = await screen.findByRole("searchbox", { name: "Search by name, workflow or protocol" });
+    const clientsBox = screen.getByRole("searchbox", { name: "Search by name" });
+    // The shortcut listener attaches in an effect, which may run after the box is first found.
+    await waitFor(() => {
+      fireEvent.keyDown(document.body, { key: "/" });
+      expect(document.activeElement).toBe(exportsBox);
+    });
+
+    for (const query of ["DIGEST", "a2a", " send_ "]) {
+      fireEvent.change(exportsBox, { target: { value: query } });
+      await waitFor(() => expect(screen.queryByRole("button", { name: "run_report" })).toBeNull());
+      expect(screen.getByRole("button", { name: "send_digest" })).toBeTruthy();
+      expect(screen.getAllByTestId("external-client-row")).toHaveLength(2);
+      fireEvent.change(exportsBox, { target: { value: "" } });
+      await screen.findByRole("button", { name: "run_report" });
+    }
+
+    fireEvent.change(clientsBox, { target: { value: "codex" } });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "claude-code" })).toBeNull());
+    fireEvent.change(clientsBox, { target: { value: "nobody" } });
+    expect(await screen.findByText("No client matches the search.", { selector: "td span" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Clear search and show all rows" }));
+    await screen.findByRole("button", { name: "claude-code" });
+  });
+
   it("creates a client, then a run key shown once with its workflow allowlist and expiry", async () => {
     render(<ExternalAccessPage />);
     fireEvent.click(await screen.findByTestId("external-client-create"));

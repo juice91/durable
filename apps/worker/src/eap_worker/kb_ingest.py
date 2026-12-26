@@ -130,8 +130,10 @@ from uuid import UUID
 
 from dbos import DBOS
 
+from eap_blob_store.originals import OriginalMissing, OriginalUnavailable
 from eap_observability import exception_type, log_context, log_failure, run_span, set_run_outcome
 from eap_run_store import KnowledgeStore
+from eap_run_store.kb_originals import ForeignOriginalKey
 from eap_run_store.knowledge import (
     DEFAULT_BATCH_CHUNKS,
     DEFAULT_BATCH_TOKENS,
@@ -153,6 +155,7 @@ from eap_schemas.knowledge import (
 from eap_worker import embeddings as _embeddings
 from eap_worker.crash import crash_point
 from eap_worker.embeddings import is_retryable
+from eap_worker.kb_originals import load_content
 from eap_worker.runtime import get_runtime
 from eap_worker.workflow import _heartbeat, append_event_step, finish_run_step
 
@@ -326,6 +329,8 @@ def _transient(exc: BaseException) -> bool:
         return True
     if type(exc).__name__ == "SandboxSpawnFailed":
         return True
+    if isinstance(exc, OriginalUnavailable):
+        return True
     from sqlalchemy.exc import OperationalError
 
     return isinstance(exc, OperationalError) and getattr(exc, "connection_invalidated", False)
@@ -333,6 +338,16 @@ def _transient(exc: BaseException) -> bool:
 
 def _store() -> KnowledgeStore:
     return KnowledgeStore(get_runtime().engine)
+
+
+def _load_original(document: dict[str, Any]) -> dict[str, Any] | None:
+    """Fill the document's content (eap_worker.kb_originals). A failure dict when its original is not there;
+    OriginalUnavailable goes on to DBOS, which retries the step."""
+    try:
+        load_content(document)
+    except (OriginalMissing, ForeignOriginalKey) as exc:
+        return _failure(exc.code, type(exc).__name__, OriginalMissing.message)
+    return None
 
 
 def is_rate_limited(exc: BaseException) -> bool:
@@ -536,7 +551,7 @@ async def start_ingest_step(run_id: str, tenant_id: str, kb_id: str, input_json:
                 return {**out, "outcome": "already_active", "generation": generation, "embedding_model": kb["embedding_model"]}
             return {**out, **_cancelled("reindex_cancelled"), "outcome": "missing"}
         document_id, version = str(params["document_id"]), int(params["doc_version"])
-        source = store.get_ingest_source(tenant_id, document_id, version)
+        source = store.get_ingest_source(tenant_id, document_id, version, include_content=False)
         if source is None or source["document"]["kb_id"] != str(kb_id):
             reason = "knowledge_base_deleted" if store.get_knowledge_base(tenant_id, kb_id) is None else "document_deleted"
             return {**out, **_cancelled(reason), "outcome": "missing"}
@@ -582,6 +597,9 @@ async def kb_chunk_step(run_id: str, tenant_id: str, kb_id: str, document_id: st
             # The row's content is a newer version now: never chunk it under this version.
             return {**base, "status": "superseded"}
         doc = source["document"]
+        unread = _load_original(doc)
+        if unread is not None:
+            return unread
         try:
             config = ChunkingConfig.model_validate(source["chunking"])
             parsed = extract(doc["content"], doc["mime_type"], title=doc["title"] or "", source_url=doc["source_url"])
@@ -794,6 +812,9 @@ async def kb_extract_chunk_step(
             )
             if progress.total > 0:  # committed by an earlier execution of this step: no parse
                 return {"base": base, "reuse": True}
+        unread = _load_original(source["document"])
+        if unread is not None:
+            return {"outcome": unread}
         return {"base": base, "source": source}
 
     state = await asyncio.to_thread(read)
@@ -931,6 +952,9 @@ async def kb_extract_images_step(
             return {"outcome": {**base, "status": "already_active"}}
         if source["superseded"]:
             return {"outcome": {**base, "status": "superseded"}}
+        unread = _load_original(source["document"])
+        if unread is not None:
+            return {"outcome": unread}
         return {"base": base, "source": source}
 
     def counts(base: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -1770,6 +1794,9 @@ def _classify(exc: BaseException) -> IngestFailed:
                 str(getattr(cur, "code", "internal_error")), str(getattr(cur, "error_type", "IngestFailed")),
                 str(getattr(cur, "message", "the ingest failed")), reason if isinstance(reason, str) else None,
             )
+    for cur in chain:
+        if isinstance(cur, OriginalUnavailable):
+            return IngestFailed(cur.code, "OriginalUnavailable", cur.message)
     if any(_sqlstate(cur) in ("40P01", "40001") for cur in chain):
         return IngestFailed("internal_error", "DeadlockDetected", "the ingest kept conflicting with other writes; retry it")
     return IngestFailed("internal_error", exception_type(exc), "the ingest failed with an internal error")

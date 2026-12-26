@@ -25,11 +25,12 @@
     "cookie": "2.0.2",
     "sharp": "0.35.5"
   },
-  "//": "cookie is listed for resolution only: Astro leaves it external in the prerender code, Node then looks for it from dist/ upwards, and without it here an older copy in a parent folder of the checkout can break the build. pnpm.overrides sharp: astro resolves an older sharp whose bundled librsvg has GHSA-wq5f-xc86-pv6w.",
+  "//": "cookie is listed for resolution only: Astro leaves it external in the prerender code, Node then looks for it from dist/ upwards, and without it here an older copy in a parent folder of the checkout can break the build. pnpm.overrides sharp: astro resolves an older sharp whose bundled librsvg has GHSA-wq5f-xc86-pv6w. domutils: svgo 4.1.0 (via astro) pulls css-select 6.0.0, which pins domutils 3.2.2 (CVSS 7.5, fixed in 4.1.0); no newer svgo or css-select release fixes that for svgo, and svgo gives css-select its own node adapter, so domutils is only css-select's fallback.",
   "pnpm": {
     "overrides": {
       "sharp": "0.35.5",
-      "css-what": "8.1.0"
+      "css-what": "8.1.0",
+      "domutils": "4.1.2"
     }
   }
 }

@@ -5,7 +5,8 @@ Tables (Alembic owns them; the models here are what `alembic check` compares):
 - `knowledge_bases`: tenant-scoped, embedding model and dimensions fixed per generation.
   `active_generation` is what retrieval reads; a reindex fills `pending_generation` with
   `pending_embedding_model` / `pending_dimensions` and switches in one transaction.
-- `kb_documents`: the latest uploaded content of `(tenant_id, kb_id, document_key)`.
+- `kb_documents`: the latest uploaded content of `(tenant_id, kb_id, document_key)`, in `content` or in the
+  blob store (eap_run_store.kb_originals).
   `latest_version` counts changing uploads, `active_version` is the version retrieval reads (NULL
   until the first ingest finalises).
 - Images (0055, docs/knowledge/images.md): a chunk of `kind` 'image' has its record in `image` and its
@@ -54,6 +55,7 @@ from typing import Any, Protocol
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKeyConstraint,
@@ -78,6 +80,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID as PG_UUID, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column, sessionmaker
 
+from eap_run_store.kb_originals import Original
 from eap_schemas import settings as platform_settings
 from eap_schemas import EmbeddingDimensionMismatch, KnowledgeBaseNotFound
 from eap_schemas.embedding_policy import ALLOWED_EMBEDDING_DIMENSIONS, parse_embedding_model_id
@@ -205,8 +208,12 @@ class KbDocumentModel(Base):
     metadata_: Mapped[dict] = mapped_column(
         "metadata", JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
-    content: Mapped[str] = mapped_column("content", Text, nullable=False)
+    # NULL when the original is in the blob store (eap_run_store.kb_originals).
+    content: Mapped[str | None] = mapped_column("content", Text, nullable=True)
     content_hash: Mapped[str] = mapped_column("content_hash", String, nullable=False)
+    original_key: Mapped[str | None] = mapped_column("original_key", Text, nullable=True)
+    original_size: Mapped[int | None] = mapped_column("original_size", BigInteger, nullable=True)
+    original_sha256: Mapped[str | None] = mapped_column("original_sha256", Text, nullable=True)
     active_version: Mapped[int | None] = mapped_column("active_version", Integer, nullable=True)
     latest_version: Mapped[int] = mapped_column("latest_version", Integer, nullable=False, server_default=text("1"))
     status: Mapped[str] = mapped_column("status", String, nullable=False, server_default=text("'pending'"))
@@ -234,6 +241,10 @@ class KbDocumentModel(Base):
         CheckConstraint(DOC_STATUS_CHECK, name="ck_kb_documents_status"),
         CheckConstraint(DOC_VERSION_CHECK, name="ck_kb_documents_versions"),
         Index("ix_kb_documents_tenant_kb_updated", "tenant_id", "kb_id", "updated_at"),
+        Index(
+            "ix_kb_documents_original_key", "tenant_id", "original_key",
+            postgresql_where=text("original_key IS NOT NULL"),
+        ),
     )
 
 
@@ -639,6 +650,9 @@ _DOC_COLUMNS = (
 )
 
 
+_ORIGINAL_COLUMNS = ("original_key", "original_size", "original_sha256")
+
+
 def _doc_dict(row: Mapping[str, Any]) -> dict[str, Any]:
     out = {
         "id": str(row["id"]),
@@ -660,14 +674,15 @@ def _doc_dict(row: Mapping[str, Any]) -> dict[str, Any]:
         "updated_at": row["updated_at"],
     }
     if "content" in row:
-        out["content"] = row["content"]
+        for name in ("content", *_ORIGINAL_COLUMNS):
+            out[name] = row[name]
     return out
 
 
 def _select_documents(include_content: bool) -> Any:
-    """SELECT of `_DOC_COLUMNS` (and `content` when asked for) from kb_documents."""
+    """SELECT of `_DOC_COLUMNS` (and `content` with where else it may be, when asked for) from kb_documents."""
     documents = KbDocumentModel.__table__
-    names = [name.strip() for name in _DOC_COLUMNS.split(",")] + (["content"] if include_content else [])
+    names = [name.strip() for name in _DOC_COLUMNS.split(",")] + (["content", *_ORIGINAL_COLUMNS] if include_content else [])
     return select(*(documents.c[name] for name in names))
 
 
@@ -691,14 +706,57 @@ _IN_FLIGHT = (
     "     AND d.updated_at > now() - make_interval(secs => :orphan))))"
 )
 
+# Which documents of a knowledge base a move of originals covers: `source`, the ones that source's records point
+# at; `documents`, the named ones. NULL is no narrowing.
+_ORIGINAL_SCOPE = (
+    " AND (CAST(:t AS varchar) IS NULL OR d.tenant_id = :t)"
+    " AND (CAST(:kb AS uuid) IS NULL OR d.kb_id = CAST(:kb AS uuid))"
+    " AND (CAST(:documents AS uuid[]) IS NULL OR d.id = ANY(CAST(:documents AS uuid[])))"
+    " AND (CAST(:source AS varchar) IS NULL OR EXISTS (SELECT 1 FROM kb_entity_documents l"
+    "     JOIN kb_entities e ON e.tenant_id = l.tenant_id AND e.id = l.entity_id"
+    "     WHERE l.tenant_id = d.tenant_id AND l.kb_document_id = d.id AND l.status <> 'removed'"
+    "     AND e.source_id = :source))"
+)
+
+
+def _scope_params(
+    tenant_id: str | None, kb_id: str | None, source_id: str | None, document_ids: Sequence[str] | None
+) -> dict[str, Any]:
+    return {"t": tenant_id, "kb": kb_id, "source": source_id,
+            "documents": None if document_ids is None else [str(d) for d in document_ids]}
+
+
 # A metadata filter key with its own meaning: a path prefix on the `path` metadata (equality filters
 # `kind`, `language` and `path` already work on the document metadata copied to every chunk).
 PATH_PREFIX_FILTER_KEY = "path_prefix"
+# And one that the knowledge-base sources answer too: a datasheet shared by several products carries no
+# `external_id` of its own, so the products' ledger rows name its parts (see _documents_of_parts).
+PART_FILTER_KEY = "external_id"
 
 
-def _filter_clauses(metadata_filter: Mapping[str, Any] | None) -> tuple[list[str], dict[str, Any]]:
+def _documents_of_parts(session: Any, tenant_id: str, kb_ids: Sequence[str], value: Any) -> list[str]:
+    """The ids of the documents the named products of these knowledge bases' sources point at."""
+    names = [str(v) for v in (value if isinstance(value, (list, tuple)) else (value,))]
+    rows = session.execute(
+        text(
+            "SELECT DISTINCT l.kb_document_id FROM kb_sources s"
+            " JOIN kb_entities e ON e.tenant_id = s.tenant_id AND e.source_id = s.id"
+            " AND e.entity_type = 'product' AND e.canonical_name = ANY(:names)"
+            " JOIN kb_entity_documents l ON l.tenant_id = e.tenant_id AND l.entity_id = e.id"
+            " AND l.status <> 'removed' AND l.kb_document_id IS NOT NULL"
+            " WHERE s.tenant_id = :t AND s.knowledge_base_id = ANY(CAST(:kbs AS uuid[]))"
+        ),
+        {"t": tenant_id, "kbs": list(kb_ids), "names": names},
+    ).scalars().all()
+    return [str(r) for r in rows]
+
+
+def _filter_clauses(
+    metadata_filter: Mapping[str, Any] | None, part_documents: Sequence[str] = ()
+) -> tuple[list[str], dict[str, Any]]:
     """`c.metadata @> ANY(...)` per key: a scalar is equality, a list is any of its values. The key
-    `path_prefix` is a prefix match on the `path` metadata instead (source-code knowledge bases)."""
+    `path_prefix` is a prefix match on the `path` metadata instead (source-code knowledge bases), and
+    `external_id` also matches `part_documents`."""
     checked = validate_filter(dict(metadata_filter)) if metadata_filter else None
     clauses: list[str] = []
     params: dict[str, Any] = {}
@@ -711,7 +769,11 @@ def _filter_clauses(metadata_filter: Mapping[str, Any] | None) -> tuple[list[str
             clauses.append(f"EXISTS (SELECT 1 FROM unnest(CAST(:f{i} AS text[])) p(v) WHERE starts_with(c.metadata ->> 'path', p.v))")
             continue
         params[f"f{i}"] = [json.dumps({key: v}) for v in values]
-        clauses.append(f"c.metadata @> ANY(CAST(:f{i} AS jsonb[]))")
+        clause = f"c.metadata @> ANY(CAST(:f{i} AS jsonb[]))"
+        if key == PART_FILTER_KEY and part_documents:
+            params["part_docs"] = list(part_documents)
+            clause = f"({clause} OR c.document_id = ANY(CAST(:part_docs AS uuid[])))"
+        clauses.append(clause)
     return clauses, params
 
 
@@ -1045,6 +1107,7 @@ class KnowledgeStore:
                 row = session.execute(
                     text(
                         "UPDATE kb_documents SET title = :title, content = :content, content_hash = :hash,"
+                        " original_key = NULL, original_size = NULL, original_sha256 = NULL,"  # of the old bytes
                         " mime_type = :mime, source_url = :url, metadata = CAST(:meta AS jsonb),"
                         " latest_version = latest_version + 1, status = 'pending', error = NULL, updated_at = now(),"
                         " last_run_id = coalesce(CAST(:run AS varchar), last_run_id)"
@@ -1064,8 +1127,9 @@ class KnowledgeStore:
                 row = session.execute(
                     text(
                         "INSERT INTO kb_documents (id, tenant_id, kb_id, document_key, title, source_url, mime_type,"
-                        " metadata, content, content_hash, last_run_id) VALUES (:id, :t, :kb, :key, :title, :url, :mime,"
-                        f" CAST(:meta AS jsonb), :content, :hash, CAST(:run AS varchar)) RETURNING {_DOC_COLUMNS}"
+                        " metadata, content, content_hash, last_run_id)"
+                        " VALUES (:id, :t, :kb, :key, :title, :url, :mime, CAST(:meta AS jsonb), :content, :hash,"
+                        f" CAST(:run AS varchar)) RETURNING {_DOC_COLUMNS}"
                     ),
                     {**values, "id": str(uuid.uuid4())},
                 ).mappings().one()
@@ -1551,12 +1615,14 @@ class KnowledgeStore:
 
     # ------------------------------------------------------------------ ingestion (RM.10)
 
-    def get_ingest_source(self, tenant_id: str, document_id: str, doc_version: int) -> dict[str, Any] | None:
+    def get_ingest_source(
+        self, tenant_id: str, document_id: str, doc_version: int, *, include_content: bool = True
+    ) -> dict[str, Any] | None:
         """What `eap.start_ingest` needs: `{"document": {... with content}, "knowledge_base": {...},
         "generation": <active generation>, "embedding_model", "dimensions", "chunking",
         "already_active": doc_version is the active version, "superseded": a newer version is
         uploaded}`. None when the document is gone (end the run cancelled)."""
-        doc = self.get_document_by_id(tenant_id, document_id, include_content=True)
+        doc = self.get_document_by_id(tenant_id, document_id, include_content=include_content)
         if doc is None:
             return None
         kb = self.get_knowledge_base(tenant_id, doc["kb_id"])
@@ -1572,6 +1638,78 @@ class KnowledgeStore:
             "already_active": doc["active_version"] == doc_version,
             "superseded": doc["latest_version"] > doc_version,
         }
+
+    # ------------------------------------------------------------------ originals (0074)
+
+    def inline_originals(self, tenant_id: str | None = None) -> tuple[int, int]:
+        """(documents whose original is still in `content`, the bytes of those columns); all tenants without
+        `tenant_id` (an operator's command)."""
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT count(*), coalesce(sum(octet_length(content)), 0) FROM kb_documents"
+                    " WHERE content IS NOT NULL AND (CAST(:t AS varchar) IS NULL OR tenant_id = :t)"
+                ),
+                {"t": tenant_id},
+            ).one()
+        return int(row[0]), int(row[1])
+
+    def original_counts(
+        self, tenant_id: str, kb_id: str, *, source_id: str | None = None,
+        document_ids: Sequence[str] | None = None,
+    ) -> tuple[int, int]:
+        """(documents of the scope whose original is still in `content`, those whose original is in the blob store)."""
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT count(*) FILTER (WHERE d.content IS NOT NULL),"
+                    " count(*) FILTER (WHERE d.original_key IS NOT NULL)"
+                    " FROM kb_documents d WHERE TRUE" + _ORIGINAL_SCOPE
+                ),
+                _scope_params(tenant_id, kb_id, source_id, document_ids),
+            ).one()
+        return int(row[0]), int(row[1])
+
+    def next_inline_original(
+        self, tenant_id: str | None = None, *, after: str | None = None, orphan_after_seconds: float = 60.0,
+        kb_id: str | None = None, source_id: str | None = None, document_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """The next document by id whose original is in `content`. `busy`: an ingest run is working on it,
+        and then its content is not read."""
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    f"SELECT d.id, d.tenant_id, d.kb_id, d.mime_type, d.latest_version, d.content_hash,"
+                    f" {_IN_FLIGHT} AS busy, CASE WHEN {_IN_FLIGHT} THEN NULL ELSE d.content END AS content"
+                    " FROM kb_documents d WHERE d.content IS NOT NULL" + _ORIGINAL_SCOPE +
+                    " AND (CAST(:after AS uuid) IS NULL OR d.id > CAST(:after AS uuid))"
+                    " ORDER BY d.id LIMIT 1"
+                ),
+                {**_scope_params(tenant_id, kb_id, source_id, document_ids), "after": after,
+                 "orphan": float(orphan_after_seconds)},
+            ).mappings().first()
+        return None if row is None else {**row, "id": str(row["id"]), "kb_id": str(row["kb_id"])}
+
+    def move_original(
+        self, tenant_id: str, document_id: str, *, original: Original, latest_version: int, mime_type: str,
+        content_hash: str, content_md5: str,
+    ) -> bool:
+        """Record the original in the blob store and clear `content`, only while the document is the one that
+        was read. `updated_at` is left alone. False when it changed or is gone."""
+        with self.engine.begin() as conn:
+            return (
+                conn.execute(
+                    text(
+                        "UPDATE kb_documents SET content = NULL, original_key = :key, original_size = :size,"
+                        " original_sha256 = :sha WHERE tenant_id = :t AND id = :id AND latest_version = :v"
+                        " AND mime_type = :mime AND content_hash = :hash AND md5(content) = :md5"
+                    ),
+                    {"t": tenant_id, "id": document_id, "v": int(latest_version), "mime": mime_type,
+                     "hash": content_hash, "md5": content_md5, "key": original.key, "size": original.size,
+                     "sha": original.sha256},
+                ).rowcount
+                > 0
+            )
 
     def mark_document_ingesting(self, tenant_id: str, document_id: str, doc_version: int, run_id: str) -> bool:
         """Status 'ingesting' and `last_run_id`, only while `doc_version` is the latest and not yet
@@ -2700,7 +2838,12 @@ class KnowledgeStore:
         moved = {str(kb["id"]): str(kb["embedding_model"]) for kb in kbs if kb["embedding_model"] != embedding_model}
         if not eligible:
             return None, moved
-        clauses, params = _filter_clauses(metadata_filter)
+        parts: list[str] = []
+        if metadata_filter and PART_FILTER_KEY in metadata_filter:
+            checked = validate_filter(dict(metadata_filter)) or {}
+            searched_kbs = [k for ids_ in eligible.values() for k in ids_]
+            parts = _documents_of_parts(session, tenant_id, searched_kbs, checked[PART_FILTER_KEY])
+        clauses, params = _filter_clauses(metadata_filter, parts)
         if kind is not None:  # one of the two constants: inlined, so the planner sees it
             clauses = [*clauses, f"c.kind = '{CHUNK_KIND_IMAGE if kind == CHUNK_KIND_IMAGE else CHUNK_KIND_TEXT}'"]
         ef_search = min(HNSW_MAX_EF_SEARCH, max(KB_MIN_EF_SEARCH, 4 * int(top_k)))

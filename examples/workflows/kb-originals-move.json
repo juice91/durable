@@ -1,0 +1,136 @@
+{
+  "description": "Sync a knowledge-base source and move its documents' originals to the blob store, batch by batch (docs/knowledge/originals.md). Replace the knowledge_base_id of the move step with the knowledge base of your source: it must be a literal, because publishing checks the publisher's rights on it (edit, and tenant admin). Run it with {source_id}. The workflow waits at most 300 seconds for the sync; documents an ingest is still working on are counted as busy and move on the next run.",
+  "agents": {},
+  "input": {
+    "source_id": "00000000-0000-0000-0000-000000000000"
+  },
+  "spec": {
+    "name": "Sync a source and move its originals",
+    "description": "Sync a knowledge-base source, then move the originals of its documents out of the database.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "source_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_id"
+      ],
+      "additionalProperties": false
+    },
+    "start": "sync",
+    "steps": [
+      {
+        "id": "sync",
+        "type": "tool",
+        "tool_id": "kb.source.sync",
+        "input": {
+          "source_id": {
+            "$ref": "input.source_id"
+          },
+          "mode": "incremental"
+        },
+        "next": "await_sync"
+      },
+      {
+        "id": "await_sync",
+        "type": "tool",
+        "tool_id": "workflow.run.wait",
+        "input": {
+          "run_id": {
+            "$ref": "steps.sync.output.run_id"
+          },
+          "wait_seconds": 300
+        },
+        "next": "move_all"
+      },
+      {
+        "id": "move_all",
+        "type": "loop",
+        "max_iterations": 100,
+        "on_max_iterations": "exit",
+        "state": {
+          "after": null,
+          "totals": {
+            "moved": 0,
+            "busy": 0,
+            "changed": 0,
+            "failed": 0,
+            "bytes_freed": 0,
+            "bytes_stored": 0,
+            "remaining": 0
+          }
+        },
+        "carry": {
+          "after": {
+            "$ref": "steps.move_batch.output.next_after"
+          },
+          "totals": {
+            "$ref": "steps.add_counts.output.result"
+          }
+        },
+        "until": {
+          "op": "eq",
+          "left": {
+            "$ref": "steps.move_batch.output.next_after"
+          },
+          "right": null
+        },
+        "body": {
+          "start": "move_batch",
+          "steps": [
+            {
+              "id": "move_batch",
+              "type": "tool",
+              "tool_id": "kb.originals.move",
+              "input": {
+                "knowledge_base_id": "00000000-0000-0000-0000-000000000000",
+                "source_id": {
+                  "$ref": "input.source_id"
+                },
+                "max_documents": 200,
+                "after": {
+                  "$ref": "loop.move_all.state.after"
+                }
+              },
+              "next": "add_counts"
+            },
+            {
+              "id": "add_counts",
+              "type": "tool",
+              "tool_id": "json.query",
+              "input": {
+                "data": {
+                  "seen": {
+                    "$ref": "loop.move_all.state.totals"
+                  },
+                  "batch": {
+                    "$ref": "steps.move_batch.output"
+                  }
+                },
+                "expression": "{moved: sum([seen.moved, batch.moved]), busy: sum([seen.busy, batch.busy]), changed: sum([seen.changed, batch.changed]), failed: sum([seen.failed, batch.failed]), bytes_freed: sum([seen.bytes_freed, batch.bytes_freed]), bytes_stored: sum([seen.bytes_stored, batch.bytes_stored]), remaining: batch.remaining}"
+              }
+            }
+          ]
+        },
+        "next": "ret_counts"
+      },
+      {
+        "id": "ret_counts",
+        "type": "tool",
+        "tool_id": "workflow.return",
+        "input": {
+          "value": {
+            "counts": {
+              "$ref": "steps.move_all.output.state.totals"
+            },
+            "batches": {
+              "$ref": "steps.move_all.output.iterations"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

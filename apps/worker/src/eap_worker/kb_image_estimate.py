@@ -21,12 +21,15 @@ from typing import Any
 
 from sqlalchemy import create_engine
 
+from eap_blob_store.originals import OriginalError
 from eap_knowledge import ExtractionFailed
 from eap_run_store import KnowledgeStore
+from eap_run_store.kb_originals import ForeignOriginalKey
 from eap_schemas.knowledge import image_approx_tokens
 from eap_worker import extract_sandbox
 from eap_worker.config import WorkerSettings, extract_limits
 from eap_worker.kb_ingest import image_caps
+from eap_worker.kb_originals import load_content
 
 PDF_MIME = "application/pdf"
 _PAGE = 500
@@ -66,6 +69,11 @@ async def estimate(
     async def one(key: str) -> None:
         document = await asyncio.to_thread(store.get_document, tenant, kb_id, key, include_content=True)
         if document is None:
+            return
+        try:
+            await asyncio.to_thread(load_content, document)
+        except (OriginalError, ForeignOriginalKey) as exc:
+            failures[exc.code] += 1
             return
         try:
             result = await extract_sandbox.extract_images_in_sandbox(

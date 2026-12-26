@@ -112,7 +112,7 @@ def test_docs_only_changes_select_nothing(workspace, path):
     assert not result.full and not result.test_paths and not result.members and not result.studio
 
 
-def test_studio_changes_run_no_python_tests(workspace):
+def test_studio_changes_run_no_member_tests(workspace):
     result = run(workspace, ["apps/studio/src/a.tsx", "pnpm-lock.yaml"])
     assert result.studio and not result.full and result.test_paths == []
 
@@ -351,3 +351,30 @@ def test_every_model_module_eap_db_imports_triggers_a_full_run():
         base = f"apps/{app}/src/{module.replace('.', '/')}"
         path = base + ".py" if (ROOT / (base + ".py")).exists() else base + "/__init__.py"
         assert affected.SCHEMA_FILE.match(path), f"{module} ({path}) is not in SCHEMA_FILE"
+
+
+def test_a_studio_change_selects_the_python_tests_that_read_studio():
+    changed = ["apps/studio/src/lib/routes/settings.ts"]
+    guards = affected.studio_guard_tests(ROOT)
+    assert "apps/api/api_tests/test_studio_links.py" in guards
+    result = affected.select(ROOT, changed)
+    assert not result.full and not result.members and result.test_paths == guards
+    assert affected.select(ROOT, changed, restrict_to=guards).test_paths == guards
+    # CI Heavy passes suite directories: a guard file must not select the whole suite around it.
+    suites = ["apps/api/api_tests", "packages/shared-schemas/tests"]
+    assert affected.select(ROOT, changed, restrict_to=suites).test_paths == []
+    assert affected.select(ROOT, ["apps/studio/README.md"], restrict_to=guards).test_paths == guards
+    assert affected.select(ROOT, ["docs/ci.md", "pnpm-lock.yaml"], restrict_to=guards).test_paths == []
+
+
+def test_studio_guard_tests_exist():
+    for entry in affected.studio_guard_tests(ROOT):
+        path, _, name = entry.partition("::")
+        assert not name or f"def {name}(" in (ROOT / path).read_text(), entry
+    # Outside the public export, every listed file is there.
+    if (ROOT / "deploy" / "export").is_dir():
+        assert affected.studio_guard_tests(ROOT) == list(affected.STUDIO_GUARD_TESTS)
+
+
+def test_studio_guard_tests_missing_from_a_tree_are_left_out(workspace):
+    assert run(workspace, ["apps/studio/src/a.ts"]).test_paths == []

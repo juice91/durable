@@ -76,6 +76,10 @@ class FakeRuntime:
             return RuntimeStatus("absent", self.endpoint(handle), "not found")
         return RuntimeStatus(self.phase[key], self.endpoint(handle), "")  # type: ignore[arg-type]
 
+    async def workload_running(self, handle: RuntimeHandle) -> bool:
+        key = (handle.namespace, handle.cr_name)
+        return key in self.objects and self.phase[key] != "stopped"
+
     async def logs(self, handle: RuntimeHandle, tail: int = 200) -> list[str]:
         return self.log_lines[-tail:]
 

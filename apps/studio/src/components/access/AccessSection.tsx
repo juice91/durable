@@ -6,8 +6,9 @@ import { addable, addGrant, getAccess, GRANT_ACCESS_LABEL, grantNotes, removeGra
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Select } from "@/components/ui/Select";
+import { useCan } from "@/lib/permissions";
 
-const KIND_LABEL = { mcp_server: "MCP server", secret: "Secret", memory_store: "Memory store" } as const;
+const KIND_LABEL = { mcp_server: "MCP server", secret: "Secret", connection: "Connection", memory_store: "Memory store" } as const;
 const optionKey = (o: { kind: string; name: string; access?: string }) => `${o.kind}:${o.access ?? ""}:${o.name}`;
 
 /**
@@ -32,6 +33,8 @@ export function AccessSection({
   const [error, setError] = useState<string | null>(null);
   const [pick, setPick] = useState("");
   const [busy, setBusy] = useState(false);
+  // A connection has no access of its own: the tenant's manage_connections decides who grants it.
+  const mayConnect = useCan("tenant", null, "manage_connections");
 
   const load = useCallback(
     async (signal?: AbortSignal) => {
@@ -74,7 +77,11 @@ export function AccessSection({
   const remove = (grant: UseGrant) => void change(() => removeGrant(kind, id, { kind: grant.kind, name: grant.kind === "memory_store" ? grant.id : grant.name }));
   // Memory stores are named only where there are some (agents only).
   const stores = Boolean(status.options?.memory_stores?.length) || status.grants.some((g) => g.kind === "memory_store");
-  const offers = stores ? "MCP server, secret or memory store" : "MCP server or secret";
+  // Named only where there are some, as memory stores are.
+  const connections = Boolean(status.options?.connections?.length) || status.grants.some((g) => g.kind === "connection");
+  const named = ["MCP server", "secret", ...(connections ? ["connection"] : []), ...(stores ? ["memory store"] : [])];
+  const offers = `${named.slice(0, -1).join(", ")} or ${named[named.length - 1]}`;
+  const listed = ["MCP servers", "secrets", ...(connections ? ["connections"] : []), ...(stores ? ["shared memory stores"] : [])];
   const title = "Access";
 
   const section = (
@@ -86,7 +93,7 @@ export function AccessSection({
         </h3>
       ) : null}
       <p className="mb-2 text-caption text-muted-foreground">
-        {stores ? "The MCP servers, secrets and shared memory stores" : "The MCP servers and secrets"} this {kind} may use. Runs may use only what an admin granted.
+        The {listed.slice(0, -1).join(", ")} and {listed[listed.length - 1]} this {kind} may use. Runs may use only what an admin granted.
       </p>
       {status.grants.length === 0 ? (
         <p data-testid="access-empty" className="text-label text-muted-foreground">
@@ -108,7 +115,7 @@ export function AccessSection({
                   </p>
                 ))}
               </div>
-              {status.can_manage ? (
+              {(grant.kind === "connection" ? mayConnect : status.can_manage) ? (
                 <Button type="button" size="sm" variant="ghost" disabled={busy} aria-label={`Remove ${grant.name}`} onClick={() => remove(grant)}>
                   Remove
                 </Button>
