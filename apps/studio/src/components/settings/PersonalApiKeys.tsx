@@ -2,8 +2,13 @@
 
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
+import { DataList, type DataListColumn } from "@/components/shared/DataList";
 import { CopyField } from "@/components/apiKeys/CopyField";
+import { Plus } from "lucide-react";
+import { ICON_STROKE_WIDTH } from "@/lib/icons";
 import { Badge } from "@/components/ui/Badge";
+import { API_KEY_STATUS_LABELS } from "@/lib/apiKeys";
+import { DateTime } from "@/components/shared/DateTime";
 import { Button } from "@/components/ui/Button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/Dialog";
 import type { IamMe } from "@/lib/iam";
@@ -28,10 +33,15 @@ const labelClass = "block text-label font-medium text-foreground";
 const hintClass = "text-caption text-muted-foreground";
 const alertClass = "rounded-md border border-destructive/30 bg-destructive/10 p-3 text-body text-destructive-text";
 
-const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : "Never");
 
 function statusVariant(status: PersonalApiKey["status"]) {
-  return status === "active" ? "success" : status === "expired" ? "warning" : "destructive";
+  return status === "active" ? "success" : status === "expired" ? "warning" : "neutral";
+}
+
+/** The search matches the name, prefix and scopes the row shows. */
+function matchesKey(key: PersonalApiKey, query: string): boolean {
+  const q = query.toLowerCase();
+  return [key.name, key.prefix, key.scopes.join(", ")].some((text) => text.toLowerCase().includes(q));
 }
 
 interface CreateProps {
@@ -195,7 +205,7 @@ export function PersonalApiKeys({ me }: { me: IamMe }) {
   }, [person, load]);
 
   const heading = (
-    <div className="flex min-w-0 flex-col gap-1">
+    <div className="flex min-w-0 flex-1 basis-48 flex-col gap-1">
       <h2 id="profile-api-keys" className="text-title font-semibold text-foreground">API keys</h2>
       <p className="text-label text-muted-foreground">Keys of your own for MCP clients and scripts. They act as you, are capped by your roles and always expire.</p>
     </div>
@@ -212,54 +222,62 @@ export function PersonalApiKeys({ me }: { me: IamMe }) {
     );
   }
 
+  const columns: DataListColumn<PersonalApiKey>[] = [
+    { id: "name", header: "Name", sortable: true, sortValue: (key) => key.name, cell: (key) => (
+      <span className="flex min-w-32 flex-col gap-0.5">
+        <span className="font-medium text-foreground [overflow-wrap:anywhere]">{key.name}</span>
+        <span className="font-mono text-caption text-muted-foreground">{key.prefix}</span>
+      </span>
+    ) },
+    { id: "status", header: "Status", sortable: true, sortValue: (key) => API_KEY_STATUS_LABELS[key.status], cell: (key) => <Badge variant={statusVariant(key.status)}>{API_KEY_STATUS_LABELS[key.status]}</Badge> },
+    { id: "scopes", header: "Scopes", cell: (key) => <span className="font-mono">{key.scopes.join(", ")}</span> },
+    // The other dates sit under "Created": columns of their own make the table scroll at 1280 px.
+    { id: "created", header: "Created", sortable: true, sortValue: (key) => key.created_at, cell: (key) => (
+      <span className="flex flex-col">
+        <DateTime iso={key.created_at} />
+        <span className="whitespace-nowrap text-caption text-muted-foreground">Last used <DateTime iso={key.last_used_at} /></span>
+        <span className="whitespace-nowrap text-caption text-muted-foreground">Expires <DateTime iso={key.expires_at} /></span>
+      </span>
+    ) },
+    {
+      id: "actions",
+      header: <span className="sr-only">Actions</span>,
+      align: "end",
+      cell: (key) =>
+        key.status === "active" ? (
+          <Button variant="secondary" size="sm" onClick={() => { setRevokeError(null); setRevoking(key); }} data-testid={`personal-key-revoke-${key.id}`}>
+            Revoke<span className="sr-only"> {key.name}</span>
+          </Button>
+        ) : null,
+    },
+  ];
+
   return (
     <section aria-labelledby="profile-api-keys" data-testid="profile-api-keys" className="flex min-w-0 flex-col gap-3 rounded-lg border border-border p-4">
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
         {heading}
-        <Button variant="primary" size="sm" onClick={() => setCreating(true)} data-testid="personal-key-create">Create key</Button>
+        <Button variant="primary" size="sm" onClick={() => setCreating(true)} data-testid="personal-key-create">
+          <Plus strokeWidth={ICON_STROKE_WIDTH} aria-hidden="true" />
+          Create key
+        </Button>
       </div>
-      {loadError ? (
-        <div className="flex min-w-0 flex-col items-start gap-2">
-          <p role="alert" className={alertClass} data-testid="personal-keys-error">{loadError}</p>
-          <Button variant="secondary" size="sm" onClick={load}>Retry</Button>
-        </div>
-      ) : keys === null ? (
-        <p role="status" className="text-label text-muted-foreground">Loading…</p>
-      ) : keys.length === 0 ? (
-        <p data-testid="personal-keys-empty" className="text-label text-muted-foreground">You have no API keys yet.</p>
-      ) : (
-        <div className="min-w-0 overflow-x-auto">
-          <table className="w-full md:min-w-[40rem] text-left text-label" data-testid="personal-keys-table">
-            <thead className="text-muted-foreground">
-              <tr>
-                {["Name", "Prefix", "Scopes", "Created", "Last used", "Expires", "Status", ""].map((h, i) => (
-                  <th key={i} scope="col" className="py-1 pr-3 font-medium">{h || <span className="sr-only">Actions</span>}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
-              {keys.map((key) => (
-                <tr key={key.id} data-testid={`personal-key-row-${key.id}`}>
-                  <td className="py-1.5 pr-3 text-foreground">{key.name}</td>
-                  <td className="py-1.5 pr-3 font-mono">{key.prefix}</td>
-                  <td className="py-1.5 pr-3 font-mono">{key.scopes.join(", ")}</td>
-                  <td className="py-1.5 pr-3">{when(key.created_at)}</td>
-                  <td className="py-1.5 pr-3">{when(key.last_used_at)}</td>
-                  <td className="py-1.5 pr-3">{when(key.expires_at)}</td>
-                  <td className="py-1.5 pr-3"><Badge variant={statusVariant(key.status)}>{key.status}</Badge></td>
-                  <td className="py-1.5 text-right">
-                    {key.status === "active" ? (
-                      <Button variant="secondary" size="sm" onClick={() => { setRevokeError(null); setRevoking(key); }} data-testid={`personal-key-revoke-${key.id}`}>
-                        Revoke<span className="sr-only"> {key.name}</span>
-                      </Button>
-                    ) : null}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <DataList<PersonalApiKey>
+        label="Personal API keys"
+        testId="personal-keys-table"
+        rows={keys ?? []}
+        columns={columns}
+        getRowId={(key) => key.id}
+        getRowTestId={(key) => `personal-key-row-${key.id}`}
+        searchPlaceholder={(keys ?? []).length > 0 && !loadError ? "Search by name, prefix or scope" : undefined}
+        searchLabel="Search your API keys"
+        filterRow={matchesKey}
+        noMatchText="No API key matches the search."
+        loading={keys === null && !loadError}
+        error={loadError}
+        errorTestId="personal-keys-error"
+        onRetry={load}
+        empty={{ title: "You have no API keys yet.", testId: "personal-keys-empty" }}
+      />
       {creating ? (
         <CreateKeyDialog roles={me.roles} onCreated={(key) => setKeys((current) => [key, ...(current ?? [])])} onClose={() => setCreating(false)} />
       ) : null}

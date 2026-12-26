@@ -37,6 +37,7 @@ def tenant_reads(engine: Engine) -> TenantReads:
         secret_names=lambda t: [r["name"] for r in secrets.names(t)],
         failures=lambda t: platform_reads.list_recent_runs(
             engine, t, limit=5, status="failed", shown_error=mask_value),
+        design_kb=lambda t: platform_reads.design_knowledge_base(engine, t),
     )
 
 

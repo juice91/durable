@@ -23,6 +23,7 @@ SECRET_VALUE_MAX_CHARS = 8192
 SECRET_TAG_PATTERN = r"^[a-z0-9][a-z0-9_.-]*(:[a-z0-9][a-z0-9_.-]*)?$"
 SECRET_TAG_MAX_CHARS = 64
 MAX_SECRET_TAGS = 16
+MAX_AGENT_SECRETS = 32  # AgentSpec.secrets (as MAX_AGENT_TOOLS)
 
 _NAME = re.compile(SECRET_NAME_PATTERN)
 _TAG = re.compile(SECRET_TAG_PATTERN)
@@ -156,6 +157,7 @@ __all__ = [
     "is_secret_name",
     "is_secret_ref",
     "MAX_SECRET_TAGS",
+    "MAX_AGENT_SECRETS",
     "SECRET_TAG_MAX_CHARS",
     "SECRET_TAG_PATTERN",
     "is_secret_tag",

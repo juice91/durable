@@ -66,6 +66,7 @@ from eap_kb_sources import (
     adapter_for,
     document_key,
     error_entry,
+    shared_document_key,
 )
 from eap_kb_sources.adapter import MAX_CURSOR_BYTES, MAX_DOCUMENT_KEY_CHARS, MAX_SEGMENT_ERRORS, MAX_TARGETED_PARTS, MODES, secret_name
 from eap_kb_sources.errors import (
@@ -89,6 +90,7 @@ from eap_knowledge.formats import PDF_SIGNATURE_WINDOW, format_for_mime, has_pdf
 from eap_observability import dbos_trace_attributes, exception_type, log_context, log_failure
 from eap_run_store import RunNotFound
 from eap_run_store import kb_ingest_handoff as handoff
+from eap_run_store.kb_shared_documents import SharedDocumentStore
 from eap_run_store.kb_sources import ConnectionStore, EntityStore, RecordStore, SourceStore, SyncStore
 from eap_run_store.knowledge import KnowledgeBaseLimitExceeded, KnowledgeStore
 from eap_run_store.store import CANCEL_EVENT_KEY
@@ -300,15 +302,29 @@ class WorkerStoreFacade:
     (`eap_run_store.kb_ingest_handoff`: the API's upload logic) under the deterministic key
     `source:<source_id>:<entity_type>:<external_id>:<relationship>`, with its ledger row
     (`kb_entity_documents`) recording the hash, the provider's validators and the knowledge-base document.
-    Same bytes: no new version, no run. Everything is keyed, so a re-executed segment changes nothing."""
+    Same bytes: no new version, no run. Everything is keyed, so a re-executed segment changes nothing.
 
-    def __init__(self, tenant_id: str, source_id: str, kb_id: str, run_id: str, policy: DocumentPolicy) -> None:
+    A provider whose entities share files stores one document per URL instead (`shared_document_key`,
+    `eap_run_store.kb_shared_documents`). `checked_since`: the start of the walk this facade serves; a
+    shared document confirmed after it is linked without asking the provider again (None: from now)."""
+
+    def __init__(
+        self, tenant_id: str, source_id: str, kb_id: str, run_id: str, policy: DocumentPolicy,
+        checked_since: datetime | None = None,
+    ) -> None:
         self.tenant_id, self.source_id, self.kb_id, self.run_id, self.policy = tenant_id, source_id, kb_id, run_id, policy
         rt = get_runtime()
         self._rt = rt
         self._records = RecordStore(rt.engine)
         self._entities = EntityStore(rt.engine)
         self._kb = KnowledgeStore(rt.engine)
+        self._shared = SharedDocumentStore(rt.engine)
+        self._checked_since = checked_since
+
+    def _since(self) -> datetime:
+        if self._checked_since is None:
+            self._checked_since = self._shared.now()
+        return self._checked_since
 
     def upsert_record(
         self, external_id: str, record_type: str, payload: dict[str, Any], *, source_updated_at: datetime | None = None
@@ -357,14 +373,38 @@ class WorkerStoreFacade:
             source_revision=doc.source_revision,
         )
 
+    def shared_document_state(self, entity: EntityRef, relationship: str, url: str) -> DocumentState | None:
+        since = self._since()  # before anything this call confirms
+        key = shared_document_key(self.source_id, relationship, url)
+        found = self._shared.state(self.tenant_id, self.kb_id, key)
+        if found is None:  # copies an earlier sync stored per part become this document
+            self._shared.consolidate(self.tenant_id, self.kb_id, self.source_id, relationship, url[:2000], key)
+            found = self._shared.state(self.tenant_id, self.kb_id, key)
+        if found is None:
+            return None
+        return DocumentState(
+            content_hash=found.content_hash, etag=found.etag, last_modified=found.last_modified, status="queued",
+            checked=found.checked_at is not None and found.checked_at >= since,
+        )
+
+    def link_document(self, entity: EntityRef, relationship: str, url: str, *, confirmed: bool = False) -> None:
+        key = shared_document_key(self.source_id, relationship, url)
+        if confirmed:
+            self._shared.confirm(self.tenant_id, self.kb_id, key)
+        if self._shared.link(
+            self.tenant_id, self.kb_id, entity.entity_id, key, relationship=relationship, url=url[:2000]
+        ):
+            self._shared.release_others(self.tenant_id, self.kb_id, entity.entity_id, relationship, key)
+
     def list_documents(self, entity: EntityRef, relationship: str) -> list[LedgerDocument]:
         rows = self._entities.list_documents(self.tenant_id, entity.entity_id, relationship)
         return [LedgerDocument(r.document_key, r.source_url, r.source_revision, r.status) for r in rows]
 
     def remove_document(self, entity: EntityRef, key: str, *, delete: bool) -> None:
-        if delete:  # the ledger row follows the knowledge-base document (FK cascade)
-            self._kb.delete_document(self.tenant_id, self.kb_id, key)
-        self._entities.mark_document_removed(self.tenant_id, entity.entity_id, key)
+        if delete:  # the document goes only when no other entity's row uses it
+            self._shared.release(self.tenant_id, self.kb_id, entity.entity_id, key)
+        else:
+            self._entities.mark_document_removed(self.tenant_id, entity.entity_id, key)
 
     def submit_document(
         self,
@@ -382,6 +422,7 @@ class WorkerStoreFacade:
         key: str | None = None,
     ) -> Literal["queued", "unchanged"]:
         key = self._key(entity, relationship, url, key)
+        shared = key == shared_document_key(self.source_id, relationship, url)
         ledger, tenant = self._entities, self.tenant_id
         ledger.upsert_document(
             tenant, entity.entity_id, document_key=key, relationship=relationship, source_url=url,
@@ -398,10 +439,15 @@ class WorkerStoreFacade:
             "source": "kb_source", "source_id": self.source_id, "external_id": entity.external_id[:256],
             "relationship": relationship,
         }
+        title = (title or f"{entity.external_id} {relationship}")[:200]
+        if shared:  # nothing about the document may change with the part that hands it in
+            del metadata["external_id"]
+            existing = self._kb.get_document(tenant, self.kb_id, key)
+            title = existing["title"] if existing is not None else title
         try:
             outcome = handoff.ingest_document(
                 self._kb, self._rt.run_store, _launch_kb_ingest, tenant, self.kb_id,
-                document_key=key, title=(title or f"{entity.external_id} {relationship}")[:200], content=content,
+                document_key=key, title=title, content=content,
                 mime_type=mime, content_sha256=digest, source_url=url[:2000], metadata=metadata,
                 traceparent=run.get("traceparent"),
             )
@@ -433,6 +479,11 @@ class WorkerStoreFacade:
             tenant, entity.entity_id, key, content_hash=document["content_hash"], etag=etag,
             last_modified=last_modified, source_revision=source_revision, kb_document_id=document["id"],
         )
+        if shared:
+            self._shared.confirm(
+                tenant, self.kb_id, key, content_hash=document["content_hash"], etag=etag, last_modified=last_modified
+            )
+            self._shared.release_others(tenant, self.kb_id, entity.entity_id, relationship, key)
         return "queued" if queued else "unchanged"
 
 
@@ -531,6 +582,10 @@ async def start_step(run_id: str, tenant_id: str, source_id: str, request_json: 
             run = rt.run_store.get_run(tenant_id, UUID(run_id)) or {}
             return {"stopped": True, "status": run.get("status"), "error": run.get("error")}
         rt.run_store.heartbeat(tenant_id, UUID(run_id))
+        try:  # a note for the list of connections, never the sync's failure
+            ConnectionStore(rt.engine).touch_used(tenant_id, ctx["connection"]["id"])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("connection last use not noted error_type=%s", type(exc).__name__)
         store = _sync_store()
         if store.get_by_run(tenant_id, run_id) is None:
             store.create(
@@ -547,6 +602,18 @@ async def start_step(run_id: str, tenant_id: str, source_id: str, request_json: 
     return await asyncio.to_thread(work)
 
 
+def _checked_since(tenant_id: str, run_id: str, cursor: dict[str, Any]) -> datetime | None:
+    """From when a confirmation counts as "this walk": the walk's stored start, else the run's."""
+    started = cursor.get("walk_started_at")
+    if isinstance(started, str):
+        try:
+            return datetime.fromisoformat(started)
+        except ValueError:
+            pass
+    row = _sync_store().get_by_run(tenant_id, run_id)
+    return row.started_at if row is not None else None
+
+
 @DBOS.step(name=SEGMENT_STEP, should_retry=_transient, **STEP_RETRY)
 async def segment_step(
     run: SyncRunCtx, *, n: int, ctx: dict[str, Any], mode: str, cursor: dict[str, Any],
@@ -560,7 +627,10 @@ async def segment_step(
     try:
         adapter = adapter_for(ctx["kind"], ctx["provider"])
         policy = DocumentPolicy.from_json(ctx["document_policy"])
-        facade = await asyncio.to_thread(WorkerStoreFacade, tenant_id, source_id, ctx["kb_id"], run.run_id, policy)
+        since = await asyncio.to_thread(_checked_since, tenant_id, run.run_id, cursor)
+        facade = await asyncio.to_thread(
+            WorkerStoreFacade, tenant_id, source_id, ctx["kb_id"], run.run_id, policy, since
+        )
         request = SyncSegmentRequest(
             source_id=source_id, mode=mode, cursor=cursor, part_numbers=tuple(part_numbers), page_budget=page_budget,
             call_budget=call_budget, config={**ctx["connection"]["config"], **ctx["source_config"]}, document_policy=policy,

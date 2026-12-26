@@ -1085,6 +1085,9 @@ def register_platform_tools(registry: ToolRegistry) -> None:
     from eap_worker.workflow_history_tool import register_workflow_history_tool
 
     register_workflow_history_tool(registry)
+    from eap_worker.kb_originals_tool import register_kb_originals_tool
+
+    register_kb_originals_tool(registry)
 
 
 __all__ = [

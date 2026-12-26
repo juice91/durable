@@ -36,6 +36,7 @@ from eap_api.approvals import decide as decide_approval
 from eap_api.approvals import wake
 from eap_api.models import AgentModel, AgentVersionModel
 from eap_api.services import access as acl
+from eap_api.services.kb_originals_guard import originals_card, require_originals
 from eap_api.services.access import Access, AccessBound
 from eap_api.services.agent_grants import AgentGrantService, PublishGrants
 from eap_api.services.errors import Forbidden, NotFound
@@ -52,6 +53,7 @@ from eap_api.services.workflow_runs import canonical_json, resume_data_errors
 from eap_api.services.workflow_tool_access import require_workflow_tool_run
 from eap_api.workflows.models import WorkflowModel, WorkflowVersionModel
 from eap_api.ports import RunLauncher
+from eap_run_store.definitions import APPROVED_ORIGINALS
 from eap_run_store import (
     AgentMessageStore, AgentSupervisionStore, ApprovalStore, AuditEntry, AuditStore, EventLog, InvalidRunCursor,
     RunStore, ScheduleStore,
@@ -249,6 +251,7 @@ class PendingDecision:
 class _Preconditions:
     plans: list[PublishGrants] = dataclasses.field(default_factory=list)
     checked: Checked | None = None  # an operation card that passed its rules
+    originals: frozenset[str] = frozenset()  # knowledge bases the approver may publish a kb.originals.move for
 
 
 class ApprovalService(AccessBound):
@@ -285,7 +288,7 @@ class ApprovalService(AccessBound):
             return []
         grants = AgentGrantService(self._db, self._access, AuditStore(self._db.get_bind()))
         plans = [grants.plan(*target) for target in publishes.targets]
-        return [plan for plan in plans if plan]
+        return [plan for plan in plans if plan is not None and (plan or plan.warnings)]
 
     def _require_called_workflows(self, publishes: _Publishes) -> None:
         """Approving a publish is publishing: it needs `run` on every workflow the definition runs (a workflow's
@@ -440,8 +443,13 @@ class ApprovalService(AccessBound):
         if row["status"] != "pending":
             return item
         item = self._with_secret(tenant_id, row, item)
-        plans = self._publish_plans(self._publishes(tenant_id, row))
-        return {**item, "grants": PublishGrants.card(plans)} if plans else item
+        publishes = self._publishes(tenant_id, row)
+        plans = self._publish_plans(publishes)
+        card = PublishGrants.card(plans) if plans else None
+        if self._db is not None:
+            specs = [spec for kind, _, spec in publishes.targets if kind == "workflow"]
+            card = originals_card(self._access, self._db.get_bind(), tenant_id, specs, card)
+        return {**item, "grants": card} if card else item
 
     def _authorize(self, action: str, agent_id: str | None, workflow_id: str | None) -> None:
         """An approval belongs to the workflow its run is part of, else to its agent."""
@@ -606,12 +614,15 @@ class ApprovalService(AccessBound):
             self._require_card_right(tenant_id, row, publishes)
             self._require_secret_card_fact(tenant_id, row, run_id, key, user_id)
             self._require_called_workflows(publishes)
+            originals = frozenset().union(*(
+                require_originals(self._access, self._db.get_bind(), tenant_id, spec)
+                for kind_, _, spec in publishes.targets if kind_ == "workflow"))
             plans = self._publish_plans(publishes)
             # A person who is not an admin cannot approve a publish that needs a grant.
             for plan in plans:
                 AgentGrantService(self._db, self._access, AuditStore(self._db.get_bind())).require_approvable(plan)
             self._bind_to_the_card(tenant_id, str(run_id), key, row, publishes)
-            return _Preconditions(plans)
+            return _Preconditions(plans, originals=originals)
         except (Forbidden, NotFound, DefinitionError):
             self._audit_refusal(run_id, kind, key, decision)
             raise
@@ -705,6 +716,8 @@ class ApprovalService(AccessBound):
                 resume_data=resume_data,
                 audit=self._audit_entry(request.run_id, request.kind, request.key, request.decision, "success"),
                 notify=checked is None, in_transaction=self._decision_hook(tenant_id, user_id, request, checked),
+                # What the worker's publish (the Architect's) hands to `definitions`: it has no approver to check.
+                checked_facts={APPROVED_ORIGINALS: sorted(pre.originals)} if pre.originals else None,
             )
         except CardNotOpen:
             if grants is not None:

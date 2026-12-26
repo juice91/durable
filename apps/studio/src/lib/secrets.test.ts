@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { deleteSecret, listSecrets, parseTags, putSecret, secretRef, secretsUsed, setSecretTags } from "./secrets";
+import { deleteSecret, isNameTaken, listSecrets, parseTags, putSecret, secretRef, secretsUsed, setSecretTags } from "./secrets";
 import { parseSecretRequest } from "./approvals";
 
 const fetchMock = vi.fn();
@@ -33,6 +33,15 @@ describe("secrets client", () => {
     fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
     expect(await putSecret("slack-token", "fake-value-123")).toEqual({ restarted: [] });
   });
+  it("sends create_only only when asked, and tells a taken name from a secret in use", async () => {
+    fetchMock.mockResolvedValueOnce(json({ restarted: [] }));
+    await putSecret("a", "fake-value-123", [], { createOnly: true });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ value: "fake-value-123", create_only: true });
+    fetchMock.mockResolvedValueOnce(json({ detail: "taken", code: "secret_name_taken" }, 409));
+    const error = await putSecret("a", "fake-value-123", [], { createOnly: true }).catch((e) => e);
+    expect(isNameTaken(error)).toBe(true);
+    expect(error.message).toBe("A secret with that name already exists.");
+  });
   it("lists used_by on a secret", async () => {
     const used_by = [{ server_id: "srv-1", name: "files" }];
     fetchMock.mockResolvedValue(json([{ name: "slack-token", created_at: "a", updated_at: "b", used_by }]));
@@ -43,6 +52,11 @@ describe("secrets client", () => {
     const error = await deleteSecret("slack-token").catch((e) => e);
     expect(error.status).toBe(409);
     expect(error.message).toMatch(/files, git/);
+  });
+  it("turns a 409 for a connection's secret into an error naming the connections", async () => {
+    fetchMock.mockResolvedValue(json({ code: "secret_in_use", servers: [], triggers: [], connections: [{ connection_id: "c-1", name: "crm" }] }, 409));
+    const error = await deleteSecret("crm-token").catch((e) => e);
+    expect(error.message).toBe("Still used by connection crm. Take it out of those connections first.");
   });
   it("throws a readable error without the value on 422 secret_name_invalid", async () => {
     fetchMock.mockResolvedValue(json({ detail: { code: "secret_name_invalid" } }, 422));

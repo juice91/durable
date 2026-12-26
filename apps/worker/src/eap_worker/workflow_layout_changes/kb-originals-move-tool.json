@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "A new tool, kb.originals.move, and its guards. Recorded steps of runs already in flight are unchanged: check_tool answers as before for every existing tool, the ledger decision is the same for every existing declaration, and the move command's loop is not a workflow."
+}

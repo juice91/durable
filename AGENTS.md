@@ -23,6 +23,7 @@ distributions under `plugins/`.
 | `packages/iam` | `eap_iam`: IAM interfaces only (identity chain, policy, membership) |
 | `packages/secrets`, `knowledge`, `kb-sources`, `processors`, `pricing`, `observability`, `mcp-runtime`, `blob-store` | Secrets and outbound policy; RAG; knowledge-base source adapters; processors; model prices; the only OpenTelemetry importer; MCP runtime adapter; blob storage |
 | `packages/connected-accounts` | `eap_connected_accounts`: provider definitions, the OAuth client and the token broker for each person's connected accounts (no persistence, web or DBOS) |
+| `packages/connections` | `eap_connections`: service definitions, auth modes and where a connection's credential may be sent (pure: Pydantic and YAML, no network) |
 | `plugins/iam-*` | IAM implementations: `apikey`, `cfaccess`, `devloopback`, `localadmin`, `oauthgrant`, `openaccess`, `openfga`, `webhook`, `zitadel` |
 | `packages/inbound-auth` | Pure verification of inbound webhook signatures (`eap_inbound`) |
 | `packages/oauth-server` | `eap_oauth_server`: the MCP OAuth authorization server's protocol rules (PKCE S256, token and user-code shapes, metadata, authorize validation); pure |
@@ -109,7 +110,7 @@ imports `eap_worker` or `eap_runtime`; only `eap_observability` imports OpenTele
 `eap_mcp_runtime` import no platform code; the official `a2a-sdk` is test-only. Read the contract before working around it.
 
 **Migrations** live in `packages/db/src/eap_db/migrations/versions/`, named `NNNN_short_name.py` (latest is
-`0070_operation_proposals.py`; take the next number). Never edit a migration that is on `main`: add a new one.
+`0073_connection_services.py`; take the next number). Never edit a migration that is on `main`: add a new one.
 Only `eap_db` creates or alters tables; no `create_all`. Plugin tables go in the plugin's own branch, never with a
 foreign key into a core table. See `packages/db/README.md`.
 

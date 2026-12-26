@@ -132,13 +132,14 @@ def _versioned(ref: str, version: Any) -> str:
 def _footprint(specs: Iterable[dict[str, Any]]) -> dict[str, set[str]]:
     """What the workflow specs reach, as reason prefix -> names."""
     found: dict[str, set[str]] = {
-        "uses a new secret": set(), "uses a new MCP server": set(), "calls a new MCP tool": set(), "uses a new tool": set(),
+        "uses a new secret": set(), "uses a new connection": set(), "uses a new MCP server": set(), "calls a new MCP tool": set(), "uses a new tool": set(),
         "reaches a new host": set(), "runs a new agent": set(), "runs a new workflow": set(),
         "sends": set(), "computes a new value at run time": set(),
     }
     for spec in specs:
         report = implied_permissions(spec, "workflow").permissions
         found["uses a new secret"].update(report.secrets)
+        found["uses a new connection"].update(report.connections)
         found["uses a new MCP server"].update(m.server for m in report.mcp)
         found["uses a new tool"].update(t for t in report.tools if t not in _INERT_TOOLS)
         found["reaches a new host"].update(report.http_hosts)

@@ -57,7 +57,7 @@ export function AgentDraftBar({ agent, versions, editor, onPublished }: AgentDra
     Promise.resolve()
       .then(() => getPublishGrants("agent", agent.id, controller.signal))
       .then((found) => {
-        if (!controller.signal.aborted) setGrants(found?.message ? found : null);
+        if (!controller.signal.aborted) setGrants(found?.message || found?.warnings?.length ? found : null);
       })
       .catch(() => undefined); // best effort: the server refuses a publish that may not grant
     return () => controller.abort();
@@ -134,7 +134,8 @@ export function AgentDraftBar({ agent, versions, editor, onPublished }: AgentDra
             <div className="space-y-2">
               <p>{live === null ? "The draft becomes the first published version." : `Live v${live} will be replaced for new runs by the draft.`}</p>
               <p>A published version never changes. Any publish warnings are shown after it is published.</p>
-              {grants ? (
+              <PublishWarnings title="Warnings" warnings={publishWarningsOf(grants)} />
+              {grants?.message ? (
                 <div data-testid="agent-publish-grants" className="rounded-md border border-border bg-fill-hover p-2 text-foreground">
                   <p>{grants.message}</p>
                   {grants.can_approve ? null : <p role="status" className="mt-1 text-caption text-muted-foreground">An admin must publish this version.</p>}

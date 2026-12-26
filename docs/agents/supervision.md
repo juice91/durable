@@ -107,7 +107,7 @@ other run acts for the person who started the run at the top of its chain.
 
 So a routine that runs on a schedule can look at results, and changes happen in a conversation a person (or a key with
 `manage`) started. What `run_now` starts stays that person's or key's. Every change and every refused change leaves an
-audit row, `agent_workflow.<action>`, naming the run (and the key). Newly used MCP servers and secrets still need
+audit row, `agent_workflow.<action>`, naming the run (and the key). Newly used MCP servers, secrets and connections still need
 [agent-bound grants](../iam.md#agent-and-workflow-grants): the approval card of a publish lists them and an admin's
 approval grants them. A `secret:<name>` in a draft stays a reference; these tools never read a value.
 
@@ -220,7 +220,7 @@ published agent stays a draft. The result adds `published_agents` (`agent_id`, `
 
 - **A person always decides.** With at least one agent to publish there is an [approval card](#when-a-person-is-asked),
   whatever `change_approval` says.
-- **The card** names each agent (name and slug) with its model, built-in tools, MCP servers and secrets, and what the
+- **The card** names each agent (name and slug) with its model, built-in tools, MCP servers, secrets and connections, and what the
   approval would newly [grant](../iam.md#agent-and-workflow-grants) to it. The card's `grants` line sums that up; when
   there is something to grant, only an admin can approve.
 - **What the approval covers:** the workflow draft and each of those agent drafts. When any of them changes after the

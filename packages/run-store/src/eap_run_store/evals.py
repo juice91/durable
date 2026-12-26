@@ -44,6 +44,7 @@ from sqlalchemy import (
     Integer,
     Numeric,
     PrimaryKeyConstraint,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -64,6 +65,7 @@ from sqlalchemy.orm import Mapped, mapped_column, sessionmaker
 from eap_schemas.evals import (
     DEFAULT_MAX_CONCURRENCY,
     MAX_NAME_CHARS,
+    MAX_TRIALS,
     MAX_SUITE_CASES,
     MAX_SUITE_EVALUATORS,
     EvalCase,
@@ -81,6 +83,8 @@ from eap_run_store.store import (
     not_scoring_usage,
     RunNotFound,
     _run_dict,
+    case_step_id,
+    judge_prefix,
     append_event_in_session,
     insert_usage_in_session,
 )
@@ -108,14 +112,16 @@ RESULT_OBJECTS_CHECK = (
 _EVALUATORS = TypeAdapter(tuple[EvaluatorSpec, ...])
 
 
-def case_event_key(case_id: UUID | str) -> str:
-    """The `eval_case_result` event's key: `case:{case_id}`."""
-    return f"case:{case_id}"
+def case_event_key(case_id: UUID | str, trial: int = 0) -> str:
+    """The `eval_case_result` event's key, and the child run's `parent_step_id`: `case:{case_id}` for
+    trial 0 (as before trials existed), `case:{case_id}:{trial}` for a later trial."""
+    return case_step_id(case_id, trial)
 
 
-def judge_request_key(case_id: UUID | str, evaluator_index: int) -> str:
-    """A judge call's usage row key on the eval run: `judge:{case_id}:{evaluator_index}`."""
-    return f"judge:{case_id}:{evaluator_index}"
+def judge_request_key(case_id: UUID | str, evaluator_index: int, trial: int = 0) -> str:
+    """A judge call's usage row key on the eval run: `judge:{case_id}:{evaluator_index}` for trial 0,
+    `judge:{case_id}:{trial}:{evaluator_index}` for a later trial."""
+    return f"{judge_prefix(case_id, trial)}{evaluator_index}"
 
 
 # ---------------------------------------------------------------------------- models
@@ -198,6 +204,7 @@ class EvalCaseResultModel(Base):
     tenant_id: Mapped[str] = mapped_column("tenant_id", String, nullable=False)
     run_id: Mapped[str] = mapped_column("run_id", String, nullable=False)
     case_id: Mapped[str] = mapped_column("case_id", PG_UUID(as_uuid=False), nullable=False)
+    trial: Mapped[int] = mapped_column("trial", SmallInteger, nullable=False, server_default=text("0"))
     case_name: Mapped[str] = mapped_column("case_name", String, nullable=False)
     position: Mapped[int] = mapped_column("position", Integer, nullable=False)
     child_run_id: Mapped[str | None] = mapped_column("child_run_id", String, nullable=True)
@@ -217,7 +224,7 @@ class EvalCaseResultModel(Base):
     )
 
     __table_args__ = (
-        PrimaryKeyConstraint("tenant_id", "run_id", "case_id", name="eval_case_results_pkey"),
+        PrimaryKeyConstraint("tenant_id", "run_id", "case_id", "trial", name="eval_case_results_pkey"),
         ForeignKeyConstraint(
             ["tenant_id", "run_id"],
             ["runs.tenant_id", "runs.id"],
@@ -390,6 +397,7 @@ class CaseResultWrite:
     evaluator_failures: Sequence[Mapping[str, Any]] = ()
     duration_ms: int | None = None
     error_code: str | None = None
+    trial: int = 0
 
 
 @dataclass(frozen=True)
@@ -397,6 +405,7 @@ class EvalCaseResult:
     tenant_id: str
     run_id: str
     case_id: str
+    trial: int
     case_name: str
     position: int
     child_run_id: str | None
@@ -559,6 +568,7 @@ def _result_record(row: EvalCaseResultModel) -> EvalCaseResult:
         tenant_id=row.tenant_id,
         run_id=row.run_id,
         case_id=str(row.case_id),
+        trial=row.trial,
         case_name=row.case_name,
         position=row.position,
         child_run_id=row.child_run_id,
@@ -615,6 +625,8 @@ def _validate_result(result: CaseResultWrite) -> dict[str, Any]:
         not isinstance(result.duration_ms, int) or isinstance(result.duration_ms, bool) or result.duration_ms < 0
     ):
         raise ValueError("duration_ms must be a non-negative integer or None")
+    if not isinstance(result.trial, int) or isinstance(result.trial, bool) or not 0 <= result.trial < MAX_TRIALS:
+        raise ValueError(f"trial must be an integer from 0 to {MAX_TRIALS - 1}")
     if not result.case_name:
         raise ValueError("case_name is required")
     failures = [dict(f) for f in result.evaluator_failures]
@@ -627,6 +639,7 @@ def _validate_result(result: CaseResultWrite) -> dict[str, Any]:
         raise ValueError("output and evaluator_failures must be finite JSON") from None
     return {
         "case_id": str(UUID(str(result.case_id))),
+        "trial": result.trial,
         "case_name": result.case_name,
         "position": result.position,
         "child_run_id": None if result.child_run_id is None else str(result.child_run_id),
@@ -651,22 +664,56 @@ def _round(value: float) -> float:
     return round(value, 6)
 
 
+def _by_case(results: Sequence[EvalCaseResult]) -> dict[str, list[EvalCaseResult]]:
+    """The results grouped by case id (in first-seen order), each case's trials in trial order."""
+    grouped: dict[str, list[EvalCaseResult]] = {}
+    for r in sorted(results, key=lambda r: (r.position, r.case_id, r.trial)):
+        grouped.setdefault(r.case_id, []).append(r)
+    return grouped
+
+
+def wilson_interval(passes: float, n: int, z: float = 1.96) -> tuple[float, float] | None:
+    """The 95% Wilson score interval of `passes` out of `n` (None without results)."""
+    if n <= 0:
+        return None
+    p = passes / n
+    denominator = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denominator
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denominator
+    return max(0.0, centre - half), min(1.0, centre + half)
+
+
 def aggregate_results(results: Sequence[EvalCaseResult]) -> dict[str, Any]:
-    """`{cases, passed, failed, errors, pass_rate, scores_avg, duration_ms_p50, cost_usd}` of a run's
-    results (JSON-safe):
-    - `pass_rate` = passed / cases (errors count as not passed), rounded to 6 places; None without cases;
-    - `scores_avg`: per score name, the mean over the cases that have it;
+    """`{cases, trials, passed, failed, errors, pass_rate, pass_rate_interval, flaky_cases, scores_avg,
+    duration_ms_p50, cost_usd}` of a run's results (JSON-safe). A case's results are its trials:
+    - `cases`: how many cases have a result; `trials`: the most results any case has (1 for a run
+      without trials); `passed`, `failed` and `errors` count results (a trial that errored is not
+      passed);
+    - `pass_rate` = the mean over cases of (passed trials / trials of the case), rounded to 6 places,
+      so it is passed / cases when every case ran once; None without cases. `pass_rate_interval`: the
+      95% Wilson interval of `pass_rate` over the results, `[low, high]` (None without cases);
+    - `flaky_cases`: cases that passed in some trials and not in others;
+    - `scores_avg`: per score name, the mean over the cases that have it of the case's mean score
+      (a trial without the score does not count);
     - `duration_ms_p50`: the median of the recorded durations (half-up to an integer); None without any;
-    - `cost_usd`: the exact sum of the case costs as decimal text; None when any case is unpriced."""
+    - `cost_usd`: the exact sum of the result costs as decimal text; None when any is unpriced."""
     n = len(results)
     passed = sum(1 for r in results if r.status == "passed")
     failed = sum(1 for r in results if r.status == "failed")
     errors = sum(1 for r in results if r.status == "error")
+    grouped = _by_case(results)
+    fractions = [sum(1 for r in rs if r.status == "passed") / len(rs) for rs in grouped.values()]
+    pass_rate = sum(fractions) / len(fractions) if fractions else None
+    interval = wilson_interval(pass_rate * n, n) if pass_rate is not None else None
     sums: dict[str, float] = {}
     counts: dict[str, int] = {}
-    for r in results:
-        for name, outcome in r.scores.items():
-            sums[name] = sums.get(name, 0.0) + float(outcome["value"])
+    for rs in grouped.values():
+        case_values: dict[str, list[float]] = {}
+        for r in rs:
+            for name, outcome in r.scores.items():
+                case_values.setdefault(name, []).append(float(outcome["value"]))
+        for name, values in case_values.items():
+            sums[name] = sums.get(name, 0.0) + sum(values) / len(values)
             counts[name] = counts.get(name, 0) + 1
     cost: Decimal | None = Decimal(0)
     for r in results:
@@ -675,11 +722,14 @@ def aggregate_results(results: Sequence[EvalCaseResult]) -> dict[str, Any]:
             break
         cost += r.cost_usd
     return {
-        "cases": n,
+        "cases": len(grouped),
+        "trials": max((len(rs) for rs in grouped.values()), default=1),
         "passed": passed,
         "failed": failed,
         "errors": errors,
-        "pass_rate": _round(passed / n) if n else None,
+        "pass_rate": _round(pass_rate) if pass_rate is not None else None,
+        "pass_rate_interval": [_round(interval[0]), _round(interval[1])] if interval is not None else None,
+        "flaky_cases": sum(1 for f in fractions if 0 < f < 1),
         "scores_avg": {name: _round(sums[name] / counts[name]) for name in sorted(sums)},
         "duration_ms_p50": _median_int([r.duration_ms for r in results if r.duration_ms is not None]),
         "cost_usd": _decimal_str(cost),
@@ -709,6 +759,34 @@ def _change(base: EvalCaseResult | None, target: EvalCaseResult | None) -> str:
     if base.status == "passed" and target.status != "passed":
         return "regressed"
     return "unchanged"
+
+
+def _pass_fraction(results: Sequence[EvalCaseResult]) -> float | None:
+    return sum(1 for r in results if r.status == "passed") / len(results) if results else None
+
+
+def _side_status(results: Sequence[EvalCaseResult]) -> str | None:
+    """One result: its status; several: the status they all share, else `mixed`; None without any."""
+    statuses = {r.status for r in results}
+    if not statuses:
+        return None
+    return statuses.pop() if len(statuses) == 1 else "mixed"
+
+
+def _mean(values: list[float]) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+def _side_assertion(results: Sequence[EvalCaseResult], name: str) -> bool | float | None:
+    """A trial's assertion value as it is; over several trials the boolean they all share, else the
+    fraction that passed; None when no trial has it."""
+    values = [(r.assertions.get(name) or {}).get("value") for r in results if name in r.assertions]
+    if not values:
+        return None
+    if len(values) == 1:
+        return values[0]
+    passes = sum(1 for v in values if v is True)
+    return True if passes == len(values) else False if passes == 0 else _round(passes / len(values))
 
 
 # ---------------------------------------------------------------------------- the store
@@ -1095,11 +1173,12 @@ class EvalStore:
         agent_id: UUID | str | None = None,
         workflow_id: UUID | str | None = None,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+        trials: int = 1,
     ) -> EvalSuiteSnapshot:
         """The suite frozen for an eval run: its evaluators and its cases (with ids and positions).
         Store `snapshot.canonical_json()` as the run input; `snapshot.suite_hash()` is the hash.
         Raises EvalSuiteNotFound, EvalSuiteArchived, or EvalSuiteInvalid (no cases, or a
-        max_concurrency outside 1..8)."""
+        max_concurrency outside 1..8, trials outside 1..10, or more than 1,000 cases x trials)."""
         with self.Session() as session:
             # FOR SHARE: every case write locks the suite FOR UPDATE first, so the suite row and its
             # cases are read as one consistent state (no torn snapshot).
@@ -1127,6 +1206,7 @@ class EvalStore:
                     for row in rows
                 ),
                 max_concurrency=max_concurrency,
+                trials=trials,
             )
         except ValidationError as exc:
             raise EvalSuiteInvalid(_first_error(exc)) from None
@@ -1141,23 +1221,24 @@ class EvalStore:
         *,
         judge_usage: Sequence[Mapping[str, Any]] = (),
     ) -> tuple[EvalCaseResult, bool]:
-        """Record one case's result, exactly once per (run_id, case_id), in ONE transaction under
-        the eval run's row lock: the judge usage rows (each a run_model_requests row as for
-        EventLog.append's `usage`, with `request_key = judge:{case_id}:{i}`; first write wins), the
-        `eval_case_results` row, and the `eval_case_result` event (key `case:{case_id}`, data
+        """Record one case trial's result, exactly once per (run_id, case_id, trial), in ONE transaction
+        under the eval run's row lock: the judge usage rows (each a run_model_requests row as for
+        EventLog.append's `usage`, with `request_key = judge_request_key(case_id, i, trial)`; first write
+        wins), the `eval_case_results` row, and the `eval_case_result` event (key `case_event_key(case_id,
+        trial)`, data
         `{case_id, position, status, assertions: {passed, total}, scores, labels, evaluator_failures
         (counts), duration_ms, cost_usd, error_code, child_run_id}`; no text).
 
         The case cost is computed here from durable rows: the child run's usage rows plus this
-        case's judge rows on the eval run; None when any of them is unpriced, 0 without any.
+        trial's judge rows on the eval run (exactly the keys given); None when any of them is unpriced, 0 without any.
 
         Returns (result, created). A repeat (the event exists) writes nothing and returns the first
         result. Raises RunNotFound (unknown run or another tenant's), EvalRunNotFound (not an eval
         run) or ValueError (a malformed result or judge key)."""
         _require_tenant(tenant_id)
         values = _validate_result(result)
-        case_id = values["case_id"]
-        prefix = f"judge:{case_id}:"
+        case_id, trial = values["case_id"], values["trial"]
+        prefix = judge_prefix(case_id, trial)
         usage_rows = [dict(u) for u in judge_usage]
         for row in usage_rows:
             key = row.get("request_key")
@@ -1176,13 +1257,15 @@ class EvalStore:
             if kind != "eval":
                 session.rollback()
                 raise EvalRunNotFound(tenant_id, run_id)
-            existing = self._result(session, tenant_id, run_id, case_id)
+            existing = self._result(session, tenant_id, run_id, case_id, trial)
             if existing is not None:
                 session.rollback()
                 return _result_record(existing), False
             for usage in usage_rows:
                 insert_usage_in_session(session, tenant_id, run_id, usage)
-            cost = self._case_cost(session, tenant_id, run_id, values["child_run_id"], prefix)
+            cost = self._case_cost(
+                session, tenant_id, run_id, values["child_run_id"], [u["request_key"] for u in usage_rows]
+            )
             session.execute(
                 pg_insert(EvalCaseResultModel.__table__)
                 .values(tenant_id=tenant_id, run_id=run_id, cost_usd=cost, **values)
@@ -1193,10 +1276,11 @@ class EvalStore:
                 session,
                 tenant_id,
                 run_id,
-                case_event_key(case_id),
+                case_event_key(case_id, trial),
                 EVAL_CASE_RESULT_EVENT,
                 {
                     "case_id": case_id,
+                    **({"trial": trial} if trial else {}),
                     "position": values["position"],
                     "status": values["status"],
                     "assertions": {
@@ -1213,7 +1297,7 @@ class EvalStore:
                 },
             )
             session.commit()
-            row = self._result(session, tenant_id, run_id, case_id)
+            row = self._result(session, tenant_id, run_id, case_id, trial)
             return _result_record(row), True
 
     def list_case_results(
@@ -1222,12 +1306,12 @@ class EvalStore:
         run_id: UUID | str,
         *,
         agent_id: UUID | str | None = None,
-        after: tuple[int, str] | None = None,
+        after: tuple[int, str] | tuple[int, str, int] | None = None,
         limit: int | None = None,
         workflow_id: UUID | str | None = None,
     ) -> list[EvalCaseResult]:
-        """The eval run's results by position, then case id; with `after` = (position, case_id)
-        only those past it, and at most `limit` (1..MAX_LIST_RESULTS) when given. EvalRunNotFound
+        """The eval run's results by position, case id, then trial; with `after` = (position, case_id,
+        trial) (trial 0 when left out) only those past it, and at most `limit` (1..MAX_LIST_RESULTS) when given. EvalRunNotFound
         if not the tenant's (or the agent's) eval run."""
         with self.Session() as session:
             self._eval_run(session, tenant_id, run_id, agent_id, workflow_id)
@@ -1246,7 +1330,10 @@ class EvalStore:
             rows = session.execute(
                 select(EvalCaseResultModel)
                 .where(EvalCaseResultModel.tenant_id == tenant_id, EvalCaseResultModel.run_id.in_(ids))
-                .order_by(EvalCaseResultModel.run_id, EvalCaseResultModel.position, EvalCaseResultModel.case_id)
+                .order_by(
+                    EvalCaseResultModel.run_id, EvalCaseResultModel.position, EvalCaseResultModel.case_id,
+                    EvalCaseResultModel.trial,
+                )
             ).scalars()
             for row in rows:
                 by_run[row.run_id].append(_result_record(row))
@@ -1299,9 +1386,11 @@ class EvalStore:
         """Compare two eval runs of the same agent (EvalRunNotFound for a run that is not the
         tenant's eval run, not `agent_id`'s when given, or of another agent than the base run).
 
-        Cases are matched by case id, then the rest by name. Each case's `change` is `fixed`
-        (target passed, base did not), `regressed` (base passed, target did not), `unchanged`,
-        `added` (target only) or `removed` (base only). Deltas are target - base (None when a side
+        Cases are matched by case id, then the rest by name; a case's trials are one row, with each
+        side's pass fraction. When both runs ran one trial, a case's `change` is `fixed` (target passed,
+        base did not), `regressed` (base passed, target did not), `unchanged`, `added` (target only) or
+        `removed` (base only); with more trials on either side `fixed` and `regressed` are not given:
+        a case whose pass fractions differ is `changed`. Deltas are target - base (None when a side
         has no value). `same_suite` compares the suite hashes recorded at run creation (`runs.eval_suite_hash`); `warnings` says when
         they differ. JSON-safe (costs as decimal text)."""
         with self.Session() as session:
@@ -1312,34 +1401,36 @@ class EvalStore:
         base_hash, target_hash = base.eval_suite_hash, target.eval_suite_hash
         same_suite = base_hash is not None and base_hash == target_hash
 
-        # Match by case id, then by name among the unmatched.
-        pairs: list[tuple[EvalCaseResult | None, EvalCaseResult | None]] = []
-        base_by_id = {r.case_id: r for r in base_results}
+        # Group each side by case (a case's trials are one row), then match by case id, and the rest by name.
+        base_groups, target_groups = _by_case(base_results), _by_case(target_results)
+        pairs: list[tuple[list[EvalCaseResult], list[EvalCaseResult]]] = []
         matched_base: set[str] = set()
-        unmatched_target: list[EvalCaseResult] = []
-        for t in target_results:
-            b = base_by_id.get(t.case_id)
+        unmatched_target: list[list[EvalCaseResult]] = []
+        for case_id, t in target_groups.items():
+            b = base_groups.get(case_id)
             if b is not None:
                 pairs.append((b, t))
-                matched_base.add(b.case_id)
+                matched_base.add(case_id)
             else:
                 unmatched_target.append(t)
-        base_by_name = {r.case_name: r for r in base_results if r.case_id not in matched_base}
+        base_by_name = {g[0].case_name: g for cid, g in base_groups.items() if cid not in matched_base}
         for t in unmatched_target:
-            b = base_by_name.pop(t.case_name, None)
+            b = base_by_name.pop(t[0].case_name, None)
             if b is not None:
-                matched_base.add(b.case_id)
-            pairs.append((b, t))
-        pairs.sort(key=lambda p: (p[1].position, p[1].case_id))  # target order
+                matched_base.add(b[0].case_id)
+            pairs.append((b or [], t))
+        pairs.sort(key=lambda p: (p[1][0].position, p[1][0].case_id))  # target order
         removed = sorted(
-            (r for r in base_results if r.case_id not in matched_base), key=lambda r: (r.position, r.case_id)
+            (g for cid, g in base_groups.items() if cid not in matched_base), key=lambda g: (g[0].position, g[0].case_id)
         )
-        pairs.extend((r, None) for r in removed)
+        pairs.extend((g, []) for g in removed)
 
-        cases = [self._compare_case(b, t) for b, t in pairs]
         base_agg, target_agg = aggregate_results(base_results), aggregate_results(target_results)
+        # The labels fixed and regressed need one trial on each side; with more, a case shows its fractions.
+        single = base_agg["trials"] == 1 and target_agg["trials"] == 1
+        cases = [self._compare_case(b, t, single) for b, t in pairs]
         score_names = sorted(set(base_agg["scores_avg"]) | set(target_agg["scores_avg"]))
-        counts = {c: sum(1 for x in cases if x["change"] == c) for c in ("fixed", "regressed", "unchanged", "added", "removed")}
+        counts = {c: sum(1 for x in cases if x["change"] == c) for c in ("fixed", "regressed", "changed", "unchanged", "added", "removed")}
         warnings = []
         if not same_suite:
             warnings.append("The runs used different test suites (their suite hashes differ).")
@@ -1376,32 +1467,50 @@ class EvalStore:
         }
 
     @staticmethod
-    def _compare_case(b: EvalCaseResult | None, t: EvalCaseResult | None) -> dict[str, Any]:
-        names = sorted(set(b.assertions if b else {}) | set(t.assertions if t else {}))
-        score_names = sorted(set(b.scores if b else {}) | set(t.scores if t else {}))
+    def _compare_case(
+        b: Sequence[EvalCaseResult], t: Sequence[EvalCaseResult], single: bool
+    ) -> dict[str, Any]:
+        """One case's row: `b` and `t` are its trials on each side (empty when a side lacks the case)."""
+        names = sorted({n for r in (*b, *t) for n in r.assertions})
+        score_names = sorted({n for r in (*b, *t) for n in r.scores})
+        base_fraction, target_fraction = _pass_fraction(b), _pass_fraction(t)
+        if single:
+            change = _change(b[0] if b else None, t[0] if t else None)
+        elif not b:
+            change = "added"
+        elif not t:
+            change = "removed"
+        else:
+            change = "changed" if base_fraction != target_fraction else "unchanged"
+
+        def score(rs: Sequence[EvalCaseResult], name: str) -> float | None:
+            values = [r.scores[name]["value"] for r in rs if name in r.scores]
+            return values[0] if len(values) == 1 else _mean([float(v) for v in values])
+
+        def cost(rs: Sequence[EvalCaseResult]) -> Decimal | None:
+            if not rs or any(r.cost_usd is None for r in rs):
+                return None
+            return sum((r.cost_usd for r in rs), Decimal(0)) / len(rs)
+
+        def duration(rs: Sequence[EvalCaseResult]) -> float | int | None:
+            values = [r.duration_ms for r in rs if r.duration_ms is not None]
+            return values[0] if len(values) == 1 else _mean([float(v) for v in values])
+
         return {
-            "name": (t or b).case_name,
-            "base_case_id": b.case_id if b else None,
-            "target_case_id": t.case_id if t else None,
-            "base_status": b.status if b else None,
-            "target_status": t.status if t else None,
-            "change": _change(b, t),
-            "assertions": {
-                n: {
-                    "base": (b.assertions.get(n) or {}).get("value") if b else None,
-                    "target": (t.assertions.get(n) or {}).get("value") if t else None,
-                }
-                for n in names
-            },
-            "score_deltas": {
-                n: _delta_num(
-                    (b.scores.get(n) or {}).get("value") if b else None,
-                    (t.scores.get(n) or {}).get("value") if t else None,
-                )
-                for n in score_names
-            },
-            "duration_ms_delta": _delta_num(b.duration_ms if b else None, t.duration_ms if t else None),
-            "cost_usd_delta": _delta_cost(b.cost_usd if b else None, t.cost_usd if t else None),
+            "name": (t or b)[0].case_name,
+            "base_case_id": b[0].case_id if b else None,
+            "target_case_id": t[0].case_id if t else None,
+            "base_status": _side_status(b),
+            "target_status": _side_status(t),
+            "change": change,
+            "base_trials": len(b),
+            "target_trials": len(t),
+            "base_pass_fraction": None if base_fraction is None else _round(base_fraction),
+            "target_pass_fraction": None if target_fraction is None else _round(target_fraction),
+            "assertions": {n: {"base": _side_assertion(b, n), "target": _side_assertion(t, n)} for n in names},
+            "score_deltas": {n: _delta_num(score(b, n), score(t, n)) for n in score_names},
+            "duration_ms_delta": _delta_num(duration(b), duration(t)),
+            "cost_usd_delta": _delta_cost(cost(b), cost(t)),
         }
 
     @staticmethod
@@ -1546,40 +1655,48 @@ class EvalStore:
         return run
 
     @staticmethod
-    def _result(session, tenant_id: str, run_id: str, case_id: str) -> EvalCaseResultModel | None:
+    def _result(session, tenant_id: str, run_id: str, case_id: str, trial: int = 0) -> EvalCaseResultModel | None:
         return session.execute(
             select(EvalCaseResultModel).where(
                 EvalCaseResultModel.tenant_id == tenant_id,
                 EvalCaseResultModel.run_id == run_id,
                 EvalCaseResultModel.case_id == case_id,
+                EvalCaseResultModel.trial == trial,
             )
         ).scalar_one_or_none()
 
     @staticmethod
     def _results(
-        session, tenant_id: str, run_id: str, *, after: tuple[int, str] | None = None, limit: int | None = None
+        session, tenant_id: str, run_id: str, *, after: tuple[int, str] | tuple[int, str, int] | None = None,
+        limit: int | None = None,
     ) -> list[EvalCaseResultModel]:
         stmt = (
             select(EvalCaseResultModel)
             .where(EvalCaseResultModel.tenant_id == tenant_id, EvalCaseResultModel.run_id == run_id)
-            .order_by(EvalCaseResultModel.position, EvalCaseResultModel.case_id)
+            .order_by(EvalCaseResultModel.position, EvalCaseResultModel.case_id, EvalCaseResultModel.trial)
         )
         if after is not None:
-            position, case_id = after
+            position, case_id, trial = after if len(after) == 3 else (*after, 0)
             stmt = stmt.where(
-                tuple_(EvalCaseResultModel.position, EvalCaseResultModel.case_id)
-                > tuple_(literal(int(position)), literal(str(case_id), type_=EvalCaseResultModel.__table__.c.case_id.type))
+                tuple_(EvalCaseResultModel.position, EvalCaseResultModel.case_id, EvalCaseResultModel.trial)
+                > tuple_(
+                    literal(int(position)),
+                    literal(str(case_id), type_=EvalCaseResultModel.__table__.c.case_id.type),
+                    literal(int(trial)),
+                )
             )
         if limit is not None:
             stmt = stmt.limit(max(1, min(int(limit), MAX_LIST_RESULTS)))
         return list(session.execute(stmt).scalars())
 
     @staticmethod
-    def _case_cost(session, tenant_id: str, run_id: str, child_run_id: str | None, judge_prefix: str) -> Decimal | None:
-        """The child run's usage rows plus this case's judge rows: the exact sum, None when any is
-        unpriced, 0 without rows."""
+    def _case_cost(
+        session, tenant_id: str, run_id: str, child_run_id: str | None, judge_keys: Sequence[str]
+    ) -> Decimal | None:
+        """The child run's usage rows plus this trial's judge rows (exactly `judge_keys`; a prefix would
+        take another trial's rows): the exact sum, None when any is unpriced, 0 without rows."""
         q = RunModelRequestModel
-        own = (q.run_id == run_id) & q.request_key.startswith(judge_prefix, autoescape=True)
+        own = (q.run_id == run_id) & q.request_key.in_(list(judge_keys))
         # A workflow case's child also has agent-step runs of its own (their rows count too).
         steps = select(RunModel.id).where(RunModel.tenant_id == tenant_id, RunModel.parent_run_id == child_run_id)
         cond = own if child_run_id is None else (own | (q.run_id == child_run_id) | q.run_id.in_(steps))
@@ -1619,5 +1736,6 @@ __all__ = [
     "aggregate_results",
     "case_event_key",
     "dump_evaluators",
+    "judge_prefix",
     "judge_request_key",
 ]

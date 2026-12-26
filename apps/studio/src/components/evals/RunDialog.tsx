@@ -6,8 +6,14 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import type { Agent, AgentVersion } from "@/lib/api";
 import {
   DEFAULT_MAX_CONCURRENCY,
+  DEFAULT_TRIALS,
+  MAX_EVAL_RESULTS,
   MAX_MAX_CONCURRENCY,
+  MAX_TRIALS,
+  SUGGESTED_TRIALS,
   getWarnings,
+  listEvalRuns,
+  meanResultCost,
   newRunId,
   startEvalRun,
   startWorkflowEvalRun,
@@ -18,6 +24,7 @@ import {
   type StartedEvalRun,
 } from "@/lib/evals";
 import { knowledgeBasesOf } from "@/components/agents/knowledgeMemory";
+import { formatCost } from "@/lib/format";
 import { KnowledgeNote, MemoryNote, WarningIcon, alertClass, fieldClass, hintClass, labelClass, warningClass } from "./evalsUi";
 import { Select } from "@/components/ui/Select";
 import { useCan } from "@/lib/permissions";
@@ -62,6 +69,9 @@ export function RunDialog({ target: subject, agent = null, versions, suite, hasM
   const mayDraft = useCan("agent", isWorkflow ? undefined : subject.id, "edit") && !isWorkflow;
   const [target, setTarget] = useState<EvalTarget>(published.length > 0 ? published[0].version : isWorkflow ? null : "draft");
   const [concurrency, setConcurrency] = useState(DEFAULT_MAX_CONCURRENCY);
+  const [trials, setTrials] = useState(DEFAULT_TRIALS);
+  // The mean cost of one result in the suite's last run, for the estimate (null: unknown).
+  const [meanCost, setMeanCost] = useState<number | null>(null);
   const [warnings, setWarnings] = useState<SideEffectWarning[] | null>(null);
   const [warningsError, setWarningsError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
@@ -89,15 +99,25 @@ export function RunDialog({ target: subject, agent = null, versions, suite, hasM
     return () => controller.abort();
   }, [subject.id, target, isWorkflow]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    listEvalRuns(subject.id, { suiteId: suite.id, limit: 1, kind: subject.kind, signal: controller.signal })
+      .then((page) => {
+        if (!controller.signal.aborted) setMeanCost(meanResultCost(page.items[0]?.aggregates));
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [subject.id, subject.kind, suite.id]);
+
   const start = async (event: React.FormEvent) => {
     event.preventDefault();
     if (starting) return;
     setStarting(true);
     setError(null);
-    const key = `${suite.id}:${targetValue(target)}:${concurrency}`;
+    const key = `${suite.id}:${targetValue(target)}:${concurrency}:${trials}`;
     if (runIdRef.current?.key !== key) runIdRef.current = { key, id: newRunId() };
     try {
-      const body = { run_id: runIdRef.current.id, suite_id: suite.id, max_concurrency: concurrency };
+      const body = { run_id: runIdRef.current.id, suite_id: suite.id, max_concurrency: concurrency, trials };
       const started = isWorkflow
         ? await startWorkflowEvalRun(subject.id, { ...body, version: target === "draft" ? null : target })
         : await startEvalRun(subject.id, { ...body, version: target });
@@ -113,6 +133,8 @@ export function RunDialog({ target: subject, agent = null, versions, suite, hasM
   const hasKnowledge = knowledgeBasesOf(targetSpec).length > 0;
   const hasWarnings = (warnings?.length ?? 0) > 0;
   const noCases = suite.case_count === 0;
+  const results = suite.case_count * trials;
+  const overLimit = results > MAX_EVAL_RESULTS;
   // A workflow runs only a published version, and so does someone who may not run an agent's draft.
   const noVersion = published.length === 0 ? isWorkflow || !mayDraft : false;
   const draftRefused = target === "draft" && !mayDraft;
@@ -123,7 +145,7 @@ export function RunDialog({ target: subject, agent = null, versions, suite, hasM
         <DialogHeader>
           <DialogTitle>Run {suite.name}</DialogTitle>
           <DialogDescription>
-            Each of the {suite.case_count} {suite.case_count === 1 ? "case" : "cases"} runs as its own {isWorkflow ? "workflow" : "agent"} run; the results, scores and cost are recorded.
+            Each of the {suite.case_count} {suite.case_count === 1 ? "case" : "cases"} runs as its own {isWorkflow ? "workflow" : "agent"} run, once for each run per case; the results, scores and cost are recorded.
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={(e) => void start(e)} className="min-w-0 space-y-4" aria-label="Run suite">
@@ -155,6 +177,23 @@ export function RunDialog({ target: subject, agent = null, versions, suite, hasM
                 <option key={n} value={String(n)}>{n}</option>
               ))}
             </Select>
+          </div>
+          <div className="space-y-1">
+            <label htmlFor={`${id}-trials`} className={labelClass}>Runs per case</label>
+            <Select id={`${id}-trials`} className={fieldClass} value={String(trials)} onValueChange={(v) => setTrials(Number(v))} disabled={starting} data-testid="eval-run-trials">
+              {Array.from({ length: MAX_TRIALS }, (_, i) => i + 1).map((n) => (
+                <option key={n} value={String(n)}>{n}{n === SUGGESTED_TRIALS ? " (suggested for a decision)" : ""}</option>
+              ))}
+            </Select>
+            <p className={hintClass} data-testid="eval-run-estimate">
+              {results} {results === 1 ? "run" : "runs"} ({suite.case_count} × {trials}), at most {MAX_EVAL_RESULTS.toLocaleString("en-US")}. Estimated cost:{" "}
+              {meanCost === null ? "unknown (the suite has no earlier run with a cost)" : `about ${formatCost(meanCost * results) ?? "—"}`}.
+            </p>
+            {overLimit ? (
+              <p role="alert" className={alertClass} data-testid="eval-run-over-limit">
+                {results.toLocaleString("en-US")} runs is over the limit of {MAX_EVAL_RESULTS.toLocaleString("en-US")}: lower the runs per case or remove cases.
+              </p>
+            ) : null}
           </div>
           {hasMemory ? <MemoryNote /> : null}
           {hasKnowledge ? <KnowledgeNote /> : null}
@@ -192,7 +231,7 @@ export function RunDialog({ target: subject, agent = null, versions, suite, hasM
               type="submit"
               // Side-effect tools: destructive. An unchecked target: not the primary (safe-looking) style.
               variant={hasWarnings ? "destructive" : warningsError ? "secondary" : "primary"}
-              disabled={starting || noCases || noVersion || draftRefused || warnings === null}
+              disabled={starting || noCases || noVersion || draftRefused || overLimit || warnings === null}
               data-testid="eval-run-start"
             >
               {starting ? "Starting…" : hasWarnings ? "Run anyway" : "Run"}

@@ -360,6 +360,11 @@ generated:
     scope: architect_only
     side_effect: false
     writable_by_architect: false
+  - id: architect.search_design_knowledge
+    requires_approval: false
+    scope: architect_only
+    side_effect: false
+    writable_by_architect: false
   - id: architect.set_mcp_server_state
     requires_approval: true
     scope: architect_only
@@ -414,6 +419,11 @@ generated:
     requires_approval: false
     scope: agent
     side_effect: false
+    writable_by_architect: true
+  - id: kb.originals.move
+    requires_approval: true
+    scope: workflow_only
+    side_effect: true
     writable_by_architect: true
   - id: kb.source.get
     requires_approval: false

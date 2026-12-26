@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import os
 import uuid
 
@@ -145,3 +146,15 @@ def test_blob_store_from_env_selects_the_backend(monkeypatch, tmp_path):
 
     s3 = blob_store_from_env()
     assert isinstance(s3, S3BlobStore) and s3.region == "us-east-1" and s3.path_style is True
+
+
+def test_originals_round_trip(store):
+    from eap_blob_store.originals import OriginalMissing, delete_original, read_original, write_original
+
+    key, data = f"kb-originals/t/kb/{uuid.uuid4().hex}", os.urandom(200_000)
+    digest = hashlib.sha256(data).hexdigest()
+    write_original(store, key, data)
+    assert read_original(store, key, len(data), digest) == data
+    delete_original(store, key)
+    with pytest.raises(OriginalMissing):
+        read_original(store, key, len(data), digest)

@@ -1,19 +1,15 @@
-// Knowledge-base sources and their connections (/api/v1/settings/connections,
-// /api/v1/knowledge-bases/{kb}/sources) and the published "KB Source Synchronization" workflow
-// Studio starts syncs through. A connection holds `secret:<name>` references only: no value is ever
-// typed into, returned by or shown through this module.
+// Knowledge-base sources (/api/v1/knowledge-bases/{kb}/sources) and the published "KB Source Synchronization"
+// workflow Studio starts syncs through. A source names a connection (lib/connections.ts); no credential is typed into,
+// returned by or shown through this module.
 import { refusedMessage } from "./access";
 import { load as loadYaml } from "js-yaml";
 import { apiErrorFromResponse, apiHeaders, BASE_URL, type ApiError } from "./api";
 import { revisionKey, track, trackAll, writeResource } from "./revisions";
 import { listKnowledgeBases } from "./knowledge";
-import { secretRef } from "./secrets";
 import { listWorkflows, startWorkflowRun, type Workflow } from "./workflows";
 
 export const SYNC_WORKFLOW_NAME = "KB Source Synchronization";
-export const CONNECTION_KIND = "oauth2_client_credentials";
 export const SOURCE_KIND = "product_catalog";
-export const API_TOKEN_KIND = "api_token";
 export const REPOSITORY_SOURCE_KIND = "repository_docs";
 /**
  * A provider adapter the server has (GET /kb-sources/adapters): built in or installed as a plug-in. Studio names no
@@ -68,38 +64,15 @@ export class KbSourceError extends Error {
 }
 
 const CODE_TEXT: Record<string, string> = {
-  connection_name_conflict: "A connection with this name already exists.",
   source_name_conflict: "This knowledge base already has a source with this name.",
-  connection_in_use: "A source still uses this connection.",
   connection_not_found: "The connection no longer exists.",
+  connection_service_mismatch: "The connection belongs to a different service.",
   knowledge_base_not_found: "The knowledge base no longer exists.",
   source_not_found: "The source no longer exists.",
   source_adapter_not_found: "There is no adapter for this provider.",
-  secret_ref_required: "Credentials must be stored secrets; choose a secret name.",
   sync_workflow_missing: `The ${SYNC_WORKFLOW_NAME} workflow is not published yet.`,
   workflow_template_unavailable: "The sync workflow template is not available on this server.",
 };
-
-export const CHECK_CODE_TEXT: Record<string, string> = {
-  connection_not_found: "The connection was not found.",
-  connection_disabled: "The connection is disabled; enable it first.",
-  secret_missing: "A stored secret the connection refers to is missing.",
-  connection_auth_failed: "The provider rejected the credentials.",
-  connection_unreachable: "The provider could not be reached.",
-  connection_response_invalid: "The provider answered something unexpected.",
-};
-
-export interface CheckResult {
-  ok: boolean;
-  checked_at: string;
-  error_code: string | null;
-}
-
-export function checkText(result: CheckResult): string {
-  if (result.ok) return "Connection ok";
-  const code = result.error_code ?? "unknown";
-  return CHECK_CODE_TEXT[code] ?? `The check failed (${code}).`;
-}
 
 async function failure(response: Response): Promise<KbSourceError | ApiError> {
   // 412 revision_mismatch: a ConflictError, which carries the current resource for the page to reload.
@@ -131,79 +104,6 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 const enc = encodeURIComponent;
-
-// ---------------------------------------------------------------------------------------------
-// Connections
-
-export interface Connection {
-  id: string;
-  name: string;
-  kind: string;
-  base_url: string | null;
-  config: Record<string, unknown>;
-  /** logical name -> `secret:<name>` */
-  credential_refs: Record<string, string>;
-  enabled: boolean;
-  last_checked_at: string | null;
-  last_status: "ok" | "error" | null;
-  last_error_code: string | null;
-  created_at: string;
-  updated_at: string;
-  /** The optimistic-concurrency token (`ETag`); see revisions.ts. */
-  revision?: number;
-}
-
-export interface ConnectionBody {
-  name: string;
-  kind: string;
-  base_url?: string;
-  config: Record<string, unknown>;
-  credential_refs: Record<string, string>;
-  enabled: boolean;
-}
-
-export interface ConnectionForm {
-  name: string;
-  provider: string;
-  baseUrl: string;
-  tokenUrl: string;
-  clientIdSecret: string;
-  clientSecretSecret: string;
-  /** api_token connections: the optional token's secret name ("" = the provider is used without one). */
-  tokenSecret: string;
-}
-
-/** The request body for a connection form: secret NAMES become `secret:<name>` references. */
-export function connectionPayload(form: ConnectionForm, enabled = true, adapters: readonly AdapterInfo[] = []): ConnectionBody {
-  const config: Record<string, unknown> = { provider: form.provider };
-  const kind = providerInfo(adapters, form.provider)?.connection_kind ?? CONNECTION_KIND;
-  if (kind === API_TOKEN_KIND) {
-    const body: ConnectionBody = { name: form.name.trim(), kind, config, credential_refs: form.tokenSecret ? { token: secretRef(form.tokenSecret) } : {}, enabled };
-    if (form.baseUrl.trim()) body.base_url = form.baseUrl.trim();
-    return body;
-  }
-  if (form.tokenUrl.trim()) config.token_url = form.tokenUrl.trim();
-  const body: ConnectionBody = {
-    name: form.name.trim(),
-    kind,
-    config,
-    credential_refs: { client_id: secretRef(form.clientIdSecret), client_secret: secretRef(form.clientSecretSecret) },
-    enabled,
-  };
-  if (form.baseUrl.trim()) body.base_url = form.baseUrl.trim();
-  return body;
-}
-
-export async function listConnections(): Promise<Connection[]> {
-  return trackAll((await request<{ items: Connection[] }>("/settings/connections")).items, (c) => revisionKey.connection(c.id));
-}
-export const createConnection = (body: ConnectionBody) => request<Connection>("/settings/connections", { method: "POST", body: JSON.stringify(body) });
-/** Sends the revision this tab last read as `If-Match`; a stale one throws ConflictError (412). */
-export const updateConnection = (id: string, body: Partial<ConnectionBody>) =>
-  writeResource(revisionKey.connection(id), (headers) =>
-    request<Connection>(`/settings/connections/${enc(id)}`, { method: "PATCH", headers, body: JSON.stringify(body) }));
-export const deleteConnection = (id: string) => request<void>(`/settings/connections/${enc(id)}`, { method: "DELETE" });
-export const checkConnection = (id: string) => request<CheckResult>(`/settings/connections/${enc(id)}/check`, { method: "POST" });
 
 // ---------------------------------------------------------------------------------------------
 // Sources
@@ -337,20 +237,11 @@ export function repositoryConfig(form: RepositoryForm): Record<string, unknown> 
   return config;
 }
 
-export interface SourceRef {
-  id: string;
-  name: string;
-  knowledgeBaseId: string;
-  knowledgeBaseName: string;
-}
-
-/** The sources (across knowledge bases) that use a connection: the delete refusal carries no names. */
-export async function sourcesUsingConnection(connectionId: string): Promise<SourceRef[]> {
+/** source id -> knowledge base id, across the knowledge bases the caller can list. */
+export async function sourceKnowledgeBases(): Promise<Record<string, string>> {
   const bases = await listKnowledgeBases();
   const lists = await Promise.all(bases.map(async (kb) => ({ kb, sources: await listSources(kb.id).catch(() => [] as Source[]) })));
-  return lists.flatMap(({ kb, sources }) =>
-    sources.filter((s) => s.connection_id === connectionId).map((s) => ({ id: s.id, name: s.name, knowledgeBaseId: kb.id, knowledgeBaseName: kb.name })),
-  );
+  return Object.fromEntries(lists.flatMap(({ kb, sources }) => sources.map((source) => [source.id, kb.id])));
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -39,7 +39,7 @@ def env(api):  # noqa: F811
     kb = KnowledgeStore(engine).create_knowledge_base(
         tenant, name="docs", embedding_model="test:hash", dimensions=1536, description="")
     conn = ConnectionStore(engine).create(
-        tenant, name="c", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs={})
+        tenant, name="c", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs={}, service="custom")
     source = SourceStore(engine).create(
         tenant, knowledge_base_id=kb["id"], connection_id=conn.id, name="parts", kind="product_catalog",
         provider="fake")
@@ -118,7 +118,7 @@ def test_another_tenants_sync_naming_the_parent_is_not_touched(env, fake):
     kb = KnowledgeStore(engine).create_knowledge_base(
         other, name="docs", embedding_model="test:hash", dimensions=1536, description="")
     conn = ConnectionStore(engine).create(
-        other, name="c", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs={})
+        other, name="c", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs={}, service="custom")
     src = SourceStore(engine).create(
         other, knowledge_base_id=kb["id"], connection_id=conn.id, name="parts", kind="product_catalog", provider="fake")
     rid = uuid.uuid4()

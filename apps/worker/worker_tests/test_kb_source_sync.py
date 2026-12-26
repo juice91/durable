@@ -53,7 +53,7 @@ def env(worker, tenant, fake, launched):
     kb_store = KnowledgeStore(worker.engine)
     kb_id = create_kb(kb_store, tenant)
     connection = ConnectionStore(worker.engine).create(
-        tenant, name="fake", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs={}
+        tenant, name="fake", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs={}, service="custom"
     )
     source = SourceStore(worker.engine).create(
         tenant, knowledge_base_id=kb_id, connection_id=connection.id, name="parts", kind="product_catalog",
@@ -146,6 +146,12 @@ def test_targeted_sync_stores_records_entities_documents_and_hands_off_to_kb_ing
     # a targeted sync never touches the walk cursor; it is the source's `last_successful_sync_at` that moves
     source = env.sources.get(env.tenant, env.source.id)
     assert source.last_successful_sync_at is not None and source.last_checkpoint["cursor"]["daily_budget"]["used"] == {"product": 2}
+
+
+def test_a_sync_notes_the_connections_last_use(env, fake, launched):
+    assert env.connection.last_used_at is None
+    start(env, {"mode": "targeted", "part_numbers": ["FAKE0001"]})
+    assert ConnectionStore(env.engine).get(env.tenant, env.connection.id).last_used_at is not None
 
 
 def test_a_repeated_targeted_sync_changes_nothing_and_downloads_nothing(env, fake, launched):
@@ -534,3 +540,12 @@ def test_adapter_diagnostics_reach_the_report_and_the_run_output_bounded_and_scr
 def test_a_sync_without_diagnostics_has_no_diagnostics_key(env, fake):
     _, result = start(env, {"mode": "full"})
     assert "diagnostics" not in report(result)
+
+
+def test_a_synced_document_keeps_its_original_in_the_database(env, fake, launched):
+    """Nothing built in sends an original to the blob store: that is the move, which the operator starts."""
+    start(env, {"mode": "targeted", "part_numbers": keys(1)})
+    with env.engine.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT content, original_key FROM kb_documents WHERE tenant_id = :t"), {"t": env.tenant}).all()
+    assert rows and all(r.content and r.original_key is None for r in rows)

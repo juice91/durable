@@ -10,6 +10,7 @@ from collections.abc import Sequence
 import pytest
 from eap_db.testing import delete_tenant_rows
 from eap_iam import All, Decision, Except, Only
+from eap_run_store.kb_sources import ConnectionStore
 from eap_secrets import KEY_ENV, generate_key
 from sqlalchemy import text
 
@@ -302,12 +303,13 @@ def test_a_caller_sees_only_the_usages_it_may_read_and_the_unused_flag_stays_tru
     shown = _workflow(world, _spec(_http("post", headers={"A": "secret:token"}), name="Shown"))
     hidden = _workflow(world, _spec(_http("post", headers={"A": "secret:token"}), name="Hidden"), publish=True)
     parent = _workflow(world, _spec(_sub("run", hidden), name="Parent"))
-    connection = world.client.post(f"{API}/settings/connections", headers=world.h("ann"), json={
-        "name": "Repo", "kind": "api_token", "config": {"provider": "github"}, "credential_refs": {"token": "secret:token"},
-    })
-    assert connection.status_code == 201
     assert world.client.put(f"{API}/oauth-clients/google", headers=world.h("ann"),
                             json={"client_id": "cid", "client_secret_ref": "secret:token"}).status_code == 200
+    # Written to the store: the API lets neither of the two take the other's secret, but a row from before may.
+    ConnectionStore(world.app.state.database_engine).create(
+        world.tenant, name="Repo", kind="api_token", base_url=None, config={"provider": "github"},
+        credential_refs={"token": "secret:token"}, service="github",
+    )
     assert len(_usages(world, "token")["usages"]) == 5
 
     world.use(Hiding({("workflow", hidden)}, refused={"read", "manage_connections"}))

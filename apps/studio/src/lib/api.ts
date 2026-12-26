@@ -23,6 +23,10 @@ export interface AgentSpec {
   bot?: BotSection;
   /** Left out entirely when empty, so the spec hash does not change for agents without MCP tools. */
   mcp_tools?: McpToolRef[];
+  /** Names of the stored secrets the agent passes to its tools. Left out entirely when empty. */
+  secrets?: string[];
+  /** Names of the connections (Settings -> Connections) the agent may call through. Left out entirely when empty. */
+  connections?: string[];
   model_settings?: {
     temperature?: number | null;
     max_tokens?: number | null;
@@ -74,6 +78,8 @@ export interface Agent {
   builtin_role?: "architect" | "drafter" | null;
   /** The optimistic-concurrency token (`ETag`): a save sends it as `If-Match` (see revisions.ts). */
   revision?: number;
+  /** Advice about the draft's secrets (names only), present when there is any: from a read or a save of one agent. */
+  warnings?: { code: string; path: string; message: string }[];
 }
 
 export interface AgentVersion {

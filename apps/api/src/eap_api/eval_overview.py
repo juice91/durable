@@ -236,8 +236,9 @@ def list_run_overview(
 
 
 def _run_values(store: EvalStore, tenant_id: str, run_ids: list[str]) -> dict[str, dict[str, tuple[str, float]]]:
-    """run id -> result name -> ("score", mean score) or ("pass_rate", share of true assertions).
-    One query per kind, aggregated in SQL (no case rows are loaded)."""
+    """run id -> result name -> ("score", mean score) or ("pass_rate", share of true assertions), each the
+    mean over cases of the case's mean over its trials. One query per kind, aggregated in SQL (no case rows
+    are loaded)."""
     out: dict[str, dict[str, tuple[str, float]]] = {r: {} for r in run_ids}
     if not run_ids:
         return out
@@ -245,9 +246,11 @@ def _run_values(store: EvalStore, tenant_id: str, run_ids: list[str]) -> dict[st
     with store.Session() as session:
         assertions = session.execute(
             text(
-                "SELECT r.run_id, e.key, avg(CASE WHEN e.value->>'value' = 'true' THEN 1.0 ELSE 0.0 END) "
+                "SELECT run_id, key, avg(v) FROM ("
+                "SELECT r.run_id, r.case_id, e.key, avg(CASE WHEN e.value->>'value' = 'true' THEN 1.0 ELSE 0.0 END) v "
                 "FROM eval_case_results r, jsonb_each(r.assertions) e "
-                "WHERE r.tenant_id = :t AND r.run_id = ANY(:ids) GROUP BY r.run_id, e.key"
+                "WHERE r.tenant_id = :t AND r.run_id = ANY(:ids) GROUP BY r.run_id, r.case_id, e.key) per_case "
+                "GROUP BY run_id, key"
             ),
             params,
         )
@@ -255,9 +258,11 @@ def _run_values(store: EvalStore, tenant_id: str, run_ids: list[str]) -> dict[st
             out[run_id][key] = ("pass_rate", round(float(value), 6))
         scores = session.execute(
             text(
-                "SELECT r.run_id, e.key, avg((e.value->>'value')::float8) "
+                "SELECT run_id, key, avg(v) FROM ("
+                "SELECT r.run_id, r.case_id, e.key, avg((e.value->>'value')::float8) v "
                 "FROM eval_case_results r, jsonb_each(r.scores) e "
-                "WHERE r.tenant_id = :t AND r.run_id = ANY(:ids) GROUP BY r.run_id, e.key"
+                "WHERE r.tenant_id = :t AND r.run_id = ANY(:ids) GROUP BY r.run_id, r.case_id, e.key) per_case "
+                "GROUP BY run_id, key"
             ),
             params,
         )

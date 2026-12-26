@@ -1,5 +1,6 @@
 import React from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { chooseRowAction, openRowMenu } from "@/test/rowMenu";
 import "@testing-library/jest-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IamCapabilities } from "@/lib/iam";
@@ -20,6 +21,9 @@ vi.mock("@/lib/mcpServers", async (importOriginal) => {
   return { ...actual, mcpServers: { ...actual.mcpServers, get: mocks.getServer, list: vi.fn().mockResolvedValue([]) } };
 });
 
+// The real permission hook: what a secret row offers follows the explain answers mocked here.
+vi.unmock("@/lib/permissions");
+
 import McpServerDetailPage from "@/app/mcp/[id]/page";
 import { SecretsSection } from "@/components/settings/SecretsSection";
 
@@ -37,6 +41,11 @@ beforeEach(() => {
   mocks.explainAccess.mockResolvedValue({ supported: true, kind: "secret", id: null, roles: ["viewer"], decisions: [{ action: "create", allowed: false, reason: "no_permission", needed: { roles: ["admin"], relations: [] } }] });
 });
 afterEach(() => cleanup());
+
+const closeMenu = async (menu: HTMLElement) => {
+  fireEvent.keyDown(menu, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+};
 
 describe("the Access tab of each page", () => {
   it("is offered on agents, knowledge bases and workflows only when the engine keeps grants", () => {
@@ -74,9 +83,49 @@ describe("the Access tab of each page", () => {
     mocks.loadCapabilities.mockResolvedValue(caps(["grants", "explain"]));
     render(<SecretsSection />);
     expect(await screen.findByTestId("why-not")).toHaveTextContent("Your role (viewer) can't create a secret. Ask an admin for the admin role.");
-    fireEvent.click(await screen.findByRole("button", { name: "Access to crm_token" }));
+    await chooseRowAction("crm_token", "Access to crm_token");
     expect(await screen.findByTestId("access-read-only")).toBeInTheDocument();
     expect(mocks.getResourceAccess).toHaveBeenCalledWith("secret", "crm_token", expect.anything());
+  });
+
+  /** The explain answer: `denied` lists what is refused, per resource id (null: creating one). */
+  const denying = (denied: (id: string | null) => string[]) =>
+    mocks.explainAccess.mockImplementation(async (kind: string, id: string | null) => ({
+      supported: true, kind, id, roles: ["viewer"],
+      decisions: denied(id).map((action) => ({ action, allowed: false, reason: "no_permission", needed: { roles: ["admin"], relations: [] } })),
+    }));
+
+  it("offers the owner of one secret Replace value on it alone, and no Add", async () => {
+    mocks.loadCapabilities.mockResolvedValue(caps(["grants", "explain"]));
+    mocks.listSecrets.mockResolvedValue([{ name: "crm_token" }, { name: "other_token" }]);
+    denying((id) => (id === "crm_token" ? [] : id === null ? ["create"] : ["edit", "archive"]));
+    render(<SecretsSection />);
+    expect(await screen.findByTestId("why-not")).toHaveTextContent("can't create a secret");
+    const own = await openRowMenu("crm_token");
+    expect(await within(own).findByRole("menuitem", { name: "Replace value of crm_token" })).toBeInTheDocument();
+    await closeMenu(own);
+    const other = await openRowMenu("other_token");
+    expect(within(other).getByRole("menuitem", { name: "Access to other_token" })).toBeInTheDocument();
+    expect(within(other).queryByRole("menuitem", { name: /Replace value of/ })).toBeNull();
+    await closeMenu(other);
+    expect(screen.queryByRole("button", { name: "Add secret" })).toBeNull();
+  });
+
+  it("offers no switch to Replace for an existing secret the person may not edit", async () => {
+    mocks.loadCapabilities.mockResolvedValue(caps(["grants", "explain"]));
+    denying((id) => (id === null ? [] : ["edit"]));
+    render(<SecretsSection />);
+    await screen.findByText("crm_token");
+    const add = await screen.findByRole("button", { name: "Add secret" });
+    await waitFor(() => expect(add).toBeEnabled());
+    const menu = await openRowMenu("crm_token");
+    await waitFor(() => expect(within(menu).queryByRole("menuitem", { name: /Replace value of/ })).toBeNull());
+    await closeMenu(menu);
+    fireEvent.click(add);
+    fireEvent.change(screen.getByLabelText("Secret name"), { target: { value: "crm_token" } });
+    expect(screen.getByRole("alert")).toHaveTextContent("A secret named crm_token already exists.");
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByRole("button", { name: "Replace its value" })).toBeNull();
   });
 
   it("adds nothing to the secrets list under openaccess", async () => {
@@ -85,7 +134,9 @@ describe("the Access tab of each page", () => {
     await screen.findByTestId("secrets-list");
     await waitFor(() => expect(mocks.loadCapabilities).toHaveBeenCalled());
     await act(async () => { await Promise.resolve(); });
-    expect(screen.queryByRole("button", { name: /Access to/ })).toBeNull();
+    const menu = await openRowMenu("crm_token");
+    expect(within(menu).queryByRole("menuitem", { name: /Access to/ })).toBeNull();
+    await closeMenu(menu);
     expect(screen.queryByTestId("why-not")).toBeNull();
     expect(mocks.explainAccess).not.toHaveBeenCalled();
   });

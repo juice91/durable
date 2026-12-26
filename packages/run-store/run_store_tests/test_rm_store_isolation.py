@@ -28,6 +28,7 @@ import pytest
 from sqlalchemy import text
 
 from eap_db.testing import SCHEMA_ENV
+from eap_run_store.kb_originals import Original
 from eap_run_store import (
     ChunkInput,
     ConversationNotFound,
@@ -314,6 +315,13 @@ def _cross_tenant_calls(a: World, b: World, ks: KnowledgeStore, ms: MemoryStore)
         "finalize_reindex": lambda: ks.finalize_reindex(B, a.kb_id, a.generation + 1, embedding_model="test:hash768"),
         "estimate_reindex": lambda: ks.estimate_reindex(B, a.kb_id),
         "explain_search": lambda: ks.explain_search(B, [a.kb_id], vec(1), embedding_model=MODEL, top_k=10),
+        # KnowledgeStore: originals (0074)
+        "inline_originals": lambda: ks.inline_originals(B),
+        "next_inline_original": lambda: ks.next_inline_original(B),
+        "original_counts": lambda: ks.original_counts(B, a.kb_id),
+        "move_original": lambda: ks.move_original(
+            B, a.doc_id, original=Original("kb-originals/x", 1, "0" * 64), latest_version=a.doc_version,
+            mime_type="text/markdown", content_hash="x", content_md5="x"),
         # MemoryStore: lists, usage, the recall plan
         "list_working_memories": lambda: ms.list_working_memories(B, AGENT),
         "record_usage": lambda: ms.record_usage(B, a.run1, {
@@ -348,7 +356,8 @@ EXEMPT_FROM_CROSS_TENANT = {
 # not touch A, but may create a row of B's (asserted separately below).
 WRITES_INTO_B = {"update_working_memory_conversation", "forget_resource"}
 # Results that are B's own data or a query plan by design: they must not contain A's marker.
-RESULT_IS_BS_OWN = {"list_working_memories", "explain_search", "explain_search_recall"}
+RESULT_IS_BS_OWN = {"list_working_memories", "explain_search", "explain_search_recall", "inline_originals",
+                    "next_inline_original", "original_counts"}
 
 
 def test_the_cross_tenant_calls_cover_every_public_store_method(engine, worlds):

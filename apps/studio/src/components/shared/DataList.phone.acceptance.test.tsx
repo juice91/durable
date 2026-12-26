@@ -44,6 +44,18 @@ const USERS = [
   "components/workflows/RunSubscriptions.tsx",
   // Round 1: the (empty) Schedules table.
   "components/workflows/WorkflowSchedules.tsx",
+  // The Settings sections, one list design everywhere.
+  "components/apiKeys/ApiKeysSection.tsx",
+  "components/externalAccess/ExternalAccessPage.tsx",
+  "components/evals/overview/ReusableScorers.tsx",
+  "components/settings/ConnectedApps.tsx",
+  "components/settings/ConnectionsSection.tsx",
+  "components/settings/MembersSection.tsx",
+  "components/settings/OAuthClientsSection.tsx",
+  "components/settings/PersonalApiKeys.tsx",
+  "components/settings/SecretsSection.tsx",
+  "components/webhooks/WebhooksPage.tsx",
+  "components/knowledge/SourcesTab.tsx",
 ];
 
 function sources(dir: string, out: string[] = []): string[] {

@@ -50,7 +50,7 @@ Generated on 2026-11-20 19:43:24 UTC.
 | defusedxml | 0.7.1 | Python Software Foundation License | https://github.com/tiran/defusedxml |
 | dnspython | 2.9.2 | ISC | https://www.dnspython.org |
 | docstring_parser | 0.18.0 | MIT License | https://github.com/rr-/docstring_parser |
-| docutils | 0.23 | BSD License; GNU General Public License (GPL); Public Domain | https://docutils.sourceforge.io |
+| docutils | 0.23.1 | BSD License; GNU General Public License (GPL); Public Domain | https://docutils.sourceforge.io |
 | email-validator | 2.3.0 | The Unlicense (Unlicense) | https://github.com/JoshData/python-email-validator |
 | exceptiongroup | 1.3.1 | MIT License | https://github.com/agronholm/exceptiongroup/blob/main/CHANGES.rst |
 | execnet | 2.1.2 | MIT | https://execnet.readthedocs.io/en/latest/ |

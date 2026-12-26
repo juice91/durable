@@ -94,6 +94,12 @@ export interface EvalAggregates {
   failed: number;
   errors: number;
   pass_rate: number | null;
+  /** Most results any case has (its trials); absent from runs read before trials existed. */
+  trials?: number;
+  /** The 95% Wilson interval of `pass_rate`, [low, high]. */
+  pass_rate_interval?: [number, number] | null;
+  /** Cases that passed in some trials and not in others. */
+  flaky_cases?: number;
   scores_avg: Record<string, number>;
   duration_ms_p50: number | null;
   cost_usd: string | null;
@@ -139,6 +145,8 @@ export type EvalCaseStatus = "passed" | "failed" | "error";
 
 export interface EvalCaseResult {
   case_id: string;
+  /** Which run of the case this is (0 is the first); absent from results read before trials existed. */
+  trial?: number;
   case_name: string;
   position: number;
   child_run_id: string | null;
@@ -187,11 +195,12 @@ export interface StartedEvalRun {
   suite_hash: string;
   cases: number;
   max_concurrency: number;
+  trials?: number;
   trace_id: string | null;
   warnings: SideEffectWarning[];
 }
 
-export type CaseChange = "fixed" | "regressed" | "unchanged" | "added" | "removed";
+export type CaseChange = "fixed" | "regressed" | "changed" | "unchanged" | "added" | "removed";
 
 export interface CompareSide {
   run_id: string;
@@ -204,13 +213,21 @@ export interface CompareSide {
   aggregates: EvalAggregates;
 }
 
+export type CompareStatus = EvalCaseStatus | "mixed";
+
 export interface CompareCase {
   name: string;
   base_case_id: string | null;
   target_case_id: string | null;
-  base_status: EvalCaseStatus | null;
-  target_status: EvalCaseStatus | null;
+  /** A side with several trials is `mixed` when they did not all end the same way. */
+  base_status: CompareStatus | null;
+  target_status: CompareStatus | null;
   change: CaseChange;
+  /** Results of the case on each side (its trials) and the share of them that passed. */
+  base_trials?: number;
+  target_trials?: number;
+  base_pass_fraction?: number | null;
+  target_pass_fraction?: number | null;
   assertions: Record<string, { base: unknown; target: unknown }>;
   score_deltas: Record<string, number | null>;
   duration_ms_delta: number | null;
@@ -225,6 +242,7 @@ export interface EvalCompare {
   summary: {
     fixed: number;
     regressed: number;
+    changed?: number;
     unchanged: number;
     added: number;
     removed: number;
@@ -276,6 +294,12 @@ export const MAX_RUBRIC_BYTES = 4 * 1024;
 export const MAX_CASE_METADATA_KEYS = 16;
 export const DEFAULT_MAX_CONCURRENCY = 4;
 export const MAX_MAX_CONCURRENCY = 8;
+/** How often each case may run (`trials`), the most results (cases x trials) one eval run may record, and
+ * the number Studio suggests for a decision. */
+export const DEFAULT_TRIALS = 1;
+export const MAX_TRIALS = 10;
+export const MAX_EVAL_RESULTS = 1000;
+export const SUGGESTED_TRIALS = 5;
 export const MAX_IMPORT_BYTES = 1024 * 1024;
 /** Results asked for per page (the API caps it at 500). */
 export const RESULTS_PAGE_LIMIT = 500;
@@ -404,7 +428,7 @@ export function createWorkflowSuite(workflowId: string, body: EvalSuiteBody & { 
 /** Start an eval run of a workflow suite against a published version (null: the latest). */
 export function startWorkflowEvalRun(
   workflowId: string,
-  body: { run_id: string; suite_id: string; version: number | null; max_concurrency?: number },
+  body: { run_id: string; suite_id: string; version: number | null; max_concurrency?: number; trials?: number },
 ): Promise<StartedEvalRun> {
   return call<StartedEvalRun>(`/api/v1/workflows/${seg(workflowId)}/evals/runs`, { method: "POST", body: JSON.stringify(body) });
 }
@@ -428,7 +452,7 @@ export function getWarnings(agentId: string, target: EvalTarget, signal?: AbortS
 
 export function startEvalRun(
   agentId: string,
-  body: { run_id: string; suite_id: string; version: EvalTarget; max_concurrency?: number },
+  body: { run_id: string; suite_id: string; version: EvalTarget; max_concurrency?: number; trials?: number },
 ): Promise<StartedEvalRun> {
   return call<StartedEvalRun>(`/api/v1/agents/${seg(agentId)}/evals/runs`, { method: "POST", body: JSON.stringify(body) });
 }
@@ -510,6 +534,7 @@ export const CASE_STATUS_LABELS: Record<EvalCaseStatus, string> = { passed: "Pas
 export const CHANGE_LABELS: Record<CaseChange, string> = {
   fixed: "Fixed",
   regressed: "Regressed",
+  changed: "Changed",
   unchanged: "Unchanged",
   added: "Added",
   removed: "Removed",
@@ -519,6 +544,7 @@ export const CHANGE_LABELS: Record<CaseChange, string> = {
 export const CHANGE_VARIANTS: Record<CaseChange, "success" | "destructive" | "neutral" | "info" | "warning"> = {
   fixed: "success",
   regressed: "destructive",
+  changed: "warning",
   unchanged: "neutral",
   added: "info",
   removed: "warning",
@@ -575,6 +601,20 @@ export function runTargetLabel(run: Pick<EvalRun, "version">): string {
 export function formatRate(rate: number | null | undefined): string {
   if (rate === null || rate === undefined || !Number.isFinite(rate)) return "—";
   return `${Math.round(rate * 1000) / 10}%`;
+}
+
+/** A pass fraction with how many runs it is of ("2/3"); "—" when the side has none. */
+export function formatFraction(fraction: number | null | undefined, trials: number | null | undefined): string {
+  if (fraction === null || fraction === undefined || !trials) return "—";
+  return `${Math.round(fraction * trials)}/${trials}`;
+}
+
+/** The suite's last run's mean cost per result, to estimate a run: `cost_usd` over the results it recorded; null when unknown. */
+export function meanResultCost(aggregates: Pick<EvalAggregates, "passed" | "failed" | "errors" | "cost_usd"> | null | undefined): number | null {
+  if (!aggregates || aggregates.cost_usd === null || aggregates.cost_usd === undefined) return null;
+  const results = aggregates.passed + aggregates.failed + aggregates.errors;
+  const cost = Number(aggregates.cost_usd);
+  return results > 0 && Number.isFinite(cost) ? cost / results : null;
 }
 
 /** A signed delta of a 0..1 rate in percentage points ("+12.5 pts"); "—" when absent. */

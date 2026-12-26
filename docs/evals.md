@@ -189,7 +189,7 @@ Tools (the same suites, cases and runs as Studio and the [MCP tools](mcp-control
 | `architect.create_eval_suite {target, id, name, description?}` | yes | an empty suite; `target` is `workflow` or `agent`, `id` its slug or uuid |
 | `architect.add_eval_case {suite_id, cases: [{name, inputs, expected?, metadata?}]}` | yes | up to 20 cases with one approval (`name`, `inputs` alone adds one); `inputs` must fit the workflow's input schema |
 | `architect.attach_scorer {suite_id, scorer}` | yes | one scorer: `regex`, `contains`, `equals_expected`, `field_equals`, `schema_valid`, `max_duration`, `max_cost` or `llm_judge`, validated as the API does |
-| `architect.start_eval_run {suite_id, version?}` | yes | queues a run of the latest (or the given) published version; it uses model calls |
+| `architect.start_eval_run {suite_id, version?, trials?}` | yes | queues a run of the latest (or the given) published version; it uses model calls, `trials` times more when each case runs several times ([trials](#trials-run-each-case-several-times)) |
 
 Each approval card says what will happen, for example "Create test suite 'Dry runs' for workflow 'Daily
 note'." A suite runs only a published version, so publish first.
@@ -226,9 +226,9 @@ time. This section says how far its numbers go.
 | `passed` | the target finished the case and every assertion was true |
 | `failed` | the target finished, and an assertion was false or an evaluator could not run. A judge call that failed counts here too: read `evaluator_failures` before you blame the answer |
 | `errors` | the target did not finish the case (an agent error, a limit, a cancel); its evaluators did not run, and `error_code` says why |
-| `pass_rate` | `passed / cases`; errors count as not passed |
-| `scores_avg` | per score (an `llm_judge` gives one from 0 to 1), the mean over the cases that have it |
-| `duration_ms_p50`, `cost_usd` | the median case duration, and the total cost (empty when a model has no price) |
+| `pass_rate` | the mean over cases of the share of its trials that passed (with one trial per case: `passed / cases`); errors count as not passed |
+| `scores_avg` | per score (an `llm_judge` gives one from 0 to 1), the mean over the cases that have it of the case's mean score; a trial that errored has no score |
+| `duration_ms_p50`, `cost_usd` | the median duration of a case's run (one per trial), and the total cost of all trials (empty when a model has no price) |
 
 Two cases to know about:
 
@@ -237,10 +237,31 @@ Two cases to know about:
 - An `llm_judge` is a model's opinion against your rubric. In a suite run, its reason is kept with the result: read it
   on the failing cases. Deterministic evaluators give the same answer every time.
 
+## Trials: run each case several times
+
+`trials` (1 to 10, default 1; `POST /agents/{agent_id}/evals/runs` and `POST /workflows/{workflow_id}/evals/runs`, the
+MCP tool `eval.run.start`, the Architect's `architect.start_eval_run`, and "Runs per case" in Studio) runs every case
+that many times in one eval run. It costs that many times as much, and cases × trials may not be more than 1,000. A
+model can answer the same case differently on two runs, so use 3 or more when you need to tell a real difference from
+chance; Studio suggests 5 for a decision. With the default of 1, a run costs and reads as it did before.
+
+Each (case, trial) is its own child run and its own result (`trial`, 0 for the first). Then:
+
+- `passed`, `failed` and `errors` count results (one per trial), `cases` counts cases, and `trials` is how many results
+  a case has. A trial in which the target failed counts as not passed.
+- `flaky_cases` counts the cases that passed in some trials and failed in others. These are the cases a one-trial run
+  would have shown as a coin flip.
+- `pass_rate_interval` is the 95% Wilson interval of `pass_rate` over the results, as `[low, high]`; Studio shows it
+  beside the pass rate when a case ran more than once. It counts every trial as an independent sample, so with several
+  trials it is narrower than the cases alone justify: use it as a guide, not as a test.
+- The trial is part of the results' paging (`next_cursor`), and the trace of the eval run has one child run per trial.
+  The trace shows at most 500 child runs: a run of more than that, 300 cases with 3 trials for instance, says in the
+  trace that the rest are left out.
+
 ## How sure a pass rate is
 
-Each case runs once per eval run, and a model can answer the same case differently on two runs. A pass rate is
-therefore a sample. With a pass rate of 80%, the true rate is likely (95%) within:
+With one trial, each case runs once per eval run, and a model can answer the same case differently on two runs. A pass
+rate is therefore a sample. With a pass rate of 80%, the true rate is likely (95%) within:
 
 | Cases | Range |
 |---|---|
@@ -250,15 +271,22 @@ therefore a sample. With a pass rate of 80%, the true rate is likely (95%) withi
 | 100 | 71% to 87% |
 | 200 | 74% to 85% |
 
-So with 20 cases, one case is 5 points, and 80% against 85% says little. More cases narrow the range.
+An eval run gives this range itself as `pass_rate_interval`. So with 20 cases, one case is 5 points, and 80% against
+85% says little. More cases narrow the range. Trials reduce
+the model's variation within a case but add no cases: 20 cases with 5 trials each are still 20 cases.
 
 ## Comparing two runs
 
 Compare (`GET /agents/{agent_id}/evals/compare`, the compare view in Studio; agents only) matches the cases of two
-runs and marks each `fixed`, `regressed`, `unchanged`, `added` or `removed`, with the deltas of the run's numbers.
+runs, one row per case, and marks each `fixed`, `regressed`, `unchanged`, `added` or `removed`, with the deltas of the run's
+numbers. Each row also gives the case's trials and pass fraction on each side (`base_trials`, `target_trials`,
+`base_pass_fraction`, `target_pass_fraction`).
 
 - `regressed` means that this case passed in the base run and did not in the target run. With one run per case, that can
   be chance.
+- When either run ran a case more than once, `fixed` and `regressed` are not given: a case whose pass fractions differ
+  is `changed` (and `summary.changed` counts them), and Studio shows the two fractions, such as 3/5 against 5/5. A
+  changed fraction may still be chance; the compare does not yet say how likely.
 - To see how much is chance, run the same version twice and compare the two runs. The cases that change there show the
   noise. A difference between two versions means something only when it is clearly larger than that.
 - When `same_suite` is false (the suite's cases or evaluators changed between the runs), `warnings` says so. Compare
@@ -274,5 +302,6 @@ runs and marks each `fixed`, `regressed`, `unchanged`, `added` or `removed`, wit
   warnings: give its cases inputs that stop before a write, as in [the pattern for a posting
   workflow](#the-pattern-for-a-posting-workflow).
 
-When you report a result, say which version and suite ran, how many cases, which evaluators decide "pass", and give the
-range, not only the rate.
+When you report a result, say which version and suite ran, how many cases and how many trials per case, which
+evaluators decide "pass", and give the range (`pass_rate_interval`), not only the rate. With more than one trial, give
+`flaky_cases` too.

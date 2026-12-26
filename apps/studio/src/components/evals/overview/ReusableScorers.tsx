@@ -6,6 +6,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { toast } from "@/components/ui/Toaster";
+import { DataList } from "@/components/shared/DataList";
 import {
   createScorer,
   DEFAULT_JUDGE_MAX_TOKENS,
@@ -160,24 +161,31 @@ export function ReusableScorers() {
         </p>
       </div>
 
-      {loadError ? <p role="status" data-testid="reusable-scorers-error" className="text-label text-destructive-text">{loadError}</p> : null}
-      {items && items.length > 0 ? (
-        <ul className="flex flex-col divide-y divide-border" data-testid="reusable-scorers-list">
-          {items.map((s) => (
-            <li key={s.id} data-testid="reusable-scorer" className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 py-2">
-              <span className="font-mono text-label">{s.name}</span>
-              <Badge variant="outline">{SCORER_KIND_LABELS[s.evaluator.kind]}</Badge>
-              <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">{describeEvaluator(s.evaluator)}</span>
-              <span className="text-caption text-muted-foreground">{s.agent_ids.length} {s.agent_ids.length === 1 ? "agent" : "agents"}</span>
-              {mayWrite ? (
-                <Button size="sm" variant="secondary" aria-label={`Delete scorer ${s.name}`} onClick={() => void remove(s)}>Delete</Button>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      ) : items ? (
-        <p className="text-label text-muted-foreground" data-testid="reusable-scorers-empty">No reusable scorers yet.</p>
-      ) : null}
+      <DataList<ReusableScorer>
+        label="Reusable scorers"
+        testId="reusable-scorers-list"
+        rows={items ?? []}
+        columns={[
+          { id: "name", header: "Scorer", cell: (s) => <span className="break-all font-mono">{s.name}</span>, sortable: true, sortValue: (s) => s.name },
+          { id: "kind", header: "Check", cell: (s) => <Badge variant="outline">{SCORER_KIND_LABELS[s.evaluator.kind]}</Badge>, sortable: true, sortValue: (s) => SCORER_KIND_LABELS[s.evaluator.kind] },
+          { id: "definition", header: "Definition", cell: (s) => <span className="break-words text-muted-foreground">{describeEvaluator(s.evaluator)}</span> },
+          { id: "agents", header: "Agents", cell: (s) => `${s.agent_ids.length} ${s.agent_ids.length === 1 ? "agent" : "agents"}`, sortable: true, sortValue: (s) => s.agent_ids.length },
+          ...(mayWrite
+            ? [{ id: "actions", header: <span className="sr-only">Actions</span>, align: "end" as const, cell: (s: ReusableScorer) => <Button size="sm" variant="secondary" aria-label={`Delete scorer ${s.name}`} onClick={() => void remove(s)}>Delete</Button> }]
+            : []),
+        ]}
+        getRowId={(s) => s.id}
+        getRowTestId={() => "reusable-scorer"}
+        searchPlaceholder={items && items.length > 0 ? "Search by name or check" : undefined}
+        filterRow={(s, query) => [s.name, SCORER_KIND_LABELS[s.evaluator.kind], describeEvaluator(s.evaluator)].some((field) => field.toLowerCase().includes(query.toLowerCase()))}
+        searchShortcut={false}
+        noMatchText="No scorer matches the search."
+        loading={items === null}
+        error={loadError}
+        errorTestId="reusable-scorers-error"
+        onRetry={() => void load()}
+        empty={{ testId: "reusable-scorers-empty", title: "No reusable scorers yet." }}
+      />
 
       {mayWrite ? (
         <form onSubmit={submit} className="flex flex-wrap items-end gap-3" aria-label="New scorer">

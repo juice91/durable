@@ -53,6 +53,11 @@ def test_per_tenant_role_is_static_and_by_name_for_secrets() -> None:
     assert {"mcpservers", "networkpolicies", "resourcequotas", "limitranges", "pods", "pods/log", "services"} <= {r for _, r, _ in g}
     assert ("", "services", "get") in g and not any(r == "services" and v != "get" for _, r, v in g)
     assert not any(r in {"namespaces", "rolebindings", "roles"} for _, r, _ in g)
+    # status() compares the proxy pod with the operator's run-config ConfigMap: read one by name, nothing else
+    assert {v for _, r, v in g if r == "configmaps"} == {"get"}
+    # stop() scales the backend: the scale only, so neither account can change a StatefulSet's pod template
+    assert {(gr, r, v) for gr, r, v in g if r.startswith("statefulsets")} == {
+        ("apps", "statefulsets/scale", "get"), ("apps", "statefulsets/scale", "patch")}
 
 
 def test_both_service_accounts_exist_and_the_read_role_stays_read_only() -> None:

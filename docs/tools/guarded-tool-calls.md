@@ -12,7 +12,10 @@ Every tool call goes through one path, whoever makes it: an agent's built-in too
    the run send an HTTP or MCP write again after a
    [lost answer](../concepts/durable-execution.md#timeouts-and-dropped-connections).
 5. **The call.**
-6. **Redaction** of the resolved values from the result and from any error.
+6. **Redaction** from the result and from any error of the resolved values and of every secret used earlier in the
+   run, or in a workflow and the runs it starts, because a stateful server can show what an earlier call typed. Images
+   (screenshots) cannot be masked. The old value of a secret rotated or deleted during a run is no longer masked, and
+   neither is a value another run typed into a shared server.
 
 A refusal is the same for every tool and caller: the result `{"error": {"code", "message"}}` with
 `permission_denied`, `secret_not_found` or `secret_unreadable`, and nothing is called. In a workflow it fails the

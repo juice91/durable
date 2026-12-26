@@ -3,16 +3,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "@/lib/api";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
+import { DataList } from "@/components/shared/DataList";
+import { DateTime } from "@/components/shared/DateTime";
 import { Button } from "@/components/ui/Button";
 import { toast } from "@/components/ui/Toaster";
 import { grantStatus, listMyGrants, revokeMyGrant, scopeText, type OAuthGrant } from "@/lib/oauthConsent";
 import { routes } from "@/lib/routes";
 
-const when = (iso: string | null) => {
-  if (!iso) return "Never";
-  const t = Date.parse(iso);
-  return Number.isNaN(t) ? iso : new Date(t).toLocaleString();
-};
+const appName = (grant: OAuthGrant) => grant.client_name ?? "Unknown app";
 
 type Load = { state: "loading" } | { state: "off" } | { state: "error"; message: string } | { state: "ready"; grants: OAuthGrant[] };
 
@@ -87,61 +85,88 @@ export function ConnectedApps() {
           Chat products you signed in to this workspace, such as ChatGPT. Each acts only within the access listed here, and you can disconnect it at any time.
         </p>
       </div>
-      {load.state === "loading" ? (
-        <p role="status" className="text-label text-muted-foreground">Loading…</p>
-      ) : load.state === "off" ? (
+      {load.state === "off" ? (
         <p data-testid="connected-apps-off" className="text-label text-muted-foreground">
           Connecting chat products is not enabled on this platform. An administrator has to turn it on first.
         </p>
-      ) : load.state === "error" ? (
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <p role="alert" data-testid="connected-apps-error" className="text-label text-destructive-text">{load.message}</p>
-          <Button variant="secondary" size="sm" onClick={() => void refresh()}>Retry</Button>
-        </div>
-      ) : active.length === 0 ? (
-        <p data-testid="connected-apps-empty" className="text-label text-muted-foreground">
-          No app is connected. A connected app is a chat product that talks to this workspace on your behalf. To connect one, add this
-          platform in the product; it shows a short code, which you approve on the{" "}
-          <a href={routes.connectApprove()} className="text-foreground underline underline-offset-4 hover:no-underline">Approve a connection</a> page.
-        </p>
       ) : (
-        <ul aria-label="Connected apps" data-testid="connected-apps-list" className="min-w-0">
-          {active.map((grant) => (
-            <li key={grant.id} data-testid="connected-app" data-grant={grant.id} className="flex min-w-0 flex-wrap items-start justify-between gap-x-4 gap-y-2 border-b border-border py-2.5 last:border-b-0">
-              <div className="flex min-w-0 flex-1 flex-col gap-1">
-                <span className="min-w-0 break-words text-label font-medium text-foreground">{grant.client_name ?? "Unknown app"}</span>
-                <ul aria-label="What it may do" className="list-disc pl-4 text-caption text-foreground">
-                  {grant.scopes.map((scope) => (
+        <DataList<OAuthGrant>
+          label="Connected apps"
+          testId="connected-apps-list"
+          rows={active}
+          columns={[
+            { id: "app", header: "App", cell: (g) => <span className="break-words font-medium">{appName(g)}</span>, sortable: true, sortValue: appName },
+            {
+              id: "scopes",
+              header: "What it may do",
+              cell: (g) => (
+                <ul aria-label="What it may do" className="min-w-48 list-disc pl-4 text-caption">
+                  {g.scopes.map((scope) => (
                     <li key={scope}>{scopeText(scope)}</li>
                   ))}
                 </ul>
-                <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-caption">
-                  <dt className="text-muted-foreground">Connected</dt>
-                  <dd className="min-w-0 text-foreground">{when(grant.created_at)}</dd>
-                  <dt className="text-muted-foreground">Last used</dt>
-                  <dd className="min-w-0 text-foreground">{when(grant.last_used_at)}</dd>
-                  <dt className="text-muted-foreground">Expires</dt>
-                  <dd className="min-w-0 text-foreground">{when(grant.expires_at)}</dd>
-                </dl>
-              </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                aria-label={`Disconnect ${grant.client_name ?? "app"}`}
-                data-testid="connected-app-disconnect"
-                onClick={() => {
-                  setError(null);
-                  endedRef.current = false;
-                  setEnding(grant);
-                }}
-              >
-                Disconnect
-              </Button>
-            </li>
-          ))}
-        </ul>
+              ),
+            },
+            {
+              id: "connected",
+              header: "Connected",
+              sortable: true,
+              sortValue: (g) => g.created_at,
+              // The other dates sit under it: columns of their own make the table scroll at 1280 px.
+              cell: (g) => (
+                <span className="flex flex-col">
+                  <DateTime iso={g.created_at} />
+                  <span className="whitespace-nowrap text-caption text-muted-foreground">Last used <DateTime iso={g.last_used_at} /></span>
+                  <span className="whitespace-nowrap text-caption text-muted-foreground">Expires <DateTime iso={g.expires_at} /></span>
+                </span>
+              ),
+            },
+            {
+              id: "actions",
+              header: <span className="sr-only">Actions</span>,
+              align: "end",
+              cell: (g) => (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  aria-label={`Disconnect ${g.client_name ?? "app"}`}
+                  data-testid="connected-app-disconnect"
+                  onClick={() => {
+                    setError(null);
+                    endedRef.current = false;
+                    setEnding(g);
+                  }}
+                >
+                  Disconnect
+                </Button>
+              ),
+            },
+          ]}
+          getRowId={(g) => g.id}
+          getRowTestId={() => "connected-app"}
+          getRowProps={(g) => ({ "data-grant": g.id })}
+          searchPlaceholder={active.length > 0 ? "Search by name or access" : undefined}
+          filterRow={(g, query) => [appName(g), ...g.scopes.map(scopeText)].some((field) => field.toLowerCase().includes(query.toLowerCase()))}
+          searchShortcut={false}
+          noMatchText="No app matches the search."
+          loading={load.state === "loading"}
+          error={load.state === "error" ? load.message : null}
+          errorTestId="connected-apps-error"
+          onRetry={() => void refresh()}
+          empty={{
+            testId: "connected-apps-empty",
+            title: "No app is connected.",
+            description: (
+              <>
+                A connected app is a chat product that talks to this workspace on your behalf. To connect one, add this platform in the
+                product; it shows a short code, which you approve on the{" "}
+                <a href={routes.connectApprove()} className="text-foreground underline underline-offset-4 hover:no-underline">Approve a connection</a> page.
+              </>
+            ),
+          }}
+        />
       )}
-      <p role="status" data-testid="connected-apps-status" className="min-h-5 text-label text-muted-foreground">{status}</p>
+      <p role="status" data-testid="connected-apps-status" className="text-label text-muted-foreground empty:-mt-3">{status}</p>
       {ending ? (
         <ConfirmDialog
           title={`Disconnect ${ending.client_name ?? "this app"}?`}

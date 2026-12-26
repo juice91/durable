@@ -122,6 +122,33 @@ def test_suites_cases_and_runs(evals_world):
     assert world.call(read_key, "eval.run.get", {"run_id": str(uuid.uuid4())}).data["error"]["code"] == "not_found"
 
 
+def test_eval_run_start_takes_trials_and_refuses_too_many_results(evals_world):
+    from eap_run_store import EvalStore
+
+    world = evals_world
+    tenant, h, read_key, manage_key = keys(world)
+    agent_id = world.publish_agent(h)
+    suite_id = world.call(manage_key, "eval.suite.create", {"name": "Many", "agent_id": agent_id, "evaluators": [REGEX]}).data["id"]
+    store = EvalStore(world.app.state.database_engine)
+    for i in range(101):
+        store.add_case(tenant, suite_id, {"name": f"c{i}", "input": "hello"})
+
+    for bad in (0, 11):
+        refused = world.call(manage_key, "eval.run.start", {"suite_id": suite_id, "trials": bad})
+        assert refused.is_error and refused.data["error"]["code"] == "invalid", bad
+    over = world.call(manage_key, "eval.run.start", {"suite_id": suite_id, "trials": 10})  # 1,010 results
+    assert over.is_error and over.data["error"]["code"] == "invalid" and "1000" in over.data["error"]["message"]
+    started = world.call(manage_key, "eval.run.start", {"suite_id": suite_id, "trials": 9})  # 909
+    assert not started.is_error, started.data
+    assert started.data["trials"] == 9 and started.data["cases"] == 101
+    same = world.call(manage_key, "eval.run.start", {"suite_id": suite_id, "trials": 9, "run_id": started.data["run_id"]})
+    assert not same.is_error and same.data["run_id"] == started.data["run_id"]
+    other = world.call(manage_key, "eval.run.start", {"suite_id": suite_id, "trials": 3, "run_id": started.data["run_id"]})
+    assert other.is_error and other.data["error"]["code"] == "conflict"  # a retry must ask for the same run
+    plain = world.call(manage_key, "eval.run.start", {"suite_id": suite_id})
+    assert plain.data["trials"] == 1
+
+
 def test_workflow_suite_and_tenant_isolation(evals_world):
     world = evals_world
     _, h, _, manage_key = keys(world)

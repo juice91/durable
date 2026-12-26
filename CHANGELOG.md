@@ -6,6 +6,74 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-25
+
+### Fixes
+
+- **mcp-runtime:** The sweep stops a workload left running for a stopped server
+
+### Security
+
+- **architect:** Publishing from the Architect page grants and asks for approval like any other publish
+
+### Documentation
+
+- **comparison:** Say what each limit buys; the core will not change rapidly
+
+### Infrastructure
+
+- **release:** The version bump covers every workspace member
+
+## [0.10.1] - 2026-12-22
+
+### Security
+
+- **deps:** Upgrade docutils to 0.23.1 (CVE-2026-144963, CVE-2026-144966)
+
+### Infrastructure
+
+- **security:** Mark the test-only parse5 advisory as known until 2027-01-22
+
+## [0.10.0] - 2026-12-22
+
+### Features
+
+- **evals:** Run each case several times (trials), with flaky cases and a range for the pass rate
+- **architect:** Search the platform's own documentation
+- **studio:** Hide the Apps and Connected accounts settings until agents can use connected accounts
+- **studio:** Replace a secret's value from its row, and move Add secret to the top
+- **agents:** Declare the secrets an agent uses; publishing grants them
+- **studio:** One list design, with a search box on lists that load in full
+- **connections:** Service definitions and the ways a service authenticates
+- **iam:** Agents and workflows can be granted a connection
+- **connections:** Services on connections, and their secrets cannot be deleted
+- **connections:** Test a connection before saving it, and see who uses it
+- **http:** Call a service through a connection
+- **studio:** Set up a service in one place
+- **knowledge:** Move document originals to the blob store on request
+- **workflows:** kb.originals.move, a step that moves document originals to the blob store
+
+### Fixes
+
+- **mcp-runtime:** Give MCP server containers a writable home directory
+- **kb-sources:** Store one datasheet once, for every part number that shares it
+- **api:** Studio's link to the Connections page
+- **mcp-runtime:** Report a server running only when its proxy rollout is finished
+- **mcp-runtime:** Read pods through the real Kubernetes client
+- **mcp-runtime:** Stop the server's own pod on an idle stop
+
+### Security
+
+- **worker:** Mask a run's secrets in every tool result
+
+### Documentation
+
+- **evals:** Read a run with trials
+- **connected-accounts:** Studio hides the tabs for now
+- **mcp-servers:** Where a managed server can write, and HOME=/tmp
+- **connections:** How to connect a service; end-to-end test
+- **knowledge:** Two corrections to the originals page
+
 ## [0.9.1] - 2026-12-15
 
 ### Fixes
@@ -452,7 +520,8 @@ All notable changes to this project are documented here. The format follows
 - Fix k3s-secrets-encryption.sh: server port and status wait
 - Stop Studio vitest shard timeouts: cap workers per CI shard
 
-[Unreleased]: https://github.com/juice91/durable/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/juice91/durable/compare/v0.10.2...HEAD
+[0.10.2]: https://github.com/juice91/durable/compare/v0.9.1...v0.10.2
 [0.9.1]: https://github.com/juice91/durable/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/juice91/durable/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/juice91/durable/compare/v0.7.0...v0.8.0

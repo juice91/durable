@@ -274,3 +274,70 @@ def test_workflow_steps_use_the_workflows_grants_in_http_request(worker, tenant,
 
 def test_the_names_in_a_tool_argument_are_found_at_any_depth():
     assert secret_names({"a": "secret:x", "b": [{"c": "secret:y"}, "plain", "my secret:z here"], "d": 3}) == ["x", "y"]
+
+
+# ------------------------------------------------------------------------------------------ connections
+
+
+def _start(worker, tenant, run_id, kind="agent", subject="a1", name="Agent"):
+    return asyncio.run(grants.ensure_grant_set(_rt(worker), tenant, str(run_id), kind, subject, name))
+
+
+def test_the_start_set_holds_the_connections_and_a_child_takes_the_intersection(worker, tenant, engine, cleanup):
+    cleanup.append(tenant)
+    for cid in ("c1", "c2"):
+        _grant(engine, "agent", "parent", "connection", cid)
+    for cid in ("c2", "c3"):
+        _grant(engine, "agent", "child", "connection", cid)
+    parent = _row(worker, tenant)
+    assert _start(worker, tenant, parent, subject="parent", name="Parent")["connections"] == ["c1", "c2"]
+    child = _row(worker, tenant, parent=parent)
+    assert _start(worker, tenant, child, subject="child", name="Child")["connections"] == ["c2"]
+    found = grants.run_grants(tenant, child)
+    assert found.connections == frozenset({"c2"}) and found.deny_connection("c2", "crm") is None
+    assert grants.denial_for_connection(tenant, child, "c2", "crm") is None
+    refused = grants.denial_for_connection(tenant, child, "c1", "billing")
+    assert refused.resource_kind == "connection" and refused.name == "billing" and refused.reason == "not_granted"
+    assert refused.message == "agent Child is not authorized to use connection billing"
+
+
+def test_a_child_of_a_run_stored_without_connections_has_none(worker, tenant, engine, cleanup):
+    cleanup.append(tenant)
+    _grant(engine, "agent", "child", "connection", "c1")
+    _grant(engine, "agent", "child", "secret", "a")
+    _grant(engine, "agent", "parent", "secret", "a")
+    parent = _row(worker, tenant)
+    _start(worker, tenant, parent, subject="parent", name="Parent")  # no connection grant: no key
+    child = _row(worker, tenant, parent=parent)
+    doc = _start(worker, tenant, child, subject="child", name="Child")
+    assert doc["secrets"] == ["a"] and "connections" not in doc
+
+
+def test_a_stored_set_without_connections_allows_none():
+    stored = {"enforced": True, "subject": {"kind": "agent", "id": "a1", "name": "Old"}, "mcp_servers": ["s1"],
+              "secrets": ["a"], "unavailable": False}
+    found = grants.RunGrants.from_json(stored)
+    assert found.connections == frozenset()
+    denial = found.deny_connection("c1", "crm")
+    assert denial is not None and denial.message == "agent Old is not authorized to use connection crm"
+    assert found.deny_server("s1", "orders") is None and found.deny_secrets(["a"]) is None
+
+
+def test_an_engine_without_the_connection_type_keeps_the_other_grants(worker, tenant, engine, cleanup):
+    cleanup.append(tenant)
+    _grant(engine, "agent", "a1", "mcp_server", "s1")
+    _grant(engine, "agent", "a1", "secret", "a")
+    _grant(engine, "agent", "a1", "connection", "c1")
+    engine.fail_for = {"connection"}
+    run_id = _row(worker, tenant)
+    doc = _start(worker, tenant, run_id)
+    assert doc["mcp_servers"] == ["s1"] and doc["secrets"] == ["a"]
+    assert "connections" not in doc and doc["unavailable"] is False
+    assert grants.run_grants(tenant, run_id).deny_connection("c1", "crm").reason == "not_granted"
+
+
+def test_an_engine_that_cannot_answer_is_not_asked_for_connections(worker, tenant, engine, cleanup):
+    cleanup.append(tenant)
+    engine.unavailable = True
+    doc = _start(worker, tenant, _row(worker, tenant))
+    assert doc["unavailable"] is True and "connections" not in doc and engine.asked == 1

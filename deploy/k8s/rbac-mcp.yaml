@@ -45,9 +45,17 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list]
+  # The operator's run-config (no secret values), by name: its checksum tells whether the proxy pod is current.
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get]
   - apiGroups: [""]
     resources: [pods/log]
     verbs: [get]
+  # An idle stop scales the server's own StatefulSet to zero: the scale only, never its pod template.
+  - apiGroups: [apps]
+    resources: [statefulsets/scale]
+    verbs: [get, patch]
   - apiGroups: [""]
     resources: [services]
     verbs: [get]

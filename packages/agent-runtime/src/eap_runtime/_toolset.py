@@ -3,6 +3,7 @@
 from pydantic_ai.tools import Tool
 from pydantic_ai.toolsets import FunctionToolset
 
+from eap_schemas.tools import WORKFLOW_STEP_ONLY_TOOL_IDS
 from eap_runtime._registry import ToolNotAllowedError, ToolRegistry, UnknownToolError
 from eap_runtime._types import RunDeps
 from eap_schemas import AgentSpec
@@ -14,7 +15,7 @@ def check_spec_tools(spec: AgentSpec, registry: ToolRegistry, allowed_tools: set
     for tool_id in spec.tools:
         if tool_id not in registered:
             raise UnknownToolError(tool_id)
-        if tool_id not in allowed_tools:
+        if tool_id not in allowed_tools or tool_id in WORKFLOW_STEP_ONLY_TOOL_IDS:
             raise ToolNotAllowedError(tool_id)
 
 

@@ -96,6 +96,9 @@ def extraction_error_message(code: str) -> str:
 # run_failed, and the prefix of a document's / knowledge base's error "<code>: ...". The first four
 # are the decisions table's ("Failure partway"); the rest are the worker's own.
 INGEST_FAILURE_CODES: tuple[str, ...] = (
+    # The document's original could not be read from the blob store (retried), or is not there.
+    "original_unavailable",
+    "original_missing",
     "embedding_failed",
     "embedding_model_not_allowed",
     "embedding_dimension_mismatch",
@@ -476,6 +479,14 @@ def image_blob_key(tenant_id: str, knowledge_base_id: str, sha256: str) -> str:
     return f"kb-images/{tenant_id}/{knowledge_base_id}/{sha256}"
 
 
+def original_blob_key(tenant_id: str, knowledge_base_id: str, sha256: str) -> str:
+    """The content-addressed blob key of a document's original bytes: documents with the same bytes in one
+    knowledge base share it."""
+    if not re.fullmatch(IMAGE_SHA256_PATTERN, sha256):
+        raise ValueError("sha256 must be 64 lower-case hex characters")
+    return f"kb-originals/{tenant_id}/{knowledge_base_id}/{sha256}"
+
+
 def image_path(knowledge_base_id: str, sha256: str) -> str:
     """The authorised API path that serves an image (stable across re-ingest and reindex)."""
     return f"/api/v1/knowledge-bases/{knowledge_base_id}/images/{sha256}"
@@ -516,6 +527,7 @@ __all__ = [
     "image_extraction_stamp",
     "image_embed_hash",
     "image_blob_key",
+    "original_blob_key",
     "image_approx_tokens",
     "MAX_IMAGE_BYTES",
     "MAX_CAPTION_CHARS",

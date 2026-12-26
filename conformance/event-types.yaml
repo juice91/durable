@@ -1,0 +1,69 @@
+# Event types a case may assert: the literals of eap_schemas.RunEventType (the type a client sees in
+# GET /runs/{id}/events and in SSE frames). Kept in step with the schema by tests/test_contract_drift.py.
+types:
+  - run_started
+  - text_delta
+  - model_message
+  - tool_call
+  - tool_result
+  - run_completed
+  - run_failed
+  - processor_result
+  - step_started
+  - step_waiting
+  - step_approved
+  - step_rejected
+  - step_timed_out
+  - step_completed
+  - step_failed
+  - ingest_progress
+  - embedding
+  - memory_observe_failed
+  - memory_updated
+  - output_retry
+  - tool_approval_waiting
+  - tool_approved
+  - tool_denied
+  - tool_approval_timed_out
+  - eval_case_result
+  - memory_observe_trimmed
+  - post_turn_done
+  - extracted
+  - loop_iteration_started
+  - loop_iteration_completed
+  - loop_iteration_failed
+  - cancel_requested
+  - score
+  - score_judge_requested
+  - message_feedback
+  - agent_tool_started
+  - agent_tool_completed
+  - workflow_tool_started
+  - workflow_tool_completed
+  - system_context_loaded
+  - permission_denied
+  - step_sleeping
+  - step_reminder
+  - step_deadline
+  - subscription_delivery
+  - agent_message_sent
+  - agent_message_received
+  - agent_message_undelivered
+  - agent_question_escalated
+  - attachment_text
+# Types written after the run's terminal event (run_completed or run_failed), under the key prefixes the run store
+# allows after `end` (eap_run_store POST_END_EVENT_KEY_PREFIXES). A build may write these late; ends_once ignores them.
+post_end:
+  - memory_updated           # memory:observe:, memory:reflect:
+  - memory_observe_failed    # memory:observe:{turn}:failed, memory:reflect:{turn}:failed
+  - memory_observe_trimmed   # memory:reflect:{turn}:trimmed
+  - embedding                # embed:index:
+  - post_turn_done           # memory:post_turn:
+  - score                    # score:
+  - score_judge_requested    # score:call:
+  - message_feedback         # feedback:
+  - subscription_delivery    # subscription:
+  - agent_message_sent       # agent_message:
+  - agent_message_received   # agent_message:
+  - agent_message_undelivered # agent_message:
+  - agent_question_escalated # agent_message:{id}:escalated

@@ -157,6 +157,9 @@ class ClusterRuntime:
     async def status(self, handle: RuntimeHandle) -> RuntimeStatus:
         return await self._rt().status(handle)
 
+    async def workload_running(self, handle: RuntimeHandle) -> bool:
+        return await self._rt().workload_running(handle)
+
     async def logs(self, handle: RuntimeHandle, tail: int = 200) -> list[str]:
         return await self._rt().logs(handle, tail)
 

@@ -334,7 +334,7 @@ class OpenFgaPolicy:
         has one grant."""
         kind = grant.resource.kind
         if grant.subject.kind not in USE_SUBJECT_KINDS or kind not in USE_RESOURCE_KINDS:
-            raise GrantError("invalid_relation", "an agent or workflow may be granted an MCP server or a secret")
+            raise GrantError("invalid_relation", "an agent or workflow may be granted an MCP server, a secret or a connection")
         if kind == MEMORY_STORE_KIND:
             if grant.subject.kind != "agent" or grant.access not in MEMORY_ACCESS:
                 raise GrantError("invalid_relation", "a memory store is granted to an agent, for read or write")
@@ -375,7 +375,7 @@ class OpenFgaPolicy:
         (another tenant) never comes back."""
         memory = kind == MEMORY_STORE_KIND
         if subject.kind not in USE_SUBJECT_KINDS or kind not in USE_RESOURCE_KINDS or (memory and subject.kind != "agent"):
-            raise GrantError("invalid_relation", "an agent or workflow may use an MCP server or a secret")
+            raise GrantError("invalid_relation", "an agent or workflow may use an MCP server, a secret or a connection")
         if (access or ACCESS_READ) not in MEMORY_ACCESS or (access is not None and not memory):
             raise GrantError("invalid_relation", f"a {kind} grant has no {access!r} access")
         relation = MEMORY_ASKED[access or ACCESS_READ] if memory else "can_use_as_agent"
@@ -386,7 +386,7 @@ class OpenFgaPolicy:
 
     async def grantees(self, resource: ResourceRef) -> list[ResourceRef]:
         if resource.kind not in USE_RESOURCE_KINDS:
-            raise GrantError("invalid_relation", "only an MCP server, a secret or a memory store has grantees")
+            raise GrantError("invalid_relation", "only an MCP server, a secret, a memory store or a connection has grantees")
         granted = tuple(MEMORY_GRANTED.values()) if resource.kind == MEMORY_STORE_KIND else (GRANTED_TO,)
         found = []
         for relation in granted:

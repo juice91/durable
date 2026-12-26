@@ -417,3 +417,15 @@ def test_a_reused_tool_call_id_never_inherits_an_earlier_approval(worker, client
     assert len(ApprovalStore(worker.engine).list_for_run(tenant, str(run_id))) == 1
     assert worker.tickets.ticket_count(tenant, f"{run_id}:") == 1
     contiguous(worker, run_id)
+
+
+def test_prepare_tools_names_the_agents_connections_on_http_request():
+    import asyncio
+    from types import SimpleNamespace
+
+    from pydantic_ai.tools import ToolDefinition
+
+    spec = AgentSpec.model_validate({**ticket_spec(tools=("http.request",)), "connections": ["crm", "billing"]})
+    defs = [ToolDefinition(name="http__request", description="Send."), ToolDefinition(name="clock__now")]
+    out = asyncio.run(SpecCapability().prepare_tools(SimpleNamespace(deps=SimpleNamespace(spec=spec)), defs))
+    assert out[0].description == "Send. Connections you may use: crm, billing." and out[1] == defs[1]

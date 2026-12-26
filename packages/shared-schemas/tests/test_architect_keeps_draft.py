@@ -67,6 +67,8 @@ RICH: dict[str, Any] = {
     "agent_tools": [{"agent_id": AGENT, "name": "helper"}],
     "workflow_tools": [{"workflow_id": WF, "name": "digest", "timeout_seconds": 60, "max_calls_per_run": 2}],
     "permissions": {"secrets": ["feed-token"]},
+    "secrets": ["feed-token"],
+    "connections": ["crm"],
     "supervision": {"change_approval": "first_publish", "digest": {"time": "08:30", "timezone": "Asia/Taipei"}},
     # which operations a Bot may propose: a person's setting, which the Architect may neither write nor drop.
     "operations": {"allow": ["agent.*", "run.cancel"]},
@@ -219,3 +221,17 @@ def test_the_drafter_may_leave_the_mode_null_or_answer_one():
     OutputSpec(json_schema=schema, mode="tool")  # still inside the structured-output subset
     assert mode["type"] == ["string", "null"]
     assert mode["enum"] == ["tool", "native", "prompted", None]  # without None in the enum, null would not match
+
+
+def test_stated_secrets_replace_the_drafts_an_empty_list_clears_them_and_null_keeps_them():
+    assert saved(bare(), draft())["secrets"] == ["feed-token"]
+    assert saved(bare(secrets=["other_token"]), draft())["secrets"] == ["other_token"]
+    assert "secrets" not in saved(bare(secrets=[]), draft())
+    assert saved(bare(secrets=["a_token"]), None)["secrets"] == ["a_token"]
+    assert "secrets" not in saved(bare(), None)
+
+
+@pytest.mark.parametrize("bad", [["secret:x"], ["Upper"], ["a", "a"], [f"s{i}" for i in range(33)]])
+def test_the_format_refuses_bad_secret_names(bad):
+    with pytest.raises(ValidationError):
+        bare(secrets=bad)

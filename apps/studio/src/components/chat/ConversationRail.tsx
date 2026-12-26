@@ -9,6 +9,7 @@ import { Button, focusRing } from "@/components/ui/Button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/DropdownMenu";
 import { toast } from "@/components/ui/Toaster";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
+import { ListSearch } from "@/components/shared/DataList";
 import {
   cloneConversation,
   deleteConversation,
@@ -18,6 +19,8 @@ import {
 } from "@/lib/conversations";
 
 export const CONVERSATION_PAGE_SIZE = 30;
+/** The API's limit on `q`. */
+const QUERY_MAX_LENGTH = 200;
 /**
  * A turn's end event comes before its run's terminal status (the worker writes the event first), so
  * the refresh a finished turn triggers can still read "Queued" or "Running". While a listed turn is
@@ -76,7 +79,7 @@ export interface ConversationRailProps {
 
 /**
  * The playground's left rail: the selected agent's conversations, most recently active first, paged
- * with the API's opaque cursor. Select to load, rename inline (Enter or leaving the field saves,
+ * with the API's opaque cursor. The search box asks the server for titles containing the query. Select to load, rename inline (Enter or leaving the field saves,
  * Escape cancels), "New conversation". Arrow Up/Down move between conversations. Each row's menu
  * also clones the conversation (its finished turns, as a new thread) and deletes it (confirmed; RM.18).
  */
@@ -107,12 +110,28 @@ export function ConversationRail({
   const newButtonRef = useRef<HTMLButtonElement | null>(null);
   // Only the latest request may write: an agent switch or refresh makes older responses stale.
   const requestRef = useRef(0);
+  // The search of the agent it was typed for: another agent starts without one.
+  const [search, setSearch] = useState({ agentId, text: "" });
+  const query = search.agentId === agentId ? search.text : "";
+  const onQueryChange = useCallback(
+    (next: string) => {
+      const text = next.trim().slice(0, QUERY_MAX_LENGTH);
+      // A space that leaves the query as it was asks nothing new: no request would end the loading.
+      if (text === query) return;
+      setSearch({ agentId, text });
+      setLoading(true);
+    },
+    [agentId, query],
+  );
+  // The agent whose unsearched list had a conversation: only then is there something to search.
+  const [searchableAgent, setSearchableAgent] = useState<string | null>(null);
   const listRef = useRef<HTMLUListElement | null>(null);
   const savingRef = useRef(false);
   // What the last refresh merges into, and which agent the shown items belong to.
   const itemsRef = useRef<Conversation[]>([]);
   const nextBeforeRef = useRef<string | null>(null);
   const shownAgentRef = useRef<string | null>(null);
+  const shownQueryRef = useRef("");
   itemsRef.current = items;
   nextBeforeRef.current = nextBefore;
   // The quiet re-reads while a listed turn is unfinished (see RAIL_SETTLE_MS).
@@ -130,7 +149,7 @@ export function ConversationRail({
   useEffect(() => {
     const request = ++requestRef.current;
     // A new refresh (or agent) starts the re-read budget again; a re-read spends one.
-    const source = `${agentId}|${refreshKey}`;
+    const source = `${agentId}|${refreshKey}|${query}`;
     const settling = settleSourceRef.current === source && settleSeenRef.current !== settle;
     settleSeenRef.current = settle;
     if (settleSourceRef.current !== source) {
@@ -140,10 +159,11 @@ export function ConversationRail({
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
     const agentChanged = shownAgentRef.current !== agentId;
     shownAgentRef.current = agentId;
-    if (agentChanged) {
-      setItems([]);
-      setNextBefore(null);
-    }
+    // Another query is another list: nothing of the old one is merged, and its cursor is not used.
+    const queryChanged = shownQueryRef.current !== query;
+    shownQueryRef.current = query;
+    if (agentChanged) setItems([]);
+    if (agentChanged || queryChanged) setNextBefore(null);
     if (!agentId) {
       setLoading(false);
       setError(null);
@@ -154,14 +174,15 @@ export function ConversationRail({
       setLoading(true);
       setError(null);
     }
-    listConversations({ agentId, limit: CONVERSATION_PAGE_SIZE })
+    listConversations({ agentId, limit: CONVERSATION_PAGE_SIZE, ...(query ? { q: query } : {}) })
       .then((page) => {
         if (request !== requestRef.current) return;
+        if (!query && page.items.length > 0) setSearchableAgent(agentId);
         if (page.items.some(turnUnfinished) && settleReadsRef.current < RAIL_SETTLE_READS) {
           settleReadsRef.current += 1;
           settleTimer = setTimeout(() => setSettle((n) => n + 1), RAIL_SETTLE_MS);
         }
-        const previous = agentChanged ? [] : itemsRef.current;
+        const previous = agentChanged || queryChanged ? [] : itemsRef.current;
         if (previous.length <= CONVERSATION_PAGE_SIZE) {
           setItems(page.items);
           setNextBefore(page.next_before);
@@ -174,7 +195,10 @@ export function ConversationRail({
         setNextBefore(nextBeforeRef.current);
       })
       .catch(() => {
-        if (request === requestRef.current && !settling) setError("Failed to load conversations.");
+        if (request !== requestRef.current || settling) return;
+        setError("Failed to load conversations.");
+        // The shown rows belong to another query.
+        if (queryChanged) setItems([]);
       })
       .finally(() => {
         if (request === requestRef.current && !settling) setLoading(false);
@@ -182,13 +206,13 @@ export function ConversationRail({
     return () => {
       if (settleTimer) clearTimeout(settleTimer);
     };
-  }, [agentId, refreshKey, settle]);
+  }, [agentId, query, refreshKey, settle]);
 
   const loadMore = useCallback(() => {
     if (!nextBefore || loadingMore) return;
     const request = requestRef.current;
     setLoadingMore(true);
-    listConversations({ agentId, limit: CONVERSATION_PAGE_SIZE, before: nextBefore })
+    listConversations({ agentId, limit: CONVERSATION_PAGE_SIZE, ...(query ? { q: query } : {}), before: nextBefore })
       .then((page) => {
         if (request !== requestRef.current) return;
         setItems((current) => {
@@ -201,7 +225,7 @@ export function ConversationRail({
         if (request === requestRef.current) setError("Failed to load more conversations.");
       })
       .finally(() => setLoadingMore(false));
-  }, [agentId, loadingMore, nextBefore]);
+  }, [agentId, loadingMore, nextBefore, query]);
 
   const startRename = (conversation: Conversation) => {
     setEditingId(conversation.id);
@@ -297,6 +321,9 @@ export function ConversationRail({
     }
   };
 
+  const focusFirst = useCallback(() => listRef.current?.querySelector<HTMLButtonElement>("button[data-conversation]")?.focus(), []);
+  const showSearch = Boolean(agentId) && searchableAgent === agentId && (query !== "" || loading || items.length > 0);
+
   const moveFocus = (event: React.KeyboardEvent<HTMLButtonElement>) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     const buttons = Array.from(
@@ -322,6 +349,11 @@ export function ConversationRail({
         </Button>
       ) : null}
       <h2 className="mb-1 px-2 text-caption font-semibold uppercase tracking-wide text-muted-foreground">Recent</h2>
+      {showSearch ? (
+        <div className="mb-2 flex min-w-0">
+          <ListSearch key={agentId} placeholder="Search by title" label="Search conversations" initialQuery={query} onQueryChange={onQueryChange} onArrowDown={focusFirst} />
+        </div>
+      ) : null}
 
       {error && (
         <p role="alert" className="mb-2 px-2 text-label text-destructive-text">
@@ -342,8 +374,8 @@ export function ConversationRail({
       ) : !agentId ? (
         <p className="px-2 text-label text-muted-foreground">Choose an agent to see its conversations.</p>
       ) : items.length === 0 && !error ? (
-        <p className="px-2 text-label text-muted-foreground">
-          No conversations yet. Send a message to start one.
+        <p className="px-2 text-label text-muted-foreground" role={query ? "status" : undefined}>
+          {query ? "No conversation matches the search." : "No conversations yet. Send a message to start one."}
         </p>
       ) : (
         <ul ref={listRef} className="relative min-h-0 flex-1 space-y-0.5 overflow-y-auto">

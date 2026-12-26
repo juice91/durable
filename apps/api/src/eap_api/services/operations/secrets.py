@@ -22,7 +22,7 @@ from eap_schemas.secrets import SECRET_NAME_PATTERN
 NOTHING_TO_CHANGE = "nothing_to_change"
 MAX_NAMED_USES = 8
 # A use of these kinds stops the platform deleting the secret (`secret_in_use`).
-BLOCKING_KINDS = frozenset({"mcp_server", "webhook_trigger", "oauth_client"})
+BLOCKING_KINDS = frozenset({"mcp_server", "connection", "webhook_trigger", "oauth_client"})
 
 _KIND_WORDS = {
     "agent": "agent", "workflow": "workflow", "mcp_server": "MCP server", "connection": "connection",
@@ -110,8 +110,8 @@ class SecretDelete:
             warnings.append("not every use could be found, so there may be more than the card lists")
         if any(kind in BLOCKING_KINDS and not archived for kind, _id, archived in every):
             warnings.append(
-                "a managed MCP server, a webhook trigger or an OAuth client uses it: the platform refuses to delete it "
-                f"until they do not ({SECRET_IN_USE})")
+                "a managed MCP server, a connection, a webhook trigger or an OAuth client uses it: the platform refuses to "
+                f"delete it until they do not ({SECRET_IN_USE})")
         return Facts(
             title=f"Delete secret '{name}'",
             target=studio_target("secret", args.name, name),

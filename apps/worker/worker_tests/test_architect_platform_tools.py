@@ -67,7 +67,7 @@ def make_source(engine, tenant, *, config=None, kb_id=None):
     kb_id = kb_id or create_kb(KnowledgeStore(engine), tenant)
     conn = ConnectionStore(engine).create(
         tenant, name=f"c-{uuid.uuid4().hex[:6]}", kind="oauth2_client_credentials", base_url=None, config={},
-        credential_refs={"client_secret": "secret:vendor-secret"},
+        credential_refs={"client_secret": "secret:vendor-secret"}, service="custom"
     )
     source = SourceStore(engine).create(
         tenant, knowledge_base_id=kb_id, connection_id=conn.id, name="Acme parts", kind="product_catalog",

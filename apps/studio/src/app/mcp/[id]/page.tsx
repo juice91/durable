@@ -310,6 +310,13 @@ export default function McpServerDetailPage() {
                 getRowTestId={() => "mcp-tool"}
                 onRowOpen={(tool) => setOpenTool(tool)}
                 getRowLabel={(tool) => tool.name}
+                searchPlaceholder={tools.length > 0 ? "Search by name or description" : undefined}
+                searchLabel="Search tools"
+                filterRow={(tool, query) => {
+                  const q = query.toLowerCase();
+                  return tool.name.toLowerCase().includes(q) || (tool.description ?? "").toLowerCase().includes(q);
+                }}
+                noMatchText="No tool matches the search."
                 selectedRowId={openTool?.name ?? null}
                 loading={busy && !test}
                 columns={[

@@ -7,18 +7,20 @@ import { getEvalRun, isFinishedStatus, listAllResults, type EvalCaseResult, type
 export interface EvalRunState {
   run: EvalRun | null;
   results: EvalCaseResult[] | null;
-  /** Cases in the run's frozen suite snapshot (null until known). */
+  /** Results the run will record: cases times trials (null until known). */
   total: number | null;
   error: string | null;
   reload: () => void;
 }
 
-/** Cases in a run's suite snapshot (`runs.input`, canonical JSON); null when unreadable. */
+/** Results a run's suite snapshot will record (`runs.input`, canonical JSON): its cases times its trials
+ * (`trials` is left out of the text when 1); null when unreadable. */
 export function snapshotCaseCount(input: string | null | undefined): number | null {
   if (!input) return null;
   try {
-    const cases = (JSON.parse(input) as { cases?: unknown }).cases;
-    return Array.isArray(cases) ? cases.length : null;
+    const snapshot = JSON.parse(input) as { cases?: unknown; trials?: unknown };
+    const trials = typeof snapshot.trials === "number" && snapshot.trials >= 1 ? snapshot.trials : 1;
+    return Array.isArray(snapshot.cases) ? snapshot.cases.length * trials : null;
   } catch {
     return null;
   }

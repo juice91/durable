@@ -38,11 +38,12 @@ paths = [
 ]
 
 [[allowlists]]
-description = "Not credentials: document-key strings and an idempotency key in tests (test_kb_sources_store.py, test_side_effects.py)."
+description = "Not credentials: document-key strings and an idempotency key in tests (test_kb_sources_store.py, test_side_effects.py, and test_kb_originals_tool.py: 'doc1.md' keys passed as document_key)."
 targetRules = ["generic-api-key"]
 paths = [
   '''packages/run-store/run_store_tests/test_kb_sources_store\.py''',
   '''packages/agent-runtime/tests/test_side_effects\.py''',
+  '''apps/worker/worker_tests/test_kb_originals_tool\.py''',
 ]
 
 [[allowlists]]
@@ -96,4 +97,4 @@ description = "Not a credential: the Cloudflare Web Analytics beacon token. It i
 targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['''site/scripts/config\.mjs$''']
-regexes = ['''^c921838baf444630a06fccd599b63261$''']
+regexes = ['''^f7fec752f113445c9551a2b543639b40$''']

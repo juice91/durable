@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "eap-run-store"
-version = "0.9.1"
+version = "0.10.2"
 description = "Run persistence package for the Enterprise Agent Platform"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -15,6 +15,8 @@ dependencies = [
     "eap-processors",
     "eap-secrets",
     "eap-connected-accounts",
+    # Which auth modes a step can use, for the publish warnings.
+    "eap-connections",
     "sqlalchemy>=2.0",
     "psycopg[binary]>=3",
     "pgvector>=0.4",
@@ -26,6 +28,7 @@ eap-pricing = { workspace = true }
 eap-processors = { workspace = true }
 eap-secrets = { workspace = true }
 eap-connected-accounts = { workspace = true }
+eap-connections = { workspace = true }
 
 [tool.hatch.metadata]
 allow-direct-references = true
