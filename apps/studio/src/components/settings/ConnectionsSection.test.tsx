@@ -2,271 +2,189 @@ import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const nav = vi.hoisted(() => ({ search: "" }));
+vi.mock("next/navigation", () => ({ useSearchParams: () => new URLSearchParams(nav.search) }));
 const mocks = vi.hoisted(() => ({
-  listAdapters: vi.fn(),
   listConnections: vi.fn(),
-  createConnection: vi.fn(),
+  listServices: vi.fn(),
   updateConnection: vi.fn(),
   deleteConnection: vi.fn(),
   checkConnection: vi.fn(),
-  sourcesUsingConnection: vi.fn(),
   listSecrets: vi.fn(),
-  putSecret: vi.fn(),
+  listAdapters: vi.fn(),
+  sourceKnowledgeBases: vi.fn(),
 }));
-vi.mock("@/lib/kbSources", async (importOriginal) => ({
+vi.mock("@/lib/connections", async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  listAdapters: mocks.listAdapters,
   listConnections: mocks.listConnections,
-  createConnection: mocks.createConnection,
+  listServices: mocks.listServices,
   updateConnection: mocks.updateConnection,
   deleteConnection: mocks.deleteConnection,
   checkConnection: mocks.checkConnection,
-  sourcesUsingConnection: mocks.sourcesUsingConnection,
 }));
-vi.mock("@/lib/secrets", async (importOriginal) => ({ ...(await importOriginal<object>()), listSecrets: mocks.listSecrets, putSecret: mocks.putSecret }));
+vi.mock("@/lib/secrets", async (importOriginal) => ({ ...(await importOriginal<object>()), listSecrets: mocks.listSecrets }));
+vi.mock("@/lib/kbSources", async (importOriginal) => ({ ...(await importOriginal<object>()), listAdapters: mocks.listAdapters, sourceKnowledgeBases: mocks.sourceKnowledgeBases }));
 
-import { ConnectionsSection } from "./ConnectionsSection";
-import { KbSourceError } from "@/lib/kbSources";
+import { ConnectionError, type Connection, type ServiceInfo } from "@/lib/connections";
 import { AXE_TIMEOUT_MS, expectNoAxeViolations } from "@/test/a11y";
-import { findSelectOption, getSelectOption } from "@/test/select";
+import { chooseRowAction } from "@/test/rowMenu";
+import { ConnectionsSection } from "./ConnectionsSection";
 
-const ADAPTERS = [
-  { kind: "product_catalog", provider: "acme", distribution: "eap-kb-sources-acme", display_name: "Acme Parts", connection_kind: "oauth2_client_credentials", base_url: "https://api.acme.test", token_url: "https://auth.acme.test/token", config_schema: null },
-  { kind: "repository_docs", provider: "github", distribution: "eap-kb-sources", display_name: "GitHub", connection_kind: "api_token", base_url: "https://api.github.com", token_url: null, config_schema: null },
-];
-const FAKE = "fake-client-secret-value-0001";
 const T = "2026-11-18T10:00:00Z";
-const CONNECTION = {
-  id: "c1",
-  name: "ti-prod",
-  kind: "oauth2_client_credentials",
-  base_url: "https://api.acme.test",
-  config: { provider: "acme", token_url: "https://auth.acme.test/token" },
-  credential_refs: { client_id: "secret:conn-id", client_secret: "secret:conn-secret" },
-  enabled: true,
-  last_checked_at: T,
-  last_status: "ok",
-  last_error_code: null,
-  created_at: T,
-  updated_at: T,
-};
+const SERVICES: ServiceInfo[] = [
+  { id: "github", title: "GitHub", kind: "api_token", base_url: "https://api.github.com", own_base_url: true, fields: [{ key: "token", title: "Access token", required: false, help: null }], settings: [], usable_in_steps: true },
+  { id: "custom", title: "Custom service", kind: null, base_url: null, own_base_url: true, fields: [], settings: [], usable_in_steps: true },
+];
+const row = (over: Partial<Connection>): Connection => ({
+  id: "c1", name: "crm", kind: "api_token", service: "custom", base_url: "https://api.hubapi.com", config: { provider: "custom" },
+  credential_refs: { token: "secret:crm-token" }, enabled: true, last_used_at: T, last_checked_at: T, last_status: "ok", last_error_code: null,
+  created_at: T, updated_at: T, used_by: [], unused: true, ...over,
+});
+const CRM = row({ used_by: [{ kind: "workflow", id: "w1", name: "Sync CRM" }, { kind: "agent", id: "a1", name: "Support bot" }, { kind: "knowledge_source", id: "s1", name: "Parts" }], unused: false });
+const DOCS = row({ id: "c2", name: "github-docs", service: "github", base_url: "https://api.github.com", used_by: [], unused: false, last_used_at: null });
+const OLD = row({ id: "c3", name: "old-crm", used_by: [], unused: true, last_used_at: null });
 
 beforeEach(() => {
-  mocks.listAdapters.mockReset().mockResolvedValue(ADAPTERS);
-  mocks.listConnections.mockReset().mockResolvedValue([CONNECTION]);
-  mocks.createConnection.mockReset().mockResolvedValue({ ...CONNECTION, id: "c2", name: "ti-new" });
-  mocks.updateConnection.mockReset().mockResolvedValue({ ...CONNECTION, enabled: false });
+  nav.search = "";
+  mocks.listConnections.mockReset().mockResolvedValue([CRM, DOCS, OLD]);
+  mocks.listServices.mockReset().mockResolvedValue(SERVICES);
+  mocks.updateConnection.mockReset().mockResolvedValue(CRM);
   mocks.deleteConnection.mockReset().mockResolvedValue(undefined);
-  mocks.checkConnection.mockReset().mockResolvedValue({ ok: true, checked_at: T, error_code: null });
-  mocks.sourcesUsingConnection.mockReset().mockResolvedValue([]);
-  mocks.listSecrets.mockReset().mockResolvedValue([
-    { name: "conn-id", created_at: T, updated_at: T },
-    { name: "conn-secret", created_at: T, updated_at: T },
-  ]);
-  mocks.putSecret.mockReset().mockResolvedValue({ restarted: [] });
+  mocks.checkConnection.mockReset().mockResolvedValue({ ok: true, status: 200, checked_at: T, error_code: null });
+  mocks.listSecrets.mockReset().mockResolvedValue([]);
+  mocks.listAdapters.mockReset().mockResolvedValue([]);
+  mocks.sourceKnowledgeBases.mockReset().mockResolvedValue({ s1: "kb1" });
 });
 afterEach(() => cleanup());
 
-async function openAdd() {
-  render(<ConnectionsSection />);
-  await screen.findByText("ti-prod");
-  fireEvent.click(screen.getByRole("button", { name: "Add connection" }));
-  return await screen.findByRole("dialog");
+async function rowOf(name: string): Promise<HTMLElement> {
+  return (await screen.findByText(name, { selector: "[data-connection-name]" })).closest("tr") as HTMLElement;
 }
+const shown = () => [...document.querySelectorAll("[data-connection]")].map((item) => item.getAttribute("data-connection"));
 
-describe("ConnectionsSection", () => {
-  it("offers a plug-in provider when the server lists it", async () => {
-    mocks.listAdapters.mockResolvedValue([...ADAPTERS, { kind: "product_catalog", provider: "zeta", distribution: "eap-kb-sources-zeta", display_name: "Zeta Catalogue", connection_kind: "oauth2_client_credentials", base_url: "https://zeta.test", token_url: null, config_schema: null }]);
+describe("the connections list", () => {
+  it("shows service, status, users and last use", async () => {
     render(<ConnectionsSection />);
-    await screen.findByText("ti-prod");
-    fireEvent.click(screen.getByRole("button", { name: "Add connection" }));
-    const sheet = await screen.findByRole("dialog");
-    expect(getSelectOption("Zeta Catalogue", sheet)).toBeTruthy();
-  });
-
-  it("lists name, provider, status chip and when it was checked, in a labelled region", async () => {
-    render(<ConnectionsSection />);
-    const row = (await screen.findByText("ti-prod")).closest("li") as HTMLElement;
     expect(screen.getByRole("region", { name: "Connections" })).toBeInTheDocument();
-    expect(within(row).getByText("Acme Parts")).toBeInTheDocument();
-    expect(within(row).getByText("Ok")).toBeInTheDocument();
-    expect(row.textContent).toMatch(/Checked/);
+    const crm = await rowOf("crm");
+    for (const header of ["Name", "Service", "Status", "Used by", "Last used"]) {
+      expect(screen.getByRole("columnheader", { name: new RegExp(header) })).toBeInTheDocument();
+    }
+    expect(within(crm).getByText("Custom service")).toBeInTheDocument();
+    expect(within(crm).getByText("api.hubapi.com")).toBeInTheDocument();
+    expect(within(crm).getByText("OK")).toBeInTheDocument();
+    expect(within(crm).getByRole("link", { name: "Sync CRM" })).toHaveAttribute("href", "/workflows/w1");
+    expect(within(crm).getByRole("link", { name: "Support bot" })).toHaveAttribute("href", "/agents/a1/access");
+    await waitFor(() => expect(within(crm).getByRole("link", { name: "Parts" })).toHaveAttribute("href", "/knowledge/kb1?tab=sources"));
+    expect(within(await rowOf("old-crm")).getAllByText("Unused").length).toBeGreaterThan(0);
+    expect(within(await rowOf("old-crm")).getByText("Never")).toBeInTheDocument();
   });
 
-  it("shows a never-checked connection and an empty state", async () => {
-    mocks.listConnections.mockResolvedValue([{ ...CONNECTION, last_status: null, last_checked_at: null }]);
+  it("says under the name, for a narrow screen that hides the column, whether it is used", async () => {
     render(<ConnectionsSection />);
-    expect(await screen.findByText("Not checked")).toBeInTheDocument();
-    cleanup();
+    const under = async (name: string) => within(await rowOf(name)).getByTestId("connection-use-narrow");
+    expect(await under("crm")).toHaveTextContent("3 users");
+    expect(await under("crm")).toHaveClass("sm:hidden");
+    expect(await under("old-crm")).toHaveTextContent("Unused");
+    expect(await under("github-docs")).toHaveTextContent("In use");
+    expect(within(await rowOf("crm")).getByRole("link", { name: "Sync CRM" }).closest("td")).toHaveClass("hidden", "sm:table-cell");
+  });
+
+  it("does not call a connection unused when its users are hidden from the viewer", async () => {
+    render(<ConnectionsSection />);
+    const docs = await rowOf("github-docs");
+    expect(within(docs).queryByText("Unused")).toBeNull();
+    expect(within(docs).getByText("Used by resources you cannot see")).toBeInTheDocument();
+  });
+
+  it("asks for the usages", async () => {
+    render(<ConnectionsSection />);
+    await rowOf("crm");
+    expect(mocks.listConnections).toHaveBeenCalledWith({ usages: true });
+  });
+
+  it("searches by name or service", async () => {
+    render(<ConnectionsSection />);
+    await rowOf("crm");
+    const search = screen.getByRole("searchbox", { name: "Search connections" });
+    for (const [query, expected] of [["OLD", ["c3"]], ["github", ["c2"]], ["custom", ["c1", "c3"]]] as const) {
+      fireEvent.change(search, { target: { value: query } });
+      await waitFor(() => expect(shown()).toEqual(expected));
+    }
+  });
+
+  it("starts searched for the connection a link names", async () => {
+    nav.search = "connection=old-crm";
+    render(<ConnectionsSection />);
+    await rowOf("old-crm");
+    expect(screen.getByRole("searchbox", { name: "Search connections" })).toHaveValue("old-crm");
+    expect(shown()).toEqual(["c3"]);
+  });
+
+  it("words the stored error code", async () => {
+    mocks.listConnections.mockResolvedValue([row({ last_status: "error", last_error_code: "connection_test_failed" })]);
+    render(<ConnectionsSection />);
+    const crm = await rowOf("crm");
+    expect(within(crm).getByText("Error")).toBeInTheDocument();
+    expect(crm).toHaveTextContent("The service answered with an error.");
+  });
+
+  it("shows a check's answer with the HTTP status", async () => {
+    render(<ConnectionsSection />);
+    await rowOf("crm");
+    await chooseRowAction("crm", "Check crm");
+    expect(await screen.findByTestId("connection-check")).toHaveTextContent("Connection OK (HTTP 200).");
+  });
+
+  it("disables and enables", async () => {
+    render(<ConnectionsSection />);
+    await rowOf("crm");
+    await chooseRowAction("crm", "Disable crm");
+    await waitFor(() => expect(mocks.updateConnection).toHaveBeenCalledWith("c1", { enabled: false }));
+  });
+
+  it("names and links what uses the connection when a delete is refused", async () => {
+    mocks.deleteConnection.mockRejectedValue(new ConnectionError(409, "connection_in_use", "The connection is in use.", [{ kind: "workflow", id: "w1", name: "Sync CRM" }]));
+    render(<ConnectionsSection />);
+    await rowOf("crm");
+    await chooseRowAction("crm", "Delete crm");
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent("Change or remove these first.");
+    expect(within(alert).getByRole("link", { name: "Sync CRM" })).toHaveAttribute("href", "/workflows/w1");
+  });
+
+  it("deletes after a confirm", async () => {
+    render(<ConnectionsSection />);
+    await rowOf("old-crm");
+    await chooseRowAction("old-crm", "Delete old-crm");
+    const dialog = await screen.findByRole("dialog");
+    expect(mocks.deleteConnection).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(mocks.deleteConnection).toHaveBeenCalledWith("c3"));
+  });
+
+  it("opens the form to add and to edit", async () => {
+    render(<ConnectionsSection />);
+    await rowOf("crm");
+    fireEvent.click(screen.getByRole("button", { name: "Add connection" }));
+    expect(await screen.findByRole("dialog")).toHaveAccessibleName("Add connection");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await chooseRowAction("crm", "Edit crm");
+    expect(await screen.findByRole("dialog")).toHaveAccessibleName("Edit crm");
+  });
+
+  it("says when there is none", async () => {
     mocks.listConnections.mockResolvedValue([]);
     render(<ConnectionsSection />);
     expect(await screen.findByText(/No connections yet/)).toBeInTheDocument();
   });
 
-  it("shows the stored error code text on a failed connection", async () => {
-    mocks.listConnections.mockResolvedValue([{ ...CONNECTION, last_status: "error", last_error_code: "connection_auth_failed" }]);
+  it("has no axe violations", async () => {
     render(<ConnectionsSection />);
-    expect(await screen.findByText("Error")).toBeInTheDocument();
-    expect(screen.getByText(/The provider rejected the credentials\./)).toBeInTheDocument();
-  });
-
-  it("adds a connection with secret references chosen from the stored names", async () => {
-    const sheet = await openAdd();
-    expect(within(sheet).getByLabelText("Base URL")).toHaveValue("https://api.acme.test");
-    expect(within(sheet).getByLabelText("Token URL")).toHaveValue("https://auth.acme.test/token");
-    fireEvent.change(within(sheet).getByLabelText("Name"), { target: { value: "ti-new" } });
-    await findSelectOption("conn-id");
-    fireEvent.change(within(sheet).getByLabelText("Client ID"), { target: { value: "conn-id" } });
-    fireEvent.change(within(sheet).getByLabelText("Client secret"), { target: { value: "conn-secret" } });
-    fireEvent.click(within(sheet).getByRole("button", { name: "Add connection" }));
-    await waitFor(() => expect(mocks.createConnection).toHaveBeenCalled());
-    expect(mocks.createConnection.mock.calls[0][0]).toEqual({
-      name: "ti-new",
-      kind: "oauth2_client_credentials",
-      base_url: "https://api.acme.test",
-      config: { provider: "acme", token_url: "https://auth.acme.test/token" },
-      credential_refs: { client_id: "secret:conn-id", client_secret: "secret:conn-secret" },
-      enabled: true,
-    });
-    await waitFor(() => expect(mocks.listConnections).toHaveBeenCalledTimes(2));
-  });
-
-  it("adds an API-token connection: one optional Token picker, no OAuth fields, no value", async () => {
-    const sheet = await openAdd();
-    fireEvent.change(within(sheet).getByLabelText("Provider"), { target: { value: "github" } });
-    expect(within(sheet).getByLabelText("Base URL")).toHaveValue("https://api.github.com");
-    expect(within(sheet).queryByLabelText("Token URL")).toBeNull();
-    expect(within(sheet).queryByLabelText("Client ID")).toBeNull();
-    expect(within(sheet).queryByLabelText("Client secret")).toBeNull();
-    expect(within(sheet).getAllByRole("combobox").map((el) => el.id).length).toBe(2); // provider + Token
-    fireEvent.change(within(sheet).getByLabelText("Name"), { target: { value: "repos" } });
-    // the token is optional: a public repository needs none
-    expect(within(sheet).getByRole("button", { name: "Add connection" })).toBeEnabled();
-    await findSelectOption("conn-id");
-    fireEvent.change(within(sheet).getByLabelText("Token"), { target: { value: "conn-secret" } });
-    fireEvent.click(within(sheet).getByRole("button", { name: "Add connection" }));
-    await waitFor(() => expect(mocks.createConnection).toHaveBeenCalled());
-    expect(mocks.createConnection.mock.calls[0][0]).toEqual({
-      name: "repos", kind: "api_token", base_url: "https://api.github.com", config: { provider: "github" },
-      credential_refs: { token: "secret:conn-secret" }, enabled: true,
-    });
-  });
-
-  it("adds an API-token connection without a token as an empty reference map", async () => {
-    const sheet = await openAdd();
-    fireEvent.change(within(sheet).getByLabelText("Provider"), { target: { value: "github" } });
-    fireEvent.change(within(sheet).getByLabelText("Name"), { target: { value: "public" } });
-    fireEvent.click(within(sheet).getByRole("button", { name: "Add connection" }));
-    await waitFor(() => expect(mocks.createConnection).toHaveBeenCalled());
-    expect(mocks.createConnection.mock.calls[0][0].credential_refs).toEqual({});
-  });
-
-  it("edits an API-token connection with its token preselected and the provider fixed", async () => {
-    mocks.listConnections.mockResolvedValue([{ ...CONNECTION, id: "c9", name: "repos", kind: "api_token", base_url: "https://api.github.com", config: { provider: "github" }, credential_refs: { token: "secret:conn-secret" } }]);
-    render(<ConnectionsSection />);
-    await screen.findByText("repos");
-    expect(screen.getByText("GitHub")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Edit repos" }));
-    const sheet = await screen.findByRole("dialog");
-    expect(within(sheet).getByLabelText("Provider")).toBeDisabled();
-    await waitFor(() => expect(within(sheet).getByLabelText("Token")).toHaveValue("conn-secret"));
-    fireEvent.change(within(sheet).getByLabelText("Token"), { target: { value: "" } });
-    fireEvent.click(within(sheet).getByRole("button", { name: "Save changes" }));
-    await waitFor(() => expect(mocks.updateConnection).toHaveBeenCalled());
-    expect(mocks.updateConnection.mock.calls[0][1]).toMatchObject({ credential_refs: {}, config: { provider: "github" } });
-  });
-
-  it("keeps Add disabled until the name and both credentials are chosen", async () => {
-    const sheet = await openAdd();
-    expect(within(sheet).getByRole("button", { name: "Add connection" })).toBeDisabled();
-  });
-
-  it("creates a secret inline with a masked input, selects it and never shows the value", async () => {
-    const sheet = await openAdd();
-    fireEvent.change(within(sheet).getByLabelText("Client ID"), { target: { value: "__new__" } });
-    const name = within(sheet).getByLabelText("New secret name");
-    const value = within(sheet).getByLabelText("New secret value");
-    expect(value).toHaveAttribute("type", "password");
-    expect(value).toHaveAttribute("autocomplete", "off");
-    fireEvent.change(name, { target: { value: "conn-client-id" } });
-    fireEvent.change(value, { target: { value: FAKE } });
-    fireEvent.click(within(sheet).getByRole("button", { name: "Save secret" }));
-    await waitFor(() => expect(mocks.putSecret).toHaveBeenCalledWith("conn-client-id", FAKE));
-    await waitFor(() => expect(within(sheet).getByLabelText("Client ID")).toHaveValue("conn-client-id"));
-    expect(within(sheet).queryByLabelText("New secret value")).toBeNull();
-    expect(document.body.textContent).not.toContain(FAKE);
-  });
-
-  it("shows an inline secret error without echoing the typed value", async () => {
-    mocks.putSecret.mockRejectedValue(new Error("Secret names use lowercase letters, digits and dashes, starting with a letter."));
-    const sheet = await openAdd();
-    fireEvent.change(within(sheet).getByLabelText("Client ID"), { target: { value: "__new__" } });
-    fireEvent.change(within(sheet).getByLabelText("New secret name"), { target: { value: "Bad" } });
-    fireEvent.change(within(sheet).getByLabelText("New secret value"), { target: { value: FAKE } });
-    fireEvent.click(within(sheet).getByRole("button", { name: "Save secret" }));
-    expect(await within(sheet).findByText(/lowercase letters/)).toBeInTheDocument();
-    expect(document.body.textContent).not.toContain(FAKE);
-  });
-
-  it("edits a connection with its references preselected, and patches", async () => {
-    render(<ConnectionsSection />);
-    await screen.findByText("ti-prod");
-    fireEvent.click(screen.getByRole("button", { name: "Edit ti-prod" }));
-    const sheet = await screen.findByRole("dialog");
-    await waitFor(() => expect(within(sheet).getByLabelText("Client ID")).toHaveValue("conn-id"));
-    expect(within(sheet).getByLabelText("Client secret")).toHaveValue("conn-secret");
-    fireEvent.change(within(sheet).getByLabelText("Name"), { target: { value: "conn-renamed" } });
-    fireEvent.click(within(sheet).getByRole("button", { name: "Save changes" }));
-    await waitFor(() => expect(mocks.updateConnection).toHaveBeenCalled());
-    const [id, body] = mocks.updateConnection.mock.calls[0];
-    expect(id).toBe("c1");
-    expect(body).toMatchObject({ name: "conn-renamed", credential_refs: { client_id: "secret:conn-id", client_secret: "secret:conn-secret" } });
-  });
-
-  it("checks a connection and shows ok or the stable code text", async () => {
-    render(<ConnectionsSection />);
-    await screen.findByText("ti-prod");
-    fireEvent.click(screen.getByRole("button", { name: "Check ti-prod" }));
-    await waitFor(() => expect(mocks.checkConnection).toHaveBeenCalledWith("c1"));
-    expect(await screen.findByTestId("connection-check")).toHaveTextContent("Connection ok");
-    mocks.checkConnection.mockResolvedValue({ ok: false, checked_at: T, error_code: "secret_missing" });
-    fireEvent.click(screen.getByRole("button", { name: "Check ti-prod" }));
-    await waitFor(() => expect(screen.getByTestId("connection-check")).toHaveTextContent("A stored secret the connection refers to is missing."));
-  });
-
-  it("disables and re-enables a connection", async () => {
-    render(<ConnectionsSection />);
-    await screen.findByText("ti-prod");
-    fireEvent.click(screen.getByRole("button", { name: "Disable ti-prod" }));
-    await waitFor(() => expect(mocks.updateConnection).toHaveBeenCalledWith("c1", { enabled: false }));
-  });
-
-  it("deletes after a confirm", async () => {
-    render(<ConnectionsSection />);
-    await screen.findByText("ti-prod");
-    fireEvent.click(screen.getByRole("button", { name: "Delete ti-prod" }));
-    const dialog = await screen.findByRole("dialog");
-    expect(mocks.deleteConnection).not.toHaveBeenCalled();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
-    await waitFor(() => expect(mocks.deleteConnection).toHaveBeenCalledWith("c1"));
-  });
-
-  it("names the sources when the delete is refused as in use", async () => {
-    mocks.deleteConnection.mockRejectedValue(new KbSourceError(409, "connection_in_use", "A source still uses this connection."));
-    mocks.sourcesUsingConnection.mockResolvedValue([{ id: "s1", name: "Acme parts", knowledgeBaseId: "kb1", knowledgeBaseName: "Parts" }]);
-    render(<ConnectionsSection />);
-    await screen.findByText("ti-prod");
-    fireEvent.click(screen.getByRole("button", { name: "Delete ti-prod" }));
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
-    const alert = await within(dialog).findByRole("alert");
-    await waitFor(() => expect(alert).toHaveTextContent("Acme parts"));
-    expect(alert).toHaveTextContent("Parts");
-  });
-
-  it("has no axe violations, with the add sheet open too", async () => {
-    const sheet = await openAdd();
-    await findSelectOption("conn-id");
+    await rowOf("crm");
     await expectNoAxeViolations(document.body);
   }, AXE_TIMEOUT_MS);
 });

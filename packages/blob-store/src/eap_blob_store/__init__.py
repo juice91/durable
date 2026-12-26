@@ -1,6 +1,6 @@
-"""Object storage for chat attachment bytes (attachments r2, D0).
+"""Object storage for chat attachment bytes (attachments r2, D0), knowledge base images and moved document originals.
 
-`BlobStore` is the one interface the API and worker use; the bytes never touch Postgres. Backends,
+`BlobStore` is the one interface the API and worker use. Backends,
 chosen by `EAP_BLOB_BACKEND`:
 
 - `fs` (default): `FsBlobStore`, a directory (`EAP_BLOB_DIR`, default `./.blobs`). Dev and tests.
@@ -8,8 +8,8 @@ chosen by `EAP_BLOB_BACKEND`:
   `EAP_BLOB_S3_ENDPOINT`, `EAP_BLOB_S3_BUCKET`, `EAP_BLOB_S3_REGION` (default `us-east-1`),
   `EAP_BLOB_S3_ACCESS_KEY`, `EAP_BLOB_S3_SECRET_KEY`.
 
-Keys are `attachments/{tenant_id}/{attachment_id}` (`attachment_key`); the tenant id in the key is
-informational, authorisation stays in the API.
+Attachment keys are `attachments/{tenant_id}/{attachment_id}` (`attachment_key`), knowledge base keys are
+`eap_schemas.knowledge`'s; the tenant id in a key is informational, authorisation stays in the API.
 """
 
 from __future__ import annotations

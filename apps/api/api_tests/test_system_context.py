@@ -213,6 +213,33 @@ def test_the_tenant_layer_is_filtered_through_the_policy_engine_once_per_kind():
     assert all(action == "read" and principal_kind == "run" for principal_kind, action, _ in authz.calls)
 
 
+def test_the_operational_layer_reports_the_design_kb_commit_and_sync_time_or_none():
+    synced = {"id": "k9", "commit": "c" * 40, "synced_at": "2026-12-15T04:00:00Z", "last_sync_failed": False}
+    layers = asyncio.run(SystemContextService(registry(), reads(design_kb=lambda t: synced), None).build(VIEWER))
+    assert layers.policies.design_kb.commit == "c" * 40 and layers.policies.design_kb.synced_at == "2026-12-15T04:00:00Z"
+    assert layers.model_dump(mode="json")["policies"]["design_kb"] == {"commit": "c" * 40, "synced_at": "2026-12-15T04:00:00Z"}
+    block = render_block("p", "v", layers).text
+    assert f"design knowledge base: commit {'c' * 12}, synced 2026-12-15T04:00:00Z" in block and "c" * 13 not in block
+    nothing = asyncio.run(SystemContextService(registry(), reads(design_kb=lambda t: None), None).build(VIEWER))
+    assert nothing.policies.design_kb is None and "design knowledge base: none" in render_block("p", "v", nothing).text
+    broken = asyncio.run(SystemContextService(registry(), reads(design_kb=lambda t: 1 / 0), None).build(VIEWER))
+    assert broken.policies.design_kb is None and "operational" not in broken.degraded  # the layer still builds
+
+
+def test_the_design_kb_is_read_for_the_requesting_tenant_only(world):  # noqa: F811
+    from eap_run_store import KnowledgeStore
+    from eap_schemas.architect import DESIGN_KB_NAME
+
+    tenant, h = world.tenant_of("alice")
+    other, ho = world.tenant_of("mallory")
+    KnowledgeStore(world.app.state.database_engine).create_knowledge_base(
+        other, name=DESIGN_KB_NAME, embedding_model="test:hash", dimensions=1536
+    )
+    assert tenant_context(world, world.make_key(h))["policies"]["design_kb"] is None
+    assert tenant_context(world, world.make_key(ho))["policies"]["design_kb"] == {"commit": None, "synced_at": None}
+    world.sql("DELETE FROM knowledge_bases WHERE tenant_id = :t", t=other)
+
+
 def test_the_snapshot_copy_is_stored_content_addressed_without_text():
     stored: dict[str, Any] = {}
     layers = asyncio.run(SystemContextService(registry(), reads(), None, lambda h, body: stored.setdefault(h, body)).build(VIEWER))
@@ -233,6 +260,33 @@ def record_events(world, tenant: str, run_id: str, snapshot_hash: str) -> None: 
     log.append(tenant, uuid.UUID(run_id), "tool:c1:call", "tool_call",
                {"tool_call_id": "c1", "tool_name": "architect__list_capabilities", "args": {"query": SECRET_VALUE}})
     log.append(tenant, uuid.UUID(run_id), "tool:c1:result", "tool_result", {"tool_call_id": "c1", "status": "ok", "content": "x"})
+
+
+def test_provenance_records_the_paths_and_commit_the_design_search_returned(world, secrets_key, events_cleanup):  # noqa: F811
+    tenant, h = world.tenant_of()
+    run_id = seed_architect(world, tenant)
+    bearer = token(secrets_key, tenant, run_id)
+    built = world.call(bearer, "system.context")
+    record_events(world, tenant, run_id, built.data["snapshot_hash"])
+    log = EventLog(world.app.state.database_engine)
+    commit = "d" * 40
+    result = {"untrusted": True, "design_kb": {"commit": commit}, "hits": [
+        {"path": "docs/a.md", "commit": commit, "excerpt": "> secret-looking text is never copied"},
+        {"path": "apps/api/src/x.py", "commit": commit}, {"path": "docs/a.md", "commit": commit},
+    ]}
+    log.append(tenant, uuid.UUID(run_id), "tool:s1:call", "tool_call",
+               {"tool_call_id": "s1", "tool_name": "architect__search_design_knowledge", "args": {"query": "q"}})
+    log.append(tenant, uuid.UUID(run_id), "tool:s1:result", "tool_result",
+               {"tool_call_id": "s1", "tool_name": "architect__search_design_knowledge", "status": "ok", "content": result})
+    log.append(tenant, uuid.UUID(run_id), "tool:s2:result", "tool_result",
+               {"tool_call_id": "s2", "tool_name": "architect__search_design_knowledge", "status": "error",
+                "content": {"hits": [{"path": "never.md", "commit": commit}]}})
+    agent_id = make_agent(world, h, "Reporter")
+    draft = world.call(bearer, "provenance.record", {"kind": "agent", "definition_id": agent_id})
+    assert not draft.is_error, draft.data
+    assert draft.data["kb_docs"] == [{"path": "docs/a.md", "commit": commit}, {"path": "apps/api/src/x.py", "commit": commit}]
+    assert "secret-looking" not in json.dumps(draft.data)
+    assert [c["name"] for c in draft.data["tool_calls"]][-1] == "architect__search_design_knowledge"
 
 
 def test_provenance_rows_for_a_draft_and_a_publish_card_and_the_changed_notice(world, secrets_key, events_cleanup, monkeypatch):  # noqa: F811

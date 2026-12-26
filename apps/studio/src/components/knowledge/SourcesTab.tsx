@@ -3,9 +3,14 @@
 import { useKnowledgePermissions } from "./useKnowledgePermissions";
 import { useCan } from "@/lib/permissions";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Plus } from "lucide-react";
 import Link from "next/link";
 import { Badge } from "@/components/ui/Badge";
+import { statusLabel } from "@/lib/format";
+import { DateTime } from "@/components/shared/DateTime";
 import { Button } from "@/components/ui/Button";
+import { ICON_STROKE_WIDTH } from "@/lib/icons";
+import { DataList, type DataListColumn } from "@/components/shared/DataList";
 import { Sheet, SheetBody, SheetContent, SheetFooter, SheetHeader } from "@/components/ui/Sheet";
 import { toast } from "@/components/ui/Toaster";
 import {
@@ -18,7 +23,6 @@ import {
   createSource,
   findSyncWorkflow,
   getSync,
-  listConnections,
   listSources,
   listSyncs,
   parseLines,
@@ -32,14 +36,13 @@ import {
   startSourceSync,
   updateSource,
   type AdapterInfo,
-  type Connection,
   type Source,
   type SyncDetail,
   type SyncMode,
   type SyncRow,
 } from "@/lib/kbSources";
+import { listConnections, type Connection } from "@/lib/connections";
 import { routes } from "@/lib/routes";
-import { formatWhen } from "./knowledgeUi";
 import { ConflictNotice } from "@/components/shared/ConflictNotice";
 import { useConflict } from "@/lib/useConflict";
 import { Select } from "@/components/ui/Select";
@@ -53,6 +56,9 @@ const MAP_PLACEHOLDER = "docs/api_guide/device/am263x/**: {sdk_family: mcu-plus-
 function errorText(reason: unknown, fallback: string): string {
   return reason instanceof Error && reason.message ? reason.message : fallback;
 }
+
+/** The service the connection was set up for (rows from before services name it in their config). */
+const providerOf = (connection: Connection): string => connection.service ?? String(connection.config.provider ?? "");
 
 function AddSourceSheet({ kbId, onClose, onAdded }: { kbId: string; onClose: () => void; onAdded: () => void }) {
   const [connections, setConnections] = useState<Connection[]>([]);
@@ -73,15 +79,17 @@ function AddSourceSheet({ kbId, onClose, onAdded }: { kbId: string; onClose: () 
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    listAdapters().then(setAdapters, () => undefined);
+    listAdapters().then(setAdapters, (reason: unknown) => setError(errorText(reason, "Could not load the source providers")));
     listConnections().then(
       (items) => setConnections(items.filter((item) => item.enabled)),
       (reason: unknown) => setError(errorText(reason, "Could not load connections")),
     );
   }, []);
 
-  const connection = connections.find((item) => item.id === connectionId);
-  const sourceKind = providerInfo(adapters, String(connection?.config.provider ?? ""))?.kind ?? SOURCE_KIND;
+  // A source can be made only on a connection of its own provider (the API refuses any other).
+  const offered = connections.filter((item) => providerInfo(adapters, providerOf(item)));
+  const connection = offered.find((item) => item.id === connectionId);
+  const sourceKind = providerInfo(adapters, connection ? providerOf(connection) : "")?.kind ?? SOURCE_KIND;
   const repoSource = sourceKind === REPOSITORY_SOURCE_KIND;
   const size = Number(pageSize);
   const sizeOk = Number.isInteger(size) && size >= 1 && size <= 1000;
@@ -108,7 +116,7 @@ function AddSourceSheet({ kbId, onClose, onAdded }: { kbId: string; onClose: () 
         connection_id: connection.id,
         name: name.trim(),
         kind: sourceKind,
-        provider: String(connection.config.provider ?? ""),
+        provider: providerOf(connection),
         config: repoSource
           ? repositoryConfig({ repository, ref, include, exclude, map: mapText, deleteMissing })
           : { page_size: size, include_extended: extended, include_inactive: inactive, document_policy: { types: datasheets ? ["datasheet"] : [] } },
@@ -134,11 +142,11 @@ function AddSourceSheet({ kbId, onClose, onAdded }: { kbId: string; onClose: () 
               <label htmlFor="source-connection" className="block text-sm font-medium text-foreground">Connection</label>
               <Select id="source-connection" value={connectionId} onValueChange={(v) => setConnectionId(v)} className={inputClass}>
                 <option value="">Choose a connection…</option>
-                {connections.map((item) => (
+                {offered.map((item) => (
                   <option key={item.id} value={item.id}>{item.name}</option>
                 ))}
               </Select>
-              {connections.length === 0 ? <p className="text-caption text-muted-foreground">Add a connection in Settings first.</p> : null}
+              {offered.length === 0 ? <p className="text-caption text-muted-foreground">Add a connection to a source provider in Settings first.</p> : null}
             </div>
             <div className="space-y-1">
               <label htmlFor="source-name" className="block text-sm font-medium text-foreground">Name</label>
@@ -313,9 +321,9 @@ function SyncList({ kbId, sourceId, workflowId, refreshKey }: { kbId: string; so
         return (
           <li key={sync.run_id} data-sync={sync.run_id} className="flex min-w-0 flex-col gap-1 px-3 py-2">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <Badge variant={sync.status === "completed" ? "success" : sync.status === "failed" || sync.status === "needs_attention" ? "destructive" : "info"}>{sync.status}</Badge>
+              <Badge variant={sync.status === "completed" ? "success" : sync.status === "failed" || sync.status === "needs_attention" ? "destructive" : "info"}>{statusLabel(sync.status)}</Badge>
               <span className="text-label text-foreground">{sync.mode}</span>
-              <span className="text-caption text-muted-foreground">{formatWhen(sync.started_at)}</span>
+              <span className="text-caption text-muted-foreground"><DateTime iso={sync.started_at} empty="—" /></span>
               <Link href={href} className="ml-auto text-label font-medium text-foreground underline underline-offset-4 hover:no-underline" aria-label={`Run ${sync.run_id.slice(0, 8)}`}>
                 Run
               </Link>
@@ -419,11 +427,56 @@ export function SourcesTab({ kbId, kbName }: { kbId: string; kbName: string }) {
     });
 
   const runReady = workflowId !== null;
+  const columns: DataListColumn<Source>[] = [
+    {
+      id: "name",
+      header: "Name",
+      sortable: true,
+      sortValue: (source) => source.name,
+      cell: (source) => (
+        <span className="flex min-w-32 flex-col items-start gap-1">
+          <span className="break-all text-label font-medium text-foreground">{source.name}</span>
+          <Button variant="secondary" size="sm" aria-label={`Show syncs for ${source.name}`} aria-expanded={expanded.has(source.id)} onClick={() => toggleSyncs(source.id)}>Syncs</Button>
+        </span>
+      ),
+    },
+    { id: "provider", header: "Provider", sortable: true, sortValue: (source) => adapterLabel(adapters, source.provider), cell: (source) => <span className="text-muted-foreground">{adapterLabel(adapters, source.provider)}</span> },
+    { id: "state", header: "State", sortable: true, sortValue: (source) => (source.enabled ? "Enabled" : "Disabled"), cell: (source) => <Badge variant={source.enabled ? "success" : "neutral"}>{source.enabled ? "Enabled" : "Disabled"}</Badge> },
+    {
+      id: "sync",
+      header: "Last sync",
+      sortable: true,
+      sortValue: (source) => source.last_successful_sync_at,
+      cell: (source) => {
+        const checkpoint = source.last_checkpoint_summary;
+        return (
+          <span className="block min-w-40 text-caption text-muted-foreground">
+            {source.last_successful_sync_at ? <>Last successful sync <DateTime iso={source.last_successful_sync_at} /></> : "Never synced"}
+            {` · ${checkpoint.segments} ${checkpoint.segments === 1 ? "segment" : "segments"} walked`}
+            {checkpoint.has_cursor ? " · cursor stored" : ""}
+          </span>
+        );
+      },
+    },
+    ...(mayEdit
+      ? [{
+          id: "actions",
+          header: <span className="sr-only">Actions</span>,
+          align: "end",
+          cell: (source) => (
+            <span className="flex justify-end gap-1.5">
+              <Button variant="primary" size="sm" aria-label={`Run sync for ${source.name}`} disabled={!runReady || !source.enabled} onClick={() => setRunning(source)}>Run sync</Button>
+              <Button variant="secondary" size="sm" aria-label={`${source.enabled ? "Disable" : "Enable"} ${source.name}`} onClick={() => void toggle(source)}>{source.enabled ? "Disable" : "Enable"}</Button>
+            </span>
+          ),
+        } satisfies DataListColumn<Source>]
+      : []),
+  ];
   return (
     <div data-testid="knowledge-sources" className="flex min-w-0 flex-col gap-4">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <p className="min-w-0 text-label text-muted-foreground">Sources sync a provider&apos;s catalogue into {kbName}. Documents they find are ingested like uploads.</p>
-        {mayEdit ? <Button variant="primary" size="sm" onClick={() => setAdding(true)}>Add source</Button> : null}
+        {mayEdit ? <Button variant="primary" size="sm" onClick={() => setAdding(true)}><Plus strokeWidth={ICON_STROKE_WIDTH} aria-hidden="true" />Add source</Button> : null}
       </div>
       {workflowKnown && !runReady ? (
         <div data-testid="sync-workflow-missing" className="flex min-w-0 flex-wrap items-center gap-3 rounded-md border border-border bg-muted p-3">
@@ -438,47 +491,28 @@ export function SourcesTab({ kbId, kbName }: { kbId: string; kbName: string }) {
           <Link href={routes.workflowRun(started.workflowId, started.runId)} className="font-medium underline underline-offset-4 hover:no-underline" aria-label="View workflow run">View run</Link>
         </p>
       ) : null}
-      {loadError ? (
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <p role="alert" className="text-label text-destructive-text">{loadError}</p>
-          <Button variant="secondary" size="sm" onClick={() => void load()}>Retry</Button>
-        </div>
-      ) : sources === null ? (
-        <p className="text-label text-muted-foreground">Loading sources…</p>
-      ) : sources.length === 0 ? (
-        <p data-testid="sources-empty" className="text-label text-muted-foreground">No sources yet. Add a connection in Settings, then add a source here.</p>
-      ) : (
-        <ul aria-label="Sources" data-testid="sources-list" className="min-w-0">
-          {sources.map((source) => {
-            const open = expanded.has(source.id);
-            const checkpoint = source.last_checkpoint_summary;
-            return (
-              <li key={source.id} data-source={source.id} className="flex min-w-0 flex-col gap-2 border-b border-border py-3 last:border-b-0">
-                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                  <span className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                    <span className="break-all text-label font-medium text-foreground">{source.name}</span>
-                    <span className="text-caption text-muted-foreground">{adapterLabel(adapters, source.provider)}</span>
-                    <Badge variant={source.enabled ? "success" : "neutral"}>{source.enabled ? "Enabled" : "Disabled"}</Badge>
-                  </span>
-                  <span className="flex flex-wrap gap-1.5">
-                    {mayEdit ? <Button variant="primary" size="sm" aria-label={`Run sync for ${source.name}`} disabled={!runReady || !source.enabled} onClick={() => setRunning(source)}>Run sync</Button> : null}
-                    <Button variant="secondary" size="sm" aria-label={`Show syncs for ${source.name}`} aria-expanded={open} onClick={() => toggleSyncs(source.id)}>Syncs</Button>
-                    {mayEdit ? <Button variant="secondary" size="sm" aria-label={`${source.enabled ? "Disable" : "Enable"} ${source.name}`} onClick={() => void toggle(source)}>{source.enabled ? "Disable" : "Enable"}</Button> : null}
-                  </span>
-                </div>
-                <p className="text-caption text-muted-foreground">
-                  {source.last_successful_sync_at ? `Last successful sync ${formatWhen(source.last_successful_sync_at)}` : "Never synced"}
-                  {` · ${checkpoint.segments} ${checkpoint.segments === 1 ? "segment" : "segments"} walked`}
-                  {checkpoint.has_cursor ? " · cursor stored" : ""}
-                </p>
-                {open ? <SyncList kbId={kbId} sourceId={source.id} workflowId={workflowId} refreshKey={refresh} /> : null}
-              </li>
-            );
-          })}
-        </ul>
-      )}
+      <DataList<Source>
+        label="Sources"
+        testId="sources-list"
+        rows={sources ?? []}
+        columns={columns}
+        getRowId={(source) => source.id}
+        getRowProps={(source) => ({ "data-source": source.id })}
+        renderRowDetail={(source) => (expanded.has(source.id) ? <SyncList kbId={kbId} sourceId={source.id} workflowId={workflowId} refreshKey={refresh} /> : null)}
+        searchPlaceholder={(sources ?? []).length > 0 && !loadError ? "Search by name or provider" : undefined}
+        searchLabel="Search sources"
+        filterRow={(source, query) => {
+          const q = query.toLowerCase();
+          return [source.name, adapterLabel(adapters, source.provider)].some((text) => text.toLowerCase().includes(q));
+        }}
+        noMatchText="No source matches the search."
+        loading={sources === null && !loadError}
+        error={loadError}
+        onRetry={() => void load()}
+        empty={{ title: "No sources yet. Add a connection in Settings, then add a source here.", testId: "sources-empty" }}
+      />
       <ConflictNotice state={conflict} onReload={() => void load()} />
-      <p role="status" data-testid="sources-status" className="min-h-5 text-label text-muted-foreground">{status}</p>
+      <p role="status" data-testid="sources-status" className="text-label text-muted-foreground empty:-mt-4">{status}</p>
       {adding ? <AddSourceSheet kbId={kbId} onClose={() => setAdding(false)} onAdded={() => void load()} /> : null}
       {running ? (
         <RunSyncSheet

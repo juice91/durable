@@ -1,0 +1,13 @@
+id: github
+title: GitHub
+base_url: https://api.github.com
+own_base_url: true # GitHub Enterprise Server
+allowed_hosts: [api.github.com]
+auth: {mode: api_token}
+fields:
+  token:
+    title: Access token
+    secret: true
+    required: false # public repositories can be read without one
+    help: https://github.com/settings/tokens
+test: {method: GET, path: /rate_limit}

@@ -221,5 +221,5 @@ def test_extraction_error_codes():
     assert extraction_error_message("document_encrypted") == "The PDF is encrypted with a password."
     assert extraction_error_message("anything else") == EXTRACTION_ERROR_MESSAGES["extract_failed"]
     # The run-level failure codes are unchanged: extraction errors are reasons inside extraction_failed.
-    assert len(INGEST_FAILURE_CODES) == 9 and "extraction_failed" in INGEST_FAILURE_CODES
+    assert len(INGEST_FAILURE_CODES) == 11 and "extraction_failed" in INGEST_FAILURE_CODES
     assert not set(EXTRACTION_ERROR_CODES) & set(INGEST_FAILURE_CODES)

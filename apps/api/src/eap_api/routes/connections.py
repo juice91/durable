@@ -1,23 +1,26 @@
-"""Tenant connections to external providers (kb source sync, Task 4). Dev principals only.
+"""Service connections. Dev principals only.
 
+- GET    /settings/connections/services     {items: [{id, title, kind, base_url, own_base_url, fields, settings,
+                                            usable_in_steps}]}
 - POST   /settings/connections              201 the connection; 409 `connection_name_conflict`;
                                             422 `secret_ref_required` for a credential that is not `secret:<name>`
-- GET    /settings/connections              {items: [connection]}
+- GET    /settings/connections              {items: [connection]}; `?usages=true` adds `used_by` and `unused`
+- POST   /settings/connections/test         200 {ok, status, error_code} of an unsaved connection; nothing is stored
 - GET    /settings/connections/{id}         the connection; 404
 - PATCH  /settings/connections/{id}         any of name, base_url, config, credential_refs, enabled
-- DELETE /settings/connections/{id}         204; 409 `connection_in_use` while a source refers to it
-- POST   /settings/connections/{id}/check   200 {ok, checked_at, error_code}; bounded by
+- DELETE /settings/connections/{id}         204; 409 `connection_in_use` (`errors` names the users), as a rename is
+- POST   /settings/connections/{id}/check   200 {ok, checked_at, error_code, status}; bounded by
                                             EAP_KB_SOURCE_CHECK_TIMEOUT_SECONDS (default 10, 0.5-30)
 
 A connection holds `credential_refs` (logical name -> `secret:<name>`), never a value: a body whose reference
 is not a secret reference is refused without echoing it, and a response shows the references only. The check
 resolves the references inside the request (eap_kb_sources.check) and answers a stable code, never a token, a
-provider body or an exception text. `config.provider` names the adapter (e.g. "github") and must
-be set; `base_url`, when given, is an https URL.
+provider body or an exception text. A test may carry typed `values`: they go to the service and nowhere else.
 """
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, Response, status
@@ -66,8 +69,22 @@ async def create_connection(
 
 
 @router.get("/settings/connections")
-async def list_connections(service: ConnectionServiceDep, principal: PrincipalDep) -> JSONResponse:
-    return JSONResponse(content=await run_in_threadpool(service.list, principal.tenant_id))
+async def list_connections(
+    service: ConnectionServiceDep, principal: PrincipalDep, usages: bool = False
+) -> JSONResponse:
+    return JSONResponse(content=await run_in_threadpool(partial(service.list, principal.tenant_id, usages=usages)))
+
+
+@router.get("/settings/connections/services")
+async def list_services(service: ConnectionServiceDep, principal: PrincipalDep) -> JSONResponse:
+    return JSONResponse(content=await run_in_threadpool(service.services))
+
+
+@router.post("/settings/connections/test")
+async def test_connection(
+    service: ConnectionServiceDep, principal: PrincipalDep, payload: Annotated[Any, Body()] = None
+) -> JSONResponse:
+    return JSONResponse(content=await service.test(principal.tenant_id, payload))
 
 
 @router.get("/settings/connections/{connection_id}", responses={**etag_responses(write=False)})

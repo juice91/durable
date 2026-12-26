@@ -61,6 +61,8 @@ export const NAV = [
       page("guides/knowledge-bases.md", "guides/knowledge-bases", "Knowledge bases"),
       page("knowledge-import.md", "guides/knowledge-import", "Import a directory"),
       page("knowledge/images.md", "guides/knowledge-images", "Images"),
+      page("knowledge/originals.md", "guides/knowledge-originals", "Document originals"),
+      page("connections.md", "guides/connections", "Connections"),
       page("providers/github.md", "guides/github-source", "GitHub source"),
       page("mcp-servers.md", "guides/mcp-servers", "MCP servers"),
       page("mcp-control.md", "guides/mcp-control", "Operate over MCP"),

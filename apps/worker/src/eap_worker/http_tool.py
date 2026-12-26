@@ -12,6 +12,11 @@ The platform's general HTTP tool: a workflow can call a JSON API with a credenti
   redacted here with `secret_variants` of the values used, on every exit and after any redirect, as are the
   `location` header and `redirected_from`. An unknown reference is the result `secret_not_found`
   and nothing is sent.
+- Connections (`connection`, a name from Settings → Connections, with `path` or `url`): eap_worker.connection_calls
+  checks the agent's list, the connection, the run's grant and the address before it reads a secret, and the auth
+  mode's header or query parameter is added here. A redirect to a host the connection allows keeps it; a redirect to
+  any other host drops it for good. A call without `connection` or `url`, with `path` alone, or with both `path` and
+  `url` is `connection_target_invalid`. No approval card by default.
 - Outbound: the tenant `OutboundPolicy` through its `GuardedTransport` (https only, public addresses only,
   checked again at connect, redirects are followed when `max_redirects > 0`; each hop is checked like a new
   request and must stay on the same host or an allowed one).
@@ -75,7 +80,7 @@ import inspect
 import json as jsonlib
 import logging
 import time
-from urllib.parse import unquote, unquote_plus, urljoin, urlsplit
+from urllib.parse import unquote, unquote_plus, urlencode, urljoin, urlsplit, urlunsplit
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -86,6 +91,7 @@ from pydantic import Field
 from pydantic_ai import RunContext
 from pydantic_core import to_jsonable_python
 
+from eap_connections import host_allowed
 from eap_runtime import RunDeps, SideEffectOutcomeUnknown, ToolRegistry
 from eap_schemas.http_request import http_request_summary
 from eap_schemas.tools import unsafe_http_hosts
@@ -103,6 +109,7 @@ from eap_schemas.tools import (
 from eap_secrets.outbound import OutboundBlocked, OutboundPolicy
 from eap_secrets.outbound_errors import walk_chain
 from eap_secrets.redaction import cut_redacted, mask_split_secrets, redact, secret_variants
+from eap_worker import connection_calls
 from typing import Annotated, Literal
 
 from eap_worker.feed_tool import feed_parse
@@ -478,15 +485,38 @@ def _origin(url: str) -> tuple[str, int]:
     return (parts.hostname or "").lower(), default if parts.port is None else parts.port
 
 
+def _without_params(url: str, names: Sequence[str]) -> str:
+    """`url` without the query parameters of these names; the rest of its query as written."""
+    if not names:
+        return url
+    folded = {name.casefold() for name in names}
+    parts = urlsplit(url)
+    kept = [p for p in parts.query.split("&") if p and unquote_plus(p.split("=", 1)[0]).casefold() not in folded]
+    return urlunsplit(parts._replace(query="&".join(kept)))
+
+
+def _with_params(url: str, pairs: Sequence[tuple[str, str]]) -> str:
+    """`url` with its own query kept and `pairs` after it, replacing any parameter of the same name."""
+    parts = urlsplit(_without_params(url, [name for name, _ in pairs]))
+    added = urlencode(list(pairs))
+    return urlunsplit(parts._replace(query=f"{parts.query}&{added}" if parts.query else added))
+
+
 @dataclass
 class _Outgoing:
     """What the next hop sends."""
 
     method: str
     headers: dict[str, str] | None
-    query: dict[str, str] | None
+    query: list[tuple[str, str]] | None
     json: Any
     content: bytes | None
+    # A connection's credential, kept apart from what the step wrote: it goes to `kept_hosts` only, and once a
+    # redirect has left them it is gone for good.
+    credential_headers: dict[str, str] = field(default_factory=dict, repr=False)
+    credential_query: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    kept_hosts: frozenset[str] = frozenset()
+    credential_dropped: bool = False
     sent: set[str] = field(default_factory=set)  # the methods of the hops that may have reached the server
     _before: set[str] = field(default_factory=set)  # `sent` without the hop whose headers are being written
 
@@ -499,6 +529,21 @@ class _Outgoing:
             info.get("exception"), httpcore2.LocalProtocolError
         ):
             self.sent = self._before  # the client refused the headers: nothing of this request was written
+
+    def keeps_credential(self, url: str) -> bool:
+        """Whether a hop to `url` still carries the connection's credential."""
+        return not self.credential_dropped and host_allowed(self.kept_hosts, url)
+
+    def request_to(self, url: str) -> tuple[str, dict[str, str] | None, list[tuple[str, str]] | None]:
+        """(url, headers, params) of the next hop, the credential added while it is kept."""
+        if self.credential_dropped or not (self.credential_headers or self.credential_query):
+            return url, self.headers, self.query
+        headers = {**(self.headers or {}), **self.credential_headers} if self.credential_headers else self.headers
+        if not self.credential_query:
+            return url, headers, self.query
+        if self.query is None:  # `params` would replace the URL's own query
+            return _with_params(url, self.credential_query), headers, None
+        return url, headers, [*self.query, *self.credential_query]
 
     def drop_body(self) -> None:
         self.json = None
@@ -515,7 +560,7 @@ class _Outgoing:
                 k: v for k, v in self.headers.items() if k.lower() not in CREDENTIAL_HEADERS and not holds(v)
             }
         if self.query is not None:
-            kept = {k: v for k, v in self.query.items() if not holds(k) and not holds(v)}
+            kept = [(k, v) for k, v in self.query if not holds(k) and not holds(v)]
             if len(kept) != len(self.query):
                 self.query = kept or None  # None keeps the location's own query; {} would erase it
         if self.json is not None and holds(self.json):
@@ -551,8 +596,9 @@ async def _send(
     and return the result. `variants` stays the same for every hop."""
     for hop in range(max_redirects + 1):
         current_url = chain[-1]
+        url, headers, params = outgoing.request_to(current_url)
         async with client.stream(
-            outgoing.method, current_url, headers=outgoing.headers, params=outgoing.query, json=outgoing.json,
+            outgoing.method, url, headers=headers, params=params, json=outgoing.json,
             content=outgoing.content, extensions={"trace": outgoing.trace},
         ) as response:
             location = response.headers.get("location")
@@ -579,10 +625,14 @@ async def _send(
                 return _refused(response, location, variants, f"{exc.code}: {exc}")
             # https down to http leaves the host too: what was meant for TLS is not repeated in the clear
             downgrade = target.scheme == "http" and urlsplit(current_url).scheme.lower() == "https"
+            kept = outgoing.keeps_credential(target_url)  # before the first drop: the connection allows this host
+            allowed = outgoing.kept_hosts and host_allowed(outgoing.kept_hosts, target_url)
             if downgrade or (target_host, target_port) != _origin(current_url):
                 listed = {h.strip().lower() for h in allowed_hosts or []}
-                if (downgrade or (target_host, target_port) != _origin(chain[0])) and target_host not in listed:
+                if not allowed and (downgrade or (target_host, target_port) != _origin(chain[0])) and target_host not in listed:
                     return _refused(response, location, variants, "redirect host not allowed")
+                if kept:  # a service may repeat the key in its location: the next hop writes it itself
+                    target_url = _without_params(target_url, [name for name, _ in outgoing.credential_query])
                 if _redact_url(target_url, variants) != target_url:
                     return _refused(response, location, variants, "the redirect location holds a secret value")
                 outgoing.leave_host(variants)
@@ -590,6 +640,8 @@ async def _send(
             if response.status_code == 303 or (response.status_code in (301, 302) and outgoing.method == "POST"):
                 outgoing.method = "GET"
                 outgoing.drop_body()
+            if not kept:
+                outgoing.credential_dropped = True
             chain.append(target_url)
     raise AssertionError("unreachable: the last hop always returns")
 
@@ -600,7 +652,7 @@ async def _send(
 async def http_request(
     ctx: RunContext[RunDeps],
     method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"],
-    url: str,
+    url: str | None = None,
     headers: dict[str, str] | None = None,
     query: dict[str, str] | None = None,
     json: Any = None,
@@ -616,11 +668,14 @@ async def http_request(
     redirect_allowed_hosts: Annotated[
         list[Annotated[str, Field(min_length=1, max_length=253)]] | None, Field(max_length=20)
     ] = None,
+    connection: str | None = None,
+    path: str | None = None,
 ) -> dict[str, Any]:
     """Send one HTTPS request (see the module docstring)."""
     return await _perform(
         _STRICT, ctx, method, url, headers, query, json, body, timeout_s, max_response_bytes, drop_response_paths,
         body_from_url, response_query, extract_html, parse_feed, max_redirects, redirect_allowed_hosts,
+        connection, path,
     )
 
 
@@ -628,7 +683,7 @@ async def _perform(
     reach: _Reach,
     ctx: RunContext[RunDeps],
     method: str,
-    url: str,
+    url: str | None,
     headers: dict[str, str] | None = None,
     query: dict[str, str] | None = None,
     json: Any = None,
@@ -642,20 +697,33 @@ async def _perform(
     parse_feed: HttpParseFeed | None = None,
     max_redirects: int = 0,
     redirect_allowed_hosts: list[str] | None = None,
+    connection: str | None = None,
+    path: str | None = None,
 ) -> dict[str, Any]:
-    """The one implementation of both tools; `reach` says where it may send."""
-    if refusal := reach.url(url):
-        return _error(*refusal)
+    """The one implementation of both tools; `reach` says where it may send. `connection` is http.request's only."""
+    if connection is None:
+        if url is None or path is not None:
+            return _error("connection_target_invalid", "give url, or connection with path or url")
+        if refusal := reach.url(url):
+            return _error(*refusal)
     if (json is not None and body is not None) or (body_from_url is not None and (json is not None or body is not None)):
         return _error("body_conflict", "send json, body or body_from_url, only one")
     if sum(r is not None for r in (response_query, extract_html, parse_feed)) > 1:
         return _error("reducer_conflict", "give at most one of response_query, extract_html and parse_feed")
+    prepared = None
+    if connection is not None:
+        found = await asyncio.to_thread(
+            connection_calls.prepare, ctx.deps, connection=connection, path=path, url=url, headers=headers, query=query)
+        if isinstance(found, dict):
+            return found
+        prepared, url = found, found.url
     reducer = _reducer(ctx, url, response_query, extract_html, parse_feed)
     if reducer is None and max_response_bytes > HTTP_MAX_RESPONSE_BYTES_CAP:
         return _error("max_response_bytes_too_large", "max_response_bytes above 262144 needs a reducer")
     request = {"headers": headers, "query": query, "json": json, "body": body}
-    # References were resolved by the guarded call (eap_worker.guarded_call); these are the values it put in.
-    variants = list(secret_variants(secret_values()))
+    # References were resolved by the guarded call (eap_worker.guarded_call); these are the values it put in, and
+    # those of the secrets the run used earlier.
+    variants = list(secret_variants(await asyncio.to_thread(secret_values)))
     content: bytes | None = request["body"].encode("utf-8") if request["body"] is not None else None
     if body_from_url is not None:
         source = body_from_url if isinstance(body_from_url, HttpBodySource) else HttpBodySource.model_validate(body_from_url)
@@ -665,7 +733,11 @@ async def _perform(
         content, media = fetched
         if not any(k.lower() == "content-type" for k in (request["headers"] or {})):
             request["headers"] = {**(request["headers"] or {}), "Content-Type": media}
-    outgoing = _Outgoing(method, request["headers"], request["query"], request["json"], content)
+    pairs = None if request["query"] is None else list(request["query"].items())
+    outgoing = _Outgoing(method, request["headers"], pairs, request["json"], content)
+    if prepared is not None:
+        outgoing.credential_headers, outgoing.credential_query = prepared.headers, prepared.query
+        outgoing.kept_hosts = prepared.kept_hosts
     chain = [url]
     started = time.monotonic()
 
@@ -705,9 +777,16 @@ async def http_request_unsafe(ctx: RunContext[RunDeps], **arguments: Any) -> dic
     return await _perform(_UNSAFE, ctx, **arguments)
 
 
-# The arguments are http.request's own, taken from it so the two cannot differ.
-http_request_unsafe.__signature__ = inspect.signature(http_request)  # type: ignore[attr-defined]
-http_request_unsafe.__annotations__ = dict(http_request.__annotations__)
+# The arguments are http.request's own, taken from it so the two cannot differ; without a connection, so `url`
+# is required.
+_CONNECTION_ARGUMENTS = ("connection", "path")
+_signature = inspect.signature(http_request)
+http_request_unsafe.__signature__ = _signature.replace(parameters=[  # type: ignore[attr-defined]
+    p.replace(default=inspect.Parameter.empty, annotation="str") if name == "url" else p
+    for name, p in _signature.parameters.items() if name not in _CONNECTION_ARGUMENTS
+])
+http_request_unsafe.__annotations__ = {
+    **{k: v for k, v in http_request.__annotations__.items() if k not in _CONNECTION_ARGUMENTS}, "url": "str"}
 
 
 def register_http_tool(registry: ToolRegistry) -> None:

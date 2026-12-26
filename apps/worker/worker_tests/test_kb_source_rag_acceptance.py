@@ -63,7 +63,7 @@ def env(worker, tenant, monkeypatch):
     register_adapter("product_catalog", "fake", PdfCatalog)
     kb = make_kb(worker, tenant, name="Parts datasheets")
     conn = ConnectionStore(worker.engine).create(
-        tenant, name="fake", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs={})
+        tenant, name="fake", kind="oauth2_client_credentials", base_url=None, config={}, credential_refs={}, service="custom")
     source = SourceStore(worker.engine).create(
         tenant, knowledge_base_id=kb["id"], connection_id=conn.id, name="parts", kind="product_catalog",
         provider="fake", config={"document_policy": {"types": ["datasheet"]}})

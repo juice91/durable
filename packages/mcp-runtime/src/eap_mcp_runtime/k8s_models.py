@@ -20,6 +20,14 @@ Verified facts (`kubectl get crd mcpservers.toolhive.stacklok.dev`, operator 0.6
   the API server (`attach`), and only it has a service account token; the backend has none.
 * `spec.resources` only reaches the proxy Deployment; limits for the MCP container go through
   `spec.podTemplateSpec.spec.containers[name=mcp]` (MR.0 spike).
+* Proxy pod template annotations: `toolhive.stacklok.dev/mcpserver-generation` (the MCPServer's
+  `metadata.generation`) and `toolhive.stacklok.dev/runconfig-checksum` (the
+  `toolhive.stacklok.dev/content-checksum` annotation of ConfigMap `<cr>-runconfig`). The controller writes
+  the status, then the ConfigMap, then the Deployment, and reads the checksum through its cache (v0.65.0 source),
+  so the first Deployment write after a change can carry the old one. `Ready` means any one proxy pod is ready.
+* Only the proxy runner applies the backend StatefulSet, once when it starts (server-side apply, forced, with
+  `replicas` = `spec.backendReplicas`); the operator only adopts it. So `backendReplicas: 0`, set together with
+  `replicas: 0`, never reaches it, and `stop()` scales it through `statefulsets/scale` (v0.65.0 source).
 """
 
 from __future__ import annotations
@@ -41,6 +49,9 @@ PHASES = ("Pending", "Ready", "Failed", "Terminating", "Stopped")
 MCP_CONTAINER = "mcp"
 PROXY_PORT = 8080
 POD_LABEL = "toolhive-name"
+GENERATION_ANNOTATION = "toolhive.stacklok.dev/mcpserver-generation"  # on the proxy pod
+CHECKSUM_ANNOTATION = "toolhive.stacklok.dev/runconfig-checksum"  # on the proxy pod
+CONTENT_CHECKSUM_ANNOTATION = "toolhive.stacklok.dev/content-checksum"  # on the run-config ConfigMap
 
 MANAGED_BY = {"app.kubernetes.io/managed-by": "pydanticos-mcp-runtime"}
 
@@ -86,6 +97,11 @@ def cr_name(server_id: str | uuid.UUID) -> str:
 
 def secret_name(cr: str) -> str:
     return f"{cr}-env"
+
+
+def runconfig_name(cr: str) -> str:
+    """The operator's run-config ConfigMap for a CR."""
+    return f"{cr}-runconfig"
 
 
 def proxy_service_name(cr: str) -> str:

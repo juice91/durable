@@ -22,8 +22,6 @@ import { canReadAudit, hasMembers } from "@/lib/iam";
 import { useCapabilities } from "@/lib/useIam";
 import { SecretsSection } from "./SecretsSection";
 import { ConnectionsSection } from "./ConnectionsSection";
-import { ConnectedAccountsSection } from "./ConnectedAccountsSection";
-import { AppsSection } from "./AppsSection";
 import { ProvidersSettings } from "./ProvidersSettings";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
 import { useTheme } from "@/components/theme/ThemeProvider";
@@ -228,6 +226,9 @@ function AboutSection() {
   );
 }
 
+// The "connected-accounts" and "apps" tabs are hidden until connected accounts are in use. To bring them back, add both ids
+// to SETTINGS_TABS (lib/routes/settings.ts), and here to TAB_LABELS, SETTINGS_GROUPS and TAB_CONTENT, with
+// <ConnectedAccountsSection /> (Personal) and <AppsSection /> (Workspace) imported from this folder.
 const TAB_LABELS: Record<SettingsTab, string> = {
   profile: "Profile",
   appearance: "Appearance",
@@ -236,8 +237,6 @@ const TAB_LABELS: Record<SettingsTab, string> = {
   providers: "Providers",
   secrets: "Secrets",
   connections: "Connections",
-  "connected-accounts": "Connected accounts",
-  apps: "Apps",
   "api-keys": "API keys",
   "oauth-clients": "OAuth clients",
   members: "Members",
@@ -248,8 +247,8 @@ const TAB_LABELS: Record<SettingsTab, string> = {
 
 /** The section list, in reading order: whose setting it is. Every SETTINGS_TABS id is in exactly one group. */
 const SETTINGS_GROUPS: { id: string; title: string; tabs: SettingsTab[] }[] = [
-  { id: "personal", title: "Personal", tabs: ["profile", "appearance", "chat", "shortcuts", "connected-accounts"] },
-  { id: "workspace", title: "Workspace", tabs: ["providers", "secrets", "connections", "apps", "api-keys", "members", "audit"] },
+  { id: "personal", title: "Personal", tabs: ["profile", "appearance", "chat", "shortcuts"] },
+  { id: "workspace", title: "Workspace", tabs: ["providers", "secrets", "connections", "api-keys", "members", "audit"] },
   { id: "platform", title: "Platform", tabs: ["oauth-clients"] },
   { id: "browser", title: "This browser", tabs: ["browser-data", "about"] },
 ];
@@ -313,8 +312,6 @@ const TAB_CONTENT: Record<SettingsTab, () => React.ReactNode> = {
   providers: () => <ProvidersSection />,
   secrets: () => <SecretsSection />,
   connections: () => <ConnectionsSection />,
-  "connected-accounts": () => <ConnectedAccountsSection />,
-  apps: () => <AppsSection />,
   "api-keys": () => <ApiKeysSection />,
   "oauth-clients": () => <OAuthClientsSection />,
   members: () => <MembersSection />,

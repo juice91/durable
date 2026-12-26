@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import anyio
 import pytest
-from eap_mcp_runtime import RuntimeHandle, RuntimeSpec, RuntimeStatus
+from eap_mcp_runtime import OperatorRuntime, RuntimeHandle, RuntimeSpec, RuntimeStatus
 from sqlalchemy import create_engine, text
 
 from eap_schemas import McpToolRef
@@ -49,6 +49,8 @@ class FakeRuntime:
     statuses: list[str] = field(default_factory=lambda: ["running"])
     calls: list[tuple[str, object]] = field(default_factory=list)
     start_error: Exception | None = None
+    running: set[tuple[str, str]] = field(default_factory=set)  # (namespace, cr_name) with a workload left running
+    checked: list[RuntimeHandle] = field(default_factory=list)
 
     async def start(self, spec: RuntimeSpec) -> RuntimeHandle:
         self.calls.append(("start", spec))
@@ -66,6 +68,10 @@ class FakeRuntime:
         self.calls.append(("status", handle))
         state = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
         return RuntimeStatus(state, self.url)  # type: ignore[arg-type]
+
+    async def workload_running(self, handle: RuntimeHandle) -> bool:
+        self.checked.append(handle)  # not in `calls`: the sweep asks about every stopped server
+        return (handle.namespace, handle.cr_name) in self.running
 
     async def logs(self, handle: RuntimeHandle, tail: int = 200) -> list[str]:
         return []
@@ -208,6 +214,90 @@ def test_a_stopped_runtime_is_started_and_waited_for(engine):
         assert c.execute(text("SELECT last_used_at FROM mcp_runtimes WHERE id = :i"), {"i": rid}).scalar() is not None
 
 
+class RollingKube:
+    """The reads `OperatorRuntime.status` makes, for a Ready MCPServer whose proxy Deployment is being replaced:
+    each pod listing returns the next step of the rollout (the last repeats)."""
+
+    def __init__(self) -> None:
+        def pod(name: str, checksum: str, ready: bool = True, deleting: bool = False) -> dict:
+            md = {"name": name, "labels": {"app": "mcpserver"},
+                  "annotations": {"toolhive.stacklok.dev/runconfig-checksum": checksum}}
+            if deleting:
+                md["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+            return {"metadata": md, "status": {"conditions": [{"type": "Ready", "status": str(ready)}]}}
+
+        self.steps = [
+            [pod("first", "old")],
+            [pod("first", "old"), pod("second", "new", ready=False)],
+            [pod("first", "old", deleting=True), pod("second", "new")],
+            [pod("second", "new")],
+        ]
+        self.listed: list[list[str]] = []
+
+    async def get(self, kind: str, namespace: str, name: str) -> dict:
+        if kind == "ConfigMap":
+            return {"metadata": {"annotations": {"toolhive.stacklok.dev/content-checksum": "new"}}}
+        return {"metadata": {}, "status": {"phase": "Ready"}}
+
+    async def pod_list(self, namespace: str, label_selector: str) -> list[dict]:
+        pods = self.steps.pop(0) if len(self.steps) > 1 else self.steps[0]
+        self.listed.append([p["metadata"]["name"] for p in pods])
+        return pods
+
+
+def test_a_start_waits_until_the_replaced_proxy_pod_is_gone(engine):
+    """The MCPServer is Ready from the first poll; a session opened then would die with that proxy pod."""
+    kube = RollingKube()
+    adapter = OperatorRuntime(kube, api_server_cidrs=())  # type: ignore[arg-type]
+
+    class Adapter(FakeRuntime):
+        async def status(self, handle: RuntimeHandle) -> RuntimeStatus:
+            return await adapter.status(handle)
+
+    _, rid = add_managed(engine, "t1", state="stopped")
+    fake = Adapter()
+    asyncio.run(ensure_managed_running(engine, "t1", conn_for(engine, fake), "read_graph", runtime=fake))
+    assert kube.listed[-1] == ["second"] and len(kube.listed) == 4
+    assert state_of(engine, rid)[0] == "running"
+
+
+class StoppingKube:
+    """What `OperatorRuntime.stop` touches: the MCPServer, no proxy pod left, and the backend's scale."""
+
+    def __init__(self, scale_error: Exception | None = None) -> None:
+        self.replicas = {"proxy": 1, "backend": 1}
+        self.scale_error = scale_error
+
+    async def get(self, kind: str, namespace: str, name: str) -> dict:
+        if kind == "StatefulSetScale":
+            return {"metadata": {"resourceVersion": "1"}, "spec": {"replicas": self.replicas["backend"]}}
+        return {"metadata": {}, "spec": {"replicas": self.replicas["proxy"]}, "status": {"phase": "Stopped"}}
+
+    async def pod_list(self, namespace: str, label_selector: str) -> list[dict]:
+        return []
+
+    async def merge_patch(self, kind: str, namespace: str, name: str, body: dict) -> None:
+        if kind == "StatefulSetScale":
+            if self.scale_error:
+                raise self.scale_error
+            self.replicas["backend"] = body["spec"]["replicas"]
+        else:
+            self.replicas["proxy"] = body["spec"]["replicas"]
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("cluster says no")])
+def test_the_idle_sweep_stops_the_servers_own_pod_or_records_why_not(engine, error):
+    kube = StoppingKube(error)
+    _, rid = add_managed(engine, "t1", state="running", used_ago=timedelta(minutes=45))
+    result = asyncio.run(sweep.sweep_runtimes(engine, OperatorRuntime(kube, api_server_cidrs=()), now=NOW))  # type: ignore[arg-type]
+    row = state_of(engine, rid)
+    if error is None:
+        assert result["stopped"] == 1 and row.state == "stopped" and kube.replicas == {"proxy": 0, "backend": 0}
+    else:
+        assert result["stop_failed"] == 1 and row.state == "failed" and row.last_error == "stop_failed: RuntimeError"
+        assert kube.replicas == {"proxy": 0, "backend": 1}
+
+
 def test_tool_call_during_cold_start_waits(engine):
     """State `starting` (another caller started it): no second start; poll until running."""
     fake = FakeRuntime(statuses=["starting", "starting", "starting", "running"])
@@ -304,6 +394,81 @@ def test_idle_sweep_skips_a_keep_warm_server(engine):
     result = asyncio.run(sweep.sweep_runtimes(engine, fake, now=NOW, idle_minutes=30))
     assert result["stopped"] == 1 and fake.kinds() == ["stop"]
     assert state_of(engine, warm).state == "running" and state_of(engine, cold).state == "stopped"
+
+
+def test_a_stopped_server_whose_workload_still_runs_is_stopped_and_stays_stopped(engine, caplog):
+    fake = FakeRuntime(running={("mcp-t", "mcp-x")})
+    sid, rid = add_managed(engine, "t1", "left", state="stopped", used_ago=timedelta(hours=9))
+    seen = []
+
+    async def stop(handle):
+        seen.append(state_of(engine, rid).state)  # a caller that arrives now waits for `stopped`
+        fake.calls.append(("stop", handle))
+
+    fake.stop = stop  # type: ignore[method-assign]
+    with caplog.at_level("INFO", logger="eap_worker.mcp_runtime_sweep"):
+        result = asyncio.run(sweep.sweep_runtimes(engine, fake, now=NOW, idle_minutes=30))
+    assert result == {"stopped": 0, "failed_starting": 0, "stop_failed": 0}
+    assert fake.kinds().count("stop") == 1 and seen == ["stopping"]
+    assert state_of(engine, rid).state == "stopped"
+    assert [r.getMessage() for r in caplog.records if "left running" in r.getMessage()] == [
+        f"mcp runtime {rid}: stopped a workload left running for a stopped server"]
+
+
+def test_a_stopped_server_with_no_workload_is_not_stopped(engine):
+    fake = FakeRuntime()
+    _, rid = add_managed(engine, "t1", "off", state="stopped", used_ago=timedelta(hours=9))
+    asyncio.run(sweep.sweep_runtimes(engine, fake, now=NOW, idle_minutes=30))
+    assert len(fake.checked) == 1 and fake.kinds() == [] and state_of(engine, rid).state == "stopped"
+
+
+@pytest.mark.parametrize("state, used_ago", [("starting", None), ("running", timedelta(minutes=5)), ("idle", timedelta(minutes=5)),
+                                             ("pending", None), ("failed", None)])
+def test_a_workload_is_not_stopped_for_a_server_in_another_state(engine, state, used_ago):
+    fake = FakeRuntime(running={("mcp-t", "mcp-x")})
+    _, rid = add_managed(engine, "t1", "live", state=state, used_ago=used_ago)
+    asyncio.run(sweep.sweep_runtimes(engine, fake, now=NOW, idle_minutes=30))
+    assert "stop" not in fake.kinds() and state_of(engine, rid).state == state
+
+
+def test_a_workload_is_not_stopped_for_a_keep_warm_server_even_when_stopped(engine):
+    fake = FakeRuntime(running={("mcp-t", "mcp-x")})
+    _, rid = add_managed(engine, "t1", "warm", state="stopped")
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE mcp_servers SET keep_warm = 1"))
+    asyncio.run(sweep.sweep_runtimes(engine, fake, now=NOW, idle_minutes=30))
+    assert fake.kinds() == [] and fake.checked == [] and state_of(engine, rid).state == "stopped"
+
+
+def test_a_failing_workload_stop_leaves_the_record_stopped_and_the_sweep_continues(engine):
+    class Broken(FakeRuntime):
+        async def stop(self, handle):
+            raise RuntimeError("api down")
+
+    fake = Broken(running={("mcp-t", "mcp-x")})
+    _, rid = add_managed(engine, "t1", "left", state="stopped")
+    asyncio.run(sweep.sweep_runtimes(engine, fake, now=NOW, idle_minutes=30))
+    assert state_of(engine, rid).state == "stopped"
+
+
+def test_a_workload_check_that_raises_is_skipped(engine):
+    class Broken(FakeRuntime):
+        async def workload_running(self, handle):
+            raise RuntimeError("api down")
+
+    _, rid = add_managed(engine, "t1", "left", state="stopped")
+    asyncio.run(sweep.sweep_runtimes(engine, Broken(), now=NOW, idle_minutes=30))
+    assert state_of(engine, rid).state == "stopped"
+
+
+def test_the_operator_sees_a_server_pod_left_by_a_stop_that_never_reached_it(engine):
+    kube = StoppingKube()
+    _, rid = add_managed(engine, "t1", "left", state="stopped")
+    kube.replicas = {"proxy": 0, "backend": 1}  # the old stop scaled the proxy only
+    adapter = OperatorRuntime(kube, api_server_cidrs=())  # type: ignore[arg-type]
+    result = asyncio.run(sweep.sweep_runtimes(engine, adapter, now=NOW, idle_minutes=30))
+    assert kube.replicas == {"proxy": 0, "backend": 0} and state_of(engine, rid).state == "stopped"
+    assert result["stopped"] == 0
 
 
 def test_sweep_fails_starting_rows_older_than_ten_minutes(engine):

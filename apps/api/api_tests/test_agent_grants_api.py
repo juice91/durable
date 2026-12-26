@@ -1,5 +1,5 @@
-"""Agent-bound grants (docs/iam.md, "Agent and workflow grants"): the grant API, and the publish that newly uses a server or
-a secret. The real `OpenFgaPolicy` over `ModelServer` (admin ann, editor eve, viewer vic), against the real API on Postgres."""
+"""Agent-bound grants (docs/iam.md, "Agent and workflow grants"): the grant API, and the publish that newly uses a server, a
+secret or a connection. The real `OpenFgaPolicy` over `ModelServer` (admin ann, editor eve, viewer vic), against the real API on Postgres."""
 
 from __future__ import annotations
 
@@ -23,7 +23,9 @@ def world(_wave1_world):  # noqa: F811
     """Wave 1's world (admin ann, editor eve, viewer vic), with the secrets and servers these tests leave removed."""
     yield _wave1_world
     with _wave1_world.app.state.database_engine.begin() as conn:
-        delete_tenant_rows(conn, _wave1_world.tenant, "tenant_secrets", "mcp_server_secrets", "mcp_servers")
+        delete_tenant_rows(
+            conn, _wave1_world.tenant, "tenant_secrets", "mcp_server_secrets", "mcp_servers", "settings_connections"
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -264,3 +266,178 @@ def test_an_admins_approval_writes_the_grant_before_the_run_wakes_and_takes_it_b
         service2.decide_tool(world.tenant, "ann", uuid.uuid4(), "call_1", "approved", None)
     assert seen2 == [True] and not [t for t in world.server.tuples if t[1] == "granted_to"]
     session2.close()
+
+
+# ------------------------------------------------------------------------------------------------ connections
+
+
+def _connection(w: World, name: str = "crm") -> str:
+    r = w.client.post(
+        f"{API}/settings/connections", json={"name": name, "kind": "api_token", "base_url": "https://api.example.com",
+                                                "config": {"provider": "github"}},
+        headers=w.h("ann"),
+    )
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def _connected_agent(w: World, *names: str, user: str = "ann") -> str:
+    spec = {**AGENT_SPEC, "name": f"A{uuid.uuid4().hex[:6]}", "connections": list(names)}
+    r = w.client.post(f"{API}/agents", json={"spec": spec}, headers=w.h(user))
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def _connection_tuples(w: World) -> list[tuple]:
+    return [t for t in w.server.tuples if t[2].startswith("connection:")]
+
+
+def test_a_publish_that_newly_uses_a_connection_is_an_admins_approval_and_the_grant(world: World):
+    world.use(world.engine)
+    connection_id = _connection(world)
+    agent_id = _connected_agent(world, "crm", "not_set_up", user="eve")
+    url = f"{API}/agents/{agent_id}"
+
+    card = world.client.get(f"{url}/publish-grants", headers=world.h("eve")).json()
+    assert card["newly_uses"] == {"mcp_servers": [], "secrets": [], "connections": ["crm"]}  # an unknown name is left out
+    assert card["can_approve"] is False and "newly uses connection `crm`" in card["message"]
+    assert world.client.get(f"{url}/publish-grants", headers=world.h("ann")).json()["can_approve"] is True
+
+    refused = world.client.post(f"{url}/versions", headers=world.h("eve"))
+    assert refused.status_code == 403 and "connection `crm`" in refused.json()["detail"]
+    assert _connection_tuples(world) == []
+    assert world.client.get(f"{url}/versions", headers=world.h("ann")).json() == []
+
+    assert world.client.post(f"{url}/versions", headers=world.h("ann")).status_code == 201
+    assert _connection_tuples(world) == [
+        (f"agent:{world.tenant}/{agent_id}", "granted_to", f"connection:{world.tenant}/{connection_id}")
+    ]
+    (row,) = _audit(world, "grant_agent_use")
+    assert row["detail"] == {"name": "connection:crm", "reason": "published version 1"}
+    (grant,) = world.client.get(f"{url}/access", headers=world.h("eve")).json()["grants"]
+    assert (grant["kind"], grant["id"], grant["name"], grant["used_by_latest"]) == ("connection", connection_id, "crm", True)
+
+    again = world.client.get(f"{url}/publish-grants", headers=world.h("eve")).json()  # nothing left to grant
+    assert again["newly_uses"] == {"mcp_servers": [], "secrets": []} and again["message"] is None
+    changed = {**AGENT_SPEC, "instructions": "Changed.", "connections": ["crm", "not_set_up"]}
+    assert world.client.patch(url, json={"spec": changed}, headers=world.h("eve")).status_code == 200
+    assert world.client.post(f"{url}/versions", headers=world.h("eve")).status_code == 201  # nothing new: an editor
+
+
+def test_only_who_manages_connections_grants_or_revokes_one(world: World):
+    world.use(world.engine)
+    connection_id = _connection(world)
+    agent_id = _agent(world, server=None)
+    url = f"{API}/agents/{agent_id}"
+    body = {"kind": "connection", "name": "crm"}
+    assert world.client.post(f"{url}/grants", json=body, headers=world.h("eve")).status_code == 403
+    # A runner of the agent holds `can_grant_use` on it, and still may not grant a connection.
+    world.grant("eve", "owner", "agent", agent_id)
+    assert world.client.post(f"{url}/grants", json=body, headers=world.h("eve")).status_code == 403
+    assert _connection_tuples(world) == []
+    assert world.client.post(f"{url}/grants", json=body, headers=world.h("ann")).json() == {
+        "kind": "connection", "id": connection_id, "name": "crm",
+    }
+    unknown = {"kind": "connection", "name": "nope"}
+    assert world.client.post(f"{url}/grants", json=unknown, headers=world.h("ann")).status_code == 404
+    assert world.client.post(
+        f"{url}/grants", json={**body, "access": "read"}, headers=world.h("ann")
+    ).status_code == 422
+
+    mine = world.client.get(f"{url}/access", headers=world.h("ann")).json()
+    assert [(g["kind"], g["name"]) for g in mine["grants"]] == [("connection", "crm")]
+    assert mine["options"]["connections"] == ["crm"]
+    assert world.client.delete(f"{url}/grants?kind=connection&name=crm", headers=world.h("eve")).status_code == 403
+    assert len(_connection_tuples(world)) == 1
+    assert world.client.delete(f"{url}/grants?kind=connection&name=crm", headers=world.h("ann")).status_code == 204
+    assert _connection_tuples(world) == []
+    assert [r["detail"]["name"] for r in _audit(world, "revoke_agent_use")] == ["connection:crm"]
+
+
+def test_a_workflow_uses_the_connections_of_its_steps_and_of_the_workflows_it_runs(world: World):
+    world.use(world.engine)
+    _connection(world)
+
+    def make(step: dict) -> str:
+        spec = {"name": f"W{uuid.uuid4().hex[:6]}", "input_schema": {"type": "object"}, "start": step["id"], "steps": [step]}
+        r = world.client.post(f"{API}/workflows", json={"spec": spec}, headers=world.h("ann"))
+        assert r.status_code == 201, r.text
+        return r.json()["id"]
+
+    call = {"id": "post", "type": "tool", "tool_id": "http.request",
+            "input": {"method": "GET", "url": "https://api.example.com/x"}}
+    child = make(call)
+    assert world.client.post(f"{API}/workflows/{child}/versions", headers=world.h("ann")).status_code == 201
+    # `http.request` takes no `connection` argument yet (the next part of the series), so publish cannot store one:
+    # the published child is given it here.
+    with world.app.state.database_engine.begin() as conn:
+        conn.execute(text(
+            "UPDATE workflow_versions SET spec = jsonb_set(spec, '{steps,0,input,connection}', '\"crm\"') "
+            "WHERE tenant_id = :t AND workflow_id = :w"), {"t": world.tenant, "w": child})
+    parent = make({"id": "run_child", "type": "workflow", "workflow_id": child, "version": 1})
+    url = f"{API}/workflows/{parent}"
+    card = world.client.get(f"{url}/publish-grants", headers=world.h("eve")).json()
+    assert card["newly_uses"]["connections"] == ["crm"] and card["can_approve"] is False
+    refused = world.client.post(f"{url}/versions", headers=world.h("eve"))
+    assert refused.status_code == 403 and "connection `crm`" in refused.json()["detail"]
+    assert world.client.post(f"{url}/versions", headers=world.h("ann")).status_code == 201
+    access = world.client.get(f"{url}/access", headers=world.h("ann")).json()
+    assert [(g["kind"], g["name"], g["used_by_latest"]) for g in access["grants"]] == [("connection", "crm", True)]
+
+
+def test_the_approval_card_of_a_connection_publish_and_its_undo(world: World, monkeypatch):
+    from eap_api.services.errors import Forbidden
+    from eap_run_store.definition_errors import DefinitionError
+
+    world.use(world.engine)
+    _connection(world)
+
+    def with_connection(user: str, outcome: str = "recorded"):
+        service, agent_id, _seen, session = _approval_service(world, user, monkeypatch, outcome)
+        r = world.client.patch(
+            f"{API}/agents/{agent_id}", json={"spec": {**AGENT_SPEC, "name": "Connected", "connections": ["crm"]}},
+            headers=world.h("ann"),
+        )
+        assert r.status_code == 200, r.text
+        return service, agent_id, session
+
+    service, agent_id, session = with_connection("eve")
+    world.grant("eve", "approver", "agent", agent_id)
+    item = service.get(world.tenant, uuid.uuid4(), "tool", "call_1")
+    assert item["grants"]["newly_uses"]["connections"] == ["crm"] and item["grants"]["can_approve"] is False
+    with pytest.raises(Forbidden) as refused:
+        service.decide_tool(world.tenant, "eve", uuid.uuid4(), "call_1", "approved", None)
+    assert refused.value.code == "grant_approval_required" and _connection_tuples(world) == []
+    session.close()
+
+    service, agent_id, session = with_connection("ann", outcome="exists")  # the decision lost a race
+    with pytest.raises(DefinitionError):
+        service.decide_tool(world.tenant, "ann", uuid.uuid4(), "call_1", "approved", None)
+    assert _connection_tuples(world) == []
+    assert [r["detail"]["name"] for r in _audit(world, "revoke_agent_use")] == ["connection:crm"]
+    session.close()
+
+
+def test_an_engine_that_does_not_know_connections_still_shows_and_publishes_the_rest(world: World, monkeypatch):
+    from eap_iam import PolicyUnavailable
+
+    world.use(world.engine)
+    _connection(world)
+    _server(world)
+    agent_id = _agent(world)
+    url = f"{API}/agents/{agent_id}"
+    assert world.client.post(f"{url}/versions", headers=world.h("ann")).status_code == 201
+    real = world.engine.used_by
+
+    async def old_model(subject, kind, access=None):
+        if kind == "connection":
+            raise PolicyUnavailable("type 'connection' not found")
+        return await (real(subject, kind) if access is None else real(subject, kind, access))
+
+    monkeypatch.setattr(world.engine, "used_by", old_model)
+    access = world.client.get(f"{url}/access", headers=world.h("ann"))
+    assert access.status_code == 200, access.text
+    assert [(g["kind"], g["name"]) for g in access.json()["grants"]] == [("mcp_server", "tickets")]
+    changed = {**AGENT_SPEC, "instructions": "Changed.", "mcp_tools": [{"server": "tickets", "tool": "list"}]}
+    assert world.client.patch(url, json={"spec": changed}, headers=world.h("eve")).status_code == 200
+    assert world.client.post(f"{url}/versions", headers=world.h("eve")).status_code == 201  # no connection: not asked

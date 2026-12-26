@@ -171,7 +171,7 @@ export function WorkflowSchedules({ workflowId, target, spec = null, onCountChan
         rows={rows ?? []}
         columns={columns}
         getRowId={(row) => row.id}
-        searchPlaceholder="Filter by id or workflow"
+        searchPlaceholder="Search by id, name or workflow"
         filterRow={(row, query) => {
           const q = query.toLowerCase();
           return row.id.toLowerCase().includes(q) || row.name.toLowerCase().includes(q) || (row.workflow_name ?? "").toLowerCase().includes(q);

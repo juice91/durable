@@ -62,4 +62,13 @@ def approved_binding(event_log: Any, tenant_id: str, run_id: str, tool_call_id: 
     return None
 
 
-__all__ = ["APPROVED_DRAFT_ARGUMENT", "UNBOUND_CARD_MESSAGE", "CONTROL_PUBLISH_TOOLS", "approved_binding", "control_binding"]
+def approved_originals(event_log: Any, tenant_id: str, run_id: str, tool_call_id: str) -> frozenset[str]:
+    """The knowledge bases the person who approved this call was checked for (`kb.originals.move`), as the decision
+    records them; none when it records nothing, so such a publish is refused. Blocking."""
+    decided = event_log.get_event(tenant_id, run_id, f"tool:{tool_call_id}:approval:decision")
+    data = decided.data if decided is not None and isinstance(decided.data, dict) else {}
+    named = data.get(definitions.APPROVED_ORIGINALS)
+    return frozenset(k for k in named if isinstance(k, str)) if isinstance(named, list) else frozenset()
+
+
+__all__ = ["approved_originals", "APPROVED_DRAFT_ARGUMENT", "UNBOUND_CARD_MESSAGE", "CONTROL_PUBLISH_TOOLS", "approved_binding", "control_binding"]

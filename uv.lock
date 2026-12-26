@@ -9,10 +9,12 @@ resolution-markers = [
 
 [manifest]
 members = [
+    "durable-conformance",
     "eap-agent-runtime",
     "eap-api",
     "eap-blob-store",
     "eap-connected-accounts",
+    "eap-connections",
     "eap-db",
     "eap-iam",
     "eap-iam-apikey",
@@ -830,16 +832,40 @@ wheels = [
 
 [[package]]
 name = "docutils"
-version = "0.23"
+version = "0.23.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/39/a4/5180d9afc57e8fca05601dd652bdff19604c218814037fe90ffc7625a50a/docutils-0.23.tar.gz", hash = "sha256:746f5060322511280a1e50eb76846ed6bf2342984b2ac04dc42caa1a8d78799e", size = 2303823, upload-time = "2026-05-27T17:41:06.934Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/aa/ff/f2b6db8d41a56842f480de6ee43f5112f5b40981d99327d3733731b1c376/docutils-0.23.1.tar.gz", hash = "sha256:8a83ac8810e41228b6f20e96a183abd2460a1757f78e2603e3d4b31fe7d29622", size = 2304939, upload-time = "2026-12-01T15:56:28.485Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/32/91/30151a39f7570f448ed84529390628a651d7f27c87d73c9b887f8189695e/docutils-0.23-py3-none-any.whl", hash = "sha256:25d013af9bf23bc1c7b2b093dff4208166c53a94786c9e447808335ef1185fea", size = 634701, upload-time = "2026-05-27T17:40:58.442Z" },
+    { url = "https://files.pythonhosted.org/packages/be/fd/feddc9e9b09e73ae49bca0e684b3ac24527e8d14b19acdebb5d9ca25599d/docutils-0.23.1-py3-none-any.whl", hash = "sha256:08633ce67a7bf227823a363043f0b0e7b6d731e473276349f3a44f5cba39b0e4", size = 634982, upload-time = "2026-12-01T15:56:22.876Z" },
+]
+
+[[package]]
+name = "durable-conformance"
+version = "0.10.3"
+source = { editable = "conformance" }
+dependencies = [
+    { name = "fastmcp-slim", extra = ["client", "server"] },
+    { name = "httpx" },
+    { name = "pytest" },
+    { name = "pytest-xdist" },
+    { name = "pyyaml" },
+    { name = "uvicorn" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "fastmcp-slim", extras = ["client"], specifier = ">=3.3.0,<5" },
+    { name = "fastmcp-slim", extras = ["server"], specifier = ">=3.3.0,<5" },
+    { name = "httpx", specifier = ">=0.27" },
+    { name = "pytest", specifier = ">=7" },
+    { name = "pytest-xdist", specifier = ">=3.8.0" },
+    { name = "pyyaml", specifier = ">=6" },
+    { name = "uvicorn", specifier = ">=0.34.0" },
 ]
 
 [[package]]
 name = "eap-agent-runtime"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/agent-runtime" }
 dependencies = [
     { name = "eap-schemas" },
@@ -854,13 +880,14 @@ requires-dist = [
 
 [[package]]
 name = "eap-api"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "apps/api" }
 dependencies = [
     { name = "ag-ui-protocol" },
     { name = "dbos" },
     { name = "eap-blob-store" },
     { name = "eap-connected-accounts" },
+    { name = "eap-connections" },
     { name = "eap-db" },
     { name = "eap-iam" },
     { name = "eap-inbound" },
@@ -899,6 +926,7 @@ requires-dist = [
     { name = "dbos", specifier = ">=3.5.0" },
     { name = "eap-blob-store", editable = "packages/blob-store" },
     { name = "eap-connected-accounts", editable = "packages/connected-accounts" },
+    { name = "eap-connections", editable = "packages/connections" },
     { name = "eap-db", editable = "packages/db" },
     { name = "eap-iam", editable = "packages/iam" },
     { name = "eap-inbound", editable = "packages/inbound-auth" },
@@ -934,7 +962,7 @@ dev = [
 
 [[package]]
 name = "eap-blob-store"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/blob-store" }
 dependencies = [
     { name = "aiobotocore" },
@@ -945,7 +973,7 @@ requires-dist = [{ name = "aiobotocore", specifier = "==3.10.0" }]
 
 [[package]]
 name = "eap-connected-accounts"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/connected-accounts" }
 dependencies = [
     { name = "anyio" },
@@ -963,8 +991,23 @@ requires-dist = [
 ]
 
 [[package]]
+name = "eap-connections"
+version = "0.10.3"
+source = { editable = "packages/connections" }
+dependencies = [
+    { name = "pydantic" },
+    { name = "pyyaml" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pydantic", specifier = ">=2" },
+    { name = "pyyaml", specifier = ">=6" },
+]
+
+[[package]]
 name = "eap-db"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/db" }
 dependencies = [
     { name = "alembic" },
@@ -985,7 +1028,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/iam" }
 dependencies = [
     { name = "pydantic" },
@@ -996,7 +1039,7 @@ requires-dist = [{ name = "pydantic", specifier = ">=2" }]
 
 [[package]]
 name = "eap-iam-apikey"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "plugins/iam-apikey" }
 dependencies = [
     { name = "eap-iam" },
@@ -1013,7 +1056,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-cfaccess"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "plugins/iam-cfaccess" }
 dependencies = [
     { name = "eap-iam" },
@@ -1028,7 +1071,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-devloopback"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "plugins/iam-devloopback" }
 dependencies = [
     { name = "eap-iam" },
@@ -1043,7 +1086,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-localadmin"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "plugins/iam-localadmin" }
 dependencies = [
     { name = "argon2-cffi" },
@@ -1064,7 +1107,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-oauthgrant"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "plugins/iam-oauthgrant" }
 dependencies = [
     { name = "eap-iam" },
@@ -1085,7 +1128,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-openaccess"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "plugins/iam-openaccess" }
 dependencies = [
     { name = "eap-iam" },
@@ -1096,7 +1139,7 @@ requires-dist = [{ name = "eap-iam", editable = "packages/iam" }]
 
 [[package]]
 name = "eap-iam-openfga"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "plugins/iam-openfga" }
 dependencies = [
     { name = "eap-iam" },
@@ -1113,7 +1156,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-webhook"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "plugins/iam-webhook" }
 dependencies = [
     { name = "eap-iam" },
@@ -1134,7 +1177,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-iam-zitadel"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "plugins/iam-zitadel" }
 dependencies = [
     { name = "eap-iam" },
@@ -1151,7 +1194,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-inbound"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/inbound-auth" }
 dependencies = [
     { name = "pydantic" },
@@ -1162,9 +1205,10 @@ requires-dist = [{ name = "pydantic", specifier = ">=2" }]
 
 [[package]]
 name = "eap-kb-sources"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/kb-sources" }
 dependencies = [
+    { name = "eap-connections" },
     { name = "eap-knowledge" },
     { name = "eap-run-store" },
     { name = "eap-schemas" },
@@ -1173,6 +1217,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "eap-connections", editable = "packages/connections" },
     { name = "eap-knowledge", editable = "packages/knowledge" },
     { name = "eap-run-store", editable = "packages/run-store" },
     { name = "eap-schemas", editable = "packages/shared-schemas" },
@@ -1181,7 +1226,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-knowledge"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/knowledge" }
 dependencies = [
     { name = "cryptography" },
@@ -1196,17 +1241,17 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "cryptography", specifier = "==50.0.2" },
-    { name = "docutils", specifier = "==0.23" },
+    { name = "docutils", specifier = "==0.23.1" },
     { name = "eap-schemas", editable = "packages/shared-schemas" },
     { name = "markdown-it-py", specifier = "==4.3.0" },
-    { name = "pypdf", specifier = "==6.21.4" },
+    { name = "pypdf", specifier = "==7.2.0" },
     { name = "pypdfium2", specifier = "==5.14.0" },
     { name = "pyyaml", specifier = "==6.0.3" },
 ]
 
 [[package]]
 name = "eap-mcp-runtime"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/mcp-runtime" }
 dependencies = [
     { name = "lightkube" },
@@ -1217,7 +1262,7 @@ requires-dist = [{ name = "lightkube", specifier = "==1.0.2" }]
 
 [[package]]
 name = "eap-oauth-server"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/oauth-server" }
 dependencies = [
     { name = "pydantic" },
@@ -1228,7 +1273,7 @@ requires-dist = [{ name = "pydantic", specifier = ">=2" }]
 
 [[package]]
 name = "eap-observability"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/observability" }
 dependencies = [
     { name = "eap-secrets" },
@@ -1257,7 +1302,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-pricing"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/pricing" }
 dependencies = [
     { name = "genai-prices" },
@@ -1272,7 +1317,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-processors"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/processors" }
 dependencies = [
     { name = "eap-schemas" },
@@ -1287,10 +1332,11 @@ requires-dist = [
 
 [[package]]
 name = "eap-run-store"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/run-store" }
 dependencies = [
     { name = "eap-connected-accounts" },
+    { name = "eap-connections" },
     { name = "eap-pricing" },
     { name = "eap-processors" },
     { name = "eap-schemas" },
@@ -1303,6 +1349,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "eap-connected-accounts", editable = "packages/connected-accounts" },
+    { name = "eap-connections", editable = "packages/connections" },
     { name = "eap-pricing", editable = "packages/pricing" },
     { name = "eap-processors", editable = "packages/processors" },
     { name = "eap-schemas", editable = "packages/shared-schemas" },
@@ -1314,7 +1361,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-schemas"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/shared-schemas" }
 dependencies = [
     { name = "jsonschema" },
@@ -1333,7 +1380,7 @@ requires-dist = [
 
 [[package]]
 name = "eap-secrets"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/secrets" }
 dependencies = [
     { name = "anyio" },
@@ -1352,13 +1399,14 @@ requires-dist = [
 
 [[package]]
 name = "eap-worker"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "apps/worker" }
 dependencies = [
     { name = "dbos", extra = ["otel"] },
     { name = "defusedxml" },
     { name = "eap-agent-runtime" },
     { name = "eap-blob-store" },
+    { name = "eap-connections" },
     { name = "eap-db" },
     { name = "eap-iam" },
     { name = "eap-kb-sources" },
@@ -1397,6 +1445,7 @@ requires-dist = [
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "eap-agent-runtime", editable = "packages/agent-runtime" },
     { name = "eap-blob-store", editable = "packages/blob-store" },
+    { name = "eap-connections", editable = "packages/connections" },
     { name = "eap-db", editable = "packages/db" },
     { name = "eap-iam", editable = "packages/iam" },
     { name = "eap-kb-sources", editable = "packages/kb-sources" },
@@ -1431,7 +1480,7 @@ dev = [
 
 [[package]]
 name = "eap-workflow-import"
-version = "0.9.1"
+version = "0.10.3"
 source = { editable = "packages/workflow-import" }
 dependencies = [
     { name = "eap-schemas" },
@@ -3230,7 +3279,7 @@ wheels = [
 
 [[package]]
 name = "pydanticos"
-version = "0.9.1"
+version = "0.10.3"
 source = { virtual = "." }
 dependencies = [
     { name = "eap-mcp-runtime" },
@@ -3284,11 +3333,11 @@ crypto = [
 
 [[package]]
 name = "pypdf"
-version = "6.21.4"
+version = "7.2.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/1e/e1/ec8f4d155c997c45917153a5521e60d6ee6389d68abdcbc8e44e564caffc/pypdf-6.21.4.tar.gz", hash = "sha256:c8817e3f888d47a087872ded69812c1ef30cacb871d6e053e0c00bbaf0bc2163", size = 7109255, upload-time = "2026-10-28T17:00:54.81Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/89/7b/5dff016bef001c3556c5fdd7645ec80251b78bb496b049d2ab9ec497b087/pypdf-7.2.0.tar.gz", hash = "sha256:b2c637b6f0be3def1f762fd8be20118736bafdffc75badab80db003d7a9ed110", size = 7253070, upload-time = "2026-11-26T15:38:53.825Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3f/4b/77e8ad4ac42c9d93600f40541a50e9feb3a61d2bbee2d76f659346072051/pypdf-6.21.4-py3-none-any.whl", hash = "sha256:33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c", size = 410430, upload-time = "2026-10-28T17:00:53.146Z" },
+    { url = "https://files.pythonhosted.org/packages/9d/b5/36b52010264f40f35fcd469f62586c0d88753c16682f2e156c42347f884b/pypdf-7.2.0-py3-none-any.whl", hash = "sha256:5edb9b033dd55cecead9303370e6854c1a3b979669bde1c46024cde0228405b1", size = 428449, upload-time = "2026-11-26T15:38:52.262Z" },
 ]
 
 [[package]]

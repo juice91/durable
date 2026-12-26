@@ -10,7 +10,10 @@ import { API_KEY_STATUS_LABELS, apiKeys, describeAccess, hasManageScope, hasOtlp
 import { ICON_STROKE_WIDTH } from "@/lib/icons";
 import { connectionLabel, grantStatus, listAllGrants, revokeMyGrant, scopeText, type OAuthGrant } from "@/lib/oauthConsent";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
+import { cn } from "@/lib/cn";
+import { DataList, type DataListColumn } from "@/components/shared/DataList";
 import { Badge, type BadgeProps } from "@/components/ui/Badge";
+import { DateTime } from "@/components/shared/DateTime";
 import { Button } from "@/components/ui/Button";
 import { toast } from "@/components/ui/Toaster";
 import { ApiKeyCreateDialog } from "./ApiKeyCreateDialog";
@@ -24,12 +27,6 @@ const KEY_ACTIONS = ["create"] as const;
 export const API_KEYS_SECTION_ID = "api-keys";
 
 const STATUS_VARIANT: Record<ApiKeyStatus, BadgeProps["variant"]> = { active: "success", revoked: "neutral", expired: "warning" };
-
-function when(iso: string | null): string {
-  if (!iso) return "Never";
-  const t = Date.parse(iso);
-  return Number.isNaN(t) ? iso : new Date(t).toLocaleString();
-}
 
 /** The key-revoke dialog's text: the ordinary warning, and for a connection's key which connections it cuts. */
 function revokeDescription(key: ApiKey, grants: OAuthGrant[]): string {
@@ -54,7 +51,7 @@ function GrantItem({ grant, onEnd }: { grant: OAuthGrant; onEnd: (grant: OAuthGr
         <span className="min-w-0 break-words text-label font-medium text-foreground" data-testid="api-key-grant-label">{connectionLabel(grant)}</span>
         <span className="min-w-0 break-words text-caption text-foreground">{grant.scopes.map(scopeText).join("; ")}</span>
         <span className="text-caption text-muted-foreground">
-          Connected {when(grant.created_at)} · Last used {when(grant.last_used_at)} · {state === "revoked" ? `Ended ${when(grant.revoked_at)}` : `Expires ${when(grant.expires_at)}`}
+          Connected <DateTime iso={grant.created_at} /> · Last used <DateTime iso={grant.last_used_at} /> · {state === "revoked" ? <>Ended <DateTime iso={grant.revoked_at} /></> : <>Expires <DateTime iso={grant.expires_at} /></>}
         </span>
       </div>
       {state === "active" ? (
@@ -66,87 +63,62 @@ function GrantItem({ grant, onEnd }: { grant: OAuthGrant; onEnd: (grant: OAuthGr
   );
 }
 
-function KeyRow({ apiKey, grants, onRevoke, onEndGrant }: { apiKey: ApiKey; grants: OAuthGrant[]; onRevoke: (key: ApiKey) => void; onEndGrant: (grant: OAuthGrant) => void }) {
+/** The name cell: the key's name, its badges, its prefix, and the chat connections it backs. */
+function KeyName({ apiKey, grants, onEndGrant }: { apiKey: ApiKey; grants: OAuthGrant[]; onEndGrant: (grant: OAuthGrant) => void }) {
   const connection = Boolean(apiKey.oauth_grant_id);
   return (
-    <li data-testid="api-key-row" data-api-key={apiKey.id} className="flex min-w-0 flex-wrap items-start justify-between gap-x-4 gap-y-2 border-b border-border py-2.5 last:border-b-0">
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="min-w-0 break-words text-label font-medium text-foreground">{apiKey.name}</span>
-          <Badge variant={STATUS_VARIANT[apiKey.status]} data-testid="api-key-status">
-            {API_KEY_STATUS_LABELS[apiKey.status]}
+    <div className={cn("flex flex-col gap-1", connection && grants.length > 0 ? "min-w-48" : "min-w-32")}>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <span className="min-w-0 text-label font-medium text-foreground [overflow-wrap:anywhere]">{apiKey.name}</span>
+        {badgesOf(apiKey).map((badge) => (
+          <Badge key={badge.id} variant="info" data-testid={badge.testId}>
+            {badge.label}
           </Badge>
-          {connection ? (
-            <Badge variant="info" data-testid="api-key-connection">
-              Connection
-            </Badge>
-          ) : null}
-          {hasOtlpScope(apiKey) ? (
-            <Badge variant="info" data-testid="api-key-otlp">
-              OTLP
-            </Badge>
-          ) : null}
-          {hasManageScope(apiKey) ? (
-            <Badge variant="info" data-testid="api-key-manage">
-              Manage
-            </Badge>
-          ) : null}
-        </div>
-        {connection ? (
-          <p className="text-caption text-muted-foreground" data-testid="api-key-connection-note">
-            Made by a chat product&apos;s sign-in, not by a person. It has no key to copy; the connection below ends when this key is revoked.
-          </p>
-        ) : (
-          <span className="flex min-w-0 items-center gap-1">
-            <span className="min-w-0 break-all font-mono text-caption text-muted-foreground" data-testid="api-key-prefix">
-              {apiKey.prefix}…
-            </span>
-            <CopyButton text={apiKey.prefix} label="key prefix" />
-          </span>
-        )}
-        <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-caption">
-          <dt className="text-muted-foreground">Access</dt>
-          <dd className="min-w-0 break-words text-foreground">{describeAccess(apiKey)}</dd>
-          {apiKey.allowed_origins && apiKey.allowed_origins.length > 0 ? (
-            <>
-              <dt className="text-muted-foreground">Origins</dt>
-              <dd className="min-w-0 break-all text-foreground">{apiKey.allowed_origins.join(", ")}</dd>
-            </>
-          ) : null}
-          <dt className="text-muted-foreground">Created</dt>
-          <dd className="min-w-0 text-foreground">{when(apiKey.created_at)}</dd>
-          <dt className="text-muted-foreground">Last used</dt>
-          <dd className="min-w-0 text-foreground">{when(apiKey.last_used_at)}</dd>
-          {apiKey.expires_at ? (
-            <>
-              <dt className="text-muted-foreground">Expires</dt>
-              <dd className="min-w-0 text-foreground">{when(apiKey.expires_at)}</dd>
-            </>
-          ) : null}
-          {apiKey.revoked_at ? (
-            <>
-              <dt className="text-muted-foreground">Revoked</dt>
-              <dd className="min-w-0 text-foreground">{when(apiKey.revoked_at)}</dd>
-            </>
-          ) : null}
-        </dl>
-        {connection && grants.length > 0 ? (
-          <ul aria-label={`Connections of ${apiKey.name}`} className="mt-1 flex min-w-0 flex-col gap-1.5" data-testid="api-key-grants">
-            {grants.map((grant) => (
-              <GrantItem key={grant.id} grant={grant} onEnd={onEndGrant} />
-            ))}
-          </ul>
-        ) : null}
+        ))}
       </div>
-      {apiKey.status === "active" ? (
-        <Can kind="api_key" id={apiKey.id} action="revoke">
-          <Button variant="secondary" size="sm" onClick={() => onRevoke(apiKey)} aria-label={`Revoke ${apiKey.name}`} data-testid="api-key-revoke">
-            Revoke
-          </Button>
-        </Can>
+      {connection ? (
+        <p className="text-caption text-muted-foreground" data-testid="api-key-connection-note">
+          Made by a chat product&apos;s sign-in, not by a person. It has no key to copy; the connection below ends when this key is revoked.
+        </p>
+      ) : (
+        <span className="flex min-w-0 items-center gap-1">
+          <span className="min-w-0 break-all font-mono text-caption text-muted-foreground" data-testid="api-key-prefix">
+            {apiKey.prefix}…
+          </span>
+          <CopyButton text={apiKey.prefix} label="key prefix" />
+        </span>
+      )}
+      {connection && grants.length > 0 ? (
+        <ul aria-label={`Connections of ${apiKey.name}`} className="mt-1 flex min-w-0 flex-col gap-1.5" data-testid="api-key-grants">
+          {grants.map((grant) => (
+            <GrantItem key={grant.id} grant={grant} onEnd={onEndGrant} />
+          ))}
+        </ul>
       ) : null}
-    </li>
+    </div>
   );
+}
+
+function badgesOf(apiKey: ApiKey): { id: string; label: string; testId: string }[] {
+  return [
+    apiKey.oauth_grant_id ? { id: "connection", label: "Connection", testId: "api-key-connection" } : null,
+    hasOtlpScope(apiKey) ? { id: "otlp", label: "OTLP", testId: "api-key-otlp" } : null,
+    hasManageScope(apiKey) ? { id: "manage", label: "Manage", testId: "api-key-manage" } : null,
+  ].filter((badge) => badge !== null);
+}
+
+/** The search matches what the row shows: name, prefix, badges, access, origins and the connections' names. */
+function matchesKey(apiKey: ApiKey, grants: OAuthGrant[], query: string): boolean {
+  const q = query.toLowerCase();
+  const shown = [
+    apiKey.name,
+    apiKey.oauth_grant_id ? "" : apiKey.prefix,
+    ...badgesOf(apiKey).map((badge) => badge.label),
+    describeAccess(apiKey),
+    ...(apiKey.allowed_origins ?? []),
+    ...(apiKey.oauth_grant_id ? grants.map(connectionLabel) : []),
+  ];
+  return shown.some((text) => text.toLowerCase().includes(q));
 }
 
 /**
@@ -267,6 +239,86 @@ export function ApiKeysSection() {
     }
   };
 
+  const grantsOf = (key: ApiKey) => grants.filter((g) => g.backing_key_id === key.id);
+  const columns: DataListColumn<ApiKey>[] = [
+    {
+      id: "name",
+      header: "Name",
+      sortable: true,
+      sortValue: (key) => key.name,
+      cell: (key) => (
+        <KeyName
+          apiKey={key}
+          grants={grantsOf(key)}
+          onEndGrant={(grant) => {
+            setGrantError(null);
+            revokedRef.current = false;
+            setEndingGrant(grant);
+          }}
+        />
+      ),
+    },
+    {
+      id: "status",
+      header: "Status",
+      sortable: true,
+      sortValue: (key) => API_KEY_STATUS_LABELS[key.status],
+      cell: (key) => (
+        <Badge variant={STATUS_VARIANT[key.status]} data-testid="api-key-status">
+          {API_KEY_STATUS_LABELS[key.status]}
+        </Badge>
+      ),
+    },
+    {
+      id: "access",
+      header: "Access",
+      cell: (key) => (
+        <span className="flex min-w-24 flex-col break-words">
+          <span>{describeAccess(key)}</span>
+          {key.allowed_origins && key.allowed_origins.length > 0 ? <span className="break-all text-caption text-muted-foreground">Origins: {key.allowed_origins.join(", ")}</span> : null}
+        </span>
+      ),
+    },
+    {
+      id: "created",
+      header: "Created",
+      sortable: true,
+      sortValue: (key) => key.created_at,
+      // The other dates sit under it: columns of their own make the table scroll at 1280 px.
+      cell: (key) => (
+        <span className="flex flex-col">
+          <DateTime iso={key.created_at} />
+          <span className="whitespace-nowrap text-caption text-muted-foreground">Last used <DateTime iso={key.last_used_at} /></span>
+          {key.expires_at ? <span className="whitespace-nowrap text-caption text-muted-foreground">Expires <DateTime iso={key.expires_at} /></span> : null}
+          {key.revoked_at ? <span className="whitespace-nowrap text-caption text-muted-foreground">Revoked <DateTime iso={key.revoked_at} /></span> : null}
+        </span>
+      ),
+    },
+    {
+      id: "actions",
+      header: <span className="sr-only">Actions</span>,
+      align: "end",
+      cell: (key) =>
+        key.status === "active" ? (
+          <Can kind="api_key" id={key.id} action="revoke">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setRevokeError(null);
+                revokedRef.current = false;
+                setRevoking(key);
+              }}
+              aria-label={`Revoke ${key.name}`}
+              data-testid="api-key-revoke"
+            >
+              Revoke
+            </Button>
+          </Can>
+        ) : null,
+    },
+  ];
+
   return (
     <section
       id={API_KEYS_SECTION_ID}
@@ -290,44 +342,26 @@ export function ApiKeysSection() {
           </Button>
         )}
       </div>
-      {loadError ? (
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <p role="alert" className="text-label text-destructive-text" data-testid="api-keys-error">
-            {loadError}
-          </p>
-          <Button variant="secondary" size="sm" onClick={() => void load()}>
-            Retry
-          </Button>
-        </div>
-      ) : keys === null ? (
-        <p className="text-label text-muted-foreground">Loading keys…</p>
-      ) : keys.length === 0 ? (
-        <p className="text-label text-muted-foreground" data-testid="api-keys-empty">
-          No keys yet.
-        </p>
-      ) : (
-        <ul aria-label="API keys" className="min-w-0" data-testid="api-keys-list">
-          {keys.map((key) => (
-            <KeyRow
-              key={key.id}
-              apiKey={key}
-              grants={grants.filter((g) => g.backing_key_id === key.id)}
-              onEndGrant={(grant) => {
-                setGrantError(null);
-                revokedRef.current = false;
-                setEndingGrant(grant);
-              }}
-              onRevoke={(item) => {
-                setRevokeError(null);
-                revokedRef.current = false;
-                setRevoking(item);
-              }}
-            />
-          ))}
-        </ul>
-      )}
+      <DataList<ApiKey>
+        label="API keys"
+        testId="api-keys-list"
+        rows={keys ?? []}
+        columns={columns}
+        getRowId={(key) => key.id}
+        getRowTestId={() => "api-key-row"}
+        getRowProps={(key) => ({ "data-api-key": key.id })}
+        searchPlaceholder={(keys ?? []).length > 0 && !loadError ? "Search by name, prefix or access" : undefined}
+        searchLabel="Search API keys"
+        filterRow={(key, query) => matchesKey(key, grantsOf(key), query)}
+        noMatchText="No API key matches the search."
+        loading={keys === null && !loadError}
+        error={loadError}
+        errorTestId="api-keys-error"
+        onRetry={() => void load()}
+        empty={{ title: "No keys yet.", testId: "api-keys-empty" }}
+      />
       {mayCreate ? null : <PermissionNotice kind="api_key" id={null} actions={KEY_ACTIONS} />}
-      <p role="status" className="min-h-5 text-label text-muted-foreground" data-testid="api-keys-status">
+      <p role="status" className="text-label text-muted-foreground empty:-mt-3" data-testid="api-keys-status">
         {status}
       </p>
       <McpConnectPanel />

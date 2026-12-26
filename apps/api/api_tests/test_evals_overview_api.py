@@ -3,7 +3,10 @@ tenant isolation. Same harness as test_evals_api (fake DBOS client, results writ
 
 from __future__ import annotations
 
+import json
 import uuid
+
+from eap_run_store import CaseResultWrite, EvalStore
 
 from .test_evals_api import API, _agent, _record, _suite, api, fake, pg  # noqa: F401
 
@@ -90,6 +93,31 @@ def test_runs_across_agents_newest_first_and_paged(api):
     assert seen == runs[::-1]
     assert [x["run_id"] for x in client.get(f"{API}/evals/runs", params={"suite_id": s2}, headers=h).json()["items"]] == [runs[1]]
     assert client.get(f"{API}/evals/runs", params={"before": "nope"}, headers=h).status_code == 422
+
+
+@pg
+def test_scorer_history_averages_per_case_over_trials_with_an_errored_trial(api):
+    client, app, tenant_of = api
+    tenant, h = tenant_of()
+    agent = _agent(client, h)
+    s1 = _suite(client, h, agent, name="one", evaluators=[{"kind": "equals_expected", "name": "eq"}])
+    run = client.post(
+        f"{API}/agents/{agent}/evals/runs", json={"run_id": str(uuid.uuid4()), "suite_id": s1, "trials": 3}, headers=h
+    ).json()["run_id"]
+    store = EvalStore(app.state.run_stores[0].engine)
+    a, b = json.loads(app.state.run_stores[0].get_run(tenant, uuid.UUID(run))["input"])["cases"]
+    # Case a: pass, pass, error (no assertion). Case b: fail, fail, pass.
+    for case, outcomes in ((a, [True, True, None]), (b, [False, False, True])):
+        for trial, ok in enumerate(outcomes):
+            store.record_case_result(tenant, run, CaseResultWrite(
+                case_id=case["id"], trial=trial, case_name=case["name"], position=case["position"],
+                status="error" if ok is None else "passed" if ok else "failed",
+                error_code="agent_failed" if ok is None else None,
+                assertions={} if ok is None else {"eq": {"value": ok, "reason": None}},
+            ))
+    [eq] = [x for x in client.get(f"{API}/evals/scorers", headers=h).json()["items"] if x["name"] == "eq"]
+    # The mean of the case means (1.0 and 1/3), not of the five results (3/5).
+    assert eq["history"][0]["value"] == 0.666667
 
 
 @pg

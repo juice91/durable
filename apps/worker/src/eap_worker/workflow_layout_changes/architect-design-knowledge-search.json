@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "Adds a read-only Architect tool and a line in the operational layer; no recorded step, operation or value of a workflow changes: the system context block is recorded once per run and reused on recovery."
+}

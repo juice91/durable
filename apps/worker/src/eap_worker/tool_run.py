@@ -60,6 +60,7 @@ from pydantic_core import to_jsonable_python
 from eap_observability import log_context, log_failure, run_span, set_run_outcome
 from eap_run_store import PostgresSideEffectStore
 from eap_runtime import ToolNotAllowedError, UnknownToolError
+from eap_schemas.tools import WORKFLOW_STEP_ONLY_TOOL_IDS
 from eap_worker.db_retry import DB_STEP_RETRY
 from eap_worker.config import TOOL_WORKFLOW_NAME
 from eap_worker.crash import crash_point
@@ -147,8 +148,8 @@ async def check_tool_step(tool_id: str, args: dict[str, Any], hidden_ok: bool = 
     if tool_id in HIDDEN_TOOL_IDS:
         if not hidden_ok:
             return {"rejected": "unknown_tool"}
-    elif tool_id not in rt.allowed_tools:
-        return {"rejected": "tool_not_allowed"}
+    elif tool_id not in rt.allowed_tools or (hidden_ok and tool_id in WORKFLOW_STEP_ONLY_TOOL_IDS):
+        return {"rejected": "tool_not_allowed"}  # `hidden_ok`: a tool run, which is no workflow step
     try:
         declaration = rt.registry.get_declaration(tool_id)
     except ValueError:

@@ -204,6 +204,7 @@ from eap_run_store.evals import (
     ImportResult,
     aggregate_results,
     case_event_key,
+    judge_prefix,
     judge_request_key,
 )
 from eap_run_store.knowledge import (
@@ -397,6 +398,7 @@ __all__ = [
     "ImportResult",
     "aggregate_results",
     "case_event_key",
+    "judge_prefix",
     "judge_request_key",
     "PendingApprovalModel",
     "RUN_OUTPUT_FORMATS",

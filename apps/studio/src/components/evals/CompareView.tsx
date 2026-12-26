@@ -10,6 +10,7 @@ import { formatCost, formatDuration } from "@/lib/format";
 import { compareParam, type CompareRouteRef } from "@/lib/routes/agents";
 import {
   compareEvalRuns,
+  formatFraction,
   formatRate,
   formatRateDelta,
   formatSigned,
@@ -48,10 +49,17 @@ function roundScore(value: number | null | undefined): string {
   return typeof value === "number" && Number.isFinite(value) ? String(Math.round(value * 1000) / 1000) : "—";
 }
 
+/** An assertion's value on one side: pass or fail, or the share of trials that passed. */
+function assertionValue(value: unknown): string {
+  if (value === true) return "pass";
+  if (value === false) return "fail";
+  return typeof value === "number" ? formatRate(value) : "—";
+}
+
 function assertionText(c: CompareCase): string {
   const flips = Object.entries(c.assertions).filter(([, v]) => v.base !== v.target);
   if (flips.length === 0) return "—";
-  return flips.map(([name, v]) => `${name}: ${v.base === true ? "pass" : v.base === false ? "fail" : "—"} → ${v.target === true ? "pass" : v.target === false ? "fail" : "—"}`).join(", ");
+  return flips.map(([name, v]) => `${name}: ${assertionValue(v.base)} → ${assertionValue(v.target)}`).join(", ");
 }
 
 function scoreDeltaText(c: CompareCase): React.ReactNode {
@@ -84,9 +92,22 @@ export function CompareView({ agentId, suiteId, base, target }: CompareViewProps
     return () => controller.abort();
   }, [agentId, base, target]);
 
+  // With more than one trial on a side a case shows its pass fractions; fixed and regressed need one trial each.
+  const multiTrial = data ? (data.base.aggregates.trials ?? 1) > 1 || (data.target.aggregates.trials ?? 1) > 1 : false;
   const columns: DataListColumn<CompareCase>[] = [
     { id: "case", header: "Case", cell: (c) => c.name, sortable: true, sortValue: (c) => c.name, className: "min-w-0 max-w-[16rem] truncate" },
     { id: "change", header: "Change", cell: (c) => <ChangeBadge change={c.change} />, sortable: true, sortValue: (c) => c.change },
+    ...(multiTrial
+      ? [{
+          id: "fractions",
+          header: "Passed",
+          cell: (c: CompareCase) => (
+            <span className="tabular-nums" data-testid="eval-compare-fractions">
+              {formatFraction(c.base_pass_fraction, c.base_trials)} → {formatFraction(c.target_pass_fraction, c.target_trials)}
+            </span>
+          ),
+        }]
+      : []),
     {
       id: "status",
       header: "Status",
@@ -148,11 +169,19 @@ export function CompareView({ agentId, suiteId, base, target }: CompareViewProps
           <Kpi label="Pass rate" value={`${formatRate(data.base.aggregates.pass_rate)} → ${formatRate(data.target.aggregates.pass_rate)}`} testId="eval-compare-pass-rate">
             <Delta value={s.pass_rate_delta} text={formatRateDelta(s.pass_rate_delta)} testId="eval-compare-pass-rate-delta" />
           </Kpi>
-          <Kpi label="Fixed · regressed" value={`${s.fixed} · ${s.regressed}`} testId="eval-compare-counts">
-            <span className="text-caption text-muted-foreground">
-              {s.unchanged} unchanged{s.added ? ` · ${s.added} added` : ""}{s.removed ? ` · ${s.removed} removed` : ""}
-            </span>
-          </Kpi>
+          {multiTrial ? (
+            <Kpi label="Cases that changed" value={String(s.changed ?? 0)} testId="eval-compare-counts">
+              <span className="text-caption text-muted-foreground" data-testid="eval-compare-trials-note">
+                {s.unchanged} unchanged{s.added ? ` · ${s.added} added` : ""}{s.removed ? ` · ${s.removed} removed` : ""}. Runs per case: {data.base.aggregates.trials ?? 1} → {data.target.aggregates.trials ?? 1}; a changed pass fraction may be chance.
+              </span>
+            </Kpi>
+          ) : (
+            <Kpi label="Fixed · regressed" value={`${s.fixed} · ${s.regressed}`} testId="eval-compare-counts">
+              <span className="text-caption text-muted-foreground">
+                {s.unchanged} unchanged{s.added ? ` · ${s.added} added` : ""}{s.removed ? ` · ${s.removed} removed` : ""}
+              </span>
+            </Kpi>
+          )}
           <Kpi label="Median duration" value={formatDuration(data.target.aggregates.duration_ms_p50)} testId="eval-compare-p50">
             <Delta value={s.duration_ms_p50_delta} lowerIsBetter text={s.duration_ms_p50_delta === null ? "—" : `${s.duration_ms_p50_delta > 0 ? "+" : s.duration_ms_p50_delta < 0 ? "−" : "±"}${formatDuration(Math.abs(s.duration_ms_p50_delta))}`} />
           </Kpi>
@@ -174,7 +203,8 @@ export function CompareView({ agentId, suiteId, base, target }: CompareViewProps
         getRowId={(c) => `${c.base_case_id ?? ""}:${c.target_case_id ?? ""}:${c.name}`}
         getRowTestId={() => "eval-compare-row"}
         loading={data === null && !error}
-        searchPlaceholder="Search cases"
+        searchPlaceholder="Search by case name"
+        searchLabel="Search cases"
         filterRow={(c, q) => c.name.toLowerCase().includes(q.toLowerCase())}
         empty={{ title: "No cases to compare", description: "Neither run recorded a case result." }}
         testId="eval-compare-cases"

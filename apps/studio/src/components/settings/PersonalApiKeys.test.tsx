@@ -45,7 +45,7 @@ describe("PersonalApiKeys", () => {
     const row = await screen.findByTestId("personal-key-row-k1");
     expect(row).toHaveTextContent("Laptop");
     expect(row).toHaveTextContent("pos_k1_");
-    expect(row).toHaveTextContent("active");
+    expect(row).toHaveTextContent("Active");
     expect(within(row).getByTestId("personal-key-revoke-k1")).toBeInTheDocument();
     expect(within(screen.getByTestId("personal-key-row-k0")).queryByRole("button")).toBeNull();
     cleanup();
@@ -149,7 +149,7 @@ describe("PersonalApiKeys", () => {
     await user.click(await screen.findByRole("button", { name: "Revoke" }));
     await waitFor(() => expect(calls("DELETE")).toHaveLength(1));
     expect(String(calls("DELETE")[0][0])).toMatch(/\/api\/v1\/iam\/me\/api-keys\/k1$/);
-    await waitFor(() => expect(screen.getByTestId("personal-key-row-k1")).toHaveTextContent("revoked"));
+    await waitFor(() => expect(screen.getByTestId("personal-key-row-k1")).toHaveTextContent("Revoked"));
     expect(screen.queryByTestId("personal-key-revoke-k1")).toBeNull();
   });
 
@@ -160,6 +160,25 @@ describe("PersonalApiKeys", () => {
     await user.click(await screen.findByTestId("personal-key-revoke-k1"));
     await user.click(await screen.findByRole("button", { name: "Revoke" }));
     expect(await screen.findByText("Not found")).toBeInTheDocument();
+  });
+
+  test("search matches the name, prefix and scopes, and says when nothing matches", async () => {
+    const user = userEvent.setup();
+    serve({ list: [key(), key({ id: "k9", name: "Cron job", prefix: "pos_zzz_", scopes: ["manage"] })] });
+    render(<PersonalApiKeys me={me()} />);
+    await screen.findByTestId("personal-key-row-k9");
+    const search = screen.getByRole("searchbox", { name: "Search your API keys" });
+    for (const query of ["cron", "ZZZ", " manage "]) {
+      await user.clear(search);
+      await user.type(search, query);
+      await waitFor(() => expect(screen.queryByTestId("personal-key-row-k1")).toBeNull());
+      expect(screen.getByTestId("personal-key-row-k9")).toBeInTheDocument();
+    }
+    await user.clear(search);
+    await user.type(search, "nothing");
+    expect(await screen.findByTestId("datalist-no-match")).toHaveTextContent("No API key matches the search.");
+    await user.click(screen.getByRole("button", { name: "Clear search and show all rows" }));
+    expect(await screen.findByTestId("personal-key-row-k1")).toBeInTheDocument();
   });
 
   test("a dev-bearer or API key session sees one line and makes no request", () => {

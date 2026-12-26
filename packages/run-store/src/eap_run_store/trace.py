@@ -75,10 +75,13 @@ Agent capability spans (AC.17). Attributes never carry error, tool argument or o
   call's `tool_call` span is `ok` with `result_status: "denied"`.
 - `output_retry`: an `output:{n}:retry` event, zero length: model_request, the JSON paths of the
   rejected candidate (`errors`, never values), `error_count`, cause.
-- `eval_case`: an eval run's `eval_case_result` event (`{run_id}:case:{case_id}`), from its case
-  run's start to the record; `ok` when the case passed, else `error`; status, counts, duration and
-  cost. The case's child run (parent_step_id `case:{case_id}`) nests under it, and each judge usage
-  row (`judge:{case_id}:{i}`) is a zero-length `judge` span at the record (the rows carry no timing).
+- `eval_case`: an eval run's `eval_case_result` event (`{run_id}:case:{case_id}`, and
+  `{run_id}:case:{case_id}:{t}` for a later trial t of a run with trials), from its case
+  run's start to the record; `ok` when the case passed, else `error`; status, counts, duration, cost
+  and `trial`. The trial's child run (parent_step_id `case:{case_id}` or `case:{case_id}:{t}`) nests under
+  it, and each judge usage row (`judge:{case_id}:{i}`, `judge:{case_id}:{t}:{i}`) is a zero-length `judge`
+  span at the record (the rows carry no timing). A run of 500 cases with 3 trials has 1,500 child runs:
+  past MAX_CHILD_RUNS the rest are left out and `truncated.child_runs` says so.
 - A run with an open approval has `display_status: "waiting_approval"` and span status `waiting`; a
   sleeping run (`display_status: "sleeping"`) has span status `waiting` too.
 - Totals add `judge_requests`, `judge_input_tokens`, `judge_output_tokens` and `judge_cost_usd`
@@ -189,6 +192,8 @@ from eap_schemas.workflow_scope import (
 
 from eap_run_store.statement_timeout import set_local_statement_timeout
 from eap_run_store.store import (
+    case_step_id,
+    judge_prefix,
     ExecutionEventModel,
     RunModel,
     RunModelRequestModel,
@@ -1200,31 +1205,36 @@ class _Builder:
         self.add(f"{rid}:{key}", run_span, "output_retry", "output retry", event["ts"], event["ts"], "ok", attrs)
 
     def _eval_case(self, rd: RunData, event: dict[str, Any], run_span: str) -> None:
-        """An eval run's `eval_case_result` event (`case:{case_id}`): an `eval_case` span from its
-        child run's start to the record, the child run (parent_step_id `case:{case_id}`) under it,
-        and one zero-length `judge` span per judge usage row (`judge:{case_id}:{i}`)."""
+        """An eval run's `eval_case_result` event (`case:{case_id}`, `case:{case_id}:{t}` for a later trial):
+        an `eval_case` span from its child run's start to the record, the child run (parent_step_id the
+        event's key) under it, and one zero-length `judge` span per judge usage row of this trial
+        (`judge:{case_id}:{i}` for trial 0, `judge:{case_id}:{t}:{i}`)."""
         rid = rd.run["id"]
         key, data = event["event_key"], event.get("data") or {}
         case_id = data.get("case_id") or key.removeprefix("case:")
-        children = self.children_by_step.get(f"case:{case_id}", []) if rd is self.data.root else []
+        trial = data["trial"] if isinstance(data.get("trial"), int) and data["trial"] > 0 else 0
+        children = self.children_by_step.get(case_step_id(case_id, trial), []) if rd is self.data.root else []
         child = children[0].run if children else None
         start = (child or {}).get("started_at") or (child or {}).get("created_at") or event["ts"]
         case_status = data.get("status")
-        attrs: dict[str, Any] = {"case_id": case_id, "case_status": case_status}
+        attrs: dict[str, Any] = {"case_id": case_id, "trial": trial, "case_status": case_status}
         for k in ("position", "assertions", "scores", "labels", "evaluator_failures", "duration_ms", "cost_usd",
                   "error_code", "child_run_id"):
             if k in data:
                 attrs[k] = data[k]
         span_id = f"{rid}:{key}"
         self.add(
-            span_id, run_span, "eval_case", f"case {data.get('position', case_id)}", start, event["ts"],
+            span_id, run_span, "eval_case",
+            f"case {data.get('position', case_id)}" + (f" trial {trial + 1}" if trial else ""), start, event["ts"],
             "ok" if case_status == "passed" else "error", attrs,
         )
         if span_id not in self.ids:
             return
-        prefix = f"judge:{case_id}:"
+        prefix = judge_prefix(case_id, trial)
+        # Trial 0's prefix is also the start of a later trial's keys: only `<prefix><index>` is this trial's.
         for request_key in sorted(
-            (k for k in rd.requests if k.startswith(prefix)), key=lambda k: _int_or(k[len(prefix):])
+            (k for k in rd.requests if k.startswith(prefix) and k[len(prefix):].isdecimal()),
+            key=lambda k: _int_or(k[len(prefix):]),
         ):
             row = rd.requests[request_key]
             usage, model_attrs = _model_usage(row, {}, {})

@@ -41,16 +41,22 @@ afterEach(() => {
 });
 
 const view = () => render(<MembersSection />, { wrapper: TooltipProvider });
+const openInvite = async () => {
+  fireEvent.click(await screen.findByTestId("members-invite-open"));
+  return screen.findByTestId("members-invite");
+};
 
 describe("MembersSection", () => {
-  it("lists members with a role picker each, and an invite form", async () => {
+  it("lists members with a role picker each, and keeps the invite form behind its button", async () => {
     route({ "GET /api/v1/iam/members": () => json(members()), "GET /api/v1/iam/capabilities": () => json(caps(false)) });
     view();
     const rows = await screen.findAllByTestId("member-row");
     expect(rows).toHaveLength(2);
     expect(within(rows[0]).getByTestId("member-role")).toHaveValue("admin");
-    expect(within(rows[1]).getByText("invited")).toBeInTheDocument();
-    expect(screen.getByTestId("members-invite")).toBeInTheDocument();
+    expect(within(rows[0]).getByText("Active")).toBeInTheDocument();
+    expect(within(rows[1]).getByText("Invited")).toBeInTheDocument();
+    expect(screen.queryByTestId("members-invite")).toBeNull();
+    expect(screen.getByTestId("members-invite-open")).toHaveTextContent("Invite member");
     expect(screen.queryByTestId("members-open-notice")).toBeNull();
   });
 
@@ -98,10 +104,12 @@ describe("MembersSection", () => {
     });
     view();
     await screen.findAllByTestId("member-row");
+    await openInvite();
     fireEvent.change(screen.getByLabelText("E-mail"), { target: { value: "cy@example.test" } });
     fireEvent.change(screen.getByLabelText("Role"), { target: { value: "editor" } });
     fireEvent.click(screen.getByTestId("members-invite-submit"));
     await waitFor(() => expect(body).toEqual({ email: "cy@example.test", role: "editor" }));
+    await waitFor(() => expect(screen.queryByTestId("members-invite")).toBeNull());
   });
 
   it("says that users are created in the identity provider when the platform cannot create them, and still adds one", async () => {
@@ -119,6 +127,8 @@ describe("MembersSection", () => {
     view();
     await screen.findAllByTestId("member-row");
     expect(screen.getByTestId("members-no-create")).toHaveTextContent(/create the person in the .*ZITADEL console first/i);
+    expect(screen.getByTestId("members-invite-open")).toHaveTextContent("Add member");
+    await openInvite();
     expect(screen.getByTestId("members-invite-submit")).toHaveTextContent("Add member");
     fireEvent.change(screen.getByLabelText("E-mail"), { target: { value: "cy@example.test" } });
     fireEvent.click(screen.getByTestId("members-invite-submit"));
@@ -130,7 +140,23 @@ describe("MembersSection", () => {
     view();
     await screen.findAllByTestId("member-row");
     expect(screen.queryByTestId("members-no-create")).toBeNull();
+    await openInvite();
     expect(screen.getByTestId("members-invite-submit")).toHaveTextContent("Invite");
+  });
+
+  it("shows a refused invitation inside the sheet and keeps what was typed", async () => {
+    route({
+      "GET /api/v1/iam/members": () => json(members()),
+      "GET /api/v1/iam/capabilities": () => json(caps(false)),
+      "POST /api/v1/iam/members": () => json({ detail: "that person is already a member" }, 409),
+    });
+    view();
+    await screen.findAllByTestId("member-row");
+    const form = await openInvite();
+    fireEvent.change(screen.getByLabelText("E-mail"), { target: { value: "ada@example.test" } });
+    fireEvent.click(screen.getByTestId("members-invite-submit"));
+    expect(await within(form).findByRole("alert")).toHaveTextContent("already a member");
+    expect(screen.getByLabelText("E-mail")).toHaveValue("ada@example.test");
   });
 
   it("removes a member after a confirmation", async () => {
@@ -148,12 +174,34 @@ describe("MembersSection", () => {
     await waitFor(() => expect(deleted).toBe(true));
   });
 
+  it("searches name, e-mail and role, and says when nothing matches", async () => {
+    route({ "GET /api/v1/iam/members": () => json(members()), "GET /api/v1/iam/capabilities": () => json(caps(false)) });
+    view();
+    const all = await screen.findAllByTestId("member-row");
+    const ids = () => screen.queryAllByTestId("member-row").map((row) => row.getAttribute("data-member-id"));
+    const everyone = all.map((row) => row.getAttribute("data-member-id"));
+    const search = screen.getByRole("searchbox", { name: "Search members" });
+    for (const member of members().items) {
+      for (const query of [member.email!, member.display_name ?? member.email!]) {
+        fireEvent.change(search, { target: { value: ` ${query.toUpperCase()} ` } });
+        await waitFor(() => expect(ids()).toEqual([member.id]));
+      }
+    }
+    fireEvent.change(search, { target: { value: "admin" } });
+    await waitFor(() => expect(ids()).toEqual(["u1"]));
+    fireEvent.change(search, { target: { value: "nothing" } });
+    expect(await screen.findByTestId("datalist-no-match")).toHaveTextContent("No member matches the search.");
+    fireEvent.click(screen.getByRole("button", { name: "Clear search and show all rows" }));
+    await waitFor(() => expect(ids()).toEqual(everyone));
+  });
+
   it("is read only when the source is not mutable: no controls, 'managed in' note", async () => {
     route({ "GET /api/v1/iam/members": () => json(members(false)), "GET /api/v1/iam/capabilities": () => json(caps(false)) });
     view();
     await screen.findAllByTestId("member-row");
     expect(screen.getByTestId("members-readonly")).toHaveTextContent("managed in");
     expect(screen.queryByTestId("members-invite")).toBeNull();
+    expect(screen.queryByTestId("members-invite-open")).toBeNull();
     expect(screen.queryByTestId("member-role")).toBeNull();
     expect(screen.getAllByTestId("member-role-text")[0]).toHaveTextContent("admin");
   });

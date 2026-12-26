@@ -187,6 +187,24 @@ class SecretStore:
             ).scalars().all()
         return {ref.removeprefix("secret:") for ref in found}
 
+    def connections_naming(self, tenant_id: str, names: Iterable[str]) -> dict[str, list[str]]:
+        """`{secret name: [connection name]}` for those of `names` that a connection of the tenant refers to."""
+        wanted = sorted(set(names))
+        if not wanted:
+            return {}
+        with self.Session() as db:
+            rows = db.execute(
+                text(
+                    "SELECT refs.value, c.name FROM settings_connections c, jsonb_each_text(c.credential_refs) AS refs"
+                    " WHERE c.tenant_id = :t AND refs.value IN :refs ORDER BY 1, 2"
+                ).bindparams(bindparam("refs", expanding=True)),
+                {"t": tenant_id, "refs": [f"secret:{n}" for n in wanted]},
+            ).all()
+        found: dict[str, list[str]] = {}
+        for ref, connection in rows:
+            found.setdefault(ref.removeprefix("secret:"), []).append(connection)
+        return found
+
     def resolve(self, tenant_id: str, name: str) -> str | None:
         """The decrypted value, or None when this tenant has no such secret or the platform reserves it
         (`reserved`): a header, a tool argument or an agent can never read a reserved one."""

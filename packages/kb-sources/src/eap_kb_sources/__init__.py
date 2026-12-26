@@ -14,6 +14,7 @@ from eap_kb_sources.adapter import (
     SyncSegmentRequest,
     SyncSegmentResult,
     document_key,
+    shared_document_key,
 )
 from eap_kb_sources.budget import Budget, DailyBudget, TokenBucket
 from eap_kb_sources.errors import ERROR_CODES, BudgetExhausted, SourceError, error_entry
@@ -23,5 +24,5 @@ __all__ = [
     "Budget", "BudgetExhausted", "ConnectionCheck", "ConnectionSnapshot", "DailyBudget", "DocumentPolicy",
     "DocumentState", "EntityRef", "LedgerDocument", "ERROR_CODES", "SecretResolver", "SegmentCounters", "SourceAdapter", "SourceError",
     "SourceStoreFacade", "SyncSegmentRequest", "SyncSegmentResult", "TokenBucket", "adapter_for",
-    "document_key", "error_entry", "register_adapter", "list_adapters", "AdapterInfo", "DuplicateAdapterError",
+    "document_key", "shared_document_key", "error_entry", "register_adapter", "list_adapters", "AdapterInfo", "DuplicateAdapterError",
 ]

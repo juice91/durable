@@ -283,6 +283,31 @@ describe("Tests tab: an eval run", () => {
   });
 });
 
+describe("Tests tab: a run with trials", () => {
+  it("lists a row per trial with its run number, and shows the flaky cases and the interval", async () => {
+    const base = run(RUN_A, 2);
+    vi.mocked(getEvalRun).mockResolvedValue({
+      ...base,
+      aggregates: { ...base.aggregates!, cases: 1, trials: 3, passed: 2, failed: 1, errors: 0, pass_rate: 0.666667, flaky_cases: 1, pass_rate_interval: [0.2, 0.93] },
+    });
+    vi.mocked(listAllResults).mockResolvedValue([
+      result({ trial: 0 }),
+      result({ trial: 1, status: "failed", child_run_id: "child-2" }),
+      result({ trial: 2, child_run_id: "child-3" }),
+    ]);
+    renderAt(routes.agentTests(AGENT, { suite: SUITE, run: RUN_A }));
+    const rows = await screen.findAllByTestId("eval-result-row");
+    expect(rows).toHaveLength(3);
+    expect(rows.map((r) => within(r).getByRole("button").getAttribute("aria-label"))).toEqual(["Case first, run 1", "Case first, run 2", "Case first, run 3"]);
+    expect(rows[1]).toHaveTextContent("2 of 3");
+    expect(screen.getByTestId("eval-kpi-passed")).toHaveTextContent("2 / 3");
+    expect(screen.getByTestId("eval-kpi-flaky")).toHaveTextContent("1 of 1");
+    expect(screen.getByTestId("eval-kpi-pass-rate-interval")).toHaveTextContent("95% interval 20% to 93%");
+    fireEvent.click(within(rows[1]).getByRole("button"));
+    expect(await screen.findByTestId("eval-result-trace")).toHaveAttribute("href", expect.stringContaining("child-2"));
+  });
+});
+
 describe("Tests tab: run history stays current", () => {
   it("re-reads the runs when the watched run finishes, and on coming back to the suite", async () => {
     vi.mocked(listEvalRuns).mockResolvedValue({ items: [run(RUN_A, 2, "queued")], next_cursor: null });

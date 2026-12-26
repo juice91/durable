@@ -157,6 +157,8 @@ def pending_approval(item: dict[str, Any], run_id: str) -> dict[str, Any]:
     grants = item.get("grants") or (item.get("card") or {}).get("grants")
     if grants:
         out["grants"] = {k: grants.get(k) for k in ("newly_uses", "can_approve", "message")}
+        if grants.get("warnings"):
+            out["grants"]["warnings"] = grants["warnings"]
     return with_studio_url(out)
 
 

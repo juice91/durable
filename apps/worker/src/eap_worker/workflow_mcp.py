@@ -68,7 +68,7 @@ def _unavailable(server: str, code: str) -> dict[str, Any]:
 
 async def _call(
     conn: McpServerConn, tenant_id: str, run_id: str, tool: str, pin: dict[str, Any], args: dict[str, Any],
-    resolved_secrets: Sequence[str], key: str, crash_key: str,
+    key: str, crash_key: str,
 ) -> dict[str, Any]:
     """One session: check the tool against the pin, then call it once."""
     engine = get_runtime().engine
@@ -77,7 +77,6 @@ async def _call(
         await ensure_managed_running(engine, tenant_id, conn, tool)
     except McpToolUnavailable as exc:
         return _unavailable(conn.name, exc.code)
-    variants = secret_variants([*conn.headers.values(), *conn.secret_values, *resolved_secrets])
     timeout = timeout_s()
     statuses: list[int] = []
     sent = False
@@ -97,6 +96,9 @@ async def _call(
                     sent = True
                     result = await client.call_tool_mcp(tool, args)
                     crash_point("after_mcp_tool_call", event_key=crash_key)
+                    # The server's own values, this call's and those the run used earlier.
+                    values = await asyncio.to_thread(secret_values)
+                    variants = secret_variants([*conn.headers.values(), *conn.secret_values, *values])
                     answer = _answer(result, what, variants)
     except Exception as exc:  # noqa: BLE001 - reduced to a stable code
         if answer is None:
@@ -170,7 +172,7 @@ def call_mcp_tool(
 
     def invoke(resolved: dict[str, Any]) -> dict[str, Any]:
         return asyncio.run_coroutine_threadsafe(
-            _call(conns[0], tenant_id, run_id, tool, pin, resolved, secret_values(), key, crash_key), loop
+            _call(conns[0], tenant_id, run_id, tool, pin, resolved, key, crash_key), loop
         ).result()
 
     ledger = None

@@ -34,6 +34,8 @@ from eap_api.services.system_context import snapshot_body
 
 RUN_PREFIX = "architect-run:"
 MAX_TOOL_CALLS = 200
+MAX_KB_DOCS = 50
+SEARCH_TOOL_NAME = "architect__search_design_knowledge"  # the model-facing name of architect.search_design_knowledge
 CARDS = ("draft", "publish")
 
 
@@ -82,6 +84,20 @@ class ProvenanceService:
             })
         return calls[:MAX_TOOL_CALLS]
 
+    def _kb_docs(self, tenant_id: str, run_id: str) -> list[dict[str, str]]:
+        """The documents the run's design-knowledge searches returned: path and public commit, once each. Read
+        from the recorded results of that tool (paths and commits are repository facts, not tenant text)."""
+        seen: dict[tuple[str, str], None] = {}
+        for ev in self._store.run_events(tenant_id, run_id, ("tool_result",)):
+            data = ev["data"]
+            content = data.get("content")
+            if data.get("tool_name") != SEARCH_TOOL_NAME or data.get("status") != "ok" or not isinstance(content, dict):
+                continue
+            for hit in content.get("hits") or ():
+                if isinstance(hit, dict) and isinstance(hit.get("path"), str):
+                    seen[(hit["path"][:300], str(hit.get("commit") or "")[:64])] = None
+        return [{"path": p, "commit": c} for p, c in list(seen)[:MAX_KB_DOCS]]
+
     def _context_of(self, tenant_id: str, run_id: str) -> dict[str, Any]:
         for ev in self._store.run_events(tenant_id, run_id, ("system_context_loaded",)):
             return dict(ev["data"])
@@ -118,7 +134,8 @@ class ProvenanceService:
             manifest_hash=ctx.get("manifest_hash"), capability_snapshot_hash=ctx.get("capability_snapshot_hash"),
             registry_version=ctx.get("registry_version"),
             principal=PrincipalSummary.model_validate(principal) if isinstance(principal, dict) else None,
-            tool_calls=tuple(self._tool_calls(viewer.tenant_id, run_id)), degraded=tuple(ctx.get("degraded") or ()),
+            tool_calls=tuple(self._tool_calls(viewer.tenant_id, run_id)),
+            kb_docs=tuple(self._kb_docs(viewer.tenant_id, run_id)), degraded=tuple(ctx.get("degraded") or ()),
             truncated=tuple(ctx.get("truncated") or ()), model=self._store.run_model(viewer.tenant_id, run_id),
             run_id=run_id, spec_hash=spec_hash, card=card, version=version,
         )

@@ -148,6 +148,29 @@ describe("agent page header publish", () => {
     expect(within(bar).queryByRole("button", { name: /Publish/ })).toBeNull();
   });
 
+  const SECRET_WARNING = {
+    code: "secret_only_in_instructions", path: "instructions.crm_token",
+    message: "The instructions name secret `crm_token`, but this agent has no access to it, so a call that uses it will be refused. Add it to the agent's secrets.",
+  };
+
+  it("the publish card warns about a secret only the instructions name, though nothing is newly granted", async () => {
+    vi.mocked(getPublishGrants).mockResolvedValue({ newly_uses: { mcp_servers: [], secrets: [] }, can_approve: true, message: null, warnings: [SECRET_WARNING] });
+    open("traces");
+    fireEvent.click(await screen.findByTestId("agent-publish"));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByTestId("publish-warnings")).toHaveTextContent("Add it to the agent's secrets.");
+    expect(within(dialog).queryByTestId("agent-publish-grants")).toBeNull();
+    expect(within(dialog).getByRole("button", { name: "Publish v1" })).toBeEnabled(); // a warning blocks nothing
+  });
+
+  it("the Editor tab shows the draft's warnings", async () => {
+    agent = { ...agent, warnings: [SECRET_WARNING] };
+    open("editor");
+    const warnings = await screen.findByTestId("publish-warnings");
+    expect(warnings).toHaveTextContent("Draft warnings");
+    expect(warnings).toHaveTextContent("crm_token");
+  });
+
   it("publish warnings are shown after publishing", async () => {
     publishes({ warnings: [{ code: "unpriced_model", message: "The model has no price", path: "model" }] });
     open("traces");

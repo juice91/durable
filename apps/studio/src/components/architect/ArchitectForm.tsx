@@ -332,7 +332,7 @@ export function ArchitectForm({ options, source, onSaved, onReload }: ArchitectF
             {status.result.published ? `Live as v${status.result.version}.` : `Saved as a draft (v${status.result.version} stays what it was).`}{" "}
             <Link className="underline underline-offset-4" href={routes.agentIndex(status.result.agent_id)}>Open the agent</Link>
           </p>
-          <PublishWarnings warnings={status.result.warnings} />
+          <PublishWarnings warnings={status.result.warnings} title={status.result.published ? undefined : "Draft warnings"} />
         </div>
       ) : null}
 

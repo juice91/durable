@@ -83,6 +83,9 @@ class _LazyRuntime:
     async def status(self, handle: RuntimeHandle) -> Any:
         return await self._get().status(handle)
 
+    async def workload_running(self, handle: RuntimeHandle) -> bool:
+        return await self._get().workload_running(handle)
+
     async def logs(self, handle: RuntimeHandle, tail: int = 200) -> list[str]:
         return await self._get().logs(handle, tail)
 

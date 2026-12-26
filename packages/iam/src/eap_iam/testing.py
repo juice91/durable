@@ -85,7 +85,8 @@ class FakePolicyEngine:
 
 class FakeGrantEngine(FakePolicyEngine):
     """`FakePolicyEngine` that also keeps agent-bound grants in memory (`features` has `agent_grants`). `unavailable` makes
-    `used_by` fail like an engine that cannot answer."""
+    `used_by` fail like an engine that cannot answer; `fail_for` does that for the named resource kinds only (a policy
+    model that does not know a kind yet)."""
 
     features = frozenset({"agent_grants"})
 
@@ -94,6 +95,7 @@ class FakeGrantEngine(FakePolicyEngine):
         self.grants: set[tuple[str, str, str, str]] = set()  # (subject kind, subject id, resource kind, resource id)
         self.writers: set[tuple[str, str, str, str]] = set()  # the memory store grants that include writing
         self.unavailable = False
+        self.fail_for: set[str] = set()
         self.asked = 0
 
     @staticmethod
@@ -117,7 +119,7 @@ class FakeGrantEngine(FakePolicyEngine):
 
     async def used_by(self, subject: ResourceRef, kind: str, access: str | None = None) -> list[str]:
         self.asked += 1
-        if self.unavailable:
+        if self.unavailable or kind in self.fail_for:
             raise PolicyUnavailable("fake engine unavailable")
         held = self.writers if access == ACCESS_WRITE else self.grants
         return sorted(r for sk, si, rk, r in held if (sk, si, rk) == (subject.kind, str(subject.id), kind))

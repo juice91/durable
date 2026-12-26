@@ -204,6 +204,29 @@ def test_start_and_read_a_run(engine, tenant, enqueued):
     assert architect_evals.get_eval_run_sync(engine, f"t_{uuid.uuid4().hex[:8]}", started["run_id"])["error"]["code"] == "not_found"
 
 
+def test_start_with_trials_freezes_them_and_refuses_a_bad_count_or_too_many_results(engine, tenant, enqueued):
+    published_workflow(engine, tenant)
+    sid = make_suite(engine, tenant)
+    architect_evals.add_eval_case_sync(engine, tenant, sid, cases=[{"name": f"c{i}", "inputs": {"dry": True}} for i in range(11)])
+    for bad in (0, 11, "3", True, 2.5):
+        assert architect_evals.start_eval_run_sync(engine, tenant, sid, trials=bad)["error"]["code"] == "invalid_trials"
+    assert not enqueued
+    started = architect_evals.start_eval_run_sync(engine, tenant, sid, trials=3)
+    assert started["trials"] == 3 and started["cases"] == 11
+    assert json.loads(enqueued[0][2])["trials"] == 3
+    default = architect_evals.start_eval_run_sync(engine, tenant, sid)
+    assert default["trials"] == 1 and "trials" not in json.loads(enqueued[1][2])
+    assert "3 times per case" in architect_evals.pure_summary("architect.start_eval_run", {"suite_id": sid, "trials": 3})
+    assert "once per case" in architect_evals.pure_summary("architect.start_eval_run", {"suite_id": sid})
+    # 101 cases x 10 trials is over 1,000 results.
+    for start in range(0, 90, 20):  # a call adds at most 20 cases
+        architect_evals.add_eval_case_sync(
+            engine, tenant, sid, cases=[{"name": f"d{i}", "inputs": {"dry": True}} for i in range(start, min(start + 20, 90))]
+        )
+    over = architect_evals.start_eval_run_sync(engine, tenant, sid, trials=10)
+    assert over["error"]["code"] == "invalid_suite" and "1000" in over["error"]["message"]
+
+
 def test_a_failed_enqueue_is_an_error_not_a_crash(engine, tenant, monkeypatch):
     published_workflow(engine, tenant)
     sid = make_suite(engine, tenant)

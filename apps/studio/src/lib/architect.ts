@@ -83,6 +83,10 @@ export interface ArchitectAgentSpec {
   bot?: BotSection | null;
   /** `spec.supervision`; null keeps what the stored draft has. */
   supervision?: SupervisionValue | null;
+  /** `spec.secrets`; null or absent keeps what the stored draft has. */
+  secrets?: string[] | null;
+  /** `spec.connections`; null or absent keeps what the stored draft has. */
+  connections?: string[] | null;
 }
 
 export interface DraftResult {
@@ -162,7 +166,7 @@ export const saveAgent = (spec: ArchitectAgentSpec, options: { publish: boolean;
 
 // ------------------------------------------------------------------------------------- form
 
-type Carried = Pick<ArchitectAgentSpec, "output_schema" | "output_mode" | "bot" | "supervision">;
+type Carried = Pick<ArchitectAgentSpec, "output_schema" | "output_mode" | "bot" | "supervision" | "secrets" | "connections">;
 
 export interface AgentFormValues {
   name: string;
@@ -197,12 +201,15 @@ export const EMPTY_FORM: AgentFormValues = {
 };
 
 /** The carried keys of a spec that states them. */
-function carriedOf({ output_schema, output_mode, bot, supervision }: Carried): Carried {
+function carriedOf({ output_schema, output_mode, bot, supervision, secrets, connections }: Carried): Carried {
   return {
     ...(output_schema ? { output_schema } : {}),
     ...(output_mode ? { output_mode } : {}),
     ...(bot ? { bot } : {}),
     ...(supervision ? { supervision } : {}),
+    // Left out (a save then keeps the draft's) unless a drafted spec states it; the page has no field for it.
+    ...(secrets ? { secrets } : {}),
+    ...(connections ? { connections } : {}),
   };
 }
 

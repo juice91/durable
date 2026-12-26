@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "a new scheduled workflow with its own steps; no existing workflow's recorded operations or values change (kb_ingest reads the original from the blob store inside the same steps)"
+}

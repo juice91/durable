@@ -22,6 +22,20 @@ describe("stepSummary", () => {
     expect(s?.detail).toBe("POST $steps.feed.output.json");
   });
 
+  it("http.request through a connection: method, connection and path", () => {
+    expect(stepSummary(tool("http.request", { method: "get", connection: "crm", path: "/crm/v3/objects/contacts" }))?.detail).toBe("GET crm /crm/v3/objects/contacts");
+    expect(stepSummary(tool("http.request", { connection: "crm", path: "/a?limit=1" }))?.detail).toBe("crm /a");
+  });
+
+  it("with a url as well, the url's host and path", () => {
+    expect(stepSummary(tool("http.request", { method: "GET", connection: "crm", url: "https://files.example.com/a/b?x=1" }))?.detail).toBe("GET crm files.example.com/a/b");
+  });
+
+  it("a $ref or $template path is named, never [object Object]", () => {
+    expect(stepSummary(tool("http.request", { method: "GET", connection: "crm", path: { $ref: "$steps.a.output.path" } }))?.detail).toBe("GET crm $steps.a.output.path");
+    expect(stepSummary(tool("http.request", { method: "GET", connection: "crm", path: { $template: "/x/{{ id }}" } }))?.detail).toBe("GET crm template(...)");
+  });
+
   it("json.query shows the expression, cut when long", () => {
     expect(stepSummary(tool("json.query", { expression: "items[0].title" }))?.detail).toBe("items[0].title");
     const long = stepSummary(tool("json.query", { expression: "a".repeat(100) }))?.detail ?? "";

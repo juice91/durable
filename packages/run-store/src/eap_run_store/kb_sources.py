@@ -47,7 +47,7 @@ from eap_schemas.secrets import is_secret_ref
 from eap_run_store.revisions import explain_empty_update
 from eap_run_store.store import Base
 
-CONNECTION_KINDS = ("oauth2_client_credentials", "api_token")
+CONNECTION_KINDS = ("oauth2_client_credentials", "api_token", "none", "basic")
 CHECK_STATUSES = ("ok", "error")
 SOURCE_KINDS = ("product_catalog", "repository_docs")
 SYNC_MODES = ("targeted", "incremental", "full")
@@ -63,9 +63,9 @@ MAX_BOUNDED_ERRORS_BYTES = 32 * 1024
 MAX_PAYLOAD_BYTES = 256 * 1024
 MAX_DOCUMENT_KEY_CHARS = 256
 
-# Same texts as migrations 0029_kb_sources and 0030_kb_source_kinds.
+# Same texts as migrations 0029_kb_sources, 0030_kb_source_kinds and 0073_connection_services.
 PROVIDER_CHECK = "provider ~ '^[a-z][a-z0-9_]{0,63}$'"
-CONNECTION_KIND_CHECK = "kind IN ('oauth2_client_credentials', 'api_token')"
+CONNECTION_KIND_CHECK = "kind IN ('oauth2_client_credentials', 'api_token', 'none', 'basic')"
 CONNECTION_STATUS_CHECK = "last_status IS NULL OR last_status IN ('ok', 'error')"
 SOURCE_KIND_CHECK = "kind IN ('product_catalog', 'repository_docs')"
 CHECKPOINT_CHECK = "octet_length(last_checkpoint::text) <= 8192"
@@ -107,6 +107,9 @@ class SettingsConnectionModel(Base):
     updated_at: Mapped[datetime] = _ts("updated_at")
     # 0033: the optimistic-concurrency token (eap_run_store.revisions): +1 on every write.
     revision: Mapped[int] = mapped_column("revision", Integer, nullable=False, default=1, server_default=text("1"))
+    # 0073: the service definition the connection is for (`eap_connections`), and when it was last used.
+    service: Mapped[str] = mapped_column("service", Text, nullable=False, server_default=text("'custom'"))
+    last_used_at: Mapped[datetime | None] = mapped_column("last_used_at", DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         PrimaryKeyConstraint("tenant_id", "id", name="settings_connections_pkey"),
@@ -357,6 +360,8 @@ class Connection:
     created_at: datetime
     updated_at: datetime
     revision: int = 1
+    service: str = "custom"
+    last_used_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -526,6 +531,7 @@ class ConnectionStore:
         base_url: str | None,
         config: dict[str, Any],
         credential_refs: dict[str, str],
+        service: str,
         enabled: bool = True,
     ) -> Connection:
         """ValueError for an unknown kind or a reference that is not `secret:<name>`;
@@ -538,7 +544,7 @@ class ConnectionStore:
                     insert(SettingsConnectionModel.__table__)
                     .values(
                         tenant_id=tenant_id, id=str(uuid.uuid4()), name=name, kind=kind, base_url=base_url,
-                        config=config, credential_refs=credential_refs, enabled=enabled,
+                        config=config, credential_refs=credential_refs, service=service, enabled=enabled,
                     )
                     .returning(*_cols(SettingsConnectionModel, Connection))
                 ).one()
@@ -556,6 +562,27 @@ class ConnectionStore:
                 .where(table.c.tenant_id == tenant_id, table.c.id == connection_id)
             ).first()
         return _build(Connection, row) if row else None
+
+    def get_by_name(self, tenant_id: str, name: str) -> Connection | None:
+        table = SettingsConnectionModel.__table__
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(*_cols(SettingsConnectionModel, Connection))
+                .where(table.c.tenant_id == tenant_id, table.c.name == name)
+            ).first()
+        return _build(Connection, row) if row else None
+
+    def touch_used(self, tenant_id: str, connection_id: str) -> None:
+        """Note a use: written only when the last one noted is over an hour old (or there is none). Neither
+        `revision` nor `updated_at` moves: the connection did not change."""
+        with self._engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE settings_connections SET last_used_at = now() WHERE tenant_id = :t AND id = :id"
+                    " AND (last_used_at IS NULL OR last_used_at < now() - interval '1 hour')"
+                ),
+                {"t": tenant_id, "id": connection_id},
+            )
 
     def list(self, tenant_id: str) -> list[Connection]:
         table = SettingsConnectionModel.__table__
@@ -685,6 +712,15 @@ class SourceStore:
                 .where(table.c.tenant_id == tenant_id, table.c.id == source_id)
             ).first()
         return _build(Source, row) if row else None
+
+    def list_for_tenant(self, tenant_id: str) -> list[Source]:
+        table = KbSourceModel.__table__
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                select(*_cols(KbSourceModel, Source))
+                .where(table.c.tenant_id == tenant_id).order_by(table.c.name, table.c.id)
+            ).all()
+        return [_build(Source, r) for r in rows]
 
     def list_for_kb(self, tenant_id: str, knowledge_base_id: str) -> list[Source]:
         table = KbSourceModel.__table__

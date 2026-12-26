@@ -8,6 +8,15 @@ Grant it to an agent like any built-in tool (`tools: ["http.request"]`) or use i
 (`tool_id: "http.request"`). It is in the deployment's `EAP_ALLOWED_TOOLS` and the Architect offers it in
 `architect.list_approved_tools`.
 
+## A connection or a plain secret
+
+- **Use a [connection](../connections.md)** to call an outside HTTP API with a key or a password. It is set up once in
+  **Settings → Connections**. The step or agent names it, the key is added inside the call and goes only to the
+  connection's hosts, and no approval card appears.
+- **Use a plain [`secret:<name>`](#secrets)** when a connection cannot do the job: a log-in request that sends the
+  password in its body and answers a token, or a key that goes somewhere other than one header or query parameter.
+  In an agent run such a call waits for a person's approval.
+
 An internal service on a private address or plain http is out of this tool's reach. A deployment that needs one
 for development or tests lists it for the separate tool [`http.request_unsafe`](http-request-unsafe.md).
 
@@ -16,7 +25,9 @@ for development or tests lists it for the separate tool [`http.request_unsafe`](
 | name | type | |
 | --- | --- | --- |
 | `method` | `GET` `POST` `PUT` `PATCH` `DELETE` | required |
-| `url` | string | required; `https://` only. Anything else answers `url_not_https` |
+| `url` | string | `https://` only; anything else answers `url_not_https`. Required without `connection` |
+| `connection` | string | optional; a [connection](../connections.md)'s name. Give `path` or `url` with it |
+| `path` | string | with `connection` only: starts with `/`, added after the connection's base URL |
 | `headers` | object of strings | optional |
 | `query` | object of strings | optional; added to the URL's query |
 | `json` | any JSON | optional; sent as `application/json`. A `null` is the same as leaving it out |
@@ -61,7 +72,8 @@ an exception text.
 | `http_timeout` | `timeout_s` passed. For a method other than `GET`: it passed before anything was sent |
 | `http_connect_failed` | the connection or TLS handshake failed, or the client refused to write a header: nothing was sent. For a `GET`, also a connection lost later |
 | `secret_not_found` | a `secret:<name>` has no stored value for the tenant; **nothing was sent** |
-| `secret_unreadable` | a stored secret could not be decrypted; nothing was sent |
+| `secret_unreadable` | a stored secret could not be decrypted, or a connection's secret cannot be sent; nothing was sent |
+| `connection_not_found`, `connection_disabled`, `connection_not_granted`, `connection_mode_unsupported`, `connection_target_invalid`, `connection_host_refused`, `auth_conflict` | the [connection](../connections.md#error-codes) refused the call; nothing was sent. `connection_target_invalid` also answers a call with neither `url` nor `connection` |
 | `response_too_large` | a JSON body is larger than `max_response_bytes` (a text body is truncated instead). The server answered: `request.status` holds the status |
 
 ## When the answer is lost
@@ -206,7 +218,8 @@ The approval card of an agent call names the image host.
 
 ## Secrets
 
-A credential is never written into an agent or a workflow. Store it in **Settings → Secrets** (a masked
+A credential is never written into an agent or a workflow. With a [connection](../connections.md) the call names the
+connection and no secret. Without one, store it in **Settings → Secrets** (a masked
 input), or let an agent ask for it with `secrets.request`, and write the reference `secret:<name>`:
 
 - a string that is exactly `secret:<name>` anywhere in `headers`, `query`, `json` or `body` is replaced by the
@@ -225,13 +238,15 @@ reference the step or the model writes resolves. See [How a tool call is guarded
 
 ## Gating
 
+- **Through a connection** there is no approval card. Publishing is the grant. An agent that lists `http.request` in
+  `approvals.tools` still waits for every call.
 - **In an agent run**, a call whose arguments contain at least one secret reference waits for a person's
   approval, whatever the spec's `approvals` says (and without needing an `approvals.tools` entry). The approval
   card shows the method, host and path (never the query) and the secret **names**, for example
   `POST bsky.example/xrpc/com.atproto.repo.createRecord using secret pwd-main`, plus the arguments, which hold
   references, never values. A call without a reference does not wait.
 - **In a workflow tool step**, there is no approval: the person who published the workflow reviewed the URL
-  and the references in the spec.
+  and the references in the spec. For a person's OK, add an `approval` step before it.
 
 ## What a workflow records
 

@@ -25,6 +25,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.sql.expression import Select
 
 from eap_schemas import RUN_KINDS, STEP_EVENT_STATUS
+from eap_schemas.architect import DESIGN_KB_NAME
 from eap_secrets.redaction import RUN_READ_REDACTED, mask_stored_value
 from eap_secrets.sensitive import is_sensitive_key
 from eap_run_store.definition_tables import BY_KIND, WORKFLOWS
@@ -108,7 +109,7 @@ _RECORD_COUNTS = text(
     "SELECT count(*) FROM kb_source_records WHERE tenant_id = :t AND source_id = :s AND status = 'active'"
 )
 _ENTITY_DOCS = text(
-    "SELECT count(*) FROM kb_entity_documents d JOIN kb_entities e ON e.tenant_id = d.tenant_id AND e.id = d.entity_id "
+    "SELECT count(DISTINCT d.document_key) FROM kb_entity_documents d JOIN kb_entities e ON e.tenant_id = d.tenant_id AND e.id = d.entity_id "
     "WHERE d.tenant_id = :t AND e.source_id = :s AND d.status <> 'removed'"
 )
 
@@ -144,6 +145,29 @@ def get_knowledge_base(engine: Engine, tenant_id: str, kb_id: str) -> dict[str, 
                 "records": records, "documents": documents,
             })
     return {**_kb_summary(kb, len(sources)), "description": clip_text(kb.get("description")), "sources_list": out_sources}
+
+
+def design_knowledge_base(engine: Engine, tenant_id: str) -> dict[str, Any] | None:
+    """The tenant's design knowledge base (named `DESIGN_KB_NAME`) with what its source last did: `id`,
+    `embedding_model`, `commit` and `synced_at` (the source's last successful sync; None before one) and
+    `last_sync_failed` (the newest sync of the source ended `failed`). None when the tenant has no such
+    knowledge base. Nothing here reads another tenant's rows."""
+    kb = next((k for k in KnowledgeStore(engine).list_knowledge_bases(tenant_id) if k["name"] == DESIGN_KB_NAME), None)
+    if kb is None:
+        return None
+    sources = SourceStore(engine).list_for_kb(tenant_id, kb["id"])
+    source = next((s for s in sources if s.provider == "github"), sources[0] if sources else None)
+    commit = synced_at = None
+    failed = False
+    if source is not None:
+        commit = source.last_source_revision
+        synced_at = _iso(source.last_successful_sync_at)
+        last = SyncStore(engine).list_for_source(tenant_id, source.id, 1)
+        failed = bool(last) and last[0].status == "failed"
+    return {
+        "id": kb["id"], "embedding_model": kb["embedding_model"], "commit": commit, "synced_at": synced_at,
+        "last_sync_failed": failed,
+    }
 
 
 # ----------------------------------------------------------------------------------------------- syncs
@@ -330,8 +354,10 @@ def _step_does(step: dict[str, Any]) -> dict[str, Any] | None:
         # http.request: method + url + reducer name (and details)
         if tool in ("http.request", "http.request_unsafe"):
             method = params.get("method", "GET")
-            url = params.get("url", "")
+            url = params.get("url", params.get("path", ""))
             summary = f"{method} {url}"
+            if params.get("connection"):
+                summary += f" through connection {params['connection']}"
             # Reducers are top-level keys of the http.request input: extract_html, parse_feed, response_query, body_from_url.
             extra = []
             html = params.get("extract_html")

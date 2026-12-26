@@ -961,6 +961,83 @@ def test_run_list_and_results_paging(api):
     assert client.get(f"{url}/{run_ids[0]}/results", params={"limit": 501}, headers=h).status_code == 422
 
 
+def _record_trials(app, tenant, run_id, passes):
+    """Record `passes[i]` of the case i's trials as passed, the rest of the run's trials as failed."""
+    store = EvalStore(app.state.run_stores[0].engine)
+    snapshot = json.loads(app.state.run_stores[0].get_run(tenant, uuid.UUID(run_id))["input"])
+    for case, count in zip(snapshot["cases"], passes):
+        for trial in range(snapshot["trials"]):
+            store.record_case_result(tenant, run_id, CaseResultWrite(
+                case_id=case["id"], trial=trial, case_name=case["name"], position=case["position"],
+                status="passed" if trial < count else "failed",
+                assertions={"eq": {"value": trial < count, "reason": None}}, duration_ms=100,
+            ))
+
+
+@pg
+def test_trials_start_retry_results_paging_and_compare(api):
+    client, app, tenant_of = api
+    tenant, h = tenant_of()
+    agent_id = _agent(client, h)
+    suite_id = _suite(client, h, agent_id, cases=("a", "b", "c"))
+    url = f"{API}/agents/{agent_id}/evals/runs"
+    body = {"run_id": str(uuid.uuid4()), "suite_id": suite_id, "trials": 3}
+    r = client.post(url, json=body, headers=h)
+    assert r.status_code == 201, r.text
+    assert r.json()["trials"] == 3 and r.json()["cases"] == 3
+    assert json.loads(app.state.run_stores[0].get_run(tenant, uuid.UUID(body["run_id"]))["input"])["trials"] == 3
+    # A retry asks for the same run; another trials count is another request.
+    assert client.post(url, json=body, headers=h).status_code == 200
+    assert client.post(url, json={**body, "trials": 4}, headers=h).status_code == 409
+    assert client.post(url, json={k: v for k, v in body.items() if k != "trials"}, headers=h).status_code == 409
+    for bad in (0, 11):
+        assert client.post(url, json={**body, "run_id": str(uuid.uuid4()), "trials": bad}, headers=h).status_code == 422
+    plain = client.post(url, json={"run_id": str(uuid.uuid4()), "suite_id": suite_id}, headers=h).json()
+    assert plain["trials"] == 1
+    assert "trials" not in json.loads(app.state.run_stores[0].get_run(tenant, uuid.UUID(plain["run_id"]))["input"])
+
+    base = body["run_id"]
+    _record_trials(app, tenant, base, [3, 1, 0])
+    seen, cursor = [], None
+    while True:
+        r = client.get(f"{url}/{base}/results", params={"limit": 2, **({"after": cursor} if cursor else {})}, headers=h)
+        assert r.status_code == 200, r.text
+        seen += [(x["case_name"], x["trial"]) for x in r.json()["items"]]
+        cursor = r.json()["next_cursor"]
+        if cursor is None:
+            break
+    assert seen == [(n, t) for n in "abc" for t in range(3)]  # no skip, no repeat across trials
+    agg = client.get(f"{url}/{base}", headers=h).json()["aggregates"]
+    assert (agg["cases"], agg["trials"], agg["passed"], agg["flaky_cases"]) == (3, 3, 4, 1)
+    assert agg["pass_rate"] == pytest.approx((1 + 1 / 3 + 0) / 3, abs=1e-6)
+
+    target = client.post(url, json={**body, "run_id": str(uuid.uuid4())}, headers=h).json()["run_id"]
+    _record_trials(app, tenant, target, [3, 3, 0])
+    cmp = client.get(f"{API}/agents/{agent_id}/evals/compare", params={"base": base, "target": target}, headers=h)
+    assert cmp.status_code == 200, cmp.text
+    rows = cmp.json()["cases"]
+    assert [(c["name"], c["change"], c["base_trials"], c["target_trials"]) for c in rows] == [
+        ("a", "unchanged", 3, 3), ("b", "changed", 3, 3), ("c", "unchanged", 3, 3)]
+    assert rows[1]["base_pass_fraction"] == pytest.approx(1 / 3, abs=1e-6) and rows[1]["target_pass_fraction"] == 1.0
+    assert cmp.json()["same_suite"] is True  # trials are not part of the suite hash
+
+
+@pg
+def test_cases_times_trials_over_1000_is_refused(api):
+    client, app, tenant_of = api
+    tenant, h = tenant_of()
+    agent_id = _agent(client, h)
+    suite_id = _suite(client, h, agent_id, cases=())
+    store = EvalStore(app.state.run_stores[0].engine)
+    for i in range(101):
+        store.add_case(tenant, suite_id, {"name": f"c{i}", "input": "x"})
+    url = f"{API}/agents/{agent_id}/evals/runs"
+    r = client.post(url, json={"run_id": str(uuid.uuid4()), "suite_id": suite_id, "trials": 10}, headers=h)
+    assert r.status_code == 422 and "1000" in r.json()["detail"]
+    ok = client.post(url, json={"run_id": str(uuid.uuid4()), "suite_id": suite_id, "trials": 9}, headers=h)
+    assert ok.status_code == 201
+
+
 @pg
 def test_invalid_regex_is_refused_on_every_write_without_echoing_the_pattern(api):
     """AC.11 review: a regex RE2 refuses is a 422 naming the evaluator path (fixed message, the

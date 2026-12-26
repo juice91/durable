@@ -82,7 +82,8 @@ def test_the_read_tools_are_exactly_the_ones_that_change_nothing():
     # `ui.suggest_replies` only shows buttons: a viewer's Architect keeps it.
     assert set(ARCHITECT_READ_TOOL_IDS) <= {*ARCHITECT_TOOL_IDS, *ARCHITECT_PLATFORM_TOOL_IDS, "ui.suggest_replies"}
     assert set(ARCHITECT_PLATFORM_TOOL_IDS) <= set(ARCHITECT_READ_TOOL_IDS)
-    assert {t.split(".", 1)[1].split("_")[0] for t in ARCHITECT_READ_TOOL_IDS if t.startswith("architect.")} == {"list", "get"}
+    assert {t.split(".", 1)[1].split("_")[0] for t in ARCHITECT_READ_TOOL_IDS if t.startswith("architect.")} == {"list", "get", "search"}
+    assert [t for t in ARCHITECT_READ_TOOL_IDS if t.startswith("architect.search")] == ["architect.search_design_knowledge"]  # reads docs
     assert {"architect.save_agent", "architect.save_workflow", "architect.publish_agent"} <= set(WRITE_TOOLS)
 
 

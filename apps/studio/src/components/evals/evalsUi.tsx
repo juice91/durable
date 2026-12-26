@@ -14,7 +14,7 @@ import {
   STATUS_VARIANTS,
   deltaTone,
   type CaseChange,
-  type EvalCaseStatus,
+  type CompareStatus,
 } from "@/lib/evals";
 
 /** Inputs, selects and textareas on the Tests tab (theme tokens only). */
@@ -30,8 +30,11 @@ export const sectionTitleClass = "text-title font-semibold text-foreground";
 /** KPI grid (layout rule 3). */
 export const kpiGridClass = "grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(min(100%,11rem),1fr))]";
 
-export function CaseStatusBadge({ status }: { status: EvalCaseStatus | null }) {
+export function CaseStatusBadge({ status }: { status: CompareStatus | null }) {
   if (!status) return <span className="text-muted-foreground">—</span>;
+  if (status === "mixed") {
+    return <Badge variant="warning" data-testid="eval-case-status" data-status="mixed">Mixed</Badge>;
+  }
   return (
     <Badge variant={STATUS_VARIANTS[status] ?? "neutral"} data-testid="eval-case-status" data-status={status}>
       {CASE_STATUS_LABELS[status] ?? status}

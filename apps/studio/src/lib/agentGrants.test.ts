@@ -13,6 +13,15 @@ describe("agent grants helpers", () => {
     expect(addable({ ...base, options: null })).toEqual([]);
   });
 
+  it("offers the connections that are not granted", () => {
+    const status: AccessStatus = {
+      ...base,
+      options: { mcp_servers: [], secrets: [], connections: ["crm", "billing"] },
+      grants: [{ kind: "connection", id: "c1", name: "crm", credentials: [], used_by_latest: true }],
+    };
+    expect(addable(status)).toEqual([{ kind: "connection", name: "billing", label: "Connection · billing" }]);
+  });
+
   it("notes the credentials, who granted it and an unused grant", () => {
     expect(grantNotes({ kind: "mcp_server", id: "1", name: "t", credentials: ["A", "B"], used_by_latest: false, granted_by: "ann" })).toEqual([
       "This server uses credentials: A, B",

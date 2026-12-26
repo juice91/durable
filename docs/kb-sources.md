@@ -12,7 +12,7 @@ an internal design note. The workflow itself:
 | Thing | What it is |
 |---|---|
 | **Secret** | A tenant secret (`PUT /api/v1/secrets/{name}`), stored encrypted, never returned. |
-| **Connection** | `settings_connections`: kind `oauth2_client_credentials`, `base_url`, non-secret `config` (`provider`, `allowed_hosts`, `token_url`) and `credential_refs` (`{"client_id": "secret:<name>", "client_secret": "secret:<name>"}`). Values are never stored here. |
+| **Connection** | A [connection](connections.md) of the source's provider (`service`), here of kind `oauth2_client_credentials`: `base_url`, non-secret `config` (`provider`, `allowed_hosts`, `token_url`) and `credential_refs` (`{"client_id": "secret:<name>", "client_secret": "secret:<name>"}`). Values are never stored here. |
 | **Source** | `kb_sources`: one connection bound to one knowledge base, kind `product_catalog`, with its `config` (`document_policy`, `page_size`, daily limits) and a stored checkpoint. |
 | **Sync run** | One execution of the native workflow `eap.kb_source_sync` (kind `kb_source_sync`): segments of at most 25 pages or 20 parts, each a DBOS child that writes keyed, hash-guarded rows. Nobody starts it by hand. |
 | **Workflow** | "KB Source Synchronization" (`examples/workflows/kb-source-sync.json`): the one way an operator, a schedule or Studio runs a sync. It composes `kb.source.get`, `settings.connection.check`, `kb.source.sync`, `workflow.run.wait` and `workflow.run.result`. |
@@ -25,13 +25,48 @@ in events, run rows, DBOS outputs, API responses, spans or logs; the connection'
 the connection's `allowed_hosts`) is enforced on every request and every redirect hop; documents must be PDFs; a replayed step
 changes nothing; every table and route is tenant-scoped, and another tenant gets `404`.
 
+## One document per datasheet
+
+Orderable parts that differ only in packaging name the same datasheet, so a product catalogue keeps **one
+knowledge-base document per source, relationship and canonical URL**, with the key
+`source:<source_id>:url:datasheet:<sha256 of the URL, 32 hex>`. Each part keeps its own ledger row
+(`kb_entity_documents`) pointing at it. A repository source is different and unchanged: one document per file,
+named by its path.
+
+- A part whose sheet another part already handed in is linked, not downloaded or ingested again. A walk asks
+  the provider about one sheet once (a conditional request); a targeted sync once per run.
+- A changed sheet is one new version. The document keeps the title it was first given.
+- A part that is removed, or moves to another URL, lets go of its row. The document goes with its last part.
+- A shared document has no `external_id` in its metadata. The retrieval filter `{"external_id": "<part>"}`
+  also follows the ledger, so it finds the sheet by any of its parts.
+
+**Copies from an earlier release** (one document per part) are merged without extracting or embedding again:
+the newest ready copy of a URL takes the shared key, every part's row points at it and the rest are deleted.
+A sync does this for a URL the first time it visits one of its parts, so no copy is used twice or left without
+an owner. An incremental walk does not visit unchanged parts, so run the command once after the upgrade, when
+no sync of the source is running (first without `--apply`, which changes nothing and prints counts):
+
+```sh
+python -m eap_worker.kb_source_dedupe --tenant <tenant> --source <source id>          # counts only
+python -m eap_worker.kb_source_dedupe --tenant <tenant> --source <source id> --apply
+```
+
+It reads `EAP_DATABASE_URL`, works one URL per transaction (stop it and run it again at any time) and stops
+while a sync of the source runs. It leaves a URL alone while an ingest run works on one of its documents, or
+when none is ready. It also links parts that were refused with `kb_capacity` and name a URL it keeps.
+
+**Parts refused with `kb_capacity`** are tried again without any action: their listing record stays marked as
+unfinished, so the next walk fetches them although the product did not change. A walk that is already past a
+part does not return to it; the next walk does. A retried part costs three product calls (more with
+`include_extended`), which is what bounds how fast a large backlog clears under the daily limit.
+
 ## 1. Credentials enter through the platform, never through an API call
 
 A data source is not a feature: its credentials are entered where every other tenant secret is entered, and the
 framework names no provider secret. Three surfaces, all backed by the same encrypted tenant secret store:
 
-- **Studio → Settings → Connections**: the connection sheet's Client ID / Client secret pickers choose a stored secret by
-  name or create one inline through a masked input (the value is sent once, stored encrypted, never shown again).
+- **Studio → Settings → [Connections](connections.md)**: in the connection form, each credential is a stored secret
+  chosen by name, or a new one typed in a masked input (the value is sent once, stored encrypted, never shown again).
 - **Studio → Settings → Secrets**: the same masked input, for secrets created ahead of time.
 - **An agent with `secrets.request`**: the tool pauses on an approval card with a masked input; the person types the value,
   the agent only ever sees the reference `secret:<name>` (this is how an onboarding agent or the Architect connects a source).
@@ -52,7 +87,9 @@ curl -sf -X POST "$API/settings/connections/$CONN/check" -H "$AUTH"
 
 The check fetches a token and one product and persists `last_checked_at` / `last_status`. A failure answers a stable
 `error_code`: `secret_missing`, `connection_auth_failed`, `connection_unreachable`, `connection_response_invalid`,
-`connection_disabled`, `connection_not_found`. A connection that a source uses cannot be deleted (`409 connection_in_use`).
+`connection_disabled`, `connection_not_found`. A connection in use, by a source or by a live agent or workflow, cannot be
+renamed or deleted (`409 connection_in_use`). A source takes a connection of its own provider and sign-in type only:
+another one answers `connection_service_mismatch`.
 
 ## 3. Create the knowledge base and the source
 
@@ -153,10 +190,10 @@ package data for secrets, and never put a token or key in an error message or th
 | `connection_response_invalid` | malformed JSON or a non-PDF document | counted, the item is skipped |
 | `url_not_allowed` | a redirect left `allowed_hosts` | widen the connection's `allowed_hosts` only if you trust the host |
 | `response_too_large` | a document above `max_bytes` (25 MiB) | counted, skipped |
-| `kb_capacity` | the knowledge base has 2,000 documents | use another knowledge base |
+| `kb_capacity` | the knowledge base has 2,000 documents | make room or use another knowledge base; the part is tried again by the next walk |
 | `run_cancelled` | the parent run was cancelled | the checkpoint is kept; run again to resume |
 
 ## Rollback
 
 Disable a source (`PATCH .../sources/{id}` with `{"enabled": false}`) to stop future syncs; the migration `0029_kb_sources` has a
-downgrade; deleting a connection is refused while a source refers to it.
+downgrade; deleting a connection is refused while something uses it.

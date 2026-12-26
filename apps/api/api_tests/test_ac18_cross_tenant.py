@@ -574,6 +574,8 @@ def test_a_managed_server_ref_cannot_name_another_tenants_secret(api, monkeypatc
 KB_SOURCE_ROUTES = {
     ("POST", "/api/v1/settings/connections"),
     ("GET", "/api/v1/settings/connections"),
+    ("GET", "/api/v1/settings/connections/services"),
+    ("POST", "/api/v1/settings/connections/test"),
     ("GET", "/api/v1/settings/connections/{connection_id}"),
     ("PATCH", "/api/v1/settings/connections/{connection_id}"),
     ("DELETE", "/api/v1/settings/connections/{connection_id}"),
@@ -620,6 +622,13 @@ def test_kb_source_routes_are_in_the_inventory_and_closed_to_another_tenant(api,
 
         c, s = f"{API}/settings/connections/{conn['id']}", f"{API}/knowledge-bases/{kb}/sources/{src['id']}"
         assert client.get(f"{API}/settings/connections", headers=other).json() == {"items": []}
+        assert client.get(f"{API}/settings/connections?usages=true", headers=other).json() == {"items": []}
+        assert client.get(f"{API}/settings/connections/services", headers=other).status_code == 200  # no tenant data
+        # B testing an unsaved connection that names A's secret finds no secret of that name in B's tenant.
+        assert client.post(f"{API}/settings/connections/test", headers=other, json={
+            "service": "custom", "kind": "api_token", "base_url": "https://x.example.com",
+            "credential_refs": {"token": "secret:conn-secret"},
+        }).json() == {"ok": False, "status": None, "error_code": "secret_missing"}
         assert client.get(c, headers=other).status_code == 404
         assert client.patch(c, json={"enabled": False}, headers=other).status_code == 404
         assert client.post(f"{c}/check", headers=other).status_code == 404

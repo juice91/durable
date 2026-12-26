@@ -1,0 +1,4 @@
+{
+ "kind": "compatible",
+ "reason": "DocumentState gains a defaulted field and SourceStoreFacade two methods; neither is a recorded step argument or result"
+}

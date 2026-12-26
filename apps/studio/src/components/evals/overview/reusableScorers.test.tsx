@@ -1,7 +1,7 @@
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { AXE_TIMEOUT_MS, expectNoAxeViolations } from "@/test/a11y";
 import { AttachedScorers } from "@/components/agentPage/AttachedScorers";
 import { TraceScores } from "@/components/traces/TraceScores";
@@ -94,6 +94,24 @@ describe("ReusableScorers", () => {
     expect(calls.find((c) => c.method === "POST")?.body).toEqual({
       name: "no-url", evaluator: { kind: "regex", pattern: "https?://", negate: true, field: "post" },
     });
+  });
+
+  it("searches by name, check or definition, and leaves / to the page's other list", async () => {
+    store.scorers = [polite, { ...polite, id: "s2", name: "digits", evaluator: { kind: "regex", pattern: "[0-9]+" } }];
+    render(<ReusableScorers />);
+    const box = await screen.findByRole("searchbox", { name: "Search by name or check" });
+    await act(async () => {}); // the shortcut listener attaches in an effect
+    fireEvent.keyDown(document.body, { key: "/" });
+    expect(document.activeElement).not.toBe(box);
+    for (const query of ["DIGITS", "regex", "[0-9]"]) {
+      fireEvent.change(box, { target: { value: query } });
+      await waitFor(() => expect(screen.queryByText("polite")).toBeNull());
+      expect(screen.getByText("digits")).toBeInTheDocument();
+      fireEvent.change(box, { target: { value: "" } });
+      await screen.findByText("polite");
+    }
+    fireEvent.change(box, { target: { value: "nothing like it" } });
+    expect(await screen.findByText("No scorer matches the search.", { selector: "td span" })).toBeInTheDocument();
   });
 
   it("shows a form error without calling the API", async () => {

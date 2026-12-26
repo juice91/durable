@@ -104,7 +104,7 @@ BUILDERS: dict[str, Builder] = {
     "settingsApiKeys": Builder(None),
     "settingsOAuthClients": Builder(None),
     "connectApprove": Builder(None),  # a form; the short code is typed, never in the URL
-    "settingsConnectedAccounts": Builder(None),
+    "settingsConnection": Builder(None),  # one connection by name on a settings tab; `link.resolve` has no connection kind
     "settingsApps": Builder(None),
     "settingsMembers": Builder(None),
     "settingsAudit": Builder(None),

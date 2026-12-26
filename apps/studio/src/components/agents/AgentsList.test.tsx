@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import React from "react";
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import "@testing-library/jest-dom";
 import type { AgentSpec } from "@/lib/api";
 import { routes } from "@/lib/routes";
@@ -71,6 +71,20 @@ describe("AgentsListUI search", () => {
     fireEvent.change(search, { target: { value: "invoices" } });
     await waitFor(() => expect(screen.getByTestId("agents-count")).toHaveTextContent("1 of 3 agents"));
     expect(screen.getByText("Billing Helper")).toBeInTheDocument();
+  });
+
+  it("the compact view has the same search box, with its clear button and /", async () => {
+    render(<AgentsListUI agents={agents} />);
+    fireEvent.click(screen.getByRole("radio", { name: "Compact" }));
+    const search = screen.getByRole("searchbox", { name: "Search agents" });
+    await act(async () => {}); // the shortcut listener attaches in an effect
+    fireEvent.keyDown(document.body, { key: "/" });
+    expect(search).toHaveFocus();
+    fireEvent.change(search, { target: { value: "invoices" } });
+    await waitFor(() => expect(screen.getAllByTestId("agent-card")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    await waitFor(() => expect(screen.getAllByTestId("agent-card")).toHaveLength(3));
+    window.localStorage.removeItem("studio.agents.view");
   });
 
   it("shows a no-match state", async () => {

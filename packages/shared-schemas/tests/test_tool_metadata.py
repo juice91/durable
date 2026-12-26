@@ -69,7 +69,7 @@ def test_a_tool_without_a_declaration_gets_neutral_metadata() -> None:
 
 def test_workflow_only_tools_come_from_the_declarations() -> None:
     assert set(WORKFLOW_ONLY_TOOL_IDS) == {i for i, d in ALL.items() if d.usable_in == "workflow"}
-    assert set(WORKFLOW_ONLY_TOOL_IDS) == {"workflow.return", "workflow.history"}
+    assert set(WORKFLOW_ONLY_TOOL_IDS) == {"workflow.return", "workflow.history", "kb.originals.move"}
 
 
 @pytest.mark.parametrize("tool_id", ["workflow.return", "workflow.history"])

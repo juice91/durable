@@ -1,13 +1,16 @@
 """Agent-bound grants at run time (docs/iam.md, "Agent and workflow grants").
 
-An admin authorises an agent or a workflow to use MCP servers and named secrets. When a run STARTS the worker asks the policy
+An admin authorises an agent or a workflow to use MCP servers, named secrets and connections. When a run STARTS the worker asks the policy
 engine once what its subject (the agent, or for a workflow run the workflow) may use, stores the answer on the run
 (`runs.grant_set`) and every gate reads that stored set:
 
 - an MCP tool call (and the listing of a server's tools): the server must be in the set; the server's own bound credentials
   (sealed headers, env values, `secret:<name>` in a managed server's env) come with the server grant;
 - a `secret:<name>` in a built-in or MCP tool argument, and in `http.request`: the name must be in the set, checked
-  BEFORE any value is read (a refusal is no oracle for whether a secret exists).
+  BEFORE any value is read (a refusal is no oracle for whether a secret exists);
+- a call through a connection: the connection's id must be in the set; its own secrets come with the grant. A stored set
+  with no `connections` allows none. The engine is asked for them on their own, so an engine that cannot answer for them
+  (a policy model without the type) costs connections only, never the servers and secrets.
 
 A refusal is a tool error to the model with the stable code `permission_denied` and the readable message "agent X is not
 authorized to use MCP server Y", plus a `permission_denied` run event; it never fails the run by itself.
@@ -35,7 +38,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from eap_iam import ResourceRef, enforcement_requested, grant_set_document, load_policy, supports_grants
+from eap_iam import CONNECTION_KIND, ResourceRef, enforcement_requested, grant_set_document, load_policy, supports_grants
 
 log = logging.getLogger("eap_worker.grants")
 
@@ -64,10 +67,13 @@ def policy_engine() -> Any:
 
 @dataclass(frozen=True)
 class Denial:
-    resource_kind: str  # mcp_server | secret
+    resource_kind: str  # mcp_server | secret | connection
     name: str
     reason: str  # not_granted | authz_unavailable
     message: str
+
+
+_KIND_WORDS = {"mcp_server": "MCP server", "secret": "secret", CONNECTION_KIND: "connection"}
 
 
 @dataclass(frozen=True)
@@ -78,6 +84,7 @@ class RunGrants:
     mcp_servers: frozenset[str]  # server ids
     secrets: frozenset[str]  # secret names
     unavailable: bool = False
+    connections: frozenset[str] = frozenset()  # connection ids
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> RunGrants:
@@ -85,17 +92,20 @@ class RunGrants:
         return cls(
             str(subject.get("kind") or "agent"), str(subject.get("id") or ""), str(subject.get("name") or subject.get("id") or ""),
             frozenset(str(i) for i in data.get("mcp_servers") or ()), frozenset(str(i) for i in data.get("secrets") or ()),
-            bool(data.get("unavailable")),
+            bool(data.get("unavailable")), frozenset(str(i) for i in data.get("connections") or ()),
         )
 
     def _denial(self, resource_kind: str, name: str) -> Denial:
-        what = f"MCP server {name}" if resource_kind == "mcp_server" else f"secret {name}"
+        what = f"{_KIND_WORDS[resource_kind]} {name}"
         if self.unavailable:
             return Denial(resource_kind, name, AUTHZ_UNAVAILABLE, f"authorization is unavailable, so {self.subject_kind} {self.subject_name} cannot use {what} now")
         return Denial(resource_kind, name, NOT_GRANTED, f"{self.subject_kind} {self.subject_name} is not authorized to use {what}")
 
     def deny_server(self, server_id: str, server_name: str) -> Denial | None:
         return None if server_id in self.mcp_servers else self._denial("mcp_server", server_name)
+
+    def deny_connection(self, connection_id: str, name: str) -> Denial | None:
+        return None if connection_id in self.connections else self._denial(CONNECTION_KIND, name)
 
     def deny_secrets(self, names: Iterable[str]) -> Denial | None:
         for name in sorted(set(names)):
@@ -143,6 +153,11 @@ def run_grants(tenant_id: str, run_id: str | UUID | None) -> RunGrants | None:
 def denial_for_server(tenant_id: str, run_id: str | UUID | None, server_id: str, server_name: str) -> Denial | None:
     grants = run_grants(tenant_id, run_id)
     return None if grants is None else grants.deny_server(server_id, server_name)
+
+
+def denial_for_connection(tenant_id: str, run_id: str | UUID | None, connection_id: str, name: str) -> Denial | None:
+    grants = run_grants(tenant_id, run_id)
+    return None if grants is None else grants.deny_connection(connection_id, name)
 
 
 def denial_for_secrets(tenant_id: str, run_id: str | UUID | None, names: Iterable[str]) -> Denial | None:
@@ -195,6 +210,7 @@ async def ensure_grant_set(
     unavailable = False
     servers: set[str] = set()
     secrets: set[str] = set()
+    connections: set[str] = set()
     try:
         engine = policy_engine()
         if not supports_grants(engine):
@@ -206,12 +222,20 @@ async def ensure_grant_set(
         unavailable = True
         servers, secrets = set(), set()
         log.error("grant set unavailable run=%s error_type=%s", run_id, type(exc).__name__)
+    if not unavailable:
+        try:  # on its own: a failure here must not cost the run its servers and secrets
+            connections = set(await engine.used_by(subject, CONNECTION_KIND))
+        except Exception as exc:  # noqa: BLE001 - fail closed for connections only; the type is logged, never the detail
+            log.error("connection grants unavailable run=%s error_type=%s", run_id, type(exc).__name__)
     parent = await asyncio.to_thread(_parent_set, rt, tenant_id, run_uuid, subject_kind)
     if parent is not None:  # a child of a run of the same kind (agent as a tool, sub-workflow): what both may use
         servers &= set(parent.get("mcp_servers") or ())
         secrets &= set(parent.get("secrets") or ())
+        connections &= set(parent.get("connections") or ())
         unavailable = unavailable or bool(parent.get("unavailable"))
-    document = grant_set_document(subject_kind, subject_id, subject_name or subject_id, servers, secrets, unavailable)
+    document = grant_set_document(
+        subject_kind, subject_id, subject_name or subject_id, servers, secrets, unavailable, connections
+    )
     stored = await asyncio.to_thread(rt.run_store.claim_grant_set, tenant_id, run_uuid, document)
     _cache.pop((tenant_id, str(run_id)), None)
     return stored

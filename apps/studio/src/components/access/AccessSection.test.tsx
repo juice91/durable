@@ -5,8 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccessStatus } from "@/lib/agentGrants";
 
 const mocks = vi.hoisted(() => ({ getAccess: vi.fn(), addGrant: vi.fn(), removeGrant: vi.fn() }));
+const may = vi.hoisted(() => ({ connections: true }));
+vi.mock("@/lib/permissions", async (importOriginal) => ({ ...(await importOriginal<object>()), useCan: () => may.connections }));
 vi.mock("@/lib/agentGrants", async (importOriginal) => ({ ...(await importOriginal<object>()), ...mocks }));
 
+import { chooseValue } from "@/test/select";
 import { AccessSection } from "./AccessSection";
 
 const status = (over: Partial<AccessStatus> = {}): AccessStatus => ({
@@ -23,6 +26,7 @@ const status = (over: Partial<AccessStatus> = {}): AccessStatus => ({
 });
 
 beforeEach(() => {
+  may.connections = true;
   mocks.getAccess.mockReset();
   mocks.addGrant.mockReset().mockResolvedValue(undefined);
   mocks.removeGrant.mockReset().mockResolvedValue(undefined);
@@ -51,6 +55,43 @@ describe("AccessSection", () => {
     rerender(<AccessSection kind="agent" id="a2" />);
     await waitFor(() => expect(mocks.getAccess).toHaveBeenCalledTimes(2));
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it("shows a connection grant by its kind and lets an admin remove it by name", async () => {
+    mocks.getAccess.mockResolvedValue(status({
+      can_manage: true,
+      options: { mcp_servers: [], secrets: [], connections: ["crm"] },
+      grants: [{ kind: "connection", id: "c1", name: "crm", credentials: [], used_by_latest: true }],
+    }));
+    render(<AccessSection kind="agent" id="a1" />);
+    expect(await screen.findByTestId("access-grant-connection-crm")).toHaveTextContent("Connection");
+    fireEvent.click(screen.getByRole("button", { name: "Remove crm" }));
+    await waitFor(() => expect(mocks.removeGrant).toHaveBeenCalledWith("agent", "a1", { kind: "connection", name: "crm" }));
+  });
+
+  it("lets an admin add a connection", async () => {
+    mocks.getAccess.mockResolvedValue(status({ can_manage: true, options: { mcp_servers: [], secrets: [], connections: ["crm"] }, grants: [] }));
+    render(<AccessSection kind="agent" id="a1" />);
+    const trigger = await screen.findByRole("combobox", { name: "Add an MCP server, secret or connection" });
+    chooseValue(trigger, "connection::crm");
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(mocks.addGrant).toHaveBeenCalledWith("agent", "a1", expect.objectContaining({ kind: "connection", name: "crm" })));
+  });
+
+  it("offers no removal of a connection grant without manage_connections", async () => {
+    may.connections = false;
+    mocks.getAccess.mockResolvedValue(status({
+      can_manage: true,
+      options: { mcp_servers: [], secrets: [] },
+      grants: [
+        { kind: "secret", id: "s", name: "s", credentials: [], used_by_latest: true },
+        { kind: "connection", id: "c1", name: "crm", credentials: [], used_by_latest: true },
+      ],
+    }));
+    render(<AccessSection kind="agent" id="a1" />);
+    await screen.findByTestId("access-grant-connection-crm");
+    expect(screen.queryByRole("button", { name: "Remove crm" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Remove s" })).toBeInTheDocument();
   });
 
   it("lets an admin remove a grant and reloads", async () => {

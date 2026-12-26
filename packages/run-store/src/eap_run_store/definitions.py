@@ -28,7 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -43,6 +43,7 @@ from eap_run_store.agent_checks import (
     ToolCallingReport,
     check_publishable,
     draft_hash,
+    agent_connection_warnings,
     publish_warnings,
     validate_stored_draft,
 )
@@ -63,10 +64,12 @@ from eap_run_store.mcp_publish import McpListings, listing_problems, pins_of, wi
 from eap_run_store.schedules import WorkflowScheduleModel
 from eap_run_store.sub_workflows import referenced_workflow_ids
 from eap_run_store.workflow_checks import (
+    originals_targets,
     agent_step_cost_cap_warnings,
     agent_step_ids,
     agents_to_publish,
     atproto_put_without_read_warnings,
+    connection_warnings,
     judge_cost_cap_warnings,
     mcp_side_effect_warnings,
     loop_agent_approval_warnings,
@@ -294,7 +297,7 @@ def publish_agent(
 
     spec = validate_stored_draft(agent.draft_spec)
     check_publishable(conn, tenant_id, spec, agent_id=agent_id)
-    warnings = publish_warnings(spec, tool_calling)
+    warnings = publish_warnings(spec, tool_calling) + agent_connection_warnings(conn, tenant_id, spec)
     new_hash = canonical_spec_hash(spec)
     if latest_version is not None and latest_version.spec_hash == new_hash:
         raise DefinitionConflict(f"no changes since version {latest}")
@@ -366,7 +369,8 @@ def restore_agent_version(
         ),
         {"spec": _dump(dict(source.spec)), "name": spec.name, "now": _now(), "id": str(agent_id), "t": tenant_id},
     ).scalar_one()
-    return Published(restored, publish_warnings(spec, tool_calling), int(revision))
+    warnings = publish_warnings(spec, tool_calling) + agent_connection_warnings(conn, tenant_id, spec)
+    return Published(restored, warnings, int(revision))
 
 
 def referencing_workflows(conn: Connection, tenant_id: str, agent_id: uuid.UUID | str) -> list[dict[str, Any]]:
@@ -504,6 +508,7 @@ def _workflow_problems_and_warnings(
     warnings += agent_step_cost_cap_warnings(conn, spec, tenant_id)
     warnings += optional_input_ref_warnings(spec)
     warnings += unsafe_tool_warnings(spec)
+    warnings += connection_warnings(conn, spec, tenant_id)
     warnings += atproto_put_without_read_warnings(spec)
     warnings += step_id_convention_warnings(spec)
     if problems:
@@ -547,13 +552,33 @@ def _publish_step_agents(
     return done
 
 
+ORIGINALS_NOT_ALLOWED = "kb_originals_not_allowed"
+# The field of an approval's decision event that names the knowledge bases its approver was checked for.
+APPROVED_ORIGINALS = "kb_originals"
+
+
+def originals_refusal(knowledge_bases: str) -> str:
+    return (f"a step runs kb.originals.move on {knowledge_bases}: publishing it needs edit on that knowledge base "
+            "and tenant admin")
+
+
+def _require_originals_allowed(spec: WorkflowSpec, allowed: Collection[str]) -> None:
+    """Refused unless the caller was checked for every knowledge base a `kb.originals.move` step names."""
+    missing = [kb for kb in originals_targets(spec) if kb not in allowed]
+    if missing:
+        named = ", ".join(f"knowledge base '{kb}'" for kb in missing)
+        raise DefinitionInvalid(originals_refusal(named), code=ORIGINALS_NOT_ALLOWED)
+
+
 def publish_workflow(
     conn: Connection, tenant_id: str, workflow_id: str, *, created_by: str, created_via: str | None = None,
     after_lock: Callable[[], None] | None = None, publish_agent: AgentPublisher | None = None,
     mcp_listings: McpListings | None = None, expected_drafts: Mapping[str, str] | None = None,
+    originals_allowed: Collection[str] = (),
 ) -> Published:
     """Publish the draft as the next immutable version (409 when it equals the latest one; 409 for an
-    archived workflow). The warnings are AC.9 (refs into unpinned or text agents' output), LP.5
+    archived workflow). `originals_allowed`: the knowledge bases the caller was checked for (`edit`, and tenant
+    admin), which every `kb.originals.move` step must be among. The warnings are AC.9 (refs into unpinned or text agents' output), LP.5
     (pinned loop body agents with an approval policy) and LP.16 (`cost_cap_unpriced_model`).
 
     `publish_agent` (opt-in): first publish, through it and in this transaction, every agent a step runs
@@ -589,6 +614,7 @@ def publish_workflow(
             raise
         raise DefinitionConflict("concurrent publish, retry") from None
     spec, warnings = _workflow_problems_and_warnings(conn, tenant_id, workflow_id, spec, mcp_listings)
+    _require_originals_allowed(spec, originals_allowed)
 
     spec_hash = canonical_workflow_hash(spec)
     latest = latest_workflow_version(conn, tenant_id, workflow_id)
@@ -618,7 +644,7 @@ def _workflow_draft_hash(draft_spec: dict | None) -> str | None:
 def restore_workflow_version(
     conn: Connection, tenant_id: str, workflow_id: str, version_num: int, *, created_by: str,
     created_via: str | None = None, discard_draft: bool = False, after_lock: Callable[[], None] | None = None,
-    mcp_listings: McpListings | None = None,
+    mcp_listings: McpListings | None = None, originals_allowed: Collection[str] = (),
 ) -> Published:
     """Roll back by publishing version `latest + 1` whose spec equals version `version_num`, like an
     agent restore: no version row is changed, the spec is re-validated under today's policy (what it
@@ -662,6 +688,7 @@ def restore_workflow_version(
         messages = "; ".join(err["msg"].removeprefix("Value error, ") for err in exc.errors())
         raise DefinitionInvalid(f"version {version_num} is no longer a valid workflow spec: {messages}") from None
     spec, warnings = _workflow_problems_and_warnings(conn, tenant_id, workflow_id, spec, mcp_listings)
+    _require_originals_allowed(spec, originals_allowed)  # a restore is a publish
     # A spec without `mcp_tool` steps is restored byte for byte; one with them carries the pins of today.
     stored = spec.model_dump(mode="json") if pins_of(source.spec) else dict(source.spec)
     if latest.spec_hash == source.spec_hash and pins_of(latest.spec) == pins_of(stored):

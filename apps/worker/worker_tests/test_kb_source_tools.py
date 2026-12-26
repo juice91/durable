@@ -54,7 +54,7 @@ def env(worker, tenant, mcp_env, monkeypatch):
     kb = create_kb(KnowledgeStore(worker.engine), tenant)
     conn = ConnectionStore(worker.engine).create(
         tenant, name="c", kind="oauth2_client_credentials", base_url="https://x.example", config={"provider": "fake"},
-        credential_refs=REFS)
+        credential_refs=REFS, service="custom")
     source = SourceStore(worker.engine).create(
         tenant, knowledge_base_id=kb, connection_id=conn.id, name="parts", kind="product_catalog", provider="fake")
     other = f"t_{uuid.uuid4().hex[:10]}"

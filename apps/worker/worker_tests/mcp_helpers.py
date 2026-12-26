@@ -49,8 +49,11 @@ class LocalMcpServer:
         gzip_results: dict[str, int] | None = None,
         read_only: Iterable[str] = (),
         text_tool: bool = False,
+        form: bool = False,
     ) -> None:
         """`read_only`: tool names that declare the MCP annotation `readOnlyHint: true`.
+        `form`: also expose `type_text(text)`, which keeps the value, and `read_page()`, which returns the last
+        one (a stateful server, like a browser).
         `text_tool`: also expose `read_notes`, which answers two text blocks and no structured content.
         `echo_headers`: also expose `echo_headers` (returns the request's headers, Authorization
         included) and `fail_echo_headers` (a tool error quoting them), to test secret redaction.
@@ -123,6 +126,22 @@ class LocalMcpServer:
                 """Return two notes as text."""
                 self._record("read_notes", {})
                 return [TextContent(type="text", text="first note"), TextContent(type="text", text="second note")]
+
+        if form:
+            typed: list[str] = []
+
+            @mcp.tool
+            def type_text(text: str) -> str:
+                """Type into the field."""
+                self._record("type_text", {"text": text})
+                typed.append(text)
+                return "typed"
+
+            @mcp.tool
+            def read_page() -> dict[str, str]:
+                """Return what the field shows."""
+                self._record("read_page", {})
+                return {"field": typed[-1] if typed else ""}
 
         if big_results:
 
