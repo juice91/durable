@@ -13,7 +13,7 @@ const dist = fileURLToPath(new URL("../dist", import.meta.url));
 const present = fs.existsSync(dist);
 const skip = !present && !process.env.SITE_REQUIRE_DIST && "no dist/: run the build first";
 
-test("every built HTML page carries the analytics beacon exactly once", { skip }, () => {
+test("every built HTML page carries the analytics beacon exactly once, or none does without CF_BEACON_TOKEN", { skip }, () => {
   assert.ok(present, "dist/ is missing");
   assert.ok(htmlFiles(dist).length > 10, "suspiciously few pages");
   assert.deepEqual(beaconProblems(dist), []);

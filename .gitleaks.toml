@@ -92,9 +92,10 @@ condition = "AND"
 paths = ['''apps/api/api_tests/services/test_model_probes\.py$''']
 regexes = ['''^sk-probe-SECRET-123$''']
 
+
 [[allowlists]]
-description = "Not a credential: the Cloudflare Web Analytics beacon token. It is public by design (it ships in every built page), identifies the site and authorises nothing. Pinned to the current value, so a different one is flagged again."
+description = "Fake token by construction in the site beacon tests: an obviously made-up 32-character hex string; the real token is a repository variable and is not in the source."
 targetRules = ["generic-api-key"]
 condition = "AND"
-paths = ['''site/scripts/config\.mjs$''']
-regexes = ['''^f7fec752f113445c9551a2b543639b40$''']
+paths = ['''site/tests/beacon\.test\.mjs$''']
+regexes = ['''^0123456789abcdef0123456789abcdef$''']
