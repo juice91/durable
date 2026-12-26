@@ -1,6 +1,6 @@
 // Checks the built site: every internal link, image, script and stylesheet resolves to a file, every anchor exists,
 // nothing is loaded from another origin (no third-party fonts; the one exception is the Cloudflare Web Analytics beacon,
-// which scripts/beacon.mjs adds to every page), and no internal product name is shown.
+// which scripts/beacon.mjs adds to every page when CF_BEACON_TOKEN is set), and no internal product name is shown.
 //
 //   node scripts/check-links.mjs dist
 import fs from "node:fs";
